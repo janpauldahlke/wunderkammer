@@ -61,8 +61,13 @@ function renderCompass(brief) {
 var WrightStore = class {
   rootDir;
   writeChain = Promise.resolve();
+  cached = null;
   constructor(rootDir) {
     this.rootDir = rootDir;
+  }
+  /** Last known SceneBrief in memory (sync accessor for systemPrompt.context). */
+  getCached() {
+    return this.cached;
   }
   withLock(fn) {
     const prev = this.writeChain;
@@ -79,9 +84,13 @@ var WrightStore = class {
     try {
       const raw = await readFile(this.statePath(), "utf8");
       const parsed = JSON.parse(raw);
-      return { ...createDefaultBrief(), ...parsed };
+      const brief = { ...createDefaultBrief(), ...parsed };
+      this.cached = brief;
+      return brief;
     } catch {
-      return createDefaultBrief();
+      const brief = createDefaultBrief();
+      this.cached = brief;
+      return brief;
     }
   }
   async update(patch, actor = "auto") {
@@ -98,6 +107,7 @@ var WrightStore = class {
       };
       await mkdir(this.rootDir, { recursive: true });
       await atomicWrite(this.statePath(), JSON.stringify(next, null, 2));
+      this.cached = next;
       return next;
     });
   }
@@ -223,16 +233,41 @@ function apply(ctx, rawConfig) {
         toolCtx.effect(() => dispose, `${name}: tool ${def.name}`);
       }
       if (typeof tools.guard === "function") {
-        const disposeShield = tools.guard((req) => {
-          const denied = checkStoreShield(String(req?.name ?? ""), req?.args);
-          if (denied) {
-            shieldDenials += 1;
-            return { allow: false, reason: denied };
+        const disposeShield = tools.guard(
+          (exec) => {
+            const rawArgs = exec?.arguments !== void 0 ? exec.arguments : exec?.args;
+            const argsObj = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : void 0;
+            const denied = checkStoreShield(String(exec?.name ?? ""), argsObj);
+            if (denied) {
+              shieldDenials += 1;
+              return { reason: denied };
+            }
+            return void 0;
           }
-          return { allow: true };
-        });
+        );
         toolCtx.effect(() => disposeShield, `${name}: store shield`);
       }
+    }
+  );
+  void store.read().catch((err) => recordErr("warm:brief", err));
+  withOptionalService(
+    ctx,
+    "systemPrompt",
+    (v) => Boolean(v && typeof v.context === "function"),
+    (promptCtx, systemPrompt) => {
+      const disposeContext = systemPrompt.context({
+        name: `${name}:scene-brief`,
+        order: 500,
+        interpolate: false,
+        required: true,
+        text: () => {
+          const brief = store.getCached();
+          if (!brief) return "";
+          const hasContent = brief.goal.length > 0 || brief.zones.length > 0 || brief.palette.length > 0 || brief.constraints.length > 0 || brief.pinnedAssets.length > 0 || brief.lockedBy === "human";
+          return hasContent ? renderCompass(brief) : "";
+        }
+      });
+      promptCtx.effect(() => disposeContext, `${name}: systemPrompt scene-brief context`);
     }
   );
   withOptionalService(

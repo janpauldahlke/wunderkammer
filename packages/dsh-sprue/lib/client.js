@@ -35401,6 +35401,7 @@ function SpruePane() {
   const etagRef = (0, import_react.useRef)("");
   const pollInFlightRef = (0, import_react.useRef)(false);
   const [state, setState] = (0, import_react.useState)(null);
+  const [scenes, setScenes] = (0, import_react.useState)([]);
   const [busy, setBusy] = (0, import_react.useState)(null);
   const [status, setStatus] = (0, import_react.useState)("");
   const [error2, setError] = (0, import_react.useState)(null);
@@ -35456,7 +35457,7 @@ function SpruePane() {
       if (nextEtag) etagRef.current = nextEtag;
       const next = await res.json();
       setState((prev) => prev !== null && JSON.stringify(prev) === JSON.stringify(next) ? prev : next);
-      const sig = `${next.rev}:${next.buildKind}:${next.buildStamp ?? ""}`;
+      const sig = `${next.activeScene ?? "current"}:${next.rev}:${next.buildKind}:${next.buildStamp ?? ""}`;
       if (sig !== lastSigRef.current) {
         lastSigRef.current = sig;
         if (next.buildKind === "glb" || next.buildKind === "stl") {
@@ -35615,6 +35616,45 @@ function SpruePane() {
     },
     [poll]
   );
+  const fetchScenes = (0, import_react.useCallback)(async () => {
+    try {
+      const res = await fetch("/api/sprue/scenes");
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.scenes)) setScenes(data.scenes);
+    } catch {
+    }
+  }, []);
+  (0, import_react.useEffect)(() => {
+    void fetchScenes();
+  }, [fetchScenes, state?.activeScene, state?.rev]);
+  const doSceneAction = (0, import_react.useCallback)(
+    async (action, scene) => {
+      await runAction(
+        "scene",
+        async () => {
+          const res = await fetch("/api/sprue/scene", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ action, ...scene ? { scene } : {} })
+          });
+          return await res.json();
+        },
+        (r) => {
+          const label = r.activeScene ?? scene ?? state?.activeScene ?? "current";
+          if (action === "clear") return `cleared scene "${label}"`;
+          if (action === "new") return `new scene "${label}"`;
+          if (action === "save_as") return `saved as "${label}"`;
+          return `switched to "${label}"`;
+        }
+      );
+      setSelected(null);
+      etagRef.current = "";
+      await fetchScenes();
+      await poll();
+    },
+    [runAction, fetchScenes, poll, state?.activeScene]
+  );
   const toggleWireframe = (0, import_react.useCallback)(() => {
     setWireframe((w) => {
       viewerRef.current?.setWireframe(!w);
@@ -35638,6 +35678,82 @@ function SpruePane() {
         fontSize: 12
       },
       children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+          "div",
+          {
+            style: {
+              display: "flex",
+              gap: 6,
+              padding: "6px 8px 0",
+              alignItems: "center",
+              flexWrap: "wrap"
+            },
+            children: [
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { style: { fontSize: 11, color: C.textSecondary }, children: "Scene:" }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                "select",
+                {
+                  style: { ...btnStyle, maxWidth: 180, background: "rgba(128,128,128,0.12)" },
+                  value: state?.activeScene ?? "current",
+                  disabled: busy !== null,
+                  onChange: (e) => {
+                    const target = e.target.value;
+                    if (target && target !== (state?.activeScene ?? "current")) {
+                      void doSceneAction("switch", target);
+                    }
+                  },
+                  title: "Switch active workbench scene",
+                  children: (scenes.length > 0 ? scenes : [{ id: state?.activeScene ?? "current", rev: state?.rev ?? 0, hasBuild: Boolean(state?.hasBuild), updatedAt: null }]).map((s) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("option", { value: s.id, children: [
+                    s.id,
+                    " (r",
+                    s.rev,
+                    ")"
+                  ] }, s.id))
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                "button",
+                {
+                  style: btnStyle,
+                  disabled: busy !== null,
+                  onClick: () => {
+                    const name2 = globalThis.prompt?.("New scene name (letters, digits, _, -):", "");
+                    if (name2 && name2.trim()) void doSceneAction("new", name2.trim());
+                  },
+                  title: "Create a fresh empty scene",
+                  children: "+ New"
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                "button",
+                {
+                  style: btnStyle,
+                  disabled: busy !== null || !state?.programChars,
+                  onClick: () => {
+                    const name2 = globalThis.prompt?.("Save current scene as (slug):", `${state?.activeScene ?? "scene"}_copy`);
+                    if (name2 && name2.trim()) void doSceneAction("save_as", name2.trim());
+                  },
+                  title: "Save a named snapshot of the current scene",
+                  children: "Save As"
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                "button",
+                {
+                  style: btnStyle,
+                  disabled: busy !== null,
+                  onClick: () => {
+                    if (globalThis.confirm?.(`Clear scene "${state?.activeScene ?? "current"}"? This empties the stage.`)) {
+                      void doSceneAction("clear");
+                    }
+                  },
+                  title: "Clear the active scene stage",
+                  children: "Clear"
+                }
+              )
+            ]
+          }
+        ),
         /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: { display: "flex", gap: 6, padding: "8px 8px 4px" }, children: [
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
             "input",

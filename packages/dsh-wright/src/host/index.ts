@@ -34,7 +34,7 @@ function sendJson(res: any, status: number, value: unknown): void {
 
 function withOptionalService<T>(
   ctx: any,
-  key: 'tools' | 'webServer',
+  key: 'tools' | 'webServer' | 'systemPrompt',
   isValid: (v: unknown) => v is T,
   fn: (innerCtx: any, svc: T) => void,
 ): void {
@@ -152,16 +152,55 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
         toolCtx.effect(() => dispose, `${name}: tool ${def.name}`)
       }
       if (typeof tools.guard === 'function') {
-        const disposeShield = tools.guard((req: { name?: string; args?: Record<string, unknown> }) => {
-          const denied = checkStoreShield(String(req?.name ?? ''), req?.args)
-          if (denied) {
-            shieldDenials += 1
-            return { allow: false, reason: denied }
-          }
-          return { allow: true }
-        })
+        // DSH ToolGuard contract: return undefined to allow, or string / { reason } to deny.
+        // ToolExecution carries parsed arguments on `exec.arguments` (not `exec.args`).
+        const disposeShield = tools.guard(
+          (exec: { name?: string; arguments?: unknown; args?: Record<string, unknown> }) => {
+            const rawArgs = exec?.arguments !== undefined ? exec.arguments : exec?.args
+            const argsObj =
+              rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
+                ? (rawArgs as Record<string, unknown>)
+                : undefined
+            const denied = checkStoreShield(String(exec?.name ?? ''), argsObj)
+            if (denied) {
+              shieldDenials += 1
+              return { reason: denied }
+            }
+            return undefined
+          },
+        )
         toolCtx.effect(() => disposeShield, `${name}: store shield`)
       }
+    },
+  )
+
+  // Warm the in-memory SceneBrief cache for synchronous systemPrompt.context() reads.
+  void store.read().catch((err) => recordErr('warm:brief', err))
+
+  withOptionalService<{ context(c: any): () => void }>(
+    ctx,
+    'systemPrompt',
+    (v): v is { context(c: any): () => void } => Boolean(v && typeof (v as any).context === 'function'),
+    (promptCtx, systemPrompt) => {
+      const disposeContext = systemPrompt.context({
+        name: `${name}:scene-brief`,
+        order: 500,
+        interpolate: false,
+        required: true,
+        text: () => {
+          const brief = store.getCached()
+          if (!brief) return ''
+          const hasContent =
+            brief.goal.length > 0 ||
+            brief.zones.length > 0 ||
+            brief.palette.length > 0 ||
+            brief.constraints.length > 0 ||
+            brief.pinnedAssets.length > 0 ||
+            brief.lockedBy === 'human'
+          return hasContent ? renderCompass(brief) : ''
+        },
+      })
+      promptCtx.effect(() => disposeContext, `${name}: systemPrompt scene-brief context`)
     },
   )
 

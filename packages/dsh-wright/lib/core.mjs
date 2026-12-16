@@ -57,8 +57,13 @@ function renderCompass(brief) {
 var WrightStore = class {
   rootDir;
   writeChain = Promise.resolve();
+  cached = null;
   constructor(rootDir) {
     this.rootDir = rootDir;
+  }
+  /** Last known SceneBrief in memory (sync accessor for systemPrompt.context). */
+  getCached() {
+    return this.cached;
   }
   withLock(fn) {
     const prev = this.writeChain;
@@ -75,9 +80,13 @@ var WrightStore = class {
     try {
       const raw = await readFile(this.statePath(), "utf8");
       const parsed = JSON.parse(raw);
-      return { ...createDefaultBrief(), ...parsed };
+      const brief = { ...createDefaultBrief(), ...parsed };
+      this.cached = brief;
+      return brief;
     } catch {
-      return createDefaultBrief();
+      const brief = createDefaultBrief();
+      this.cached = brief;
+      return brief;
     }
   }
   async update(patch, actor = "auto") {
@@ -94,6 +103,7 @@ var WrightStore = class {
       };
       await mkdir(this.rootDir, { recursive: true });
       await atomicWrite(this.statePath(), JSON.stringify(next, null, 2));
+      this.cached = next;
       return next;
     });
   }

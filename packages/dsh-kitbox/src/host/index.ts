@@ -34,6 +34,17 @@ function sendJson(res: any, status: number, value: unknown): void {
 interface SprueLike {
   load(): Promise<{ ok?: boolean; source?: string; rev?: number; error?: string }>
   state(): Promise<{ totalBboxMm?: KitboxBboxMm | null }>
+  patch?(input: { source: string; note?: string }): Promise<Record<string, unknown>>
+}
+
+const KITBOX_PARTS_CAP = 60
+
+function compactBuild(out: Record<string, unknown>): Record<string, unknown> {
+  const parts = Array.isArray(out.parts) ? (out.parts as Array<{ name?: string }>) : null
+  if (!parts || parts.length <= KITBOX_PARTS_CAP) {
+    return parts ? { ...out, partCount: parts.length } : out
+  }
+  return { ...out, partCount: parts.length, partsTruncated: true, parts: parts.slice(0, KITBOX_PARTS_CAP) }
 }
 
 function withOptionalService<T>(
@@ -106,29 +117,50 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
     {
       name: 'kitbox_save',
       description:
-        '[kitbox · vault] Save a named reusable Sand3D Musterstück asset (source Python with >=1 top-level def) into the Kitbox vault for later composition on dsh-plinth.',
+        '[kitbox · vault] Save a named reusable Sand3D Musterstück asset into the Kitbox vault for later composition on dsh-plinth. Pass explicit `source` Python, or omit `source` to stash the current active dsh-sprue draft directly.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
           slug: { type: 'string', description: 'Unique asset slug (lowercase a-z0-9_-, e.g. "lamppost", "pine_tree").' },
-          source: { type: 'string', description: 'Complete Sand3D Python source defining the reusable asset.' },
+          source: { type: 'string', description: 'Optional complete Sand3D Python source; omit to stash the active dsh-sprue program.' },
           tags: { type: 'array', items: { type: 'string' }, description: 'Optional theme/zone tags (e.g. ["winter", "street"]).' },
           notes: { type: 'string', description: 'Optional brief note about scale or anchor convention.' },
         },
-        required: ['slug', 'source'],
+        required: ['slug'],
       },
       output: { schema: { type: 'object' }, render: renderJson },
       execute: (args: Json) =>
-        guard('kitbox_save', async () => ({
-          ok: true,
-          asset: await store.save({
+        guard('kitbox_save', async () => {
+          const explicitSource = typeof args.source === 'string' && args.source.trim().length > 0 ? args.source : null
+          if (explicitSource) {
+            return {
+              ok: true,
+              asset: await store.save({
+                slug: String(args.slug ?? ''),
+                source: explicitSource,
+                ...(Array.isArray(args.tags) ? { tags: args.tags.map(String) } : {}),
+                ...(typeof args.notes === 'string' ? { notes: args.notes } : {}),
+              }),
+            }
+          }
+          if (!spruePeer) {
+            return { ok: false, error: 'dsh-sprue peer service unavailable — pass explicit source to kitbox_save' }
+          }
+          const loaded = await spruePeer.load()
+          if (!loaded?.ok || typeof loaded.source !== 'string') {
+            return { ok: false, error: loaded?.error ?? 'no active sprue program to stash' }
+          }
+          const st = await spruePeer.state().catch(() => ({ totalBboxMm: null }))
+          const asset = await store.save({
             slug: String(args.slug ?? ''),
-            source: String(args.source ?? ''),
+            source: loaded.source,
+            bboxMm: st?.totalBboxMm ?? null,
             ...(Array.isArray(args.tags) ? { tags: args.tags.map(String) } : {}),
             ...(typeof args.notes === 'string' ? { notes: args.notes } : {}),
-          }),
-        })),
+          })
+          return { ok: true, fromRev: loaded.rev ?? null, asset }
+        }),
     },
     {
       name: 'kitbox_stash_current',
@@ -199,6 +231,34 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
           const found = await store.get(String(args.slug ?? ''))
           if (!found) return { ok: false, error: `kitbox asset "${String(args.slug ?? '')}" not found` }
           return { ok: true, ...found }
+        }),
+    },
+    {
+      name: 'kitbox_load',
+      description:
+        '[kitbox · vault] Load a saved Kitbox Musterstück asset back onto the active dsh-sprue workbench and build it so you can inspect, patch, or re-draft it.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          slug: { type: 'string', description: 'Asset slug to load onto dsh-sprue.' },
+        },
+        required: ['slug'],
+      },
+      output: { schema: { type: 'object' }, render: renderJson },
+      execute: (args: Json) =>
+        guard('kitbox_load', async () => {
+          if (!spruePeer || typeof spruePeer.patch !== 'function') {
+            return { ok: false, error: 'dsh-sprue peer service unavailable — use kitbox_get instead' }
+          }
+          const slug = String(args.slug ?? '')
+          const found = await store.get(slug)
+          if (!found) return { ok: false, error: `kitbox asset "${slug}" not found` }
+          const buildRes = await spruePeer.patch({
+            source: found.source,
+            note: `kitbox: loaded ${found.meta.slug}`,
+          })
+          return compactBuild({ ...buildRes, loadedSlug: found.meta.slug })
         }),
     },
     {

@@ -28,7 +28,15 @@ interface SpruePart {
   bboxMm: Bbox
 }
 
+interface SceneSummary {
+  id: string
+  rev: number
+  hasBuild: boolean
+  updatedAt: string | null
+}
+
 interface SprueState {
+  activeScene?: string
   rev: number
   updatedAt?: string
   hasBuild: boolean
@@ -42,7 +50,7 @@ interface SprueState {
   provider: { baseUrl: string; model: string }
 }
 
-type Busy = null | 'generate' | 'build' | 'undo' | 'upload' | 'export' | 'remove'
+type Busy = null | 'generate' | 'build' | 'undo' | 'upload' | 'export' | 'remove' | 'scene'
 
 // ----------------------------------------------------------------- styling
 
@@ -125,6 +133,7 @@ export function SpruePane(): React.JSX.Element {
   const pollInFlightRef = useRef<boolean>(false)
 
   const [state, setState] = useState<SprueState | null>(null)
+  const [scenes, setScenes] = useState<SceneSummary[]>([])
   const [busy, setBusy] = useState<Busy>(null)
   const [status, setStatus] = useState<string>('')
   const [error, setError] = useState<string | null>(null)
@@ -196,9 +205,9 @@ export function SpruePane(): React.JSX.Element {
       // identity so React bails out. An unconditional setState here would
       // re-render the whole pane every 2s forever.
       setState((prev) => (prev !== null && JSON.stringify(prev) === JSON.stringify(next) ? prev : next))
-      // Reload key includes buildStamp (H5): sprue_import rewrites the asset
-      // without bumping rev, so rev:buildKind alone misses imported-model swaps.
-      const sig = `${next.rev}:${next.buildKind}:${next.buildStamp ?? ''}`
+      // Reload key includes activeScene + buildStamp (H5): scene switches or
+      // sprue_import swaps refresh the viewer even when rev does not bump.
+      const sig = `${next.activeScene ?? 'current'}:${next.rev}:${next.buildKind}:${next.buildStamp ?? ''}`
       if (sig !== lastSigRef.current) {
         lastSigRef.current = sig
         if (next.buildKind === 'glb' || next.buildKind === 'stl') {
@@ -384,6 +393,49 @@ export function SpruePane(): React.JSX.Element {
     [poll],
   )
 
+  const fetchScenes = useCallback(async () => {
+    try {
+      const res = await fetch('/api/sprue/scenes')
+      if (!res.ok) return
+      const data = (await res.json()) as { scenes?: SceneSummary[] }
+      if (Array.isArray(data.scenes)) setScenes(data.scenes)
+    } catch {
+      /* ignore */
+    }
+  }, [])
+
+  useEffect(() => {
+    void fetchScenes()
+  }, [fetchScenes, state?.activeScene, state?.rev])
+
+  const doSceneAction = useCallback(
+    async (action: 'new' | 'switch' | 'save_as' | 'clear', scene?: string) => {
+      await runAction(
+        'scene',
+        async () => {
+          const res = await fetch('/api/sprue/scene', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ action, ...(scene ? { scene } : {}) }),
+          })
+          return (await res.json()) as { ok?: boolean; error?: string; activeScene?: string }
+        },
+        (r) => {
+          const label = (r as { activeScene?: string }).activeScene ?? scene ?? state?.activeScene ?? 'current'
+          if (action === 'clear') return `cleared scene "${label}"`
+          if (action === 'new') return `new scene "${label}"`
+          if (action === 'save_as') return `saved as "${label}"`
+          return `switched to "${label}"`
+        },
+      )
+      setSelected(null)
+      etagRef.current = ''
+      await fetchScenes()
+      await poll()
+    },
+    [runAction, fetchScenes, poll, state?.activeScene],
+  )
+
   const toggleWireframe = useCallback(() => {
     setWireframe((w) => {
       viewerRef.current?.setWireframe(!w)
@@ -410,6 +462,71 @@ export function SpruePane(): React.JSX.Element {
         fontSize: 12,
       }}
     >
+      {/* scene bar: switch / new / save as / clear */}
+      <div
+        style={{
+          display: 'flex',
+          gap: 6,
+          padding: '6px 8px 0',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+        }}
+      >
+        <span style={{ fontSize: 11, color: C.textSecondary }}>Scene:</span>
+        <select
+          style={{ ...btnStyle, maxWidth: 180, background: 'rgba(128,128,128,0.12)' }}
+          value={state?.activeScene ?? 'current'}
+          disabled={busy !== null}
+          onChange={(e) => {
+            const target = e.target.value
+            if (target && target !== (state?.activeScene ?? 'current')) {
+              void doSceneAction('switch', target)
+            }
+          }}
+          title="Switch active workbench scene"
+        >
+          {(scenes.length > 0 ? scenes : [{ id: state?.activeScene ?? 'current', rev: state?.rev ?? 0, hasBuild: Boolean(state?.hasBuild), updatedAt: null }]).map((s) => (
+            <option key={s.id} value={s.id}>
+              {s.id} (r{s.rev})
+            </option>
+          ))}
+        </select>
+        <button
+          style={btnStyle}
+          disabled={busy !== null}
+          onClick={() => {
+            const name = globalThis.prompt?.('New scene name (letters, digits, _, -):', '')
+            if (name && name.trim()) void doSceneAction('new', name.trim())
+          }}
+          title="Create a fresh empty scene"
+        >
+          + New
+        </button>
+        <button
+          style={btnStyle}
+          disabled={busy !== null || !state?.programChars}
+          onClick={() => {
+            const name = globalThis.prompt?.('Save current scene as (slug):', `${state?.activeScene ?? 'scene'}_copy`)
+            if (name && name.trim()) void doSceneAction('save_as', name.trim())
+          }}
+          title="Save a named snapshot of the current scene"
+        >
+          Save As
+        </button>
+        <button
+          style={btnStyle}
+          disabled={busy !== null}
+          onClick={() => {
+            if (globalThis.confirm?.(`Clear scene "${state?.activeScene ?? 'current'}"? This empties the stage.`)) {
+              void doSceneAction('clear')
+            }
+          }}
+          title="Clear the active scene stage"
+        >
+          Clear
+        </button>
+      </div>
+
       {/* toolbar: prompt + generate / inline contextPart edit */}
       <div style={{ display: 'flex', gap: 6, padding: '8px 8px 4px' }}>
         <input

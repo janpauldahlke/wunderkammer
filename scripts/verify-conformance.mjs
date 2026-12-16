@@ -58,7 +58,13 @@ for (const organ of STUDIO_ORGANS) {
         tools.push(t)
         return () => {}
       },
-      guard: () => () => {},
+      guard: (fn) => {
+        const probe = fn({ name: 'working_directory', arguments: {} })
+        if (probe !== undefined) {
+          errors.push(`${organ.name}: tools.guard() must return undefined for allowed calls (got ${JSON.stringify(probe)})`)
+        }
+        return () => {}
+      },
     },
     webServer: {
       register: (r) => {

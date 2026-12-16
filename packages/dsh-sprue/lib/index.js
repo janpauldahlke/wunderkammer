@@ -27,7 +27,8 @@ var KNOWN_KEYS = /* @__PURE__ */ new Set([
   "maxTokens",
   "temperature",
   "draftShots",
-  "maxUploadBytes"
+  "maxUploadBytes",
+  "studioMode"
 ]);
 var PROVIDER_KEYS = /* @__PURE__ */ new Set(["baseUrl", "model", "apiKey", "systemMessage"]);
 var PILOT_KEYS = /* @__PURE__ */ new Set(["baseUrl", "model", "apiKey", "maxTokens", "maxShots"]);
@@ -135,13 +136,14 @@ function resolveSprueConfig(raw, env = process.env) {
       return t;
     })(),
     draftShots: intInRange(num(src.draftShots) ?? num(env.SPRUE_DRAFT_SHOTS) ?? 1, 1, 4, "draftShots"),
-    maxUploadBytes: intInRange(num(src.maxUploadBytes) ?? 64 * 1024 * 1024, 1, 512 * 1024 * 1024, "maxUploadBytes")
+    maxUploadBytes: intInRange(num(src.maxUploadBytes) ?? 64 * 1024 * 1024, 1, 512 * 1024 * 1024, "maxUploadBytes"),
+    studioMode: src.studioMode === true || env.SPRUE_STUDIO_MODE === "1"
   };
 }
 
 // src/host/service.ts
 import { existsSync as existsSync2, mkdirSync, writeFileSync } from "node:fs";
-import { readFile as readFile3, rm as rm3, stat as stat2 } from "node:fs/promises";
+import { mkdir as mkdir2, readFile as readFile3, readdir as readdir2, rm as rm3, stat as stat2, writeFile as writeFile3 } from "node:fs/promises";
 import { join as join4 } from "node:path";
 
 // src/core/header.ts
@@ -1557,6 +1559,7 @@ var SprueService = class {
   cfg;
   modelId;
   deps;
+  activeLoaded = false;
   store = null;
   /** Content-addressed build cache: sha256(source) → compiled result (in-memory LRU). */
   buildCache = new BuildCache();
@@ -1578,8 +1581,34 @@ var SprueService = class {
     this.cfg = cfg;
     this.deps = deps;
     this.modelId = deps.modelId ?? "current";
+    if (deps.modelId) this.activeLoaded = true;
+  }
+  activeSceneFile() {
+    return join4(this.cfg.storeDir, "active-scene.json");
+  }
+  async persistActiveScene(sceneId) {
+    await mkdir2(this.cfg.storeDir, { recursive: true });
+    await writeFile3(this.activeSceneFile(), JSON.stringify({ activeScene: sceneId }, null, 2), "utf8");
+  }
+  resetActiveCaches() {
+    this.store = null;
+    this.glbSummaryCache = null;
+    this.partHintsCache = null;
+    this.pilotShots = { rev: -1, count: 0 };
   }
   async ensure() {
+    if (!this.activeLoaded) {
+      this.activeLoaded = true;
+      try {
+        const raw = await readFile3(this.activeSceneFile(), "utf8");
+        const parsed = JSON.parse(raw);
+        if (typeof parsed?.activeScene === "string" && parsed.activeScene.trim().length > 0) {
+          new ProgramStore(this.cfg.storeDir, parsed.activeScene.trim());
+          this.modelId = parsed.activeScene.trim();
+        }
+      } catch {
+      }
+    }
     if (!this.store) {
       const store = new ProgramStore(this.cfg.storeDir, this.modelId);
       await store.init();
@@ -1702,6 +1731,7 @@ var SprueService = class {
     const activeStat = activeAsset ? await store.statBuildFile(activeAsset) : null;
     const buildStamp = activeStat ? `${activeStat.mtimeMs}:${activeStat.size}` : null;
     return {
+      activeScene: this.modelId,
       rev: meta.rev,
       updatedAt: meta.updatedAt,
       hasBuild: hasGlb || hasStl,
@@ -2239,6 +2269,127 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
       return { ok: true, modelId: id, dir: store.dir, rev };
     });
   }
+  // ------------------------------------------------------ scene lifecycle
+  /** List all named scenes under storeDir + which one is active. */
+  async listScenes() {
+    await this.ensure();
+    const scenes = [];
+    try {
+      const entries = await readdir2(this.cfg.storeDir, { withFileTypes: true });
+      for (const ent of entries) {
+        if (!ent.isDirectory() || ent.name.startsWith(".") || ent.name === "runtime") continue;
+        let s;
+        try {
+          s = new ProgramStore(this.cfg.storeDir, ent.name);
+        } catch {
+          continue;
+        }
+        try {
+          const meta = await s.meta();
+          const hasBuild = await s.hasBuildFile("asset.glb") || await s.hasBuildFile("asset.stl");
+          scenes.push({ id: ent.name, rev: meta.rev, hasBuild, updatedAt: meta.updatedAt ?? null });
+        } catch {
+          scenes.push({ id: ent.name, rev: 0, hasBuild: false, updatedAt: null });
+        }
+      }
+    } catch {
+    }
+    if (!scenes.some((s) => s.id === this.modelId)) {
+      scenes.push({ id: this.modelId, rev: 0, hasBuild: false, updatedAt: null });
+    }
+    scenes.sort((a, b) => a.id.localeCompare(b.id));
+    return { ok: true, activeScene: this.modelId, count: scenes.length, scenes };
+  }
+  /** Switch the active scene to an existing or named scene slot. */
+  async switchScene(sceneId) {
+    return this.withWriteLock(async () => {
+      const id = sceneId.trim();
+      let target;
+      try {
+        target = new ProgramStore(this.cfg.storeDir, id);
+      } catch (err) {
+        return { ok: false, stage: "store", error: msg(err) };
+      }
+      await target.init();
+      this.modelId = id;
+      this.activeLoaded = true;
+      this.resetActiveCaches();
+      this.store = target;
+      await this.persistActiveScene(id);
+      const meta = await target.meta();
+      const hasBuild = await target.hasBuildFile("asset.glb") || await target.hasBuildFile("asset.stl");
+      return { ok: true, activeScene: id, rev: meta.rev, hasBuild };
+    });
+  }
+  /** Create a fresh empty scene and make it active (fails if non-empty scene already exists). */
+  async newScene(sceneId) {
+    return this.withWriteLock(async () => {
+      const id = sceneId.trim();
+      let target;
+      try {
+        target = new ProgramStore(this.cfg.storeDir, id);
+      } catch (err) {
+        return { ok: false, stage: "store", error: msg(err) };
+      }
+      const existingProg = await target.loadProgram();
+      const existingBuild = await target.hasBuildFile("asset.glb") || await target.hasBuildFile("asset.stl");
+      if (existingProg || existingBuild) {
+        return {
+          ok: false,
+          stage: "store",
+          error: `scene "${id}" already exists \u2014 use switch to open it or choose a different name`
+        };
+      }
+      await target.init();
+      this.modelId = id;
+      this.activeLoaded = true;
+      this.resetActiveCaches();
+      this.store = target;
+      await this.persistActiveScene(id);
+      return { ok: true, activeScene: id, rev: 0, hasBuild: false };
+    });
+  }
+  /** Snapshot the current scene under a target scene name and switch to it. */
+  async saveSceneAs(sceneId, note) {
+    return this.withWriteLock(async () => {
+      const fromScene = this.modelId;
+      const id = sceneId.trim();
+      const curStore = await this.ensure();
+      const current = await curStore.loadProgram();
+      if (!current) {
+        return { ok: false, stage: "store", error: "no active program to save \u2014 draft or load a scene first" };
+      }
+      let target;
+      try {
+        target = new ProgramStore(this.cfg.storeDir, id);
+      } catch (err) {
+        return { ok: false, stage: "store", error: msg(err) };
+      }
+      const rev = await target.saveProgram(current.source, note ?? `saved from ${fromScene}`);
+      const glb = await curStore.readBuildFile("asset.glb");
+      if (glb) await target.writeBuildFile("asset.glb", glb);
+      const stl = !glb ? await curStore.readBuildFile("asset.stl") : null;
+      if (stl) await target.writeBuildFile("asset.stl", stl);
+      this.modelId = id;
+      this.activeLoaded = true;
+      this.resetActiveCaches();
+      this.store = target;
+      await this.persistActiveScene(id);
+      return { ok: true, fromScene, activeScene: id, rev, hasBuild: Boolean(glb || stl) };
+    });
+  }
+  /** Clear the active scene stage (removes program/build/stills and resets rev to 0 while keeping scene active). */
+  async clearScene() {
+    return this.withWriteLock(async () => {
+      const store = await this.ensure();
+      await rm3(store.dir, { recursive: true, force: true });
+      this.resetActiveCaches();
+      const fresh = new ProgramStore(this.cfg.storeDir, this.modelId);
+      await fresh.init();
+      this.store = fresh;
+      return { ok: true, activeScene: this.modelId, rev: 0, hasBuild: false };
+    });
+  }
   // ------------------------------------------------------ import / export
   async importMesh(input) {
     return this.withWriteLock(() => this.importMeshLocked(input));
@@ -2411,9 +2562,10 @@ async function sendFile(res, filePath) {
 }
 var SPRUE_TOOL_CATALOGS = {
   draft: ["sprue_generate", "sprue_build", "sprue_inspect", "sprue_read_part", "sprue_patch_part"],
-  store: ["sprue_save", "sprue_load", "sprue_import", "sprue_export", "sprue_remove"],
+  store: ["sprue_scene", "sprue_save", "sprue_load", "sprue_import", "sprue_export", "sprue_remove"],
   pilot: ["sprue_preview", "sprue_pilot", "sprue_health"]
 };
+var STUDIO_MODE_HIDDEN_TOOLS = /* @__PURE__ */ new Set(["sprue_save", "sprue_load", "sprue_remove"]);
 var EMPTY_OBJECT_SCHEMA = { type: "object", additionalProperties: false, properties: {} };
 function strOpt(v) {
   return typeof v === "string" && v.trim().length > 0 ? v : void 0;
@@ -2552,7 +2704,43 @@ function buildToolDefs(service, observer) {
         )
       )
     },
-    // ── Catalog 2: [sprue · store] — Store & IO (persistence and disk exchange) ──
+    // ── Catalog 2: [sprue · store] — Store & IO (scene lifecycle, persistence & disk exchange) ──
+    {
+      name: "sprue_scene",
+      description: "[sprue \xB7 store] Manage named workbench scenes: list all scenes, create a fresh empty scene (new), switch to another scene (switch), snapshot the current scene under a new name (save_as), or clear the active stage (clear). Shared with the human UI scene switcher.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          action: {
+            type: "string",
+            enum: ["list", "new", "switch", "save_as", "clear"],
+            description: "Scene operation to perform."
+          },
+          scene: {
+            type: "string",
+            description: 'Scene slug (required for new, switch, save_as; e.g. "garden_diorama", "workbench").'
+          },
+          note: {
+            type: "string",
+            description: "Optional note when saving a scene snapshot (save_as)."
+          }
+        },
+        required: ["action"]
+      },
+      output: { schema: { type: "object" }, render: renderJson },
+      execute: (args) => guard("sprue_scene", async () => {
+        const action = String(args.action ?? "");
+        const scene = strOpt(args.scene);
+        if (action === "list") return service.listScenes();
+        if (action === "clear") return service.clearScene();
+        if (!scene) return { ok: false, stage: "store", error: `scene slug is required for action "${action}"` };
+        if (action === "new") return service.newScene(scene);
+        if (action === "switch") return service.switchScene(scene);
+        if (action === "save_as") return service.saveSceneAs(scene, strOpt(args.note));
+        return { ok: false, stage: "store", error: `unknown scene action "${action}"` };
+      })
+    },
     {
       name: "sprue_save",
       description: "[sprue \xB7 store] Checkpoint the current program as a new revision in the store (no rebuild).",
@@ -2664,7 +2852,9 @@ function buildToolDefs(service, observer) {
   ];
 }
 function registerSprueTools(ctx, tools, service, observer) {
+  const studioMode = service.cfg.studioMode === true;
   for (const def of buildToolDefs(service, observer)) {
+    if (studioMode && STUDIO_MODE_HIDDEN_TOOLS.has(def.name)) continue;
     try {
       const dispose = tools.register(def);
       ctx.effect(() => dispose, `${PLUGIN_NAME}: tool ${def.name}`);
@@ -2694,7 +2884,7 @@ function buildRouteDefs(service, cfg, observer) {
       run: async (req, res) => {
         requireMethod(req, "GET");
         const st = await service.state();
-        const etag = `"${st.rev ?? 0}:${st.buildKind ?? "none"}:${st.buildStamp ?? ""}:${st.programChars ?? 0}"`;
+        const etag = `"${st.activeScene ?? "current"}:${st.rev ?? 0}:${st.buildKind ?? "none"}:${st.buildStamp ?? ""}:${st.programChars ?? 0}"`;
         res.setHeader("etag", etag);
         const inm = req.headers?.["if-none-match"];
         if (typeof inm === "string" && inm.trim() === etag) {
@@ -2795,6 +2985,38 @@ function buildRouteDefs(service, cfg, observer) {
           return;
         }
         await sendFile(res, filePath);
+      }
+    },
+    {
+      path: "/api/sprue/scenes",
+      run: async (req, res) => {
+        requireMethod(req, "GET");
+        sendJson(res, 200, await service.listScenes());
+      }
+    },
+    {
+      path: "/api/sprue/scene",
+      run: async (req, res) => {
+        requireMethod(req, "POST");
+        const body = await readJsonBody(req);
+        const action = strOpt(body.action);
+        const scene = strOpt(body.scene);
+        const note = strOpt(body.note);
+        let out;
+        if (action === "clear") {
+          out = await service.clearScene();
+        } else if (!scene) {
+          out = { ok: false, stage: "store", error: "scene slug is required" };
+        } else if (action === "new") {
+          out = await service.newScene(scene);
+        } else if (action === "switch") {
+          out = await service.switchScene(scene);
+        } else if (action === "save_as") {
+          out = await service.saveSceneAs(scene, note);
+        } else {
+          out = { ok: false, stage: "store", error: `unknown scene action "${action ?? ""}"` };
+        }
+        sendJson(res, out.ok ? 200 : 422, out);
       }
     },
     {

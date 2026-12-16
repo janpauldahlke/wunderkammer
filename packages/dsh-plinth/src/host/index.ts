@@ -20,6 +20,31 @@ function renderJson(_args: unknown, value: unknown) {
   return [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }]
 }
 
+const PLINTH_PARTS_CAP = 60
+
+function compactBuild(out: Record<string, unknown>): Record<string, unknown> {
+  const parts = Array.isArray(out.parts) ? (out.parts as Array<{ name?: string }>) : null
+  if (!parts || parts.length <= PLINTH_PARTS_CAP) {
+    return parts ? { ...out, partCount: parts.length } : out
+  }
+  const kept = parts.slice(0, PLINTH_PARTS_CAP)
+  const keptNames = new Set(kept.map((p) => p?.name).filter((n): n is string => typeof n === 'string'))
+  const rawHints =
+    out.partHints && typeof out.partHints === 'object' && !Array.isArray(out.partHints)
+      ? (out.partHints as Record<string, unknown>)
+      : null
+  const compactHints = rawHints
+    ? Object.fromEntries(Object.entries(rawHints).filter(([k]) => keptNames.has(k)))
+    : undefined
+  return {
+    ...out,
+    partCount: parts.length,
+    partsTruncated: true,
+    parts: kept,
+    ...(compactHints !== undefined ? { partHints: compactHints } : {}),
+  }
+}
+
 function sendJson(res: any, status: number, value: unknown): void {
   const body = JSON.stringify(value)
   res.statusCode = status
@@ -232,12 +257,12 @@ export function apply(ctx: any): void {
             source: composed.source,
             note: typeof args.note === 'string' && args.note.trim() ? args.note.trim() : `plinth: ${composed.assetCount} assets, ${composed.placementCount} placements`,
           })
-          return {
+          return compactBuild({
             ...buildRes,
             composedAssets: composed.assetCount,
             composedPlacements: composed.placementCount,
             programChars: composed.source.length,
-          }
+          })
         }),
     },
   ]

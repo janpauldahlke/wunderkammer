@@ -54,6 +54,8 @@ export interface SprueConfig {
   /** Default parallel Best-of-N draft shots (1 = single slot; 2–4 = parallel race). */
   draftShots?: number
   maxUploadBytes: number
+  /** When true (Wunderkammer Studio), hide low-level sprue_save/load/remove superseded by kitbox_* & sprue_scene. */
+  studioMode?: boolean
 }
 
 const KNOWN_KEYS = new Set([
@@ -73,6 +75,7 @@ const KNOWN_KEYS = new Set([
   'temperature',
   'draftShots',
   'maxUploadBytes',
+  'studioMode',
 ])
 
 const PROVIDER_KEYS = new Set(['baseUrl', 'model', 'apiKey', 'systemMessage'])
@@ -202,5 +205,6 @@ export function resolveSprueConfig(
     })(),
     draftShots: intInRange(num(src.draftShots) ?? num(env.SPRUE_DRAFT_SHOTS) ?? 1, 1, 4, 'draftShots'),
     maxUploadBytes: intInRange(num(src.maxUploadBytes) ?? 64 * 1024 * 1024, 1, 512 * 1024 * 1024, 'maxUploadBytes'),
+    studioMode: src.studioMode === true || env.SPRUE_STUDIO_MODE === '1',
   }
 }
