@@ -1,0 +1,647 @@
+/**
+ * SprueViewer — imperative Three.js stage for the Sprue pane.
+ *
+ * Dark viewport, mm floor grid, orbit/pan/zoom, GLB/STL loading, click
+ * picking (Raycaster). React drives it through a small surface API; all
+ * `three` imports are inlined into lib/client.js by esbuild (build law —
+ * never external).
+ *
+ * Stage convention: the model is loaded as-is (glTF y-up, mm). The grid
+ * sits at the model's min-Y so solids rest on it. Pick references are
+ * converted to sand3d (z-up) by the caller via core/reference.ts.
+ */
+import * as THREE from 'three'
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
+import { STLLoader } from 'three/addons/loaders/STLLoader.js'
+import { collectCoplanarFaceTriangles } from '../core/reference.ts'
+import { MM_PER_M, stageFrameMetrics, stageGridMetrics } from '../core/stage.ts'
+
+export interface ViewerPick {
+  partName: string | null
+  /** Hit point in STAGE millimetres (GLB normalised on load — see core/stage.ts). */
+  pointGltf: [number, number, number]
+  normalGltf: [number, number, number]
+}
+
+const STAGE_BG = 0x14171c
+const GRID_MINOR = 0x262c38
+const GRID_MAJOR = 0x3a4150
+const STL_COLOR = 0x9aa7b8
+const HIGHLIGHT_EMISSIVE = 0x2f6fb3
+const HOVER_EMISSIVE = 0x16385c
+const HOVER_FACE_COLOR = 0x38bdf8
+
+export class SprueViewer {
+  private container: HTMLElement
+  private renderer: THREE.WebGLRenderer
+  private scene: THREE.Scene
+  private camera: THREE.PerspectiveCamera
+  private controls: OrbitControls
+  private raycaster = new THREE.Raycaster()
+  private modelRoot: THREE.Group
+  private grid: THREE.GridHelper | null = null
+  private rafId = 0
+  // Render-on-demand (M6.3): the rAF chain runs only while the user is
+  // interacting or the damping tail is still settling; otherwise the viewer
+  // sleeps and the next paint comes from requestRender().
+  private loopActive = false
+  private interacting = false
+  private idleFrames = 0
+  private renderRafId = 0
+  // Camera preservation (M6.3): auto-frame only on the first model load or a
+  // glb↔stl switch — revision rebuilds keep the user's inspection angle.
+  private hasFramed = false
+  private modelKind: 'glb' | 'stl' | null = null
+  private resizeObserver: ResizeObserver | null = null
+  private disposed = false
+  private onClick: (ev: MouseEvent) => void
+  private onPointerDown: (ev: PointerEvent) => void
+  private onPointerMove: (ev: PointerEvent) => void
+  private onPointerLeave: () => void
+  private downPos: { x: number; y: number } | null = null
+  private onPick: ((pick: ViewerPick | null) => void) | null
+  // Normalized wheel dolly (Slice B): OrbitControls' own wheel path scales by
+  // 0.95^(|deltaY·0.01|), which is deltaMode-fragile (LINE mode ≈ 3/notch →
+  // ~0.1% per event = "dead zoom" on large scenes) and subtle (5%/notch).
+  // We drive the dolly ourselves with a device-normalized step instead.
+  private onWheel: (ev: WheelEvent) => void
+  // M8a hover state: subtle part emissive + crease-clamped coplanar face overlay
+  private selectedMesh: THREE.Mesh | null = null
+  private hoveredMesh: THREE.Mesh | null = null
+  private baseEmissive = new WeakMap<THREE.Material, number>()
+  private hoverOverlay: THREE.Mesh | null = null
+  private hoverOverlayMat: THREE.MeshBasicMaterial
+  private hoverTriKey = ''
+  private hoverRafId = 0
+  private pendingHoverEv: PointerEvent | null = null
+  // OrbitControls lifecycle hooks (bound so dispose() can remove them).
+  private onControlsStart = (): void => {
+    this.interacting = true
+    this.clearHover()
+    this.ensureLoop()
+  }
+  private onControlsEnd = (): void => {
+    this.interacting = false
+  }
+  private onControlsChange = (): void => {
+    this.ensureLoop()
+  }
+
+  constructor(container: HTMLElement, onPick?: (pick: ViewerPick | null) => void) {
+    this.container = container
+    this.onPick = onPick ?? null
+
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false })
+    this.renderer.setPixelRatio(Math.min(globalThis.devicePixelRatio ?? 1, 2))
+    this.renderer.domElement.style.display = 'block'
+    this.renderer.domElement.style.width = '100%'
+    this.renderer.domElement.style.height = '100%'
+    container.appendChild(this.renderer.domElement)
+
+    this.scene = new THREE.Scene()
+    this.scene.background = new THREE.Color(STAGE_BG)
+
+    this.camera = new THREE.PerspectiveCamera(45, 1, 0.1, 20_000)
+    this.camera.position.set(120, 90, 120)
+
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement)
+    this.controls.enableDamping = true
+    // Slice B tuning: snappier orbit (less floaty "jelly" feel) — conservative.
+    this.controls.dampingFactor = 0.18
+    this.controls.rotateSpeed = 1.15
+    // Wheel dolly is driven by handleWheel below (deltaMode-normalized); the
+    // controls' own zoom path is disabled to avoid double-applying.
+    this.controls.enableZoom = false
+    this.controls.addEventListener('start', this.onControlsStart)
+    this.controls.addEventListener('end', this.onControlsEnd)
+    this.controls.addEventListener('change', this.onControlsChange)
+
+    this.onWheel = (ev: WheelEvent) => this.handleWheel(ev)
+    this.renderer.domElement.addEventListener('wheel', this.onWheel, { passive: false })
+
+    // Lights: hemisphere fill + key directional + soft ambient.
+    const hemi = new THREE.HemisphereLight(0xbfd4ff, 0x30281e, 0.85)
+    const key = new THREE.DirectionalLight(0xffffff, 1.4)
+    key.position.set(1, 2, 1.2)
+    const ambient = new THREE.AmbientLight(0xffffff, 0.25)
+    this.scene.add(hemi, key, ambient)
+
+    this.modelRoot = new THREE.Group()
+    this.scene.add(this.modelRoot)
+
+    this.hoverOverlayMat = new THREE.MeshBasicMaterial({
+      color: HOVER_FACE_COLOR,
+      transparent: true,
+      opacity: 0.34,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+      side: THREE.DoubleSide,
+    })
+
+    this.onClick = (ev: MouseEvent) => this.handlePick(ev)
+    this.renderer.domElement.addEventListener('click', this.onClick)
+    // Orbit drags also fire `click` — remember the pointer-down position and
+    // ignore picks that moved more than a few pixels (they were orbit/pan).
+    this.onPointerDown = (ev: PointerEvent) => {
+      this.downPos = { x: ev.clientX, y: ev.clientY }
+    }
+    this.renderer.domElement.addEventListener('pointerdown', this.onPointerDown)
+    this.onPointerMove = (ev: PointerEvent) => this.scheduleHover(ev)
+    this.renderer.domElement.addEventListener('pointermove', this.onPointerMove)
+    this.onPointerLeave = () => this.clearHover()
+    this.renderer.domElement.addEventListener('pointerleave', this.onPointerLeave)
+
+    this.resizeObserver = new ResizeObserver(() => this.resize())
+    this.resizeObserver.observe(container)
+    this.resize()
+  }
+
+  /** Start the rAF chain if it is not already running (idempotent). */
+  private ensureLoop(): void {
+    if (this.disposed || this.loopActive) return
+    this.loopActive = true
+    this.idleFrames = 0
+    this.rafId = requestAnimationFrame(this.loop)
+  }
+
+  /**
+   * Render-on-demand loop (M6.3): runs only while the user is interacting or
+   * the damping tail is still settling. `controls.update()` returns true when
+   * the camera actually moved; once movement stops and no pointer is down the
+   * chain sleeps and the next paint comes from requestRender(). While a
+   * pointer is down the chain stays warm even if the camera momentarily stops:
+   * OrbitControls accumulates drag deltas without calling update(), so nothing
+   * else could wake the loop — 'end' always fires on pointerup/pointercancel.
+   */
+  private loop = (): void => {
+    if (this.disposed) {
+      this.loopActive = false
+      return
+    }
+    const moved = this.controls.update()
+    this.renderer.render(this.scene, this.camera)
+    if (moved) {
+      this.idleFrames = 0
+      this.rafId = requestAnimationFrame(this.loop)
+      return
+    }
+    this.idleFrames += 1
+    if (!this.interacting && this.idleFrames > 4) {
+      this.loopActive = false
+      return
+    }
+    this.rafId = requestAnimationFrame(this.loop)
+  }
+
+  /** Batch a single paint for changes that do not move the camera. */
+  private requestRender(): void {
+    if (this.disposed || this.renderRafId !== 0) return
+    this.renderRafId = requestAnimationFrame(() => {
+      this.renderRafId = 0
+      if (this.disposed) return
+      this.renderer.render(this.scene, this.camera)
+    })
+  }
+
+  private resize(): void {
+    if (this.disposed) return
+    const w = this.container.clientWidth || 1
+    const h = this.container.clientHeight || 1
+    this.renderer.setSize(w, h, false)
+    this.camera.aspect = w / h
+    this.camera.updateProjectionMatrix()
+    this.requestRender()
+  }
+
+  // ---------------------------------------------------------------- loading
+
+  /**
+   * Replace the stage with a GLB. glTF files are metric by spec (sand3d
+   * writes `asset.glb` in metres); the stage is millimetres everywhere else
+   * (STL uploads are raw mm, state reports mm, Slice-B clamps are mm). H2:
+   * normalise the parsed scene ×1000 on load so framing, grid, clamps and
+   * pick points all agree on one unit. glTF y-up, as authored by sand3d.
+   */
+  async loadGlb(bytes: ArrayBuffer): Promise<void> {
+    const gltf = await new Promise<THREE.Group>((resolve, reject) => {
+      new GLTFLoader().parse(bytes, '', (g) => resolve(g.scene as THREE.Group), (err) =>
+        reject(err instanceof Error ? err : new Error(String(err))),
+      )
+    })
+    gltf.scale.setScalar(MM_PER_M)
+    this.setModel(gltf, 'glb')
+  }
+
+  /** Replace the stage with a raw STL mesh (imported uploads). STL is raw mm
+   *  (project convention, same unit the GLB is normalised to in loadGlb). */
+  loadStl(bytes: ArrayBuffer): void {
+    const geometry = new STLLoader().parse(bytes)
+    geometry.computeVertexNormals()
+    const material = new THREE.MeshStandardMaterial({
+      color: STL_COLOR,
+      metalness: 0.1,
+      roughness: 0.8,
+    })
+    const mesh = new THREE.Mesh(geometry, material)
+    mesh.name = 'imported'
+    const group = new THREE.Group()
+    group.add(mesh)
+    this.setModel(group, 'stl')
+  }
+
+  private setModel(root: THREE.Object3D, kind: 'glb' | 'stl'): void {
+    this.clearModel()
+    // M2: snapshot each material's authored emissive (e.g. sun sphere) and
+    // decouple shared GLTF materials so hover/selection never bleeds or wipes
+    // authored glow on clear.
+    const seenMats = new Set<THREE.Material>()
+    root.traverse((obj) => {
+      const m = obj as THREE.Mesh
+      if (!m.isMesh || !m.material) return
+      const isolate = (mat: THREE.Material): THREE.Material => {
+        const own = seenMats.has(mat) ? mat.clone() : mat
+        seenMats.add(own)
+        const std = own as THREE.MeshStandardMaterial
+        if (std.emissive && !this.baseEmissive.has(own)) {
+          this.baseEmissive.set(own, std.emissive.getHex())
+        }
+        return own
+      }
+      m.material = Array.isArray(m.material) ? m.material.map(isolate) : isolate(m.material)
+    })
+    this.modelRoot.add(root)
+    const bbox = new THREE.Box3().setFromObject(this.modelRoot)
+    if (bbox.isEmpty()) return
+    this.buildGrid(bbox)
+    // Camera preservation (M6.3): auto-frame only the first model load or a
+    // glb↔stl switch; revision rebuilds (rev 1 → rev 2) keep the user's
+    // zoomed-in inspection angle. 'Reset View' re-frames explicitly.
+    if (!this.hasFramed || this.modelKind !== kind) {
+      this.frameCamera(bbox)
+      this.hasFramed = true
+    }
+    this.modelKind = kind
+    this.requestRender()
+  }
+
+  private clearModel(): void {
+    this.clearHover()
+    this.selectedMesh = null
+    this.modelRoot.traverse((obj) => {
+      const mesh = obj as THREE.Mesh
+      if (mesh.geometry) mesh.geometry.dispose()
+      const mat = mesh.material as THREE.Material | THREE.Material[] | undefined
+      if (Array.isArray(mat)) mat.forEach((m) => m.dispose())
+      else if (mat) mat.dispose()
+    })
+    this.modelRoot.clear()
+  }
+
+  /** Remove the floor grid (if any) and free its GPU resources. */
+  private removeGrid(): void {
+    if (!this.grid) return
+    this.scene.remove(this.grid)
+    this.grid.geometry.dispose()
+    ;(this.grid.material as THREE.Material).dispose()
+    this.grid = null
+  }
+
+  /** Floor grid (pure maths in core/stage.ts): 10 mm cells, sized to the model. */
+  private buildGrid(bbox: THREE.Box3): void {
+    this.removeGrid()
+    const size3 = new THREE.Vector3()
+    bbox.getSize(size3)
+    const g = stageGridMetrics([size3.x, size3.y, size3.z])
+    this.grid = new THREE.GridHelper(g.size, g.divisions, GRID_MAJOR, GRID_MINOR)
+    this.grid.position.y = bbox.min.y
+    ;(this.grid.material as THREE.Material).transparent = true
+    ;(this.grid.material as THREE.Material).opacity = 0.9
+    this.scene.add(this.grid)
+  }
+
+  private frameCamera(bbox: THREE.Box3): void {
+    const center = new THREE.Vector3()
+    bbox.getCenter(center)
+    const size3 = new THREE.Vector3()
+    bbox.getSize(size3)
+    // Pure mm maths (core/stage.ts) — H2: the 10 floor is 10 MILLIMETRES now
+    // that loadGlb() normalises metre-valued GLBs to the mm stage.
+    const f = stageFrameMetrics([size3.x, size3.y, size3.z], this.camera.fov)
+    const dir = new THREE.Vector3(1, 0.75, 1).normalize()
+    this.camera.position.copy(center).addScaledVector(dir, f.distance)
+    this.camera.near = f.near
+    this.camera.far = f.far
+    this.camera.updateProjectionMatrix()
+    this.controls.target.copy(center)
+    // Scene-aware dolly clamps (Slice B): never dolly into the mesh, never
+    // lose the scene beyond 12× the framing distance.
+    this.controls.minDistance = f.minDistance
+    this.controls.maxDistance = f.maxDistance
+    this.controls.update()
+    if (this.ctrlDebug()) {
+      console.log('[sprue:ctrl] frame', {
+        unit: 'mm',
+        maxDimMm: Math.round(f.maxDim),
+        distMm: Math.round(f.distance),
+        minDistanceMm: Math.round(this.controls.minDistance),
+        maxDistanceMm: Math.round(this.controls.maxDistance),
+      })
+    }
+  }
+
+  /** Re-frame the camera on the current model ("Reset View" button). */
+  resetView(): void {
+    if (this.disposed) return
+    const bbox = new THREE.Box3().setFromObject(this.modelRoot)
+    if (bbox.isEmpty()) return
+    this.frameCamera(bbox)
+    this.hasFramed = true
+    this.requestRender()
+  }
+
+  /**
+   * Normalized wheel dolly (Slice B). One standard notch ≈ 100 px deltaY in
+   * PIXEL mode; LINE (≈3) and PAGE (≈viewport) modes are converted so the
+   * step is identical on every input device — the old OrbitControls path
+   * multiplied 0.95^(|deltaY·0.01|), which is ~dead in LINE mode.
+   * Direction: wheel up (deltaY < 0) = closer. Step: 8%/notch, clamped to
+   * ±4 notches per event. Distances clamp to the scene (set in frameCamera).
+   */
+  private handleWheel(ev: WheelEvent): void {
+    if (this.disposed || this.modelRoot.children.length === 0) return
+    ev.preventDefault()
+    const px = ev.deltaMode === 1 ? ev.deltaY * 16 : ev.deltaMode === 2 ? ev.deltaY * 100 : ev.deltaY
+    const notches = Math.max(-4, Math.min(4, px / 100))
+    if (notches === 0) return
+    const factor = Math.pow(1.08, notches)
+    const offset = this.camera.position.clone().sub(this.controls.target)
+    const before = offset.length()
+    const after = Math.max(this.controls.minDistance, Math.min(this.controls.maxDistance, before * factor))
+    if (after !== before) {
+      this.camera.position.copy(this.controls.target).addScaledVector(offset.normalize(), after)
+      this.controls.update()
+      this.ensureLoop()
+    }
+    if (this.ctrlDebug()) {
+      console.log('[sprue:ctrl] wheel', {
+        deltaY: ev.deltaY,
+        deltaMode: ev.deltaMode,
+        px,
+        notches,
+        radiusBeforeMm: +before.toFixed(1),
+        radiusAfterMm: +after.toFixed(1),
+      })
+    }
+  }
+
+  /** Console instrumentation gate: `?ctrl=debug` in the URL or window.__SPRUE_CTRL_DEBUG. */
+  private ctrlDebug(): boolean {
+    if ((globalThis as { __SPRUE_CTRL_DEBUG?: boolean }).__SPRUE_CTRL_DEBUG === true) return true
+    return typeof location !== 'undefined' && location.search.includes('ctrl=debug')
+  }
+
+  /**
+   * Clear the whole stage (model deletion): drops model and grid and forgets
+   * the framing, so the next load auto-frames like a first load instead of
+   * preserving a camera pointed at nothing.
+   */
+  clearStage(): void {
+    if (this.disposed) return
+    this.clearModel()
+    this.removeGrid()
+    this.hasFramed = false
+    this.modelKind = null
+    this.requestRender()
+  }
+
+  /** What the stage currently shows ('glb' | 'stl' | null) — pane poll logic. */
+  stageKind(): 'glb' | 'stl' | null {
+    return this.modelKind
+  }
+
+  // ------------------------------------------------------------- pick/highlight
+
+  private handlePick(ev: MouseEvent): void {
+    if (this.downPos) {
+      const dx = ev.clientX - this.downPos.x
+      const dy = ev.clientY - this.downPos.y
+      if (dx * dx + dy * dy > 25) return // dragged → orbit/pan, not a pick
+    }
+    const rect = this.renderer.domElement.getBoundingClientRect()
+    const ndc = new THREE.Vector2(
+      ((ev.clientX - rect.left) / rect.width) * 2 - 1,
+      -((ev.clientY - rect.top) / rect.height) * 2 + 1,
+    )
+    this.raycaster.setFromCamera(ndc, this.camera)
+    const hits = this.raycaster.intersectObject(this.modelRoot, true)
+    const hit = hits.find((h) => (h.object as THREE.Mesh).isMesh)
+    if (!hit || !hit.face) {
+      this.highlight(null)
+      this.onPick?.(null)
+      return
+    }
+    const mesh = hit.object as THREE.Mesh
+    // world-space normal from the object-space face normal
+    const normalMatrix = new THREE.Matrix3().getNormalMatrix(mesh.matrixWorld)
+    const normal = hit.face.normal.clone().applyMatrix3(normalMatrix).normalize()
+    // nearest named ancestor = the part (GLB node names come from verb name args)
+    const partName = this.resolvePartName(mesh)
+    this.highlight(mesh)
+    this.onPick?.({
+      partName,
+      // Stage is uniformly mm (H2): GLB was normalised ×MM_PER_M on load, STL
+      // uploads are raw mm — hit.point needs no per-kind rescaling.
+      pointGltf: [hit.point.x, hit.point.y, hit.point.z],
+      normalGltf: [normal.x, normal.y, normal.z],
+    })
+  }
+
+  // ------------------------------------------------------- M8a hover overlay
+
+  private scheduleHover(ev: PointerEvent): void {
+    if (this.disposed || this.interacting || this.modelRoot.children.length === 0) return
+    this.pendingHoverEv = ev
+    if (this.hoverRafId) return
+    this.hoverRafId = requestAnimationFrame(() => {
+      this.hoverRafId = 0
+      const pending = this.pendingHoverEv
+      this.pendingHoverEv = null
+      if (pending && !this.disposed && !this.interacting) this.handleHover(pending)
+    })
+  }
+
+  private handleHover(ev: PointerEvent): void {
+    const rect = this.renderer.domElement.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) return
+    const ndc = new THREE.Vector2(
+      ((ev.clientX - rect.left) / rect.width) * 2 - 1,
+      -((ev.clientY - rect.top) / rect.height) * 2 + 1,
+    )
+    this.raycaster.setFromCamera(ndc, this.camera)
+    const hits = this.raycaster.intersectObject(this.modelRoot, true)
+    const hit = hits.find((h) => (h.object as THREE.Mesh).isMesh)
+    if (!hit || hit.faceIndex == null) {
+      this.clearHover()
+      return
+    }
+    const mesh = hit.object as THREE.Mesh
+    const triKey = `${mesh.uuid}:${hit.faceIndex}`
+    if (triKey === this.hoverTriKey) return
+    this.hoverTriKey = triKey
+
+    this.hoveredMesh = mesh
+    this.applyEmissive()
+    this.updateHoverOverlay(mesh, hit.faceIndex)
+    this.renderer.domElement.style.cursor = 'pointer'
+    this.requestRender()
+  }
+
+  private updateHoverOverlay(mesh: THREE.Mesh, faceIndex: number): void {
+    this.disposeHoverOverlay()
+    const posAttr = mesh.geometry.getAttribute('position')
+    if (!posAttr) return
+    const idxAttr = mesh.geometry.getIndex()
+    const tris = collectCoplanarFaceTriangles(
+      posAttr.array as ArrayLike<number>,
+      idxAttr ? (idxAttr.array as ArrayLike<number>) : null,
+      faceIndex,
+      { maxAngleDeg: 50, maxTriangles: 2000 },
+    )
+    if (tris.length === 0) return
+
+    const outPos = new Float32Array(tris.length * 9)
+    const srcPos = posAttr.array as ArrayLike<number>
+    const srcIdx = idxAttr ? (idxAttr.array as ArrayLike<number>) : null
+    for (let i = 0; i < tris.length; i++) {
+      const t = tris[i]!
+      for (let c = 0; c < 3; c++) {
+        const vi = (srcIdx ? Number(srcIdx[t * 3 + c]!) : t * 3 + c) * 3
+        const dst = i * 9 + c * 3
+        outPos[dst] = Number(srcPos[vi]!)
+        outPos[dst + 1] = Number(srcPos[vi + 1]!)
+        outPos[dst + 2] = Number(srcPos[vi + 2]!)
+      }
+    }
+    const overlayGeo = new THREE.BufferGeometry()
+    overlayGeo.setAttribute('position', new THREE.BufferAttribute(outPos, 3))
+    const overlay = new THREE.Mesh(overlayGeo, this.hoverOverlayMat)
+    overlay.matrixAutoUpdate = false
+    mesh.updateWorldMatrix(true, false)
+    overlay.matrix.copy(mesh.matrixWorld)
+    overlay.renderOrder = 5
+    this.scene.add(overlay)
+    this.hoverOverlay = overlay
+  }
+
+  private disposeHoverOverlay(): void {
+    if (!this.hoverOverlay) return
+    this.scene.remove(this.hoverOverlay)
+    this.hoverOverlay.geometry.dispose()
+    this.hoverOverlay = null
+  }
+
+  private clearHover(): void {
+    const hadHover = this.hoveredMesh !== null || this.hoverOverlay !== null || this.hoverTriKey !== ''
+    this.hoverTriKey = ''
+    this.hoveredMesh = null
+    this.disposeHoverOverlay()
+    if (this.renderer?.domElement) this.renderer.domElement.style.cursor = ''
+    if (hadHover) {
+      this.applyEmissive()
+      this.requestRender()
+    }
+  }
+
+  /** Walk up from a mesh to its nearest named ancestor (Naming Law). */
+  private resolvePartName(mesh: THREE.Object3D): string | null {
+    let node: THREE.Object3D | null = mesh
+    while (node && node !== this.modelRoot) {
+      if (node.name && node.name.length > 0) return node.name
+      node = node.parent
+    }
+    return null
+  }
+
+  private applyEmissive(): void {
+    this.modelRoot.traverse((obj) => {
+      const m = obj as THREE.Mesh
+      if (!m.isMesh) return
+      const mats = Array.isArray(m.material) ? m.material : [m.material]
+      const override =
+        this.selectedMesh && m === this.selectedMesh
+          ? HIGHLIGHT_EMISSIVE
+          : this.hoveredMesh && m === this.hoveredMesh
+            ? HOVER_EMISSIVE
+            : null
+      for (const mat of mats) {
+        const std = mat as THREE.MeshStandardMaterial
+        if (std.emissive) {
+          std.emissive.setHex(override !== null ? override : (this.baseEmissive.get(mat) ?? 0x000000))
+        }
+      }
+    })
+  }
+
+  /** Emissive-highlight the selected mesh (or clear when null). */
+  highlight(mesh: THREE.Mesh | null): void {
+    this.selectedMesh = mesh
+    this.applyEmissive()
+    this.requestRender()
+  }
+
+  /** Highlight by GLB node/mesh name (used by the parts list; matches grouped nodes). */
+  highlightByName(name: string | null): void {
+    if (!name) {
+      this.highlight(null)
+      return
+    }
+    let target: THREE.Mesh | null = null
+    this.modelRoot.traverse((obj) => {
+      const m = obj as THREE.Mesh
+      if (m.isMesh && (m.name === name || this.resolvePartName(m) === name)) target = m
+    })
+    this.highlight(target)
+  }
+
+  setWireframe(on: boolean): void {
+    this.modelRoot.traverse((obj) => {
+      const m = obj as THREE.Mesh
+      if (!m.isMesh) return
+      const mats = Array.isArray(m.material) ? m.material : [m.material]
+      for (const mat of mats) {
+        const std = mat as THREE.MeshStandardMaterial
+        if ('wireframe' in std) std.wireframe = on
+      }
+    })
+    this.requestRender()
+  }
+
+  // ----------------------------------------------------------------- dispose
+
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    cancelAnimationFrame(this.rafId)
+    cancelAnimationFrame(this.renderRafId)
+    cancelAnimationFrame(this.hoverRafId)
+    this.loopActive = false
+    this.renderer.domElement.removeEventListener('click', this.onClick)
+    this.renderer.domElement.removeEventListener('pointerdown', this.onPointerDown)
+    this.renderer.domElement.removeEventListener('pointermove', this.onPointerMove)
+    this.renderer.domElement.removeEventListener('pointerleave', this.onPointerLeave)
+    this.renderer.domElement.removeEventListener('wheel', this.onWheel)
+    this.controls.removeEventListener('start', this.onControlsStart)
+    this.controls.removeEventListener('end', this.onControlsEnd)
+    this.controls.removeEventListener('change', this.onControlsChange)
+    this.resizeObserver?.disconnect()
+    this.controls.dispose()
+    this.clearModel()
+    this.hoverOverlayMat.dispose()
+    this.removeGrid()
+    this.renderer.dispose()
+    this.renderer.domElement.remove()
+  }
+}

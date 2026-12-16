@@ -1,0 +1,93 @@
+{
+  "name": "dsh-sprue",
+  "version": "0.1.1",
+  "description": "Parametric 3D co-editing leaf module for DeepSeek Harness: text/photo/mesh to Sand3D program to live Three.js viewer to real-millimetre exports.",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./core": "./lib/core.mjs",
+    "./client": "./lib/client.js",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "sidecar/runner.py",
+    "sidecar/render-views.py",
+    "sidecar/export-mesh.py",
+    "sidecar/requirements.txt",
+    "scripts/setup-sidecar.mjs",
+    "cordis.patch.yml",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node build.mjs && tsc --noEmit",
+    "prepare": "node build.mjs",
+    "setup:sidecar": "node scripts/setup-sidecar.mjs",
+    "test": "node build.mjs && node --test \"test/**/*.test.mjs\"",
+    "test:live": "node --test test/*.live.mjs",
+    "verify:conformance": "node scripts/verify-conformance.mjs",
+    "prepublishOnly": "npm run build && npm test && npm run verify:conformance"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "deepseek-harness-plugin",
+    "dsh",
+    "cordis",
+    "cordis-plugin",
+    "parametric-3d",
+    "sand3d",
+    "dust",
+    "three-js",
+    "cad",
+    "text-to-3d",
+    "image-to-3d",
+    "3d-printing"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "slots",
+        "sidebarRight",
+        "sidebarRightTabs"
+      ]
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/three": "^0.187.0",
+    "dsh-build-tools": "workspace:*",
+    "esbuild": "^0.25.0",
+    "three": "^0.187.0",
+    "typescript": "^5.6.0"
+  },
+  "author": {
+    "name": "Jan (HagbardCeline)",
+    "email": "janpauldahlke@gmail.com"
+  },
+  "license": "AGPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/janpauldahlke/wunderkammer.git",
+    "directory": "packages/dsh-sprue"
+  },
+  "homepage": "https://github.com/janpauldahlke/wunderkammer/tree/main/packages/dsh-sprue#readme",
+  "bugs": {
+    "url": "https://github.com/janpauldahlke/wunderkammer/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

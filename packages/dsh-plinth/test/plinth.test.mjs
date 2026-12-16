@@ -1,0 +1,90 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+
+const { generateScatter, composeSceneProgram, namespaceAssetSource } = await import(
+  new URL('../lib/core.mjs', import.meta.url).href
+)
+const hostMod = await import(new URL('../lib/index.js', import.meta.url).href)
+
+test('generateScatter: deterministic vogel-spiral & poisson respect exclusion and spacing', () => {
+  const s1 = generateScatter({ pattern: 'vogel-spiral', count: 12, radiusMm: 5000, excludeCenterRadiusMm: 1000, seed: 7 })
+  const s2 = generateScatter({ pattern: 'vogel-spiral', count: 12, radiusMm: 5000, excludeCenterRadiusMm: 1000, seed: 7 })
+  assert.deepEqual(s1, s2, 'identical seed yields byte-identical scatter')
+  assert.equal(s1.length, 12)
+  for (const p of s1) {
+    assert.ok(Math.hypot(p.x, p.y) >= 999, 'center exclusion respected')
+  }
+
+  const pts = generateScatter({ pattern: 'poisson', count: 15, radiusMm: 8000, minSpacingMm: 1500, seed: 99 })
+  assert.ok(pts.length >= 10)
+  for (let i = 0; i < pts.length; i++) {
+    for (let j = i + 1; j < pts.length; j++) {
+      assert.ok(Math.hypot(pts[i].x - pts[j].x, pts[i].y - pts[j].y) >= 1499)
+    }
+  }
+})
+
+test('composeSceneProgram namespaces colliding defs cleanly (replaces splice_merge.py)', () => {
+  const assetA = {
+    slug: 'gate_wreath',
+    entryDef: 'wreath',
+    source: 'import sand3d as s3d\n\ndef ring():\n    return s3d.torus("wreath", 400, 60)\n\ndef wreath():\n    return ring()\n',
+  }
+  const assetB = {
+    slug: 'door_wreath',
+    entryDef: 'wreath',
+    source: 'import sand3d as s3d\n\ndef ring():\n    return s3d.torus("wreath", 250, 40)\n\ndef wreath():\n    return ring()\n',
+  }
+  const nsA = namespaceAssetSource(assetA.slug, assetA.source)
+  assert.ok(nsA.body.includes('def kb_gate_wreath__wreath():'))
+  assert.ok(nsA.body.includes('return kb_gate_wreath__ring()'))
+  assert.ok(nsA.body.includes('"wreath"'), 'string literal part name preserved untouched')
+
+  const composed = composeSceneProgram({
+    assets: [assetA, assetB],
+    placements: [
+      { asset: 'gate_wreath', x: -2000, y: 0, z: 100 },
+      { asset: 'door_wreath', x: 2000, y: 0, z: 100, rz: 90 },
+    ],
+    ground: { widthMm: 20000, depthMm: 20000, color: '#e8eef2' },
+    sun: { lm: 200000 },
+  })
+  assert.equal(composed.assetCount, 2)
+  assert.equal(composed.placementCount, 2)
+  assert.ok(composed.source.includes('def scene():'))
+  assert.ok(composed.source.includes('kb_gate_wreath__wreath()'))
+  assert.ok(composed.source.includes('kb_door_wreath__wreath()'))
+  assert.ok(!composed.source.includes('def wreath('), 'no colliding bare def wreath left')
+})
+
+test('dsh-plinth host wires kitbox -> compose -> sprue.patch', async () => {
+  const tools = []
+  let patchedSource = ''
+  const ctx = {
+    provide: () => {},
+    effect: (fn) => fn(),
+    tools: { register: (t) => { tools.push(t); return () => {} } },
+    webServer: { register: () => () => {} },
+    kitbox: {
+      get: async (slug) => ({
+        meta: { slug, entryDef: 'lamp' },
+        source: 'import sand3d as s3d\n\ndef lamp():\n    return s3d.cylinder("lamp_post", 100, 3000)\n',
+      }),
+    },
+    sprue: {
+      patch: async ({ source }) => {
+        patchedSource = source
+        return { ok: true, rev: 5 }
+      },
+    },
+  }
+  hostMod.apply(ctx)
+  const compose = tools.find((t) => t.name === 'plinth_compose')
+  const res = await compose.execute({
+    placements: [{ asset: 'street_lamp', x: 1000, y: 2000, z: 0 }],
+    ground: { widthMm: 10000, depthMm: 10000 },
+  })
+  assert.equal(res.ok, true)
+  assert.equal(res.rev, 5)
+  assert.ok(patchedSource.includes('kb_street_lamp__lamp()'))
+})

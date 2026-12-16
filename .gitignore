@@ -1,0 +1,36 @@
+# Dependencies & build scratch (note: packages/*/lib/ IS tracked in git)
+node_modules/
+dist/
+out/
+*.log
+*.tgz
+.DS_Store
+.idea/
+
+# Secrets & local env pins (never commit)
+ENV.md
+.env
+.env.*
+!.env.local.example
+*.key
+
+# DSH runtime & long-horizon session state
+.dsh/
+**/.dsh/
+**/.dsh-session
+STATUS.md
+**/STATUS.md
+
+# Sidecar virtualenv & local exports
+sprue-exports/
+**/sprue-exports/
+packages/dsh-sprue/sidecar/venv/
+
+# Private operator cockpit (backlog, specs, reviews, profiles, archives — never public)
+/operator/
+/agent/
+packages/*/agent/
+packages/*/agents/
+packages/*/.agents/
+packages/*/plan/
+packages/*/operator/

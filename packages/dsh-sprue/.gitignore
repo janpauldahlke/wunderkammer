@@ -1,0 +1,11 @@
+node_modules/
+.dsh/
+*.tgz
+/agent
+/operator
+STATUS.md
+sidecar/venv/
+sidecar/tests/*.glb
+sidecar/test-images/
+# operator/export artifacts (never committed)
+sprue-exports/

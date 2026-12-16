@@ -1,0 +1,281 @@
+// src/host/index.ts
+import { homedir } from "node:os";
+import { join as join2, resolve } from "node:path";
+
+// src/core/brief.ts
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { join, normalize } from "node:path";
+var PROTECTED_RE = /(?:^|[/\\])\.dsh(?:[/\\](?:sprue|kitbox|plinth|wright)(?:[/\\]|$)|$)/i;
+var MUTATING_FS_TOOLS = /* @__PURE__ */ new Set(["write", "edit", "apply_patch"]);
+var tmpSeq = 0;
+async function atomicWrite(path, content) {
+  const tmp = `${path}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
+  try {
+    await writeFile(tmp, content, "utf8");
+    await rename(tmp, path);
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => void 0);
+    throw err;
+  }
+}
+function isProtectedStorePath(rawPath) {
+  if (typeof rawPath !== "string" || !rawPath.trim()) return false;
+  const norm = normalize(rawPath.trim());
+  return PROTECTED_RE.test(norm);
+}
+function checkStoreShield(toolName, args) {
+  if (!MUTATING_FS_TOOLS.has(toolName)) return null;
+  const candidate = args?.file_path ?? args?.path ?? args?.target;
+  if (isProtectedStorePath(candidate)) {
+    return `dsh-wright store shield: direct ${toolName} on protected Wunderkammer store (${String(candidate)}) is forbidden \u2014 use sprue_*, kitbox_*, plinth_*, or wright_* tools instead`;
+  }
+  return null;
+}
+function createDefaultBrief() {
+  return {
+    rev: 0,
+    mode: "build",
+    lockedBy: "auto",
+    goal: "",
+    scale: "z-up mm",
+    zones: [],
+    palette: [],
+    constraints: [],
+    pinnedAssets: [],
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+function renderCompass(brief) {
+  const parts = [
+    `[WUNDERKAMMER \xB7 ${brief.mode.toUpperCase()}${brief.lockedBy === "human" ? " (PINNED)" : ""}]`,
+    brief.goal ? `Goal: ${brief.goal}` : null,
+    brief.scale ? `Scale: ${brief.scale}` : null,
+    brief.zones.length > 0 ? `Zones: ${brief.zones.join(", ")}` : null,
+    brief.palette.length > 0 ? `Palette: ${brief.palette.join(", ")}` : null,
+    brief.pinnedAssets.length > 0 ? `Kitbox: ${brief.pinnedAssets.slice(0, 12).join(", ")}` : null,
+    brief.constraints.length > 0 ? `Rules: ${brief.constraints.join("; ")}` : null
+  ].filter(Boolean);
+  const text = parts.join(" | ");
+  return text.length > 560 ? `${text.slice(0, 557)}...` : text;
+}
+var WrightStore = class {
+  rootDir;
+  writeChain = Promise.resolve();
+  constructor(rootDir) {
+    this.rootDir = rootDir;
+  }
+  withLock(fn) {
+    const prev = this.writeChain;
+    let release;
+    this.writeChain = new Promise((resolve2) => {
+      release = resolve2;
+    });
+    return prev.then(fn).finally(release);
+  }
+  statePath() {
+    return join(this.rootDir, "state.json");
+  }
+  async read() {
+    try {
+      const raw = await readFile(this.statePath(), "utf8");
+      const parsed = JSON.parse(raw);
+      return { ...createDefaultBrief(), ...parsed };
+    } catch {
+      return createDefaultBrief();
+    }
+  }
+  async update(patch, actor = "auto") {
+    return this.withLock(async () => {
+      const cur = await this.read();
+      if (patch.mode && patch.mode !== cur.mode && cur.lockedBy === "human" && actor === "auto") {
+        throw new Error(`dsh-wright: mode is pinned to "${cur.mode}" by human \u2014 cannot shift to "${patch.mode}" automatically`);
+      }
+      const next = {
+        ...cur,
+        ...patch,
+        rev: cur.rev + 1,
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      await mkdir(this.rootDir, { recursive: true });
+      await atomicWrite(this.statePath(), JSON.stringify(next, null, 2));
+      return next;
+    });
+  }
+};
+
+// src/host/index.ts
+var name = "dsh-wright";
+var inject = [];
+function msg(err) {
+  return err instanceof Error ? err.message : String(err);
+}
+function renderJson(_args, value) {
+  return [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }];
+}
+function sendJson(res, status, value) {
+  const body = JSON.stringify(value);
+  res.statusCode = status;
+  res.setHeader("cache-control", "no-store");
+  res.setHeader("content-type", "application/json; charset=utf-8");
+  res.setHeader("content-length", Buffer.byteLength(body));
+  res.end(body);
+}
+function withOptionalService(ctx, key, isValid, fn) {
+  const read = (c) => {
+    try {
+      const svc = c?.[key];
+      return isValid(svc) ? svc : void 0;
+    } catch {
+      return void 0;
+    }
+  };
+  if (typeof ctx.inject === "function") {
+    ctx.inject([key], (innerCtx) => {
+      const svc = read(innerCtx);
+      if (svc) fn(innerCtx, svc);
+    });
+  } else {
+    const svc = read(ctx);
+    if (svc) fn(ctx, svc);
+  }
+}
+function apply(ctx, rawConfig) {
+  const dshHome = process.env.DSH_HOME?.trim() || join2(homedir(), ".dsh-wunderkammer");
+  const storeDir = resolve(
+    typeof rawConfig?.storeDir === "string" && rawConfig.storeDir.trim() ? rawConfig.storeDir.trim() : process.env.WRIGHT_STORE_DIR?.trim() || join2(dshHome, "wright")
+  );
+  const store = new WrightStore(storeDir);
+  let shieldDenials = 0;
+  const errors = [];
+  const recordErr = (where, err) => {
+    errors.push({ at: (/* @__PURE__ */ new Date()).toISOString(), where, message: msg(err) });
+    if (errors.length > 50) errors.splice(0, errors.length - 50);
+  };
+  if (typeof ctx.provide === "function") {
+    try {
+      ctx.provide("wright", store);
+    } catch (err) {
+      recordErr("provide:wright", err);
+    }
+  }
+  const guard = async (where, run) => {
+    try {
+      return await run();
+    } catch (err) {
+      recordErr(where, err);
+      return { ok: false, error: msg(err) };
+    }
+  };
+  const toolDefs = [
+    {
+      name: "wright_brief",
+      description: "[wright \xB7 control] Read or update the compaction-proof Wunderkammer SceneBrief (goal, scale, zones, palette, constraints, pinned Kitbox assets). Call with empty args to read; pass fields to update.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          goal: { type: "string", description: "Concise scene/model objective." },
+          scale: { type: "string", description: 'Scale convention (e.g. "z-up mm, 60m village radius").' },
+          zones: { type: "array", items: { type: "string" }, description: "Named scene zones." },
+          palette: { type: "array", items: { type: "string" }, description: "Color/material palette hints." },
+          constraints: { type: "array", items: { type: "string" }, description: "Hard design or geometry constraints." },
+          pinnedAssets: { type: "array", items: { type: "string" }, description: "Key Kitbox asset slugs for this scene." }
+        }
+      },
+      output: { schema: { type: "object" }, render: renderJson },
+      execute: (args) => guard("wright_brief", async () => {
+        const patch = {};
+        if (typeof args.goal === "string") patch.goal = args.goal.trim();
+        if (typeof args.scale === "string") patch.scale = args.scale.trim();
+        if (Array.isArray(args.zones)) patch.zones = args.zones.map(String);
+        if (Array.isArray(args.palette)) patch.palette = args.palette.map(String);
+        if (Array.isArray(args.constraints)) patch.constraints = args.constraints.map(String);
+        if (Array.isArray(args.pinnedAssets)) patch.pinnedAssets = args.pinnedAssets.map(String);
+        const brief = Object.keys(patch).length > 0 ? await store.update(patch, "auto") : await store.read();
+        return { ok: true, brief, compass: renderCompass(brief) };
+      })
+    },
+    {
+      name: "wright_posture",
+      description: "[wright \xB7 control] Shift Wunderkammer studio posture (plan | build | review) unless locked by human.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          mode: { type: "string", enum: ["plan", "build", "review"], description: "Target posture." }
+        },
+        required: ["mode"]
+      },
+      output: { schema: { type: "object" }, render: renderJson },
+      execute: (args) => guard("wright_posture", async () => {
+        const brief = await store.update({ mode: String(args.mode) }, "auto");
+        return { ok: true, mode: brief.mode, lockedBy: brief.lockedBy, compass: renderCompass(brief) };
+      })
+    }
+  ];
+  withOptionalService(
+    ctx,
+    "tools",
+    (v) => Boolean(v && typeof v.register === "function"),
+    (toolCtx, tools) => {
+      for (const def of toolDefs) {
+        const dispose = tools.register(def);
+        toolCtx.effect(() => dispose, `${name}: tool ${def.name}`);
+      }
+      if (typeof tools.guard === "function") {
+        const disposeShield = tools.guard((req) => {
+          const denied = checkStoreShield(String(req?.name ?? ""), req?.args);
+          if (denied) {
+            shieldDenials += 1;
+            return { allow: false, reason: denied };
+          }
+          return { allow: true };
+        });
+        toolCtx.effect(() => disposeShield, `${name}: store shield`);
+      }
+    }
+  );
+  withOptionalService(
+    ctx,
+    "webServer",
+    (v) => Boolean(v && typeof v.register === "function"),
+    (routeCtx, webServer) => {
+      const d1 = webServer.register({
+        kind: "exact",
+        path: "/api/wright/health",
+        handler: async (_req, res) => {
+          const brief = await store.read();
+          sendJson(res, 200, {
+            ok: true,
+            plugin: name,
+            version: "0.1.0",
+            mode: brief.mode,
+            lockedBy: brief.lockedBy,
+            briefRev: brief.rev,
+            shieldDenials,
+            observerErrors: errors.length
+          });
+        }
+      });
+      routeCtx.effect(() => d1, `${name}: route /api/wright/health`);
+      const d2 = webServer.register({
+        kind: "exact",
+        path: "/api/wright/state",
+        handler: async (_req, res) => {
+          const brief = await store.read();
+          sendJson(res, 200, { ok: true, brief, compass: renderCompass(brief) });
+        }
+      });
+      routeCtx.effect(() => d2, `${name}: route /api/wright/state`);
+    }
+  );
+}
+export {
+  WrightStore,
+  apply,
+  checkStoreShield,
+  inject,
+  name,
+  renderCompass
+};
+//# sourceMappingURL=index.js.map

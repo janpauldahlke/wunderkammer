@@ -1,0 +1,204 @@
+/**
+ * dsh-plinth collision-free multi-asset scene composer.
+ *
+ * Replaces ad-hoc splice_merge.py scripts forever: takes named Kitbox assets
+ * and explicit placements, deterministically namespaces every asset's top-level
+ * def identifiers (`kb_<slug>__<def>`), hoists imports once, and emits a clean
+ * `def scene():` Sand3D program ready for dsh-sprue compilation.
+ */
+
+export interface ComposableAsset {
+  slug: string
+  entryDef: string
+  source: string
+}
+
+export interface ScenePlacement {
+  asset: string
+  x: number
+  y: number
+  z?: number
+  rz?: number
+  scale?: number
+}
+
+export interface GroundSpec {
+  widthMm: number
+  depthMm: number
+  thicknessMm?: number
+  color?: string
+  material?: string
+}
+
+export interface SunSpec {
+  x?: number
+  y?: number
+  z?: number
+  lm?: number
+  color?: string
+  shadow?: boolean
+}
+
+export interface ComposeSceneInput {
+  assets: ComposableAsset[]
+  placements: ScenePlacement[]
+  ground?: GroundSpec | null
+  sun?: SunSpec | null
+}
+
+const DEF_RE = /^def\s+([A-Za-z_]\w*)\s*\(/gm
+const IMPORT_LINE_RE = /^(?:import\s+\S.*|from\s+\S+\s+import\s+.*)$/gm
+
+function sanitizePrefix(slug: string): string {
+  return `kb_${slug.replace(/[^A-Za-z0-9_]/g, '_')}`
+}
+
+/**
+ * Strip import lines and rewrite all top-level `def <name>` definitions and
+ * bare identifier calls to `<prefix>__<name>`, avoiding string/comment corruption.
+ */
+export function namespaceAssetSource(
+  slug: string,
+  source: string,
+): { prefix: string; entryFn: string; defs: string[]; body: string } {
+  const prefix = sanitizePrefix(slug)
+  const stripped = source.replace(IMPORT_LINE_RE, '').trim()
+  const defs: string[] = []
+  DEF_RE.lastIndex = 0
+  let m: RegExpExecArray | null
+  while ((m = DEF_RE.exec(stripped)) !== null) {
+    if (!defs.includes(m[1]!)) defs.push(m[1]!)
+  }
+  if (defs.length === 0) {
+    throw new Error(`plinth: asset "${slug}" defines no top-level functions`)
+  }
+  const renameMap = new Map<string, string>(defs.map((d) => [d, `${prefix}__${d}`]))
+
+  // Tokenize Python lines preserving comments and string literals verbatim
+  let out = ''
+  let i = 0
+  const n = stripped.length
+  while (i < n) {
+    const ch = stripped[i]!
+    if (ch === '#') {
+      const nl = stripped.indexOf('\n', i)
+      const end = nl === -1 ? n : nl + 1
+      out += stripped.slice(i, end)
+      i = end
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      const isTriple = stripped[i + 1] === ch && stripped[i + 2] === ch
+      const delim = isTriple ? ch.repeat(3) : ch
+      let j = i + delim.length
+      while (j < n) {
+        if (!isTriple && stripped[j] === '\\') {
+          j += 2
+          continue
+        }
+        if (stripped.startsWith(delim, j)) {
+          j += delim.length
+          break
+        }
+        j++
+      }
+      out += stripped.slice(i, j)
+      i = j
+      continue
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      const prev = i > 0 ? stripped[i - 1]! : ''
+      let j = i + 1
+      while (j < n && /[A-Za-z0-9_]/.test(stripped[j]!)) j++
+      const word = stripped.slice(i, j)
+      const mapped = prev !== '.' ? renameMap.get(word) : undefined
+      out += mapped ?? word
+      i = j
+      continue
+    }
+    out += ch
+    i++
+  }
+
+  return {
+    prefix,
+    entryFn: `${prefix}__${defs[0]!}`,
+    defs,
+    body: out.trim(),
+  }
+}
+
+export function composeSceneProgram(input: ComposeSceneInput): {
+  source: string
+  assetCount: number
+  placementCount: number
+} {
+  if (input.placements.length === 0 && !input.ground) {
+    throw new Error('plinth: composeSceneProgram requires at least one placement or a ground spec')
+  }
+
+  const assetMap = new Map<string, { entryFn: string; body: string }>()
+  for (const a of input.assets) {
+    const ns = namespaceAssetSource(a.slug, a.source)
+    const entryFn = `${ns.prefix}__${a.entryDef || ns.defs[0]!}`
+    assetMap.set(a.slug, { entryFn, body: ns.body })
+  }
+
+  const lines: string[] = [
+    'import sand3d as s3d',
+    'import numpy as np',
+    '',
+    'def scene():',
+    '    items = []',
+  ]
+
+  if (input.ground) {
+    const w = Math.max(100, Math.round(input.ground.widthMm))
+    const d = Math.max(100, Math.round(input.ground.depthMm))
+    const t = Math.max(10, Math.round(input.ground.thicknessMm ?? 200))
+    const color = input.ground.color ?? '#d8dde2'
+    const mat = input.ground.material ?? 'matte'
+    lines.push(`    ground = s3d.at(s3d.box("plinth_ground", ${w}, ${d}, ${t}), z=${-t})`)
+    lines.push(`    s3d.material(ground, ${JSON.stringify(mat)}, color=${JSON.stringify(color)})`)
+    lines.push('    items.append(ground)')
+  }
+
+  if (input.sun) {
+    const sx = Math.round(input.sun.x ?? -45_000)
+    const sy = Math.round(input.sun.y ?? -45_000)
+    const sz = Math.round(input.sun.z ?? 60_000)
+    const lm = Math.round(input.sun.lm ?? 250_000)
+    const color = input.sun.color ?? '#fff1dc'
+    const shadow = input.sun.shadow === true ? 'True' : 'False'
+    lines.push(
+      `    sun = s3d.at(s3d.light("plinth_sun", lm=${lm}, color=${JSON.stringify(color)}, shadow=${shadow}), x=${sx}, y=${sy}, z=${sz})`,
+    )
+    lines.push('    items.append(sun)')
+  }
+
+  for (let i = 0; i < input.placements.length; i++) {
+    const p = input.placements[i]!
+    const entry = assetMap.get(p.asset)
+    if (!entry) {
+      throw new Error(`plinth: placement[${i}] references unknown asset "${p.asset}"`)
+    }
+    const args: string[] = [`x=${p.x}`, `y=${p.y}`, `z=${p.z ?? 0}`]
+    if (p.rz !== undefined && p.rz !== 0) args.push(`rz=${p.rz}`)
+    if (p.scale !== undefined && p.scale !== 1) args.push(`scale=${p.scale}`)
+    lines.push(`    items.append(s3d.at(${entry.entryFn}(), ${args.join(', ')}))`)
+  }
+
+  lines.push('    return s3d.group("wunderkammer_scene", *items)')
+  lines.push('')
+
+  for (const [, entry] of assetMap) {
+    lines.push(entry.body)
+    lines.push('')
+  }
+
+  return {
+    source: lines.join('\n').trimEnd() + '\n',
+    assetCount: assetMap.size,
+    placementCount: input.placements.length,
+  }
+}

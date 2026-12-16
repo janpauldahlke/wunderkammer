@@ -1,0 +1,1537 @@
+// src/core/header.ts
+function buildDustHeader(options = {}) {
+  const task = options.task ?? "generate";
+  const lang = options.lang ?? "sand3d";
+  const version = options.version ?? "1.x.x";
+  const form = options.form ?? "parts";
+  const joints = options.joints ?? false;
+  if (options.bbox !== void 0 && options.largestDimension !== void 0) {
+    throw new Error("dust header: bbox and largestDimension are mutually exclusive");
+  }
+  if (options.bbox !== void 0) {
+    const { min, max } = options.bbox;
+    for (const v of [...min, ...max]) {
+      if (!Number.isInteger(v)) throw new Error("dust header: bbox values must be integer mm");
+    }
+  }
+  if (options.largestDimension !== void 0 && !Number.isInteger(options.largestDimension)) {
+    throw new Error("dust header: largestDimension must be integer mm");
+  }
+  const parts = [
+    `"task":${JSON.stringify(task)}`,
+    `"lang":${JSON.stringify(lang)}`,
+    `"version":${JSON.stringify(version)}`,
+    `"form":${JSON.stringify(form)}`,
+    `"joints":${joints ? "true" : "false"}`
+  ];
+  if (options.bbox !== void 0) {
+    const { min, max } = options.bbox;
+    parts.push(`"bbox":{"min":[${min.join(",")}],"max":[${max.join(",")}]}`);
+  }
+  if (options.largestDimension !== void 0) {
+    parts.push(`"largest_dimension":${options.largestDimension}`);
+  }
+  return `{${parts.join(",")}}`;
+}
+function stripCodeFences(text) {
+  const fenced = text.match(/```(?:python|py)?\s*\n([\s\S]*?)```/);
+  const body = fenced ? fenced[1] : text;
+  return body.replace(/\s+$/, "") + "\n";
+}
+function looksLikeSand3d(program) {
+  return /import\s+sand3d|from\s+sand3d/.test(program) && /(^|\n)\s*def\s+\w+\s*\(/.test(program);
+}
+function fitImageDimensions(width, height) {
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+    throw new Error("fitImageDimensions: width and height must be positive integers");
+  }
+  const MAX_AREA = 512 * 512;
+  const snap32 = (v) => Math.max(32, Math.floor(v / 32) * 32);
+  if (width * height <= MAX_AREA && width % 32 === 0 && height % 32 === 0) {
+    return { width, height };
+  }
+  const scale = Math.min(1, Math.sqrt(MAX_AREA / (width * height)));
+  return { width: snap32(width * scale), height: snap32(height * scale) };
+}
+
+// src/core/ast-guard.ts
+var BANNED_CALLS = /* @__PURE__ */ new Set(["eval", "exec", "compile", "__import__", "open", "input"]);
+var ALLOWED_DUNDER = /* @__PURE__ */ new Set(["__version__"]);
+function stripStringsAndComment(raw) {
+  const noStrings = raw.replace(/(["'])(?:\\.|(?!\1).)*\1/g, '""');
+  return noStrings.replace(/#.*$/, "");
+}
+function guardProgram(source) {
+  const violations = [];
+  const lines = source.split("\n");
+  lines.forEach((raw, index) => {
+    const lineNo = index + 1;
+    const line = stripStringsAndComment(raw);
+    const fromRe = /\bfrom\s+([A-Za-z_][\w.]*)\s+import\b/g;
+    const importRe = /\bimport\s+([A-Za-z_][\w.]*)/g;
+    let m;
+    const lineWithoutFrom = line.replace(fromRe, (_full, mod) => {
+      const root = mod.split(".")[0];
+      if (root !== "sand3d" && root !== "numpy") {
+        violations.push({
+          line: lineNo,
+          rule: "import",
+          detail: `import of ${mod} is not allowed; only sand3d and numpy`
+        });
+      }
+      return " ";
+    });
+    while ((m = importRe.exec(lineWithoutFrom)) !== null) {
+      const root = m[1].split(".")[0];
+      if (root !== "sand3d" && root !== "numpy") {
+        violations.push({
+          line: lineNo,
+          rule: "import",
+          detail: `import of ${m[1]} is not allowed; only sand3d and numpy`
+        });
+      }
+    }
+    const callRe = new RegExp(`(?<![.\\w])(${[...BANNED_CALLS].join("|")})\\s*\\(`, "g");
+    while ((m = callRe.exec(line)) !== null) {
+      violations.push({
+        line: lineNo,
+        rule: "call",
+        detail: `call to ${m[1]}() is not allowed`
+      });
+    }
+    const dunderStrictRe = /\.\s*(__[A-Za-z]\w*__)/g;
+    while ((m = dunderStrictRe.exec(line)) !== null) {
+      const attr = m[1];
+      if (!ALLOWED_DUNDER.has(attr)) {
+        violations.push({
+          line: lineNo,
+          rule: "dunder",
+          detail: `access to ${attr} is not allowed`
+        });
+      }
+    }
+  });
+  if (violations.length === 0) return { ok: true };
+  return { ok: false, violations };
+}
+function formatViolations(result) {
+  return result.violations.map((v) => `line ${v.line}: ${v.detail}`).join("; ");
+}
+
+// src/core/glb.ts
+function identity() {
+  return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+}
+function mul(a, b) {
+  const out = new Array(16);
+  for (let c = 0; c < 4; c++) {
+    for (let r = 0; r < 4; r++) {
+      let sum = 0;
+      for (let k = 0; k < 4; k++) sum += a[k * 4 + r] * b[c * 4 + k];
+      out[c * 4 + r] = sum;
+    }
+  }
+  return out;
+}
+function fromTRS(t, q, s) {
+  const tx = t?.[0] ?? 0;
+  const ty = t?.[1] ?? 0;
+  const tz = t?.[2] ?? 0;
+  const sx = s?.[0] ?? 1;
+  const sy = s?.[1] ?? 1;
+  const sz = s?.[2] ?? 1;
+  const [qx = 0, qy = 0, qz = 0, qw = 1] = q ?? [];
+  const x2 = qx + qx;
+  const y2 = qy + qy;
+  const z2 = qz + qz;
+  const wx = qw * x2;
+  const wy = qw * y2;
+  const wz = qw * z2;
+  const xx = qx * x2;
+  const xy = qx * y2;
+  const xz = qx * z2;
+  const yy = qy * y2;
+  const yz = qy * z2;
+  const zz = qz * z2;
+  return [
+    (1 - (yy + zz)) * sx,
+    (xy + wz) * sx,
+    (xz - wy) * sx,
+    0,
+    (xy - wz) * sy,
+    (1 - (xx + zz)) * sy,
+    (yz + wx) * sy,
+    0,
+    (xz + wy) * sz,
+    (yz - wx) * sz,
+    (1 - (xx + yy)) * sz,
+    0,
+    tx,
+    ty,
+    tz,
+    1
+  ];
+}
+function nodeMatrix(node) {
+  if (node.matrix && node.matrix.length === 16) return node.matrix.slice();
+  return fromTRS(node.translation, node.rotation, node.scale);
+}
+function transformPoint(m, p) {
+  const [x, y, z] = p;
+  return [
+    m[0] * x + m[4] * y + m[8] * z + m[12],
+    m[1] * x + m[5] * y + m[9] * z + m[13],
+    m[2] * x + m[6] * y + m[10] * z + m[14]
+  ];
+}
+function unionBbox(a, b) {
+  return {
+    min: [
+      Math.min(a.min[0], b.min[0]),
+      Math.min(a.min[1], b.min[1]),
+      Math.min(a.min[2], b.min[2])
+    ],
+    max: [
+      Math.max(a.max[0], b.max[0]),
+      Math.max(a.max[1], b.max[1]),
+      Math.max(a.max[2], b.max[2])
+    ]
+  };
+}
+function nz(v) {
+  return v === 0 ? 0 : v;
+}
+function gltfBoxToSand3dMm(box) {
+  return {
+    min: [nz(box.min[0] * 1e3), nz(-box.max[2] * 1e3), nz(box.min[1] * 1e3)],
+    max: [nz(box.max[0] * 1e3), nz(-box.min[2] * 1e3), nz(box.max[1] * 1e3)]
+  };
+}
+function parseGlbSummary(input) {
+  const buf = input instanceof Uint8Array ? input : new Uint8Array(input);
+  if (buf.length < 12) throw new Error("glb: buffer shorter than 12-byte header");
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  if (dv.getUint32(0, true) !== 1179937895) throw new Error("glb: bad magic (not glTF)");
+  const version = dv.getUint32(4, true);
+  if (version !== 2) throw new Error(`glb: unsupported version ${version}`);
+  const totalLength = dv.getUint32(8, true);
+  if (totalLength > buf.length) throw new Error("glb: declared length exceeds buffer");
+  let json = null;
+  let offset = 12;
+  while (offset + 8 <= totalLength) {
+    const chunkLength = dv.getUint32(offset, true);
+    const chunkType = dv.getUint32(offset + 4, true);
+    const dataStart = offset + 8;
+    if (dataStart + chunkLength > buf.length) throw new Error("glb: chunk exceeds buffer");
+    if (chunkType === 1313821514) {
+      json = JSON.parse(new TextDecoder().decode(buf.subarray(dataStart, dataStart + chunkLength)));
+    }
+    offset = dataStart + chunkLength + (4 - chunkLength % 4) % 4;
+  }
+  if (!json) throw new Error("glb: no JSON chunk found");
+  const accessors = json.accessors ?? [];
+  const meshes = json.meshes ?? [];
+  const nodes = json.nodes ?? [];
+  const lightDefs = json.extensions?.KHR_lights_punctual?.lights ?? json.lights ?? [];
+  const lights = [];
+  const meshLocal = meshes.map((mesh) => {
+    let box = null;
+    for (const prim of mesh.primitives ?? []) {
+      const posIndex = prim.attributes?.POSITION;
+      if (posIndex === void 0) continue;
+      const acc = accessors[posIndex];
+      if (!acc?.min || !acc?.max || acc.min.length < 3 || acc.max.length < 3) continue;
+      const primBox = {
+        min: [acc.min[0], acc.min[1], acc.min[2]],
+        max: [acc.max[0], acc.max[1], acc.max[2]]
+      };
+      box = box ? unionBbox(box, primBox) : primBox;
+    }
+    return box;
+  });
+  const parts = [];
+  const sceneIndex = json.scene ?? 0;
+  const sceneRoots = json.scenes?.[sceneIndex]?.nodes ?? [];
+  const visit = (nodeIndex, parentMatrix) => {
+    if (nodeIndex < 0 || nodeIndex >= nodes.length) return;
+    const node = nodes[nodeIndex];
+    const world = mul(parentMatrix, nodeMatrix(node));
+    if (node.mesh !== void 0 && node.mesh < meshes.length) {
+      const local = meshLocal[node.mesh];
+      if (local) {
+        const corners = [];
+        for (const cx of [local.min[0], local.max[0]]) {
+          for (const cy of [local.min[1], local.max[1]]) {
+            for (const cz of [local.min[2], local.max[2]]) {
+              corners.push([cx, cy, cz]);
+            }
+          }
+        }
+        let worldBox = null;
+        for (const corner of corners) {
+          const p = transformPoint(world, corner);
+          worldBox = worldBox ? {
+            min: [
+              Math.min(worldBox.min[0], p[0]),
+              Math.min(worldBox.min[1], p[1]),
+              Math.min(worldBox.min[2], p[2])
+            ],
+            max: [
+              Math.max(worldBox.max[0], p[0]),
+              Math.max(worldBox.max[1], p[1]),
+              Math.max(worldBox.max[2], p[2])
+            ]
+          } : { min: p, max: p };
+        }
+        parts.push({
+          // naming law: node names come from the verb's `name` arg — node.name is authoritative
+          name: node.name || meshes[node.mesh].name || `mesh_${node.mesh}`,
+          bboxMm: gltfBoxToSand3dMm(worldBox)
+        });
+      }
+    }
+    const lightIdx = node.extensions?.KHR_lights_punctual?.light;
+    if (lightIdx !== void 0 && lightDefs[lightIdx] !== void 0) {
+      const def = lightDefs[lightIdx];
+      const p = transformPoint(world, [0, 0, 0]);
+      const s3d = def.extras?.s3d_light;
+      lights.push({
+        name: node.name || def.name || `light_${lightIdx}`,
+        type: def.type ?? s3d?.kind ?? null,
+        powerLm: s3d?.power ?? (def.intensity !== void 0 ? def.intensity * 4 * Math.PI : null),
+        intensityCd: def.intensity ?? null,
+        colorHex: s3d?.color ?? null,
+        shadow: s3d?.shadow ?? null,
+        positionMm: [nz(p[0] * 1e3), nz(-p[2] * 1e3), nz(p[1] * 1e3)]
+      });
+    }
+    for (const child of node.children ?? []) visit(child, world);
+  };
+  for (const root of sceneRoots) visit(root, identity());
+  let total = null;
+  for (const part of parts) total = total ? unionBbox(total, part.bboxMm) : part.bboxMm;
+  return { parts, lights, totalBboxMm: total };
+}
+
+// src/core/sidecar.ts
+import { spawn as nodeSpawn } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+function wrapNodeSpawn(command, args, options) {
+  const child = nodeSpawn(command, args, {
+    cwd: options.cwd,
+    env: { ...process.env, ...options.env },
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  const exitCode = new Promise((resolve) => {
+    child.on("exit", (code) => resolve(code));
+    child.on("error", () => resolve(-1));
+  });
+  return {
+    exitCode,
+    stdout: child.stdout,
+    stderr: child.stderr,
+    kill: (signal) => child.kill(signal)
+  };
+}
+async function collectLastJsonLine(stream) {
+  const RECENT = 64;
+  const recent = [];
+  let acc = "";
+  const push = (line) => {
+    if (line.trim().length === 0) return;
+    recent.push(line);
+    if (recent.length > RECENT) recent.shift();
+  };
+  for await (const chunk of stream) {
+    acc += chunk.toString("utf8");
+    const lines = acc.split("\n");
+    acc = lines.pop() ?? "";
+    for (const line of lines) push(line);
+  }
+  if (acc.trim().length > 0) push(acc);
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const line = recent[i].trim();
+    if (line.startsWith("{") && line.endsWith("}")) {
+      try {
+        JSON.parse(line);
+        return line;
+      } catch {
+      }
+    }
+  }
+  return recent.length > 0 ? recent[recent.length - 1].trim() : "";
+}
+async function collectTail(stream, cap = 4096) {
+  let text = "";
+  for await (const chunk of stream) {
+    text += chunk.toString("utf8");
+    if (text.length > cap) text = text.slice(-cap);
+  }
+  return text;
+}
+function withTimeout(promise, ms, onTimeout) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      onTimeout();
+      reject(new Error(`timeout after ${ms} ms`));
+    }, ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+async function runPythonScript(scriptPath, scriptArgs, cfg) {
+  const spawnFn = cfg.spawnFn ?? wrapNodeSpawn;
+  const timeoutMs = cfg.timeoutMs ?? 3e4;
+  const child = spawnFn(cfg.pythonBin, [scriptPath, ...scriptArgs], {
+    env: cfg.env
+  });
+  let timedOut = false;
+  const stderrDrain = collectTail(child.stderr).catch(() => "");
+  try {
+    const [exitCode, stdoutLine] = await withTimeout(
+      Promise.all([child.exitCode, collectLastJsonLine(child.stdout)]),
+      timeoutMs,
+      () => {
+        timedOut = true;
+        try {
+          child.kill("SIGKILL");
+        } catch {
+        }
+      }
+    );
+    if (timedOut) {
+      return { ok: false, stage: "timeout", error: `sidecar exceeded ${timeoutMs} ms`, exitCode: null };
+    }
+    let receipt = null;
+    if (stdoutLine) {
+      try {
+        receipt = JSON.parse(stdoutLine);
+      } catch {
+        receipt = null;
+      }
+    }
+    if (exitCode === 0 && receipt && receipt.ok === true) {
+      return { ...receipt, exitCode };
+    }
+    if (receipt) {
+      return { ...receipt, ok: false, exitCode };
+    }
+    const tail = (await stderrDrain).trim();
+    return {
+      ok: false,
+      stage: "spawn",
+      error: `sidecar exited ${exitCode} without a JSON receipt${tail ? `: ${tail.slice(-200)}` : ""}`,
+      exitCode
+    };
+  } catch (err) {
+    if (timedOut) {
+      return { ok: false, stage: "timeout", error: `sidecar exceeded ${timeoutMs} ms`, exitCode: null };
+    }
+    return {
+      ok: false,
+      stage: "spawn",
+      error: err instanceof Error ? err.message : String(err),
+      exitCode: null
+    };
+  }
+}
+async function runRunner(programPath, outGlbPath, cfg) {
+  return runPythonScript(cfg.runnerPath, [programPath, "-o", outGlbPath], cfg);
+}
+async function compileProgram(source, cfg, workDir) {
+  const guard = guardProgram(source);
+  if (!guard.ok) {
+    return {
+      receipt: {
+        ok: false,
+        stage: "guard",
+        error: formatViolations(guard),
+        exitCode: 2
+      },
+      parts: [],
+      totalBboxMm: null
+    };
+  }
+  const dir = workDir ?? await mkdtemp(join(tmpdir(), "sprue-"));
+  try {
+    const programPath = join(dir, "program.py");
+    const outGlbPath = join(dir, "asset.glb");
+    await writeFile(programPath, source, "utf8");
+    const receipt = await runRunner(programPath, outGlbPath, cfg);
+    if (!receipt.ok) {
+      return { receipt, parts: [], totalBboxMm: null };
+    }
+    try {
+      const glb = await readFile(outGlbPath);
+      const summary = parseGlbSummary(glb);
+      return {
+        receipt,
+        parts: summary.parts,
+        totalBboxMm: summary.totalBboxMm,
+        glb: new Uint8Array(glb)
+      };
+    } catch (err) {
+      return {
+        receipt: {
+          ...receipt,
+          ok: false,
+          stage: "glb",
+          error: err instanceof Error ? err.message : String(err)
+        },
+        parts: [],
+        totalBboxMm: null
+      };
+    }
+  } finally {
+    if (!workDir) await rm(dir, { recursive: true, force: true }).catch(() => void 0);
+  }
+}
+async function renderGlbViews(inputPath, outDir, cfg) {
+  const renderPath = cfg.renderPath ?? join(cfg.runnerPath, "..", "render-views.py");
+  const receipt = await runPythonScript(
+    renderPath,
+    [inputPath, "--out-dir", outDir, "--size", String(cfg.size ?? 512)],
+    { ...cfg, timeoutMs: cfg.timeoutMs ?? 6e4 }
+  );
+  return receipt;
+}
+
+// src/core/store.ts
+import { mkdir, readFile as readFile2, readdir, rename, rm as rm2, stat, writeFile as writeFile2 } from "node:fs/promises";
+import { join as join2 } from "node:path";
+var tmpSeq = 0;
+async function atomicWriteFile(path, data) {
+  const tmp = `${path}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
+  try {
+    if (typeof data === "string") await writeFile2(tmp, data, "utf8");
+    else await writeFile2(tmp, data);
+    await rename(tmp, path);
+  } catch (err) {
+    await rm2(tmp, { force: true }).catch(() => void 0);
+    throw err;
+  }
+}
+var ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+var ProgramStore = class {
+  dir;
+  rootDir;
+  id;
+  constructor(rootDir, id) {
+    if (!ID_RE.test(id)) {
+      throw new Error(`ProgramStore: invalid id ${JSON.stringify(id)} (allowed: [A-Za-z0-9._-], first char alphanumeric)`);
+    }
+    this.rootDir = rootDir;
+    this.id = id;
+    this.dir = join2(rootDir, id);
+  }
+  revPath(rev) {
+    return join2(this.dir, "revs", `rev-${String(rev).padStart(3, "0")}.py`);
+  }
+  async readMeta() {
+    try {
+      const raw = await readFile2(join2(this.dir, "meta.json"), "utf8");
+      return JSON.parse(raw);
+    } catch {
+      return {
+        id: this.id,
+        createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        rev: 0,
+        history: []
+      };
+    }
+  }
+  async writeMeta(meta) {
+    await atomicWriteFile(join2(this.dir, "meta.json"), JSON.stringify(meta, null, 2));
+  }
+  async init() {
+    await mkdir(join2(this.dir, "revs"), { recursive: true });
+    await mkdir(join2(this.dir, "build"), { recursive: true });
+    await mkdir(join2(this.dir, "stills"), { recursive: true });
+    const meta = await this.readMeta();
+    await this.writeMeta(meta);
+  }
+  /**
+   * Logical undo/redo position. Legacy metas (no stacks) migrate to a linear
+   * fallback: every rev before the head is undoable, nothing is redoable.
+   */
+  positions(meta) {
+    const head = meta.head ?? meta.rev;
+    const undoStack = meta.undoStack ?? Array.from({ length: Math.max(head - 1, 0) }, (_, i) => i + 1);
+    return { head, undoStack: [...undoStack], redoStack: [...meta.redoStack ?? []] };
+  }
+  /**
+   * Materialize `source` as the next monotonic rev and move the logical head
+   * there. The stacks are supplied by the caller (save/undo/redo) so all three
+   * paths share one write shape and `meta.rev` never goes backwards.
+   */
+  async appendRev(source, note, stacks) {
+    await this.init();
+    const meta = await this.readMeta();
+    const rev = meta.rev + 1;
+    await atomicWriteFile(join2(this.dir, "program.py"), source);
+    await writeFile2(this.revPath(rev), source, "utf8");
+    const at = (/* @__PURE__ */ new Date()).toISOString();
+    meta.rev = rev;
+    meta.head = rev;
+    meta.undoStack = stacks.undoStack;
+    meta.redoStack = stacks.redoStack;
+    meta.updatedAt = at;
+    meta.history.push({ rev, at, ...note ? { note } : {} });
+    await this.writeMeta(meta);
+    return rev;
+  }
+  /**
+   * Save program.py as the next revision; returns the new rev number.
+   * Any fresh save extends the forward timeline and clears the redo branch.
+   */
+  async saveProgram(source, note) {
+    const meta = await this.readMeta();
+    const { head, undoStack } = this.positions(meta);
+    if (head >= 1) undoStack.push(head);
+    return this.appendRev(source, note, { undoStack, redoStack: [] });
+  }
+  async loadProgram() {
+    try {
+      const source = await readFile2(join2(this.dir, "program.py"), "utf8");
+      const meta = await this.readMeta();
+      return { source, rev: meta.rev };
+    } catch {
+      return null;
+    }
+  }
+  async listRevs() {
+    try {
+      const entries = await readdir(join2(this.dir, "revs"));
+      return entries.map((name) => name.match(/^rev-(\d+)\.py$/)).filter((m) => m !== null).map((m) => Number.parseInt(m[1], 10)).sort((a, b) => a - b);
+    } catch {
+      return [];
+    }
+  }
+  /** Restore an old revision's content as a NEW revision (append-only). */
+  async restoreRev(rev) {
+    const source = await readFile2(this.revPath(rev), "utf8");
+    return this.saveProgram(source, `restored rev-${rev}`);
+  }
+  /**
+   * Undo = step the logical head one state back (H7: stack-driven, never
+   * `rev - 1` file arithmetic — that ping-ponged between the last two states).
+   * The target's content is materialized as a new monotonic rev; the state we
+   * left becomes redoable. Returns null when nothing to undo.
+   */
+  async undo() {
+    const meta = await this.readMeta();
+    const { head, undoStack, redoStack } = this.positions(meta);
+    if (undoStack.length === 0) return null;
+    const target = undoStack.pop();
+    const source = await readFile2(this.revPath(target), "utf8");
+    if (head >= 1) redoStack.push(head);
+    return this.appendRev(source, `restored rev-${target}`, { undoStack, redoStack });
+  }
+  /**
+   * Redo = step the logical head one state forward along the redo branch
+   * (materialized as a new monotonic rev, mirroring undo). Returns null when
+   * nothing to redo — e.g. after a fresh save cleared the branch.
+   */
+  async redo() {
+    const meta = await this.readMeta();
+    const { head, undoStack, redoStack } = this.positions(meta);
+    if (redoStack.length === 0) return null;
+    const target = redoStack.pop();
+    const source = await readFile2(this.revPath(target), "utf8");
+    if (head >= 1) undoStack.push(head);
+    return this.appendRev(source, `redid rev-${target}`, { undoStack, redoStack });
+  }
+  async writeBuild(glb) {
+    return this.writeBuildFile("asset.glb", glb);
+  }
+  /** Write an arbitrary build asset (asset.glb | asset.stl) under build/ atomically. */
+  async writeBuildFile(name, data) {
+    await mkdir(join2(this.dir, "build"), { recursive: true });
+    const path = join2(this.dir, "build", name);
+    await atomicWriteFile(path, data);
+    return path;
+  }
+  async readBuild() {
+    return this.readBuildFile("asset.glb");
+  }
+  async readBuildFile(name) {
+    try {
+      return await readFile2(join2(this.dir, "build", name));
+    } catch {
+      return null;
+    }
+  }
+  /** stat of a build asset — (mtimeMs, size) keys the state() parse cache. null if absent. */
+  async statBuildFile(name) {
+    try {
+      const s = await stat(join2(this.dir, "build", name));
+      return { mtimeMs: s.mtimeMs, size: s.size };
+    } catch {
+      return null;
+    }
+  }
+  async removeBuildFile(name) {
+    await rm2(join2(this.dir, "build", name), { force: true }).catch(() => void 0);
+  }
+  get buildDir() {
+    return join2(this.dir, "build");
+  }
+  get stillsDir() {
+    return join2(this.dir, "stills");
+  }
+  async writeStill(name, png) {
+    const safe = name.replace(/[^A-Za-z0-9._-]/g, "_");
+    await mkdir(join2(this.dir, "stills"), { recursive: true });
+    const path = join2(this.dir, "stills", `${safe}.png`);
+    await writeFile2(path, png);
+    return path;
+  }
+  async meta() {
+    return this.readMeta();
+  }
+  async hasBuild() {
+    return this.hasBuildFile("asset.glb");
+  }
+  async hasBuildFile(name) {
+    try {
+      const s = await stat(join2(this.dir, "build", name));
+      return s.size > 0;
+    } catch {
+      return false;
+    }
+  }
+};
+
+// src/core/draft-client.ts
+var DraftError = class extends Error {
+  constructor(message, status, body, finishReason, completionTokens) {
+    super(message);
+    this.status = status;
+    this.body = body;
+    this.finishReason = finishReason;
+    this.completionTokens = completionTokens;
+    this.name = "DraftError";
+  }
+};
+var DEFAULT_SYSTEM_MESSAGE = "You are a Sandflow 3D model.";
+var DEFAULT_DRAFT_TEMPERATURE = 0.6;
+function buildDraftMessages(cfg, req) {
+  const header = buildDustHeader(req.header);
+  const textBlock = req.text && req.text.trim().length > 0 ? `${header}
+
+${req.text}` : header;
+  const content = [{ type: "text", text: textBlock }];
+  for (const url of req.images ?? []) {
+    content.push({ type: "image_url", image_url: { url } });
+  }
+  return [
+    { role: "system", content: cfg.systemMessage ?? DEFAULT_SYSTEM_MESSAGE },
+    { role: "user", content }
+  ];
+}
+async function generateDraft(cfg, req, fetchImpl = fetch) {
+  const url = `${cfg.baseUrl.replace(/\/+$/, "")}/chat/completions`;
+  const headers = { "content-type": "application/json" };
+  if (cfg.apiKey) headers.authorization = `Bearer ${cfg.apiKey}`;
+  const temperature = req.temperature ?? DEFAULT_DRAFT_TEMPERATURE;
+  const body = {
+    messages: buildDraftMessages(cfg, req),
+    ...cfg.model ? { model: cfg.model } : {},
+    max_tokens: req.maxTokens ?? 1200,
+    temperature,
+    stream: false
+  };
+  let res;
+  try {
+    res = await fetchImpl(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      signal: req.signal
+    });
+  } catch (err) {
+    throw new DraftError(`draft provider unreachable: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const text = await res.text();
+  if (!res.ok) {
+    throw new DraftError(`draft provider HTTP ${res.status}`, res.status, text.slice(0, 300));
+  }
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    throw new DraftError("draft provider returned non-JSON body", res.status, text.slice(0, 300));
+  }
+  const choice = json.choices?.[0];
+  const raw = choice?.message?.content;
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    const finishReason = choice?.finish_reason;
+    const completionTokens = typeof json.usage?.completion_tokens === "number" ? json.usage.completion_tokens : void 0;
+    const diag = [
+      finishReason !== void 0 ? `finish_reason=${finishReason}` : null,
+      completionTokens !== void 0 ? `completion_tokens=${completionTokens}` : null,
+      `temperature=${temperature}`
+    ].filter(Boolean).join(", ");
+    throw new DraftError(
+      `draft provider returned an empty completion (${diag})`,
+      res.status,
+      void 0,
+      finishReason,
+      completionTokens
+    );
+  }
+  return {
+    program: stripCodeFences(raw),
+    raw,
+    usage: json.usage,
+    finishReason: choice?.finish_reason
+  };
+}
+
+// src/core/pilot.ts
+var PILOT_PART_MANIFEST_CAP = 150;
+var PilotError = class extends Error {
+  constructor(message, status, body) {
+    super(message);
+    this.status = status;
+    this.body = body;
+    this.name = "PilotError";
+  }
+};
+var PILOT_SYSTEM_MESSAGE = "You are a visual QA pilot for parametric CAD renders. Judge geometry, lighting, and anomalies \u2014 not artistic taste. Reply with ONE JSON object only.";
+var VERDICT_KINDS = /* @__PURE__ */ new Set(["forward", "reset", "reshot_part"]);
+function manifestLines(req) {
+  const lines = [];
+  if (req.parts && req.parts.length > 0) {
+    const shown = req.parts.slice(0, PILOT_PART_MANIFEST_CAP);
+    const fmt = (p) => p.sizeMm ? `${p.name} (${p.sizeMm.map((v) => Math.round(v)).join("\xD7")} mm)` : p.name;
+    lines.push(`Parts: ${shown.map(fmt).join(", ")}.`);
+    const rest = req.partCount ?? req.parts.length;
+    if (rest > shown.length) {
+      lines.push(`\u2026and ${rest - shown.length} more parts NOT listed \u2014 never target them with contextPart.`);
+    }
+    lines.push("contextPart MUST be exactly one of the listed part names, or null.");
+  }
+  if (req.lights && req.lights.length > 0) {
+    const fmt = (l) => [l.name, l.type ?? null, l.powerLm !== null && l.powerLm !== void 0 ? `${Math.round(l.powerLm)} lm` : null].filter((v) => v !== null && v !== void 0).join(" ");
+    lines.push(`Lights: ${req.lights.map(fmt).join(", ")}.`);
+  }
+  return lines;
+}
+function buildPilotMessages(req) {
+  const ctx = [
+    req.rev !== void 0 ? `Revision ${req.rev}.` : void 0,
+    req.partCount !== void 0 ? `${req.partCount} named parts.` : void 0,
+    req.focus && req.focus.trim().length > 0 ? `Focus: ${req.focus.trim()}` : void 0
+  ].filter(Boolean).join(" ");
+  const text = [
+    ctx || "Judge this build.",
+    ...manifestLines(req),
+    "Reply with JSON exactly of the form:",
+    '{"verdict":"forward|reset|reshot_part","contextPart":null,"brightness":"ok|blown|dark","colors":"readable|washed|off","anomalies":[],"notes":null}',
+    "verdict=forward when the geometry is sound; reset when fundamentally wrong;",
+    "reshot_part with contextPart set when one sub-assembly needs a re-draft."
+  ].join("\n");
+  const content = [{ type: "text", text }];
+  for (const url of req.images) {
+    content.push({ type: "image_url", image_url: { url } });
+  }
+  return [
+    { role: "system", content: PILOT_SYSTEM_MESSAGE },
+    { role: "user", content }
+  ];
+}
+function extractVerdictJson(raw) {
+  const text = raw.trim();
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start === -1 || end <= start) {
+    throw new PilotError(`pilot returned no JSON object: ${text.slice(0, 160)}`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text.slice(start, end + 1));
+  } catch (err) {
+    throw new PilotError(
+      `pilot returned unparseable JSON: ${err instanceof Error ? err.message : String(err)} \u2014 raw: ${text.slice(0, 160)}`
+    );
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new PilotError(`pilot JSON is not an object: ${text.slice(0, 160)}`);
+  }
+  const obj = parsed;
+  const verdict = obj.verdict;
+  if (typeof verdict !== "string" || !VERDICT_KINDS.has(verdict)) {
+    throw new PilotError(`pilot verdict must be one of forward|reset|reshot_part, got ${JSON.stringify(verdict)}`);
+  }
+  const strOrNull = (v) => typeof v === "string" && v.trim().length > 0 ? v : null;
+  return {
+    verdict,
+    contextPart: strOrNull(obj.contextPart),
+    brightness: strOrNull(obj.brightness),
+    colors: strOrNull(obj.colors),
+    anomalies: Array.isArray(obj.anomalies) ? obj.anomalies.filter((a) => typeof a === "string") : [],
+    notes: strOrNull(obj.notes)
+  };
+}
+async function requestPilotVerdict(cfg, req, fetchImpl = fetch) {
+  const url = `${cfg.baseUrl.replace(/\/+$/, "")}/chat/completions`;
+  const headers = { "content-type": "application/json" };
+  if (cfg.apiKey) headers.authorization = `Bearer ${cfg.apiKey}`;
+  const body = {
+    messages: buildPilotMessages(req),
+    ...cfg.model ? { model: cfg.model } : {},
+    max_tokens: cfg.maxTokens ?? 2800,
+    temperature: 0,
+    stream: false
+  };
+  let res;
+  try {
+    res = await fetchImpl(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      signal: req.signal
+    });
+  } catch (err) {
+    throw new PilotError(`pilot provider unreachable: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const text = await res.text();
+  if (!res.ok) {
+    throw new PilotError(`pilot provider HTTP ${res.status}`, res.status, text.slice(0, 300));
+  }
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    throw new PilotError("pilot provider returned non-JSON body", res.status, text.slice(0, 300));
+  }
+  const choice = json.choices?.[0];
+  const raw = choice?.message?.content;
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    throw new PilotError(
+      "pilot returned an empty completion \u2014 reasoning model? raise pilotProvider.maxTokens",
+      res.status
+    );
+  }
+  return { verdict: extractVerdictJson(raw), raw, usage: json.usage, finishReason: choice?.finish_reason };
+}
+
+// src/core/program.ts
+var DEF_LINE_RE = /^def\s+([A-Za-z_]\w*)\s*\(/gm;
+var BLENDER_DUP_RE = /\.\d{3}$/;
+var NON_PART_VERBS = /* @__PURE__ */ new Set([
+  "material",
+  "color",
+  "print",
+  "len",
+  "str",
+  "int",
+  "float",
+  "range",
+  "enumerate",
+  "zip",
+  "dict",
+  "list",
+  "tuple",
+  "set",
+  "getattr",
+  "setattr",
+  "hasattr"
+]);
+function buildLineStarts(source) {
+  const starts = [0];
+  for (let i = 0; i < source.length; i++) {
+    if (source.charCodeAt(i) === 10) starts.push(i + 1);
+  }
+  return starts;
+}
+function offsetToLineFast(lineStarts, offset) {
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo <= hi) {
+    const mid = lo + hi >>> 1;
+    if (lineStarts[mid] <= offset) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return hi + 1;
+}
+function offsetToLine(source, offset) {
+  let line = 1;
+  const limit = Math.min(offset, source.length);
+  for (let i = 0; i < limit; i++) {
+    if (source.charCodeAt(i) === 10) line++;
+  }
+  return line;
+}
+function fullLineSlice(source, start, end, lineStarts) {
+  let lineStartOffset = start;
+  while (lineStartOffset > 0 && source.charCodeAt(lineStartOffset - 1) !== 10) lineStartOffset--;
+  let lineEndOffset = end;
+  while (lineEndOffset < source.length && source.charCodeAt(lineEndOffset) !== 10) lineEndOffset++;
+  const endOffset = Math.max(lineStartOffset, lineEndOffset - 1);
+  return {
+    text: source.slice(lineStartOffset, lineEndOffset),
+    lineStart: lineStarts ? offsetToLineFast(lineStarts, lineStartOffset) : offsetToLine(source, lineStartOffset),
+    lineEnd: lineStarts ? offsetToLineFast(lineStarts, endOffset) : offsetToLine(source, endOffset)
+  };
+}
+function readStringLiteral(source, pos, limit) {
+  const quote = source[pos];
+  if (quote !== '"' && quote !== "'") return null;
+  if (source[pos + 1] === quote && source[pos + 2] === quote) {
+    const close = source.indexOf(quote.repeat(3), pos + 3);
+    return { value: "", end: close === -1 ? limit : Math.min(close + 3, limit) };
+  }
+  let value = "";
+  let i = pos + 1;
+  while (i < limit) {
+    const ch = source[i];
+    if (ch === "\\" && i + 1 < limit) {
+      value += source[i + 1];
+      i += 2;
+      continue;
+    }
+    if (ch === quote) return { value, end: i + 1 };
+    if (ch === "\n") return null;
+    value += ch;
+    i++;
+  }
+  return null;
+}
+function scanVerbPartCalls(source, sliceStart, sliceEnd, lineStarts) {
+  const matches = [];
+  let i = sliceStart;
+  while (i < sliceEnd) {
+    const ch = source[i];
+    if (ch === "#") {
+      while (i < sliceEnd && source[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const str = readStringLiteral(source, i, sliceEnd);
+      i = str ? str.end : i + 1;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      const identStart = i;
+      while (i < sliceEnd && /[A-Za-z0-9_.]/.test(source[i])) i++;
+      const fullIdent = source.slice(identStart, i);
+      let j = i;
+      while (j < sliceEnd && (source[j] === " " || source[j] === "	")) j++;
+      if (j < sliceEnd && source[j] === "(") {
+        const verb = fullIdent.includes(".") ? fullIdent.slice(fullIdent.lastIndexOf(".") + 1) : fullIdent;
+        const openParen = j;
+        let k = openParen + 1;
+        let depth = 1;
+        let argIndex = 0;
+        let argStart = k;
+        let foundName = null;
+        let closeParen = -1;
+        const checkArg = (rawStart, rawEnd, idx) => {
+          if (foundName !== null) return;
+          let a = rawStart;
+          while (a < rawEnd && /\s/.test(source[a])) a++;
+          if (a >= rawEnd) return;
+          if (idx === 0 && (source[a] === '"' || source[a] === "'")) {
+            const lit = readStringLiteral(source, a, rawEnd);
+            if (lit && lit.value.length > 0) {
+              let tail = lit.end;
+              while (tail < rawEnd && /\s/.test(source[tail])) tail++;
+              if (tail === rawEnd) foundName = lit.value;
+            }
+            return;
+          }
+          if (source.slice(a, rawEnd).startsWith("name")) {
+            let p = a + 4;
+            while (p < rawEnd && (source[p] === " " || source[p] === "	")) p++;
+            if (p < rawEnd && source[p] === "=" && source[p + 1] !== "=") {
+              p++;
+              while (p < rawEnd && (source[p] === " " || source[p] === "	")) p++;
+              if (p < rawEnd && (source[p] === '"' || source[p] === "'")) {
+                const lit = readStringLiteral(source, p, rawEnd);
+                if (lit && lit.value.length > 0) foundName = lit.value;
+              }
+            }
+          }
+        };
+        while (k < sliceEnd && depth > 0) {
+          const c = source[k];
+          if (c === "#") {
+            while (k < sliceEnd && source[k] !== "\n") k++;
+            continue;
+          }
+          if (c === '"' || c === "'") {
+            const lit = readStringLiteral(source, k, sliceEnd);
+            k = lit ? lit.end : k + 1;
+            continue;
+          }
+          if (c === "(" || c === "[" || c === "{") {
+            depth++;
+            k++;
+            continue;
+          }
+          if (c === ")" || c === "]" || c === "}") {
+            depth--;
+            if (depth === 0) {
+              checkArg(argStart, k, argIndex);
+              closeParen = k + 1;
+            }
+            k++;
+            continue;
+          }
+          if (c === "," && depth === 1) {
+            checkArg(argStart, k, argIndex);
+            argIndex++;
+            argStart = k + 1;
+            k++;
+            continue;
+          }
+          k++;
+        }
+        if (foundName !== null && !NON_PART_VERBS.has(verb) && closeParen > openParen) {
+          const slice = fullLineSlice(source, identStart, closeParen, lineStarts);
+          matches.push({
+            name: foundName,
+            verb,
+            callStart: identStart,
+            callEnd: closeParen,
+            lineStart: slice.lineStart,
+            lineEnd: slice.lineEnd,
+            snippet: slice.text
+          });
+        }
+        i = openParen + 1;
+        continue;
+      }
+      continue;
+    }
+    i++;
+  }
+  return matches;
+}
+function partSpans(source) {
+  const heads = [];
+  DEF_LINE_RE.lastIndex = 0;
+  let m;
+  while ((m = DEF_LINE_RE.exec(source)) !== null) {
+    heads.push({ name: m[1], start: m.index });
+  }
+  return heads.map((h, i) => {
+    const limit = i + 1 < heads.length ? heads[i + 1].start : source.length;
+    const nl = source.indexOf("\n", h.start);
+    let end = limit;
+    if (nl !== -1 && nl < limit) {
+      let pos = nl + 1;
+      while (pos < limit) {
+        const nextNl = source.indexOf("\n", pos);
+        const lineEnd = nextNl === -1 || nextNl > limit ? limit : nextNl;
+        const line = source.slice(pos, lineEnd);
+        if (line.length > 0 && !/^\s/.test(line) && !line.startsWith("#") && !line.startsWith("@")) {
+          end = pos;
+          break;
+        }
+        if (nextNl === -1 || nextNl >= limit) break;
+        pos = nextNl + 1;
+      }
+    }
+    while (end > h.start && /\s/.test(source[end - 1])) end--;
+    return { name: h.name, start: h.start, end };
+  });
+}
+function listParts(source) {
+  return partSpans(source).map((s) => s.name);
+}
+function resolvePartContext(source, partName) {
+  const spans = partSpans(source);
+  if (spans.length === 0 || !partName) return null;
+  const lookup = (target) => {
+    const defSpan = spans.find((s) => s.name === target);
+    if (defSpan) {
+      const defSource = source.slice(defSpan.start, defSpan.end);
+      const defLineStart = offsetToLine(source, defSpan.start);
+      const defLineEnd = offsetToLine(source, Math.max(defSpan.start, defSpan.end - 1));
+      return {
+        partName,
+        resolvedName: target,
+        defName: defSpan.name,
+        matchedBy: "def",
+        defSource,
+        snippet: defSource,
+        defLineStart,
+        defLineEnd,
+        lineStart: defLineStart,
+        lineEnd: defLineEnd
+      };
+    }
+    for (const span of spans) {
+      const verbMatches = scanVerbPartCalls(source, span.start, span.end);
+      const hit = verbMatches.find((v) => v.name === target);
+      if (hit) {
+        const defSource = source.slice(span.start, span.end);
+        const defLineStart = offsetToLine(source, span.start);
+        const defLineEnd = offsetToLine(source, Math.max(span.start, span.end - 1));
+        return {
+          partName,
+          resolvedName: target,
+          defName: span.name,
+          matchedBy: "verb",
+          defSource,
+          snippet: hit.snippet,
+          defLineStart,
+          defLineEnd,
+          lineStart: hit.lineStart,
+          lineEnd: hit.lineEnd,
+          verb: hit.verb
+        };
+      }
+    }
+    return null;
+  };
+  const direct = lookup(partName);
+  if (direct) return direct;
+  if (BLENDER_DUP_RE.test(partName)) {
+    return lookup(partName.replace(BLENDER_DUP_RE, ""));
+  }
+  return null;
+}
+function buildPartLocationHints(source, glbPartNames) {
+  const hints = {};
+  const spans = partSpans(source);
+  if (spans.length === 0) return hints;
+  const lineStarts = buildLineStarts(source);
+  const defIndex = /* @__PURE__ */ new Map();
+  const verbIndex = /* @__PURE__ */ new Map();
+  for (const span of spans) {
+    const defLineStart = offsetToLineFast(lineStarts, span.start);
+    const defLineEnd = offsetToLineFast(lineStarts, Math.max(span.start, span.end - 1));
+    if (!defIndex.has(span.name)) {
+      defIndex.set(span.name, {
+        defName: span.name,
+        matchedBy: "def",
+        lineStart: defLineStart,
+        lineEnd: defLineEnd
+      });
+    }
+    for (const hit of scanVerbPartCalls(source, span.start, span.end, lineStarts)) {
+      if (!verbIndex.has(hit.name)) {
+        verbIndex.set(hit.name, {
+          defName: span.name,
+          matchedBy: "verb",
+          lineStart: hit.lineStart,
+          lineEnd: hit.lineEnd,
+          verb: hit.verb
+        });
+      }
+    }
+  }
+  if (glbPartNames && glbPartNames.length > 0) {
+    for (const name of glbPartNames) {
+      if (!name) continue;
+      let hit = defIndex.get(name) ?? verbIndex.get(name);
+      if (!hit && BLENDER_DUP_RE.test(name)) {
+        const base = name.replace(BLENDER_DUP_RE, "");
+        hit = defIndex.get(base) ?? verbIndex.get(base);
+      }
+      if (hit) hints[name] = hit;
+    }
+    return hints;
+  }
+  for (const [k, v] of defIndex) hints[k] = v;
+  for (const [k, v] of verbIndex) {
+    if (!(k in hints)) hints[k] = v;
+  }
+  return hints;
+}
+function extractPartSource(source, part) {
+  return resolvePartContext(source, part)?.defSource ?? null;
+}
+function patchPartSource(source, part, newBlock, opts) {
+  const block = `${newBlock.replace(/\s+$/, "")}
+`;
+  const spans = partSpans(source);
+  let idx = spans.findIndex((s) => s.name === part);
+  if (idx === -1) {
+    const ctx = resolvePartContext(source, part);
+    if (ctx) {
+      const defIdx = spans.findIndex((s) => s.name === ctx.defName);
+      const incomingDefs = listParts(block);
+      if (defIdx !== -1 && (incomingDefs.length === 0 || incomingDefs.includes(ctx.defName))) {
+        idx = defIdx;
+      }
+    }
+  }
+  if (idx === -1) {
+    if (!opts?.create) {
+      throw new Error(
+        `patchPartSource: part "${part}" is not defined (defined: ${spans.map((s) => s.name).join(", ") || "(none)"})`
+      );
+    }
+    const firstDef = /^def\s/m.exec(source);
+    if (!firstDef) return `${source.replace(/\s+$/, "")}
+
+${block}`;
+    return `${source.slice(0, firstDef.index)}${block}
+${source.slice(firstDef.index)}`;
+  }
+  const span = spans[idx];
+  return `${source.slice(0, span.start)}${block.replace(/\n$/, "")}${source.slice(span.end)}`;
+}
+function buildContextEditPrompt(opts) {
+  const { context, prompt, editInstruction } = opts;
+  const header = context.matchedBy === "verb" && context.partName !== context.defName ? `Edit part "${context.partName}" (verb ${context.verb ?? "part"} at lines ${context.lineStart}-${context.lineEnd} inside \`def ${context.defName}\`).` : `Edit part "${context.partName}" (\`def ${context.defName}\`, lines ${context.defLineStart}-${context.defLineEnd}).`;
+  const lines = [header];
+  if (prompt && prompt.trim().length > 0) lines.push(prompt.trim());
+  if (editInstruction && editInstruction.trim().length > 0) {
+    lines.push(`Instruction: ${editInstruction.trim()}`);
+  }
+  lines.push(
+    "",
+    `Current \`def ${context.defName}\` source (return updated \`def ${context.defName}\` or full Sand3D program):`,
+    "```python",
+    context.defSource,
+    "```"
+  );
+  return lines.join("\n");
+}
+function spliceContextDraft(currentSource, defName, draftedProgram) {
+  const draftedDefs = listParts(draftedProgram);
+  if (draftedDefs.length === 0) {
+    throw new Error(
+      `spliceContextDraft: draft for "${defName}" contains no top-level def blocks \u2014 refusing to overwrite current program`
+    );
+  }
+  if (draftedDefs.length === 1 && draftedDefs[0] === defName) {
+    const updatedBlock = extractPartSource(draftedProgram, defName);
+    if (updatedBlock !== null) {
+      return patchPartSource(currentSource, defName, updatedBlock);
+    }
+  }
+  return draftedProgram;
+}
+
+// src/core/reference.ts
+function toSand3d(v) {
+  return [v[0], v[2] === 0 ? 0 : -v[2], v[1]];
+}
+function faceAxisLabel(normal) {
+  const [x, y, z] = normal;
+  const ax = Math.abs(x);
+  const ay = Math.abs(y);
+  const az = Math.abs(z);
+  if (ax >= ay && ax >= az) return x >= 0 ? "+X" : "-X";
+  if (ay >= az) return y >= 0 ? "+Y" : "-Y";
+  return z >= 0 ? "+Z" : "-Z";
+}
+var AXIS_INDEX = {
+  "+X": 0,
+  "-X": 0,
+  "+Y": 1,
+  "-Y": 1,
+  "+Z": 2,
+  "-Z": 2
+};
+function formatPartReference(click) {
+  if (!click.partName) return null;
+  const p = toSand3d(click.pointGltf);
+  const n = toSand3d(click.normalGltf);
+  const label = faceAxisLabel(n);
+  const coord = Math.round(p[AXIS_INDEX[label]]);
+  return `@part:${click.partName} @face:${label}(${label[1].toLowerCase()}=${coord}mm)`;
+}
+function collectCoplanarFaceTriangles(positions, indices, seedTri, opts) {
+  const triCount = indices ? Math.floor(indices.length / 3) : Math.floor(positions.length / 9);
+  if (triCount <= 0 || seedTri < 0 || seedTri >= triCount) return [];
+  const maxAngleDeg = opts?.maxAngleDeg ?? 50;
+  const maxTriangles = opts?.maxTriangles ?? 2e3;
+  const cosLimit = Math.cos(maxAngleDeg * Math.PI / 180);
+  const vIdx = (tri, corner) => indices ? Number(indices[tri * 3 + corner]) : tri * 3 + corner;
+  const normals = new Float32Array(triCount * 3);
+  const vertToTris = /* @__PURE__ */ new Map();
+  const q = (v) => Math.round(v * 1e4);
+  for (let t = 0; t < triCount; t++) {
+    const i0 = vIdx(t, 0) * 3;
+    const i1 = vIdx(t, 1) * 3;
+    const i2 = vIdx(t, 2) * 3;
+    const ax = Number(positions[i0]), ay = Number(positions[i0 + 1]), az = Number(positions[i0 + 2]);
+    const bx = Number(positions[i1]), by = Number(positions[i1 + 1]), bz = Number(positions[i1 + 2]);
+    const cx = Number(positions[i2]), cy = Number(positions[i2 + 1]), cz = Number(positions[i2 + 2]);
+    const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+    const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
+    let nx = e1y * e2z - e1z * e2y;
+    let ny = e1z * e2x - e1x * e2z;
+    let nz2 = e1x * e2y - e1y * e2x;
+    const len = Math.hypot(nx, ny, nz2);
+    if (len > 1e-12) {
+      nx /= len;
+      ny /= len;
+      nz2 /= len;
+    }
+    normals[t * 3] = nx;
+    normals[t * 3 + 1] = ny;
+    normals[t * 3 + 2] = nz2;
+    for (const [vx, vy, vz] of [
+      [ax, ay, az],
+      [bx, by, bz],
+      [cx, cy, cz]
+    ]) {
+      const key = `${q(vx)},${q(vy)},${q(vz)}`;
+      let list = vertToTris.get(key);
+      if (!list) {
+        list = [];
+        vertToTris.set(key, list);
+      }
+      list.push(t);
+    }
+  }
+  const visited = new Uint8Array(triCount);
+  const queue = [seedTri];
+  visited[seedTri] = 1;
+  const out = [];
+  for (let head = 0; head < queue.length && out.length < maxTriangles; head++) {
+    const curr = queue[head];
+    out.push(curr);
+    const cnx = normals[curr * 3];
+    const cny = normals[curr * 3 + 1];
+    const cnz = normals[curr * 3 + 2];
+    for (let corner = 0; corner < 3; corner++) {
+      const vi = vIdx(curr, corner) * 3;
+      const key = `${q(Number(positions[vi]))},${q(Number(positions[vi + 1]))},${q(Number(positions[vi + 2]))}`;
+      const neighbors = vertToTris.get(key);
+      if (!neighbors) continue;
+      for (const nb of neighbors) {
+        if (visited[nb]) continue;
+        const dot = cnx * normals[nb * 3] + cny * normals[nb * 3 + 1] + cnz * normals[nb * 3 + 2];
+        if (dot >= cosLimit) {
+          visited[nb] = 1;
+          queue.push(nb);
+        }
+      }
+    }
+  }
+  return out;
+}
+function fmtMm(v) {
+  const r = Math.round(v * 10) / 10;
+  return Number.isInteger(r) ? String(r) : r.toFixed(1);
+}
+function bboxReadout(totalBboxMm) {
+  if (!totalBboxMm) return null;
+  const { min, max } = totalBboxMm;
+  const w = max[0] - min[0];
+  const d = max[1] - min[1];
+  const h = max[2] - min[2];
+  return `${fmtMm(w)} \xD7 ${fmtMm(d)} \xD7 ${fmtMm(h)} mm`;
+}
+
+// src/core/stage.ts
+var MM_PER_M = 1e3;
+function stageFrameMetrics(size, fovDeg) {
+  const maxDim = Math.max(size[0], size[1], size[2], 10);
+  const distance = maxDim / (2 * Math.tan(fovDeg * Math.PI / 360)) * 1.7;
+  return {
+    maxDim,
+    distance,
+    minDistance: Math.max(maxDim * 0.03, 10),
+    maxDistance: distance * 12,
+    near: Math.max(distance / 100, 0.1),
+    far: distance * 20
+  };
+}
+function stageGridMetrics(size) {
+  const maxDim = Math.max(size[0], size[2], 10);
+  const extent = Math.ceil(maxDim * 1.6 / 50) * 50;
+  const divisions = Math.max(extent / 10, 2);
+  return { size: extent, divisions, cell: 10 };
+}
+
+// src/core/build-cache.ts
+import { createHash } from "node:crypto";
+function programKey(source) {
+  return createHash("sha256").update(source, "utf8").digest("hex");
+}
+var BuildCache = class {
+  map = /* @__PURE__ */ new Map();
+  cap;
+  constructor(cap = 50) {
+    this.cap = cap;
+  }
+  get(key) {
+    const hit = this.map.get(key);
+    if (hit !== void 0) {
+      this.map.delete(key);
+      this.map.set(key, hit);
+    }
+    return hit;
+  }
+  set(key, value) {
+    if (this.map.has(key)) this.map.delete(key);
+    this.map.set(key, value);
+    while (this.map.size > this.cap) {
+      const oldest = this.map.keys().next().value;
+      if (oldest === void 0) break;
+      this.map.delete(oldest);
+    }
+  }
+  get size() {
+    return this.map.size;
+  }
+  clear() {
+    this.map.clear();
+  }
+};
+export {
+  BuildCache,
+  DEFAULT_DRAFT_TEMPERATURE,
+  DEFAULT_SYSTEM_MESSAGE,
+  DraftError,
+  MM_PER_M,
+  PILOT_PART_MANIFEST_CAP,
+  PILOT_SYSTEM_MESSAGE,
+  PilotError,
+  ProgramStore,
+  bboxReadout,
+  buildContextEditPrompt,
+  buildDraftMessages,
+  buildDustHeader,
+  buildPartLocationHints,
+  buildPilotMessages,
+  collectCoplanarFaceTriangles,
+  compileProgram,
+  extractPartSource,
+  extractVerdictJson,
+  faceAxisLabel,
+  fitImageDimensions,
+  formatPartReference,
+  formatViolations,
+  generateDraft,
+  guardProgram,
+  listParts,
+  looksLikeSand3d,
+  parseGlbSummary,
+  partSpans,
+  patchPartSource,
+  programKey,
+  renderGlbViews,
+  requestPilotVerdict,
+  resolvePartContext,
+  runPythonScript,
+  runRunner,
+  spliceContextDraft,
+  stageFrameMetrics,
+  stageGridMetrics,
+  stripCodeFences,
+  toSand3d
+};
+//# sourceMappingURL=core.mjs.map

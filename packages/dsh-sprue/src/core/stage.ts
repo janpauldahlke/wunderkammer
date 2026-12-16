@@ -1,0 +1,77 @@
+/**
+ * dsh-sprue stage units — the viewer's mm contract (review H2, 2026-12-16).
+ *
+ * Unit laws:
+ * - `program.py` authors in MILLIMETRES (sand3d units).
+ * - glTF/GLB files are METRES by spec — sand3d writes `asset.glb` metric.
+ * - STL/OBJ exports are MILLIMETRES (slicer convention; see H1 in
+ *   sidecar/export-mesh.py — the GLB→STL/OBJ path scales ×MM_PER_M).
+ * - The Three.js stage is MILLIMETRES everywhere: `loadGlb()` normalises the
+ *   parsed GLB with `scale.setScalar(MM_PER_M)` so framing, the floor grid,
+ *   the Slice-B dolly clamps and pick reporting all agree on one unit.
+ *
+ * These helpers are the pure half of that contract (no three.js), exported so
+ * the client stays thin and the maths is testable headlessly.
+ */
+
+/** glTF metres → stage millimetres. */
+export const MM_PER_M = 1000
+
+export interface StageFrame {
+  /** Largest model dimension, mm (floored — see below). */
+  maxDim: number
+  /** Framing distance, mm: fits maxDim in the vertical FOV with 1.7× margin. */
+  distance: number
+  /** Dolly floor, mm: never closer than 3% of the model, never below 10 mm. */
+  minDistance: number
+  /** Dolly ceiling, mm: 12× the framing distance (Slice B). */
+  maxDistance: number
+  /** Camera near plane, mm. */
+  near: number
+  /** Camera far plane, mm. */
+  far: number
+}
+
+/**
+ * Pure camera-framing maths for a MILLIMETRE-sized stage bbox.
+ *
+ * H2 regression guard: the 10 floor is 10 MILLIMETRES. Before the fix the
+ * stage held metre-valued GLBs, so a 0.06 m bracket hit the floor as if it
+ * were 10 metres tall — framed ~20.5 m away with zoom locked beyond 10 m.
+ * With `loadGlb()` normalising to mm, real scenes (60 mm plate → 12 m
+ * forest) all frame honestly; tiny parts clamp at 10 mm, not 10 m.
+ */
+export function stageFrameMetrics(size: [number, number, number], fovDeg: number): StageFrame {
+  const maxDim = Math.max(size[0], size[1], size[2], 10)
+  const distance = (maxDim / (2 * Math.tan((fovDeg * Math.PI) / 360))) * 1.7
+  return {
+    maxDim,
+    distance,
+    minDistance: Math.max(maxDim * 0.03, 10),
+    maxDistance: distance * 12,
+    near: Math.max(distance / 100, 0.1),
+    far: distance * 20,
+  }
+}
+
+export interface StageGrid {
+  /** Overall grid extent, mm (rounded up to whole 50 mm blocks). */
+  size: number
+  /** GridHelper divisions — cell size is always 10 mm. */
+  divisions: number
+  /** Cell size, mm. */
+  cell: number
+}
+
+/**
+ * Pure floor-grid maths for a MILLIMETRE-sized stage bbox: 10 mm cells,
+ * extent = model footprint × 1.6 rounded up to 50 mm blocks. Before H2 a
+ * metre-valued model floored maxDim at 10 and rendered a 50 m grid under a
+ * 6 cm part; now the grid is 100 mm with 10 mm cells, as documented.
+ */
+export function stageGridMetrics(size: [number, number, number]): StageGrid {
+  const maxDim = Math.max(size[0], size[2], 10)
+  const extent = Math.ceil((maxDim * 1.6) / 50) * 50
+  const divisions = Math.max(extent / 10, 2)
+  return { size: extent, divisions, cell: 10 }
+}

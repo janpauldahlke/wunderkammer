@@ -1,0 +1,192 @@
+[
+ {
+  "file": "tests/simple.glb",
+  "bytes": 4920,
+  "version": 2,
+  "chunks": [
+   {
+    "type": "JSON",
+    "bytes": 1388
+   },
+   {
+    "type": "BIN",
+    "bytes": 3504
+   }
+  ],
+  "binBytes": 3504,
+  "generator": "Khronos glTF Blender I/O v5.2.42",
+  "sceneRoots": [
+   "simple"
+  ],
+  "nodes": [
+   {
+    "i": 0,
+    "name": "baseplate",
+    "mesh": "baseplate",
+    "children": []
+   },
+   {
+    "i": 1,
+    "name": "peg",
+    "mesh": "peg",
+    "children": []
+   },
+   {
+    "i": 2,
+    "name": "simple",
+    "children": [
+     "baseplate",
+     "peg"
+    ]
+   }
+  ],
+  "meshes": [
+   {
+    "name": "baseplate",
+    "primitives": 1
+   },
+   {
+    "name": "peg",
+    "primitives": 1
+   }
+  ]
+ },
+ {
+  "file": "tests/medium.glb",
+  "bytes": 10920,
+  "version": 2,
+  "chunks": [
+   {
+    "type": "JSON",
+    "bytes": 848
+   },
+   {
+    "type": "BIN",
+    "bytes": 10044
+   }
+  ],
+  "binBytes": 10044,
+  "generator": "Khronos glTF Blender I/O v5.2.42",
+  "sceneRoots": [
+   "bracket"
+  ],
+  "nodes": [
+   {
+    "i": 0,
+    "name": "base",
+    "mesh": "base",
+    "children": []
+   },
+   {
+    "i": 1,
+    "name": "bracket",
+    "children": [
+     "base"
+    ]
+   }
+  ],
+  "meshes": [
+   {
+    "name": "base",
+    "primitives": 1
+   }
+  ]
+ },
+ {
+  "file": "tests/multi.glb",
+  "bytes": 8532,
+  "version": 2,
+  "chunks": [
+   {
+    "type": "JSON",
+    "bytes": 2024
+   },
+   {
+    "type": "BIN",
+    "bytes": 6480
+   }
+  ],
+  "binBytes": 6480,
+  "generator": "Khronos glTF Blender I/O v5.2.42",
+  "sceneRoots": [
+   "multi"
+  ],
+  "nodes": [
+   {
+    "i": 0,
+    "name": "boss",
+    "mesh": "boss",
+    "children": []
+   },
+   {
+    "i": 1,
+    "name": "pin",
+    "mesh": "pin",
+    "children": []
+   },
+   {
+    "i": 2,
+    "name": "plate",
+    "mesh": "plate",
+    "children": []
+   },
+   {
+    "i": 3,
+    "name": "multi",
+    "children": [
+     "boss",
+     "pin",
+     "plate"
+    ]
+   }
+  ],
+  "meshes": [
+   {
+    "name": "boss",
+    "primitives": 1
+   },
+   {
+    "name": "pin",
+    "primitives": 1
+   },
+   {
+    "name": "plate",
+    "primitives": 1
+   }
+  ]
+ },
+ {
+  "file": "probe-naming.glb",
+  "bytes": 1484,
+  "version": 2,
+  "chunks": [
+   {
+    "type": "JSON",
+    "bytes": 808
+   },
+   {
+    "type": "BIN",
+    "bytes": 648
+   }
+  ],
+  "binBytes": 648,
+  "generator": "Khronos glTF Blender I/O v5.2.42",
+  "sceneRoots": [
+   "ZebraBox"
+  ],
+  "nodes": [
+   {
+    "i": 0,
+    "name": "ZebraBox",
+    "mesh": "ZebraBox",
+    "children": []
+   }
+  ],
+  "meshes": [
+   {
+    "name": "ZebraBox",
+    "primitives": 1
+   }
+  ]
+ }
+]

@@ -1,0 +1,1072 @@
+/**
+ * dsh-sprue host service — orchestrates the pure core (store, sidecar, draft
+ * provider) for agent tools and HTTP routes.
+ *
+ * Every I/O boundary is injectable (spawnFn, fetchImpl) so `node --test` can
+ * mock the model AND the sidecar; production uses real spawn/fetch.
+ *
+ * MVP laws honored here:
+ * - L33: the LLM is a pluggable `draft_provider` — never hardcoded; model
+ *   identity lives only in SprueConfig.
+ * - L75 (Fail-Open ≠ Fail-Silent): observer errors are recorded on an
+ *   ObserverTracker and surfaced via health()/state().
+ * - Storage: only under cfg.storeDir (sprue's own namespace).
+ */
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { readFile, rm, stat } from 'node:fs/promises'
+import { join } from 'node:path'
+import {
+  buildContextEditPrompt,
+  buildDustHeader,
+  buildPartLocationHints,
+  BuildCache,
+  compileProgram,
+  generateDraft,
+  listParts,
+  parseGlbSummary,
+  patchPartSource,
+  PILOT_PART_MANIFEST_CAP,
+  programKey,
+  ProgramStore,
+  requestPilotVerdict,
+  renderGlbViews,
+  resolvePartContext,
+  runPythonScript,
+  spliceContextDraft,
+  type Bbox,
+  type DraftProviderConfig,
+  type GlbLight,
+  type GlbPart,
+  type PilotVerdict,
+  type SpawnFn,
+} from '../core/index.ts'
+import { PLUGIN_NAME, PLUGIN_VERSION } from '../shared/types.ts'
+import type { SprueConfig } from './config.ts'
+
+export interface ObserverEntry {
+  at: string
+  where: string
+  message: string
+}
+
+/** Fail-Open ≠ Fail-Silent: record observer errors, cap the ring at 50. */
+export class ObserverTracker {
+  private entries: ObserverEntry[] = []
+
+  record(where: string, err: unknown): void {
+    this.entries.push({
+      at: new Date().toISOString(),
+      where,
+      message: err instanceof Error ? err.message : String(err),
+    })
+    if (this.entries.length > 50) this.entries = this.entries.slice(-50)
+  }
+
+  list(): ObserverEntry[] {
+    return [...this.entries]
+  }
+
+  last(): ObserverEntry | null {
+    return this.entries.length > 0 ? this.entries[this.entries.length - 1]! : null
+  }
+}
+
+export interface SprueServiceDeps {
+  /** Injectable spawner (unit tests); defaults to child_process.spawn. */
+  spawnFn?: SpawnFn
+  /** Injectable fetch for the draft provider (unit tests). */
+  fetchImpl?: typeof fetch
+  /** Injectable GLB summary parser (unit tests count parse calls); defaults to the real parser. */
+  parseGlbSummary?: typeof parseGlbSummary
+  observer?: ObserverTracker
+  /** Active design id (store key under storeDir). v0.1: single design. */
+  modelId?: string
+}
+
+export interface BuildOutput {
+  ok: boolean
+  error?: string
+  /** Failure stage: guard | parse | exec | build | export | glb | timeout | spawn | draft | store | patch | upload */
+  stage?: string
+  /** 1-based line in program.py when a Python parse/exec/build error occurs (M7). */
+  line?: number
+  /** Enclosing def name in program.py when a Python runtime error occurs (M7). */
+  def?: string
+  rev?: number
+  parts?: GlbPart[]
+  totalBboxMm?: Bbox | null
+  buildMs?: number
+  /** Present when parallel Best-of-N drafting (shots > 1) ran. */
+  shotsAttempted?: number
+  shotsSucceeded?: number
+}
+
+export interface GenerateInput {
+  prompt?: string
+  /** Reference images as data: URLs (Dust vision input, ≤4). */
+  images?: string[]
+  largestDimension?: number
+  bbox?: { min: [number, number, number]; max: [number, number, number] }
+  maxTokens?: number
+  /** Optional GLB node or def name to include as edit context for partial re-drafting. */
+  contextPart?: string
+  /** Optional targeted change instruction for `contextPart`. */
+  editInstruction?: string
+  /** Parallel Best-of-N draft shots (1 = single slot default; 2–4 = parallel race). */
+  shots?: number
+}
+
+const GLB_MAGIC = 0x46546c67 // 'glTF' little-endian
+const VIEW_NAMES = ['A', 'B', 'C', 'D'] as const
+/** Max per-part entries returned directly to LLM tools to avoid 48–290 KB context bloat. */
+export const TOOL_PARTS_CAP = 60
+
+/** Compact parts/partHints for LLM tool outputs while preserving totals and bbox. */
+export function compactBuildForTool<T extends Record<string, unknown>>(out: T): T {
+  const parts = Array.isArray(out.parts) ? (out.parts as GlbPart[]) : null
+  if (!parts || parts.length <= TOOL_PARTS_CAP) {
+    return parts ? ({ ...out, partCount: parts.length } as T) : out
+  }
+  const kept = parts.slice(0, TOOL_PARTS_CAP)
+  const keptNames = new Set(kept.map((p) => p.name))
+  const rawHints =
+    out.partHints && typeof out.partHints === 'object' && !Array.isArray(out.partHints)
+      ? (out.partHints as Record<string, unknown>)
+      : null
+  const compactHints = rawHints
+    ? Object.fromEntries(Object.entries(rawHints).filter(([k]) => keptNames.has(k)))
+    : undefined
+  return {
+    ...out,
+    partCount: parts.length,
+    partsTruncated: true,
+    parts: kept,
+    ...(compactHints !== undefined ? { partHints: compactHints } : {}),
+  }
+}
+
+async function probeOpenAiEndpoint(
+  baseUrl: string,
+  fetchImpl: typeof fetch,
+): Promise<{ reachable: boolean; healthStatus: number | null; models: string[]; error?: string }> {
+  const origin = baseUrl.replace(/\/v1\/?$/i, '').replace(/\/+$/, '')
+  const v1 = baseUrl.replace(/\/+$/, '')
+  const timeout = () => AbortSignal.timeout(3_000)
+  let healthStatus: number | null = null
+  const models: string[] = []
+  try {
+    const h = await fetchImpl(`${origin}/health`, { signal: timeout() })
+    healthStatus = h.status
+  } catch (err) {
+    return { reachable: false, healthStatus: null, models: [], error: msg(err) }
+  }
+  try {
+    const m = await fetchImpl(`${v1}/models`, { signal: timeout() })
+    if (m.ok) {
+      const data = (await m.json()) as { data?: Array<{ id?: string }> }
+      for (const item of data.data ?? []) {
+        if (typeof item?.id === 'string' && item.id) models.push(item.id)
+      }
+    }
+  } catch {
+    /* /models is advisory */
+  }
+  return { reachable: healthStatus !== null && healthStatus >= 200 && healthStatus < 500, healthStatus, models }
+}
+
+/** Self-contained agent hint surfaced by sprue_inspect so any LLM drives sprue_* without reading workspace code. */
+export const SPRUE_WORKFLOW_HINT =
+  'Use sprue_* tools only (never read workspace source or .dsh/sprue files). Loop: sprue_generate → sprue_preview (ephemeral internal stills; NEVER sprue_export to check work) → sprue_inspect → sprue_read_part + sprue_patch_part or sprue_generate(contextPart). Axis law: z-up mm. Naming law: GLB node names come from verb name args.'
+
+function msg(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+export class SprueService {
+  readonly cfg: SprueConfig
+  readonly modelId: string
+  private readonly deps: SprueServiceDeps
+  private store: ProgramStore | null = null
+  /** Content-addressed build cache: sha256(source) → compiled result (in-memory LRU). */
+  private readonly buildCache = new BuildCache()
+  /** Hot cache for state(): the parsed asset.glb summary, keyed (mtimeMs:size). */
+  private glbSummaryCache: { key: string; parts: GlbPart[]; lights: GlbLight[]; totalBboxMm: Bbox | null } | null = null
+  /** Hot cache for state(): partHints + partsDefined, keyed by (programKey:glbKey). */
+  private partHintsCache: { key: string; partsDefined: string[]; partHints: Record<string, unknown> } | null = null
+  /** Per-service promise-queue write mutex (M4): serializes store mutations. */
+  private writeChain: Promise<void> = Promise.resolve()
+
+  private withWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.writeChain
+    let release!: () => void
+    this.writeChain = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    return prev.then(fn).finally(release)
+  }
+
+  constructor(cfg: SprueConfig, deps: SprueServiceDeps = {}) {
+    this.cfg = cfg
+    this.deps = deps
+    this.modelId = deps.modelId ?? 'current'
+  }
+
+  private async ensure(): Promise<ProgramStore> {
+    if (!this.store) {
+      const store = new ProgramStore(this.cfg.storeDir, this.modelId)
+      await store.init()
+      this.store = store
+    }
+    return this.store
+  }
+
+  private sidecarCfg(timeoutMs?: number) {
+    return {
+      pythonBin: this.cfg.pythonBin,
+      runnerPath: this.cfg.runnerPath,
+      timeoutMs: timeoutMs ?? this.cfg.sidecarTimeoutMs,
+      spawnFn: this.deps.spawnFn,
+    }
+  }
+
+  // ---------------------------------------------------------------- health
+
+  async health(opts?: { probeProviders?: boolean }): Promise<Record<string, unknown>> {
+    let storeInfo: Record<string, unknown> = {
+      dir: join(this.cfg.storeDir, this.modelId),
+      rev: 0,
+      hasBuild: false,
+      updatedAt: null,
+    }
+    try {
+      const store = await this.ensure()
+      const meta = await store.meta()
+      const hasBuild =
+        (await store.hasBuildFile('asset.glb')) || (await store.hasBuildFile('asset.stl'))
+      storeInfo = { dir: store.dir, rev: meta.rev, hasBuild, updatedAt: meta.updatedAt }
+    } catch (err) {
+      this.deps.observer?.record('health.store', err)
+    }
+    const fetchImpl = this.deps.fetchImpl ?? fetch
+    let providerProbe: Record<string, unknown> | undefined
+    let pilotProbe: Record<string, unknown> | undefined
+    if (opts?.probeProviders) {
+      providerProbe = await probeOpenAiEndpoint(this.cfg.provider.baseUrl, fetchImpl)
+      if (this.cfg.pilot?.baseUrl) {
+        pilotProbe = await probeOpenAiEndpoint(this.cfg.pilot.baseUrl, fetchImpl)
+      }
+    }
+    return {
+      ok: true,
+      plugin: PLUGIN_NAME,
+      version: PLUGIN_VERSION,
+      store: storeInfo,
+      sidecar: {
+        pythonBin: this.cfg.pythonBin,
+        available: existsSync(this.cfg.pythonBin),
+        runner: existsSync(this.cfg.runnerPath),
+      },
+      provider: {
+        baseUrl: this.cfg.provider.baseUrl,
+        model: this.cfg.provider.model ?? '(server default)',
+        ...(providerProbe !== undefined ? { live: providerProbe } : {}),
+      },
+      pilot: this.cfg.pilot
+        ? {
+            baseUrl: this.cfg.pilot.baseUrl,
+            model: this.cfg.pilot.model ?? '(server default)',
+            ...(pilotProbe !== undefined ? { live: pilotProbe } : {}),
+          }
+        : null,
+      observerErrors: this.deps.observer?.list().length ?? 0,
+      lastObserverError: this.deps.observer?.last() ?? null,
+    }
+  }
+
+  // ----------------------------------------------------------------- state
+
+  async state(): Promise<Record<string, unknown>> {
+    const store = await this.ensure()
+    const meta = await store.meta()
+    const hasGlb = await store.hasBuildFile('asset.glb')
+    const hasStl = !hasGlb && (await store.hasBuildFile('asset.stl'))
+    let parts: GlbPart[] = []
+    let lights: GlbLight[] = []
+    let totalBboxMm: Bbox | null = null
+    let glbKey: string | null = null
+    if (hasGlb) {
+      // Hot cache: the pane polls state() every 2s; re-reading + re-parsing the
+      // GLB each time is wasteful. Key the parsed summary by (mtimeMs,size) so an
+      // unchanged asset.glb is parsed exactly once.
+      const statInfo = await store.statBuildFile('asset.glb')
+      const cacheKey = statInfo ? `${statInfo.mtimeMs}:${statInfo.size}` : null
+      glbKey = cacheKey
+      if (cacheKey !== null && this.glbSummaryCache !== null && this.glbSummaryCache.key === cacheKey) {
+        parts = this.glbSummaryCache.parts
+        lights = this.glbSummaryCache.lights
+        totalBboxMm = this.glbSummaryCache.totalBboxMm
+      } else {
+        const glb = await store.readBuildFile('asset.glb')
+        if (glb) {
+          try {
+            const summary = (this.deps.parseGlbSummary ?? parseGlbSummary)(glb)
+            parts = summary.parts
+            lights = summary.lights ?? []
+            totalBboxMm = summary.totalBboxMm
+            if (cacheKey !== null) this.glbSummaryCache = { key: cacheKey, parts, lights, totalBboxMm }
+          } catch (err) {
+            this.deps.observer?.record('state.glb', err)
+          }
+        }
+      }
+    } else {
+      this.glbSummaryCache = null
+    }
+    const program = await store.loadProgram()
+    let partsDefined: string[] = []
+    let partHints: Record<string, unknown> = {}
+    if (program) {
+      const hintKey = `${programKey(program.source)}:${glbKey ?? 'none'}`
+      if (this.partHintsCache && this.partHintsCache.key === hintKey) {
+        partsDefined = this.partHintsCache.partsDefined
+        partHints = this.partHintsCache.partHints
+      } else {
+        partsDefined = listParts(program.source)
+        partHints = buildPartLocationHints(
+          program.source,
+          parts.length > 0 ? parts.map((p) => p.name) : undefined,
+        )
+        this.partHintsCache = { key: hintKey, partsDefined, partHints }
+      }
+    } else {
+      this.partHintsCache = null
+    }
+    // H5 (review 2026-12-16): the pane keys its viewer reload on
+    // `${rev}:${buildKind}` — but `sprue_import` rewrites asset.glb WITHOUT
+    // bumping rev, so an imported GLB left the stale model on screen until a
+    // hard reload. `buildStamp` = (mtimeMs:size) of the active build asset, so
+    // any on-disk swap (import, external write) changes the stamp even when the
+    // rev does not.
+    const activeAsset = hasGlb ? 'asset.glb' : hasStl ? 'asset.stl' : null
+    const activeStat = activeAsset ? await store.statBuildFile(activeAsset) : null
+    const buildStamp = activeStat ? `${activeStat.mtimeMs}:${activeStat.size}` : null
+    return {
+      rev: meta.rev,
+      updatedAt: meta.updatedAt,
+      hasBuild: hasGlb || hasStl,
+      buildKind: hasGlb ? 'glb' : hasStl ? 'stl' : null,
+      buildStamp,
+      partCount: parts.length,
+      parts,
+      lights,
+      totalBboxMm,
+      programChars: program?.source.length ?? 0,
+      partsDefined,
+      partHints,
+      workflow: SPRUE_WORKFLOW_HINT,
+      provider: {
+        baseUrl: this.cfg.provider.baseUrl,
+        model: this.cfg.provider.model ?? '(server default)',
+      },
+    }
+  }
+
+  // --------------------------------------------------------------- preview
+
+  /**
+   * Ephemeral visual check ([sprue · pilot]): render the current build into
+   * the store-internal `stills/` directory (overwritten in place) — NEVER
+   * writes to `<cwd>/sprue-exports/` or pollutes the user's project disk.
+   */
+  async preview(): Promise<Record<string, unknown>> {
+    const store = await this.ensure()
+    const meta = await store.meta()
+    const hasGlb = await store.hasBuildFile('asset.glb')
+    const hasStl = !hasGlb && (await store.hasBuildFile('asset.stl'))
+    if (!hasGlb && !hasStl) {
+      return { ok: false, stage: 'store', error: 'no build yet — call sprue_generate first' }
+    }
+    const buildKind = hasGlb ? 'glb' : 'stl'
+    const inputPath = join(store.buildDir, `asset.${buildKind}`)
+    const views = await renderGlbViews(inputPath, store.stillsDir, {
+      ...this.sidecarCfg(Math.max(this.cfg.sidecarTimeoutMs, 120_000)),
+    })
+    if (!views.ok) {
+      return { ok: false, rev: meta.rev, stage: views.stage ?? 'render', error: views.error ?? 'preview render failed' }
+    }
+    let parts: GlbPart[] = []
+    let totalBboxMm: Bbox | null = null
+    if (hasGlb) {
+      const st = await this.state()
+      parts = (st.parts as GlbPart[]) ?? []
+      totalBboxMm = (st.totalBboxMm as Bbox | null) ?? null
+    }
+    return {
+      ok: true,
+      rev: meta.rev,
+      buildKind,
+      parts,
+      totalBboxMm,
+      stills: views.views ?? [],
+      ephemeral: true,
+    }
+  }
+
+  // ----------------------------------------------------------------- pilot
+
+  /** Pilot shot bookkeeping: bounded per revision (maxShots); a new rev resets. */
+  private pilotShots: { rev: number; count: number } = { rev: -1, count: 0 }
+
+  /**
+   * Pilot visual critique ([sprue · pilot]): render fresh canonical stills,
+   * ask the configured pilotProvider (VLM) for a structured verdict, and
+   * return it with shot bookkeeping. Bounded: at most `maxShots` verdicts
+   * per revision — the model must change (generate/patch) to reset the
+   * budget. The pilot gates geometry; the operator gates taste.
+   */
+  async pilot(opts?: { focus?: string }): Promise<Record<string, unknown>> {
+    const pilotCfg = this.cfg.pilot
+    if (!pilotCfg?.baseUrl) {
+      return {
+        ok: false,
+        stage: 'config',
+        error:
+          'pilotProvider not configured — set pilotProvider.baseUrl (or SPRUE_PILOT_BASE_URL) to a vision LLM endpoint; the draft provider is a different model',
+      }
+    }
+    const store = await this.ensure()
+    const meta = await store.meta()
+    const hasGlb = await store.hasBuildFile('asset.glb')
+    const hasStl = !hasGlb && (await store.hasBuildFile('asset.stl'))
+    if (!hasGlb && !hasStl) {
+      return { ok: false, stage: 'store', error: 'no build yet — call sprue_generate first' }
+    }
+    const maxShots = pilotCfg.maxShots ?? 3
+    if (this.pilotShots.rev === meta.rev && this.pilotShots.count >= maxShots) {
+      return {
+        ok: false,
+        rev: meta.rev,
+        stage: 'pilot',
+        error: `pilot shot budget exhausted for rev ${meta.rev} (${maxShots} shots) — change the model (sprue_generate or sprue_patch_part) to reset the budget`,
+      }
+    }
+    const buildKind = hasGlb ? 'glb' : 'stl'
+    const inputPath = join(store.buildDir, `asset.${buildKind}`)
+    const views = await renderGlbViews(inputPath, store.stillsDir, {
+      ...this.sidecarCfg(Math.max(this.cfg.sidecarTimeoutMs, 120_000)),
+    })
+    if (!views.ok) {
+      return { ok: false, rev: meta.rev, stage: views.stage ?? 'render', error: views.error ?? 'pilot render failed' }
+    }
+    const images: string[] = []
+    for (const p of views.views ?? []) {
+      const data = await readFile(p)
+      const mime = p.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg'
+      images.push(`data:${mime};base64,${data.toString('base64')}`)
+    }
+    const st = await this.state()
+    const stParts: GlbPart[] = Array.isArray(st.parts) ? st.parts : []
+    const stLights: GlbLight[] = Array.isArray(st.lights) ? st.lights : []
+    // H6 fix (1): hand the VLM the real part names + sizes (capped) and the
+    // lights manifest, so contextPart is picked from a known set instead of
+    // guessed. partCount stays the FULL count for context.
+    const partsManifest = stParts.slice(0, PILOT_PART_MANIFEST_CAP).map((p) => {
+      const b = p.bboxMm
+      const sizeMm: [number, number, number] | undefined =
+        b && b.min && b.max
+          ? [b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]]
+          : undefined
+      return { name: p.name, ...(sizeMm ? { sizeMm } : {}) }
+    })
+    const lightsManifest = stLights.slice(0, 32).map((l) => ({
+      name: l.name,
+      type: l.type ?? null,
+      powerLm: l.powerLm ?? null,
+    }))
+    let result: { verdict: PilotVerdict; usage?: unknown }
+    try {
+      result = await requestPilotVerdict(
+        {
+          baseUrl: pilotCfg.baseUrl,
+          ...(pilotCfg.model !== undefined ? { model: pilotCfg.model } : {}),
+          ...(pilotCfg.apiKey !== undefined ? { apiKey: pilotCfg.apiKey } : {}),
+          maxTokens: pilotCfg.maxTokens,
+        },
+        {
+          images,
+          rev: meta.rev,
+          partCount: stParts.length,
+          parts: partsManifest,
+          lights: lightsManifest,
+          ...(opts?.focus !== undefined ? { focus: opts.focus } : {}),
+        },
+        this.deps.fetchImpl,
+      )
+    } catch (err) {
+      this.deps.observer?.record('sprue_pilot', err)
+      return { ok: false, rev: meta.rev, stage: 'pilot', error: err instanceof Error ? err.message : String(err) }
+    }
+    this.pilotShots =
+      this.pilotShots.rev === meta.rev
+        ? { rev: meta.rev, count: this.pilotShots.count + 1 }
+        : { rev: meta.rev, count: 1 }
+    // H6 fix (2): validate a returned contextPart against the Naming-Law
+    // resolver. A hallucinated name is flagged (contextPartValid: false) and
+    // the caller gets the legal set (validParts) instead of a dead target.
+    const extras: Record<string, unknown> = {}
+    if (result.verdict.contextPart) {
+      const program = await store.loadProgram()
+      const resolves = program ? resolvePartContext(program.source, result.verdict.contextPart) !== null : false
+      extras.contextPartValid = resolves
+      if (!resolves) {
+        extras.validParts = stParts.map((p) => p.name)
+        extras.note = `contextPart "${result.verdict.contextPart}" does not resolve to any part — re-issue with a name from validParts, or null.`
+      }
+    }
+    return {
+      ok: true,
+      rev: meta.rev,
+      buildKind,
+      shotsUsed: this.pilotShots.count,
+      maxShots,
+      ...result.verdict,
+      ...extras,
+      usage: result.usage,
+    }
+  }
+
+  // -------------------------------------------------------------- generate
+
+  async generate(input: GenerateInput): Promise<BuildOutput> {
+    return this.withWriteLock(() => this.generateLocked(input))
+  }
+
+  private async generateLocked(input: GenerateInput): Promise<BuildOutput> {
+    const store = await this.ensure()
+    let currentSource: string | null = null
+    let contextDefName: string | null = null
+    let draftText = input.prompt
+
+    if (input.contextPart) {
+      const current = await store.loadProgram()
+      if (!current) {
+        return {
+          ok: false,
+          stage: 'draft',
+          error: 'contextPart requires an existing program — call sprue_generate without contextPart first',
+        }
+      }
+      const ctx = resolvePartContext(current.source, input.contextPart)
+      if (!ctx) {
+        const defined = listParts(current.source)
+        return {
+          ok: false,
+          stage: 'draft',
+          error: `contextPart "${input.contextPart}" not found in current program; defined defs: ${defined.join(', ') || '(none)'}`,
+        }
+      }
+      currentSource = current.source
+      contextDefName = ctx.defName
+      draftText = buildContextEditPrompt({
+        prompt: input.prompt,
+        editInstruction: input.editInstruction,
+        context: ctx,
+      })
+    } else if (input.editInstruction && input.editInstruction.trim().length > 0) {
+      draftText = draftText && draftText.trim().length > 0
+        ? `${draftText.trim()}\nInstruction: ${input.editInstruction.trim()}`
+        : input.editInstruction.trim()
+    }
+
+    const shots = Math.max(1, Math.min(4, Math.trunc(input.shots ?? this.cfg.draftShots ?? 1)))
+    const note = input.contextPart
+      ? `context:${input.contextPart}`.slice(0, 60)
+      : input.prompt
+        ? input.prompt.slice(0, 60)
+        : undefined
+
+    const headerOpts = {
+      ...(input.largestDimension !== undefined ? { largestDimension: input.largestDimension } : {}),
+      ...(input.bbox !== undefined ? { bbox: input.bbox } : {}),
+    }
+    try {
+      buildDustHeader(headerOpts) // validate early (mutual exclusion, integer mm)
+    } catch (err) {
+      this.deps.observer?.record('generate.draft', err)
+      return { ok: false, stage: 'draft', error: msg(err) }
+    }
+
+    const providerCfg: DraftProviderConfig = {
+      baseUrl: this.cfg.provider.baseUrl,
+      ...(this.cfg.provider.model !== undefined ? { model: this.cfg.provider.model } : {}),
+      ...(this.cfg.provider.apiKey !== undefined ? { apiKey: this.cfg.provider.apiKey } : {}),
+      ...(this.cfg.provider.systemMessage !== undefined ? { systemMessage: this.cfg.provider.systemMessage } : {}),
+    }
+    const maxTokens = input.maxTokens ?? this.cfg.maxTokens
+    const spliceIfContext = (rawProgram: string): string =>
+      currentSource !== null && contextDefName !== null
+        ? spliceContextDraft(currentSource, contextDefName, rawProgram)
+        : rawProgram
+
+    // Single-slot path (default: keeps 1 slot for Dust): retry once on empty
+    // completion with a bumped temperature so greedy EOS never dead-ends a turn.
+    if (shots === 1) {
+      let program: string
+      try {
+        let draft
+        try {
+          draft = await generateDraft(
+            providerCfg,
+            {
+              header: headerOpts,
+              text: draftText,
+              images: input.images,
+              maxTokens,
+              temperature: this.cfg.temperature,
+            },
+            this.deps.fetchImpl,
+          )
+        } catch (firstErr) {
+          const isEmpty = firstErr instanceof Error && firstErr.message.includes('empty completion')
+          if (!isEmpty) throw firstErr
+          const retryTemp = Math.min(2, Math.max(this.cfg.temperature + 0.15, 0.7))
+          draft = await generateDraft(
+            providerCfg,
+            {
+              header: headerOpts,
+              text: draftText,
+              images: input.images,
+              maxTokens,
+              temperature: retryTemp,
+            },
+            this.deps.fetchImpl,
+          )
+        }
+        program = spliceIfContext(draft.program)
+      } catch (err) {
+        this.deps.observer?.record('generate.draft', err)
+        return { ok: false, stage: 'draft', error: msg(err) }
+      }
+      // Compile BEFORE saving (matches shots > 1 path): invalid/unparseable
+      // drafts must never clobber an existing program.py or burn a broken rev.
+      const key = programKey(program)
+      const cached = this.buildCache.get(key)
+      let glb: Uint8Array
+      let parts: GlbPart[]
+      let totalBboxMm: Bbox | null
+      let buildMs: number
+      if (cached) {
+        glb = cached.glb
+        parts = cached.parts
+        totalBboxMm = cached.totalBboxMm
+        buildMs = 0
+      } else {
+        const t0 = Date.now()
+        const result = await compileProgram(program, this.sidecarCfg())
+        if (!result.receipt.ok || !result.glb) {
+          return {
+            ok: false,
+            stage: result.receipt.stage,
+            error: result.receipt.error,
+            ...(result.receipt.line !== undefined ? { line: result.receipt.line } : {}),
+            ...(result.receipt.def !== undefined ? { def: result.receipt.def } : {}),
+            buildMs: result.receipt.ms?.total ?? Date.now() - t0,
+          }
+        }
+        glb = result.glb
+        parts = result.parts
+        totalBboxMm = result.totalBboxMm
+        buildMs = result.receipt.ms?.total ?? Date.now() - t0
+        this.buildCache.set(key, { glb, parts, totalBboxMm })
+      }
+      const rev = await store.saveProgram(program, note)
+      await store.writeBuildFile('asset.glb', glb)
+      await store.removeBuildFile('asset.stl')
+      return { ok: true, rev, parts, totalBboxMm, buildMs }
+    }
+
+    // Parallel Best-of-N path (shots = 2..4): race N drafts with temperature
+    // spread, compile all valid drafts in parallel, and keep the best build.
+    const baseTemp = Math.max(this.cfg.temperature, 0.5)
+    const draftResults = await Promise.allSettled(
+      Array.from({ length: shots }, (_, idx) => {
+        const temp = Math.min(2, +(baseTemp + idx * 0.15).toFixed(2))
+        return generateDraft(
+          providerCfg,
+          {
+            header: headerOpts,
+            text: draftText,
+            images: input.images,
+            maxTokens,
+            temperature: temp,
+          },
+          this.deps.fetchImpl,
+        )
+      }),
+    )
+
+    const programs: string[] = []
+    let lastDraftErr: unknown = null
+    for (const r of draftResults) {
+      if (r.status === 'fulfilled') programs.push(spliceIfContext(r.value.program))
+      else lastDraftErr = r.reason
+    }
+    if (programs.length === 0) {
+      this.deps.observer?.record('generate.draft', lastDraftErr)
+      return {
+        ok: false,
+        stage: 'draft',
+        error: msg(lastDraftErr ?? 'all parallel draft shots failed'),
+        shotsAttempted: shots,
+        shotsSucceeded: 0,
+      }
+    }
+
+    const compiled = await Promise.all(
+      programs.map(async (program) => {
+        const t0 = Date.now()
+        const result = await compileProgram(program, this.sidecarCfg())
+        return { program, result, buildMs: result.receipt.ms?.total ?? Date.now() - t0 }
+      }),
+    )
+
+    const winners = compiled
+      .filter((c) => c.result.receipt.ok && c.result.glb)
+      .sort((a, b) => b.result.parts.length - a.result.parts.length || a.buildMs - b.buildMs)
+
+    if (winners.length === 0) {
+      const first = compiled[0]!
+      return {
+        ok: false,
+        stage: first.result.receipt.stage,
+        error: first.result.receipt.error,
+        buildMs: first.buildMs,
+        shotsAttempted: shots,
+        shotsSucceeded: 0,
+      }
+    }
+
+    const best = winners[0]!
+    const rev = await store.saveProgram(best.program, note)
+    this.buildCache.set(programKey(best.program), {
+      glb: best.result.glb!,
+      parts: best.result.parts,
+      totalBboxMm: best.result.totalBboxMm,
+    })
+    await store.writeBuildFile('asset.glb', best.result.glb!)
+    await store.removeBuildFile('asset.stl')
+    return {
+      ok: true,
+      rev,
+      parts: best.result.parts,
+      totalBboxMm: best.result.totalBboxMm,
+      buildMs: best.buildMs,
+      shotsAttempted: shots,
+      shotsSucceeded: winners.length,
+    }
+  }
+
+  // ----------------------------------------------------------------- build
+
+  async build(): Promise<BuildOutput> {
+    return this.withWriteLock(async () => {
+      const store = await this.ensure()
+      const current = await store.loadProgram()
+      if (!current) {
+        return { ok: false, stage: 'store', error: 'no program yet — call sprue_generate first' }
+      }
+      return this.runBuild(store, current.rev)
+    })
+  }
+
+  private async runBuild(store: ProgramStore, rev: number): Promise<BuildOutput> {
+    const current = await store.loadProgram()
+    if (!current) return { ok: false, rev, stage: 'store', error: 'program missing from store — call sprue_generate first' }
+    // Content-addressed cache: the sidecar is deterministic, so a source we have
+    // already built needs no round-trip. Undo / no-change rebuilds land here.
+    const key = programKey(current.source)
+    const cached = this.buildCache.get(key)
+    let glb: Uint8Array
+    let parts: GlbPart[]
+    let totalBboxMm: Bbox | null
+    let buildMs: number
+    if (cached) {
+      glb = cached.glb
+      parts = cached.parts
+      totalBboxMm = cached.totalBboxMm
+      buildMs = 0 // cache hit — no compilation happened
+    } else {
+      const t0 = Date.now()
+      const result = await compileProgram(current.source, this.sidecarCfg())
+      if (!result.receipt.ok) {
+        return {
+          ok: false,
+          rev,
+          stage: result.receipt.stage,
+          error: result.receipt.error,
+          ...(result.receipt.line !== undefined ? { line: result.receipt.line } : {}),
+          ...(result.receipt.def !== undefined ? { def: result.receipt.def } : {}),
+          buildMs: result.receipt.ms?.total ?? Date.now() - t0,
+        }
+      }
+      glb = result.glb!
+      parts = result.parts
+      totalBboxMm = result.totalBboxMm
+      buildMs = result.receipt.ms?.total ?? Date.now() - t0
+      this.buildCache.set(key, { glb, parts, totalBboxMm })
+    }
+    await store.writeBuildFile('asset.glb', glb)
+    await store.removeBuildFile('asset.stl') // a glb build supersedes an imported stl
+    return { ok: true, rev, parts, totalBboxMm, buildMs }
+  }
+
+  // ----------------------------------------------------------- read / patch
+
+  async readPart(part?: string): Promise<Record<string, unknown>> {
+    const store = await this.ensure()
+    const current = await store.loadProgram()
+    if (!current) return { ok: false, error: 'no program yet — call sprue_generate first' }
+    const defined = listParts(current.source)
+    if (!part) {
+      return {
+        ok: true,
+        rev: current.rev,
+        source: current.source,
+        parts: defined,
+        partHints: buildPartLocationHints(current.source),
+      }
+    }
+    const ctx = resolvePartContext(current.source, part)
+    if (ctx === null) {
+      return {
+        ok: false,
+        rev: current.rev,
+        error: `part "${part}" not found; defined: ${defined.join(', ') || '(none)'}`,
+      }
+    }
+    return {
+      ok: true,
+      rev: current.rev,
+      part: ctx.partName,
+      resolvedName: ctx.resolvedName,
+      defName: ctx.defName,
+      matchedBy: ctx.matchedBy,
+      ...(ctx.verb ? { verb: ctx.verb } : {}),
+      source: ctx.defSource,
+      snippet: ctx.snippet,
+      lineStart: ctx.lineStart,
+      lineEnd: ctx.lineEnd,
+      defLineStart: ctx.defLineStart,
+      defLineEnd: ctx.defLineEnd,
+      parts: defined,
+    }
+  }
+
+  async patch(input: { part?: string; source: string; note?: string }): Promise<BuildOutput> {
+    return this.withWriteLock(async () => {
+      const store = await this.ensure()
+      const current = await store.loadProgram()
+      if (!current) {
+        return { ok: false, stage: 'store', error: 'no program yet — call sprue_generate first' }
+      }
+      let next: string
+      try {
+        next = input.part
+          ? patchPartSource(current.source, input.part, input.source, { create: true })
+          : input.source
+      } catch (err) {
+        return { ok: false, rev: current.rev, stage: 'patch', error: msg(err) }
+      }
+      const rev = await store.saveProgram(next, input.note ?? (input.part ? `patch:${input.part}` : 'patch:full'))
+      return this.runBuild(store, rev)
+    })
+  }
+
+  // ------------------------------------------------------------- undo/save
+
+  async undo(): Promise<Record<string, unknown>> {
+    return this.withWriteLock(async () => {
+      const store = await this.ensure()
+      const restored = await store.undo()
+      if (restored === null) return { ok: false, error: 'nothing to undo (at revision 1)' }
+      const result = await this.runBuild(store, restored)
+      return { ok: true, rev: restored, result }
+    })
+  }
+
+  async save(note?: string): Promise<Record<string, unknown>> {
+    return this.withWriteLock(async () => {
+      const store = await this.ensure()
+      const current = await store.loadProgram()
+      if (!current) return { ok: false, error: 'no program yet — call sprue_generate first' }
+      const rev = await store.saveProgram(current.source, note ?? 'checkpoint')
+      return { ok: true, rev }
+    })
+  }
+
+  async load(): Promise<Record<string, unknown>> {
+    const store = await this.ensure()
+    const current = await store.loadProgram()
+    if (!current) return { ok: false, error: 'no program yet — call sprue_generate first' }
+    return { ok: true, source: current.source, rev: current.rev }
+  }
+
+  /**
+   * Delete a stored model (program, revision history, build, stills) under
+   * storeDir. Destructive and irreversible. Removing the ACTIVE model also
+   * drops the in-memory build/summary caches, so a regenerated design never
+   * serves stale bytes. Ids are validated by ProgramStore (no traversal).
+   */
+  async remove(modelId?: string): Promise<Record<string, unknown>> {
+    return this.withWriteLock(async () => {
+      const id = modelId ?? this.modelId
+      let store: ProgramStore
+      try {
+        store = new ProgramStore(this.cfg.storeDir, id)
+      } catch (err) {
+        return { ok: false, stage: 'store', error: msg(err) }
+      }
+      let isDir = false
+      try {
+        isDir = (await stat(store.dir)).isDirectory()
+      } catch {
+        isDir = false
+      }
+      if (!isDir) {
+        return { ok: false, stage: 'store', error: `no model "${id}" in ${this.cfg.storeDir}` }
+      }
+      let rev = 0
+      try {
+        rev = (await store.meta()).rev
+      } catch {
+        /* meta unreadable — still remove the dir */
+      }
+      await rm(store.dir, { recursive: true, force: true })
+      if (id === this.modelId) {
+        this.store = null
+        this.glbSummaryCache = null
+        this.partHintsCache = null
+        this.buildCache.clear()
+        this.pilotShots = { rev: -1, count: 0 }
+      }
+      return { ok: true, modelId: id, dir: store.dir, rev }
+    })
+  }
+
+  // ------------------------------------------------------ import / export
+
+  async importMesh(input: { name: string; data: Uint8Array }): Promise<Record<string, unknown>> {
+    return this.withWriteLock(() => this.importMeshLocked(input))
+  }
+
+  private async importMeshLocked(input: { name: string; data: Uint8Array }): Promise<Record<string, unknown>> {
+    const store = await this.ensure()
+    const ext = (input.name.match(/\.(glb|stl)$/i)?.[1] ?? '').toLowerCase()
+    if (!ext) return { ok: false, stage: 'upload', error: 'unsupported format — upload .glb or .stl' }
+    if (input.data.byteLength === 0) return { ok: false, stage: 'upload', error: 'empty upload' }
+    if (input.data.byteLength > this.cfg.maxUploadBytes) {
+      return { ok: false, stage: 'upload', error: `upload exceeds ${this.cfg.maxUploadBytes} bytes` }
+    }
+    if (ext === 'glb') {
+      const view = new DataView(input.data.buffer, input.data.byteOffset, Math.min(4, input.data.byteLength))
+      if (input.data.byteLength < 12 || view.getUint32(0, true) !== GLB_MAGIC) {
+        return { ok: false, stage: 'upload', error: 'not a GLB (bad magic)' }
+      }
+    }
+    await store.writeBuildFile(`asset.${ext}`, input.data)
+    await store.removeBuildFile(ext === 'glb' ? 'asset.stl' : 'asset.glb')
+
+    // Render the four canonical Dust views as reference stills (best effort —
+    // a render failure never fails the import).
+    let stills: string[] = []
+    let renderError: string | undefined
+    try {
+      const views = await renderGlbViews(join(store.buildDir, `asset.${ext}`), store.stillsDir, {
+        ...this.sidecarCfg(Math.max(this.cfg.sidecarTimeoutMs, 120_000)),
+      })
+      if (views.ok) stills = views.views ?? []
+      else renderError = views.error ?? `render failed (${views.stage})`
+    } catch (err) {
+      this.deps.observer?.record('import.render', err)
+      renderError = msg(err)
+    }
+
+    let parts: GlbPart[] = []
+    if (ext === 'glb') {
+      try {
+        parts = parseGlbSummary(input.data).parts
+      } catch {
+        /* parts are advisory for imports */
+      }
+    }
+    return {
+      ok: true,
+      kind: ext,
+      bytes: input.data.byteLength,
+      parts,
+      stills,
+      ...(renderError !== undefined ? { renderError } : {}),
+    }
+  }
+
+  async exportMesh(format: string, name = 'model'): Promise<Record<string, unknown>> {
+    const store = await this.ensure()
+    const safe = name.replace(/[^A-Za-z0-9._-]/g, '_') || 'model'
+    mkdirSync(this.cfg.exportDir, { recursive: true })
+
+    if (format === 'urdf') {
+      return { ok: false, error: 'URDF export is not available in v0.1 (Dust contract uses joints=false)' }
+    }
+    const hasGlb = await store.hasBuildFile('asset.glb')
+    const hasStl = await store.hasBuildFile('asset.stl')
+    if (!hasGlb && !hasStl) return { ok: false, error: 'no build yet — call sprue_generate first' }
+    const inputName = hasGlb ? 'asset.glb' : 'asset.stl'
+    const inputPath = join(store.buildDir, inputName)
+
+    if (format === 'glb') {
+      const data = await store.readBuildFile('asset.glb')
+      if (!data) return { ok: false, error: 'no GLB build yet' }
+      const out = join(this.cfg.exportDir, `${safe}.glb`)
+      writeFileSync(out, data)
+      return { ok: true, format, path: out, bytes: data.byteLength }
+    }
+    if (format === 'stl' || format === 'obj') {
+      const out = join(this.cfg.exportDir, `${safe}.${format}`)
+      const receipt = await runPythonScript(
+        this.cfg.exportMeshPath,
+        [inputPath, '--format', format, '--out', out],
+        this.sidecarCfg(),
+      )
+      if (!receipt.ok) return { ok: false, stage: receipt.stage, error: receipt.error ?? 'export failed' }
+      return { ok: true, format, path: out, bytes: receipt.bytes ?? null }
+    }
+    if (format === 'png') {
+      const views = await renderGlbViews(inputPath, this.cfg.exportDir, {
+        ...this.sidecarCfg(Math.max(this.cfg.sidecarTimeoutMs, 120_000)),
+      })
+      if (!views.ok) return { ok: false, stage: views.stage, error: views.error ?? 'render failed' }
+      return { ok: true, format, paths: views.views ?? [] }
+    }
+    return { ok: false, error: `unknown format "${format}" (glb | stl | obj | png)` }
+  }
+
+  /** GLB bytes of the current build (client viewer); null when no glb build. */
+  async glbBytes(): Promise<Uint8Array | null> {
+    const store = await this.ensure()
+    return store.readBuildFile('asset.glb')
+  }
+
+  /** Active build asset bytes (glb or stl) for /api/sprue/asset (M1: STL survives refresh). */
+  async assetBytes(): Promise<{ kind: 'glb' | 'stl'; data: Uint8Array } | null> {
+    const store = await this.ensure()
+    const glb = await store.readBuildFile('asset.glb')
+    if (glb) return { kind: 'glb', data: glb }
+    const stl = await store.readBuildFile('asset.stl')
+    if (stl) return { kind: 'stl', data: stl }
+    return null
+  }
+}
+
+export function createSprueService(cfg: SprueConfig, deps: SprueServiceDeps = {}): SprueService {
+  return new SprueService(cfg, deps)
+}

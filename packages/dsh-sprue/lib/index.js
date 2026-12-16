@@ -1,0 +1,2913 @@
+// src/host/index.ts
+import { readFile as readFile4 } from "node:fs/promises";
+import { basename } from "node:path";
+
+// src/shared/types.ts
+var PLUGIN_NAME = "dsh-sprue";
+var PLUGIN_VERSION = "0.1.1";
+
+// src/host/config.ts
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+var KNOWN_KEYS = /* @__PURE__ */ new Set([
+  "draftProvider",
+  "draft_provider",
+  "provider",
+  "pilotProvider",
+  "pilot_provider",
+  "pilot",
+  "storeDir",
+  "exportDir",
+  "pythonBin",
+  "runnerPath",
+  "exportMeshPath",
+  "sidecarTimeoutMs",
+  "maxTokens",
+  "temperature",
+  "draftShots",
+  "maxUploadBytes"
+]);
+var PROVIDER_KEYS = /* @__PURE__ */ new Set(["baseUrl", "model", "apiKey", "systemMessage"]);
+var PILOT_KEYS = /* @__PURE__ */ new Set(["baseUrl", "model", "apiKey", "maxTokens", "maxShots"]);
+function pluginRoot() {
+  return dirname(dirname(fileURLToPath(import.meta.url)));
+}
+function str(v) {
+  return typeof v === "string" && v.trim().length > 0 ? v.trim() : void 0;
+}
+function num(v) {
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "string" && v.trim().length > 0) {
+    const n = Number(v);
+    if (Number.isFinite(n)) return n;
+  }
+  return void 0;
+}
+function intInRange(v, min, max, label) {
+  const n = Math.trunc(v);
+  if (n < min || n > max) throw new Error(`sprue config: ${label} must be an integer in [${min}, ${max}], got ${v}`);
+  return n;
+}
+function resolveSprueConfig(raw, env = process.env) {
+  const src = raw ?? {};
+  for (const key of Object.keys(src)) {
+    if (!KNOWN_KEYS.has(key)) throw new Error(`sprue config: unknown key "${key}"`);
+  }
+  const rawProvider = src.draftProvider ?? src.draft_provider ?? src.provider ?? {};
+  if (rawProvider === null || typeof rawProvider !== "object") {
+    throw new Error("sprue config: draftProvider must be an object");
+  }
+  for (const key of Object.keys(rawProvider)) {
+    if (!PROVIDER_KEYS.has(key)) throw new Error(`sprue config: unknown draftProvider key "${key}"`);
+  }
+  const rawPilot = src.pilotProvider ?? src.pilot_provider ?? src.pilot ?? {};
+  if (rawPilot === null || typeof rawPilot !== "object") {
+    throw new Error("sprue config: pilotProvider must be an object");
+  }
+  for (const key of Object.keys(rawPilot)) {
+    if (!PILOT_KEYS.has(key)) throw new Error(`sprue config: unknown pilotProvider key "${key}"`);
+  }
+  let pilot = null;
+  const pilotBaseUrl = str(rawPilot.baseUrl) ?? str(env.SPRUE_PILOT_BASE_URL);
+  if (pilotBaseUrl !== void 0) {
+    if (!/^https?:\/\//i.test(pilotBaseUrl)) {
+      throw new Error(`sprue config: pilotProvider.baseUrl must be an http(s) URL, got "${pilotBaseUrl}"`);
+    }
+    const pilotModel = str(rawPilot.model) ?? str(env.SPRUE_PILOT_MODEL);
+    const pilotApiKey = str(rawPilot.apiKey) ?? str(env.SPRUE_PILOT_API_KEY);
+    pilot = {
+      baseUrl: pilotBaseUrl,
+      ...pilotModel !== void 0 ? { model: pilotModel } : {},
+      ...pilotApiKey !== void 0 ? { apiKey: pilotApiKey } : {},
+      maxTokens: intInRange(
+        num(rawPilot.maxTokens) ?? num(env.SPRUE_PILOT_MAX_TOKENS) ?? 2800,
+        256,
+        8192,
+        "pilotProvider.maxTokens"
+      ),
+      maxShots: intInRange(
+        num(rawPilot.maxShots) ?? num(env.SPRUE_PILOT_MAX_SHOTS) ?? 3,
+        1,
+        20,
+        "pilotProvider.maxShots"
+      )
+    };
+  }
+  const baseUrl = str(rawProvider.baseUrl) ?? str(env.SPRUE_DRAFT_BASE_URL) ?? "http://127.0.0.1:8080/v1";
+  if (!/^https?:\/\//i.test(baseUrl)) {
+    throw new Error(`sprue config: draftProvider.baseUrl must be an http(s) URL, got "${baseUrl}"`);
+  }
+  const dshHome = str(env.DSH_HOME) ?? join(homedir(), ".dsh");
+  const storeDirRaw = str(src.storeDir) ?? str(env.SPRUE_STORE_DIR) ?? join(dshHome, "sprue");
+  const storeDir = resolve(storeDirRaw);
+  if (!isAbsolute(storeDir)) throw new Error("sprue config: storeDir must resolve to an absolute path");
+  const exportDir = resolve(str(src.exportDir) ?? str(env.SPRUE_EXPORT_DIR) ?? join(process.cwd(), "sprue-exports"));
+  const root = pluginRoot();
+  const model = str(rawProvider.model) ?? str(env.SPRUE_DRAFT_MODEL);
+  const apiKey = str(rawProvider.apiKey) ?? str(env.SPRUE_DRAFT_API_KEY);
+  const systemMessage = str(rawProvider.systemMessage);
+  return {
+    provider: {
+      baseUrl,
+      ...model !== void 0 ? { model } : {},
+      ...apiKey !== void 0 ? { apiKey } : {},
+      ...systemMessage !== void 0 ? { systemMessage } : {}
+    },
+    pilot,
+    storeDir,
+    exportDir,
+    pythonBin: (() => {
+      const explicit = str(src.pythonBin) ?? str(env.SPRUE_SIDECAR_PYTHON);
+      if (explicit) return explicit;
+      const managed = join(dshHome, "sprue", "runtime", "bin", "python");
+      if (existsSync(managed)) return managed;
+      return join(root, "sidecar", "venv", "bin", "python");
+    })(),
+    runnerPath: str(src.runnerPath) ?? join(root, "sidecar", "runner.py"),
+    exportMeshPath: str(src.exportMeshPath) ?? join(root, "sidecar", "export-mesh.py"),
+    sidecarTimeoutMs: intInRange(num(src.sidecarTimeoutMs) ?? num(env.SPRUE_SIDECAR_TIMEOUT_MS) ?? 3e4, 1e3, 6e5, "sidecarTimeoutMs"),
+    maxTokens: intInRange(num(src.maxTokens) ?? 1200, 1, 8192, "maxTokens"),
+    temperature: (() => {
+      const t = num(src.temperature) ?? num(env.SPRUE_DRAFT_TEMPERATURE) ?? 0.6;
+      if (t < 0 || t > 2) throw new Error(`sprue config: temperature must be in [0, 2], got ${t}`);
+      return t;
+    })(),
+    draftShots: intInRange(num(src.draftShots) ?? num(env.SPRUE_DRAFT_SHOTS) ?? 1, 1, 4, "draftShots"),
+    maxUploadBytes: intInRange(num(src.maxUploadBytes) ?? 64 * 1024 * 1024, 1, 512 * 1024 * 1024, "maxUploadBytes")
+  };
+}
+
+// src/host/service.ts
+import { existsSync as existsSync2, mkdirSync, writeFileSync } from "node:fs";
+import { readFile as readFile3, rm as rm3, stat as stat2 } from "node:fs/promises";
+import { join as join4 } from "node:path";
+
+// src/core/header.ts
+function buildDustHeader(options = {}) {
+  const task = options.task ?? "generate";
+  const lang = options.lang ?? "sand3d";
+  const version = options.version ?? "1.x.x";
+  const form = options.form ?? "parts";
+  const joints = options.joints ?? false;
+  if (options.bbox !== void 0 && options.largestDimension !== void 0) {
+    throw new Error("dust header: bbox and largestDimension are mutually exclusive");
+  }
+  if (options.bbox !== void 0) {
+    const { min, max } = options.bbox;
+    for (const v of [...min, ...max]) {
+      if (!Number.isInteger(v)) throw new Error("dust header: bbox values must be integer mm");
+    }
+  }
+  if (options.largestDimension !== void 0 && !Number.isInteger(options.largestDimension)) {
+    throw new Error("dust header: largestDimension must be integer mm");
+  }
+  const parts = [
+    `"task":${JSON.stringify(task)}`,
+    `"lang":${JSON.stringify(lang)}`,
+    `"version":${JSON.stringify(version)}`,
+    `"form":${JSON.stringify(form)}`,
+    `"joints":${joints ? "true" : "false"}`
+  ];
+  if (options.bbox !== void 0) {
+    const { min, max } = options.bbox;
+    parts.push(`"bbox":{"min":[${min.join(",")}],"max":[${max.join(",")}]}`);
+  }
+  if (options.largestDimension !== void 0) {
+    parts.push(`"largest_dimension":${options.largestDimension}`);
+  }
+  return `{${parts.join(",")}}`;
+}
+function stripCodeFences(text) {
+  const fenced = text.match(/```(?:python|py)?\s*\n([\s\S]*?)```/);
+  const body = fenced ? fenced[1] : text;
+  return body.replace(/\s+$/, "") + "\n";
+}
+
+// src/core/ast-guard.ts
+var BANNED_CALLS = /* @__PURE__ */ new Set(["eval", "exec", "compile", "__import__", "open", "input"]);
+var ALLOWED_DUNDER = /* @__PURE__ */ new Set(["__version__"]);
+function stripStringsAndComment(raw) {
+  const noStrings = raw.replace(/(["'])(?:\\.|(?!\1).)*\1/g, '""');
+  return noStrings.replace(/#.*$/, "");
+}
+function guardProgram(source) {
+  const violations = [];
+  const lines = source.split("\n");
+  lines.forEach((raw, index) => {
+    const lineNo = index + 1;
+    const line = stripStringsAndComment(raw);
+    const fromRe = /\bfrom\s+([A-Za-z_][\w.]*)\s+import\b/g;
+    const importRe = /\bimport\s+([A-Za-z_][\w.]*)/g;
+    let m;
+    const lineWithoutFrom = line.replace(fromRe, (_full, mod) => {
+      const root = mod.split(".")[0];
+      if (root !== "sand3d" && root !== "numpy") {
+        violations.push({
+          line: lineNo,
+          rule: "import",
+          detail: `import of ${mod} is not allowed; only sand3d and numpy`
+        });
+      }
+      return " ";
+    });
+    while ((m = importRe.exec(lineWithoutFrom)) !== null) {
+      const root = m[1].split(".")[0];
+      if (root !== "sand3d" && root !== "numpy") {
+        violations.push({
+          line: lineNo,
+          rule: "import",
+          detail: `import of ${m[1]} is not allowed; only sand3d and numpy`
+        });
+      }
+    }
+    const callRe = new RegExp(`(?<![.\\w])(${[...BANNED_CALLS].join("|")})\\s*\\(`, "g");
+    while ((m = callRe.exec(line)) !== null) {
+      violations.push({
+        line: lineNo,
+        rule: "call",
+        detail: `call to ${m[1]}() is not allowed`
+      });
+    }
+    const dunderStrictRe = /\.\s*(__[A-Za-z]\w*__)/g;
+    while ((m = dunderStrictRe.exec(line)) !== null) {
+      const attr = m[1];
+      if (!ALLOWED_DUNDER.has(attr)) {
+        violations.push({
+          line: lineNo,
+          rule: "dunder",
+          detail: `access to ${attr} is not allowed`
+        });
+      }
+    }
+  });
+  if (violations.length === 0) return { ok: true };
+  return { ok: false, violations };
+}
+function formatViolations(result) {
+  return result.violations.map((v) => `line ${v.line}: ${v.detail}`).join("; ");
+}
+
+// src/core/glb.ts
+function identity() {
+  return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+}
+function mul(a, b) {
+  const out = new Array(16);
+  for (let c = 0; c < 4; c++) {
+    for (let r = 0; r < 4; r++) {
+      let sum = 0;
+      for (let k = 0; k < 4; k++) sum += a[k * 4 + r] * b[c * 4 + k];
+      out[c * 4 + r] = sum;
+    }
+  }
+  return out;
+}
+function fromTRS(t, q, s) {
+  const tx = t?.[0] ?? 0;
+  const ty = t?.[1] ?? 0;
+  const tz = t?.[2] ?? 0;
+  const sx = s?.[0] ?? 1;
+  const sy = s?.[1] ?? 1;
+  const sz = s?.[2] ?? 1;
+  const [qx = 0, qy = 0, qz = 0, qw = 1] = q ?? [];
+  const x2 = qx + qx;
+  const y2 = qy + qy;
+  const z2 = qz + qz;
+  const wx = qw * x2;
+  const wy = qw * y2;
+  const wz = qw * z2;
+  const xx = qx * x2;
+  const xy = qx * y2;
+  const xz = qx * z2;
+  const yy = qy * y2;
+  const yz = qy * z2;
+  const zz = qz * z2;
+  return [
+    (1 - (yy + zz)) * sx,
+    (xy + wz) * sx,
+    (xz - wy) * sx,
+    0,
+    (xy - wz) * sy,
+    (1 - (xx + zz)) * sy,
+    (yz + wx) * sy,
+    0,
+    (xz + wy) * sz,
+    (yz - wx) * sz,
+    (1 - (xx + yy)) * sz,
+    0,
+    tx,
+    ty,
+    tz,
+    1
+  ];
+}
+function nodeMatrix(node) {
+  if (node.matrix && node.matrix.length === 16) return node.matrix.slice();
+  return fromTRS(node.translation, node.rotation, node.scale);
+}
+function transformPoint(m, p) {
+  const [x, y, z] = p;
+  return [
+    m[0] * x + m[4] * y + m[8] * z + m[12],
+    m[1] * x + m[5] * y + m[9] * z + m[13],
+    m[2] * x + m[6] * y + m[10] * z + m[14]
+  ];
+}
+function unionBbox(a, b) {
+  return {
+    min: [
+      Math.min(a.min[0], b.min[0]),
+      Math.min(a.min[1], b.min[1]),
+      Math.min(a.min[2], b.min[2])
+    ],
+    max: [
+      Math.max(a.max[0], b.max[0]),
+      Math.max(a.max[1], b.max[1]),
+      Math.max(a.max[2], b.max[2])
+    ]
+  };
+}
+function nz(v) {
+  return v === 0 ? 0 : v;
+}
+function gltfBoxToSand3dMm(box) {
+  return {
+    min: [nz(box.min[0] * 1e3), nz(-box.max[2] * 1e3), nz(box.min[1] * 1e3)],
+    max: [nz(box.max[0] * 1e3), nz(-box.min[2] * 1e3), nz(box.max[1] * 1e3)]
+  };
+}
+function parseGlbSummary(input) {
+  const buf = input instanceof Uint8Array ? input : new Uint8Array(input);
+  if (buf.length < 12) throw new Error("glb: buffer shorter than 12-byte header");
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  if (dv.getUint32(0, true) !== 1179937895) throw new Error("glb: bad magic (not glTF)");
+  const version = dv.getUint32(4, true);
+  if (version !== 2) throw new Error(`glb: unsupported version ${version}`);
+  const totalLength = dv.getUint32(8, true);
+  if (totalLength > buf.length) throw new Error("glb: declared length exceeds buffer");
+  let json = null;
+  let offset = 12;
+  while (offset + 8 <= totalLength) {
+    const chunkLength = dv.getUint32(offset, true);
+    const chunkType = dv.getUint32(offset + 4, true);
+    const dataStart = offset + 8;
+    if (dataStart + chunkLength > buf.length) throw new Error("glb: chunk exceeds buffer");
+    if (chunkType === 1313821514) {
+      json = JSON.parse(new TextDecoder().decode(buf.subarray(dataStart, dataStart + chunkLength)));
+    }
+    offset = dataStart + chunkLength + (4 - chunkLength % 4) % 4;
+  }
+  if (!json) throw new Error("glb: no JSON chunk found");
+  const accessors = json.accessors ?? [];
+  const meshes = json.meshes ?? [];
+  const nodes = json.nodes ?? [];
+  const lightDefs = json.extensions?.KHR_lights_punctual?.lights ?? json.lights ?? [];
+  const lights = [];
+  const meshLocal = meshes.map((mesh) => {
+    let box = null;
+    for (const prim of mesh.primitives ?? []) {
+      const posIndex = prim.attributes?.POSITION;
+      if (posIndex === void 0) continue;
+      const acc = accessors[posIndex];
+      if (!acc?.min || !acc?.max || acc.min.length < 3 || acc.max.length < 3) continue;
+      const primBox = {
+        min: [acc.min[0], acc.min[1], acc.min[2]],
+        max: [acc.max[0], acc.max[1], acc.max[2]]
+      };
+      box = box ? unionBbox(box, primBox) : primBox;
+    }
+    return box;
+  });
+  const parts = [];
+  const sceneIndex = json.scene ?? 0;
+  const sceneRoots = json.scenes?.[sceneIndex]?.nodes ?? [];
+  const visit = (nodeIndex, parentMatrix) => {
+    if (nodeIndex < 0 || nodeIndex >= nodes.length) return;
+    const node = nodes[nodeIndex];
+    const world = mul(parentMatrix, nodeMatrix(node));
+    if (node.mesh !== void 0 && node.mesh < meshes.length) {
+      const local = meshLocal[node.mesh];
+      if (local) {
+        const corners = [];
+        for (const cx of [local.min[0], local.max[0]]) {
+          for (const cy of [local.min[1], local.max[1]]) {
+            for (const cz of [local.min[2], local.max[2]]) {
+              corners.push([cx, cy, cz]);
+            }
+          }
+        }
+        let worldBox = null;
+        for (const corner of corners) {
+          const p = transformPoint(world, corner);
+          worldBox = worldBox ? {
+            min: [
+              Math.min(worldBox.min[0], p[0]),
+              Math.min(worldBox.min[1], p[1]),
+              Math.min(worldBox.min[2], p[2])
+            ],
+            max: [
+              Math.max(worldBox.max[0], p[0]),
+              Math.max(worldBox.max[1], p[1]),
+              Math.max(worldBox.max[2], p[2])
+            ]
+          } : { min: p, max: p };
+        }
+        parts.push({
+          // naming law: node names come from the verb's `name` arg — node.name is authoritative
+          name: node.name || meshes[node.mesh].name || `mesh_${node.mesh}`,
+          bboxMm: gltfBoxToSand3dMm(worldBox)
+        });
+      }
+    }
+    const lightIdx = node.extensions?.KHR_lights_punctual?.light;
+    if (lightIdx !== void 0 && lightDefs[lightIdx] !== void 0) {
+      const def = lightDefs[lightIdx];
+      const p = transformPoint(world, [0, 0, 0]);
+      const s3d = def.extras?.s3d_light;
+      lights.push({
+        name: node.name || def.name || `light_${lightIdx}`,
+        type: def.type ?? s3d?.kind ?? null,
+        powerLm: s3d?.power ?? (def.intensity !== void 0 ? def.intensity * 4 * Math.PI : null),
+        intensityCd: def.intensity ?? null,
+        colorHex: s3d?.color ?? null,
+        shadow: s3d?.shadow ?? null,
+        positionMm: [nz(p[0] * 1e3), nz(-p[2] * 1e3), nz(p[1] * 1e3)]
+      });
+    }
+    for (const child of node.children ?? []) visit(child, world);
+  };
+  for (const root of sceneRoots) visit(root, identity());
+  let total = null;
+  for (const part of parts) total = total ? unionBbox(total, part.bboxMm) : part.bboxMm;
+  return { parts, lights, totalBboxMm: total };
+}
+
+// src/core/sidecar.ts
+import { spawn as nodeSpawn } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join as join2 } from "node:path";
+function wrapNodeSpawn(command, args, options) {
+  const child = nodeSpawn(command, args, {
+    cwd: options.cwd,
+    env: { ...process.env, ...options.env },
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  const exitCode = new Promise((resolve2) => {
+    child.on("exit", (code) => resolve2(code));
+    child.on("error", () => resolve2(-1));
+  });
+  return {
+    exitCode,
+    stdout: child.stdout,
+    stderr: child.stderr,
+    kill: (signal) => child.kill(signal)
+  };
+}
+async function collectLastJsonLine(stream) {
+  const RECENT = 64;
+  const recent = [];
+  let acc = "";
+  const push = (line) => {
+    if (line.trim().length === 0) return;
+    recent.push(line);
+    if (recent.length > RECENT) recent.shift();
+  };
+  for await (const chunk of stream) {
+    acc += chunk.toString("utf8");
+    const lines = acc.split("\n");
+    acc = lines.pop() ?? "";
+    for (const line of lines) push(line);
+  }
+  if (acc.trim().length > 0) push(acc);
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const line = recent[i].trim();
+    if (line.startsWith("{") && line.endsWith("}")) {
+      try {
+        JSON.parse(line);
+        return line;
+      } catch {
+      }
+    }
+  }
+  return recent.length > 0 ? recent[recent.length - 1].trim() : "";
+}
+async function collectTail(stream, cap = 4096) {
+  let text = "";
+  for await (const chunk of stream) {
+    text += chunk.toString("utf8");
+    if (text.length > cap) text = text.slice(-cap);
+  }
+  return text;
+}
+function withTimeout(promise, ms, onTimeout) {
+  return new Promise((resolve2, reject) => {
+    const timer = setTimeout(() => {
+      onTimeout();
+      reject(new Error(`timeout after ${ms} ms`));
+    }, ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve2(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+async function runPythonScript(scriptPath, scriptArgs, cfg) {
+  const spawnFn = cfg.spawnFn ?? wrapNodeSpawn;
+  const timeoutMs = cfg.timeoutMs ?? 3e4;
+  const child = spawnFn(cfg.pythonBin, [scriptPath, ...scriptArgs], {
+    env: cfg.env
+  });
+  let timedOut = false;
+  const stderrDrain = collectTail(child.stderr).catch(() => "");
+  try {
+    const [exitCode, stdoutLine] = await withTimeout(
+      Promise.all([child.exitCode, collectLastJsonLine(child.stdout)]),
+      timeoutMs,
+      () => {
+        timedOut = true;
+        try {
+          child.kill("SIGKILL");
+        } catch {
+        }
+      }
+    );
+    if (timedOut) {
+      return { ok: false, stage: "timeout", error: `sidecar exceeded ${timeoutMs} ms`, exitCode: null };
+    }
+    let receipt = null;
+    if (stdoutLine) {
+      try {
+        receipt = JSON.parse(stdoutLine);
+      } catch {
+        receipt = null;
+      }
+    }
+    if (exitCode === 0 && receipt && receipt.ok === true) {
+      return { ...receipt, exitCode };
+    }
+    if (receipt) {
+      return { ...receipt, ok: false, exitCode };
+    }
+    const tail = (await stderrDrain).trim();
+    return {
+      ok: false,
+      stage: "spawn",
+      error: `sidecar exited ${exitCode} without a JSON receipt${tail ? `: ${tail.slice(-200)}` : ""}`,
+      exitCode
+    };
+  } catch (err) {
+    if (timedOut) {
+      return { ok: false, stage: "timeout", error: `sidecar exceeded ${timeoutMs} ms`, exitCode: null };
+    }
+    return {
+      ok: false,
+      stage: "spawn",
+      error: err instanceof Error ? err.message : String(err),
+      exitCode: null
+    };
+  }
+}
+async function runRunner(programPath, outGlbPath, cfg) {
+  return runPythonScript(cfg.runnerPath, [programPath, "-o", outGlbPath], cfg);
+}
+async function compileProgram(source, cfg, workDir) {
+  const guard = guardProgram(source);
+  if (!guard.ok) {
+    return {
+      receipt: {
+        ok: false,
+        stage: "guard",
+        error: formatViolations(guard),
+        exitCode: 2
+      },
+      parts: [],
+      totalBboxMm: null
+    };
+  }
+  const dir = workDir ?? await mkdtemp(join2(tmpdir(), "sprue-"));
+  try {
+    const programPath = join2(dir, "program.py");
+    const outGlbPath = join2(dir, "asset.glb");
+    await writeFile(programPath, source, "utf8");
+    const receipt = await runRunner(programPath, outGlbPath, cfg);
+    if (!receipt.ok) {
+      return { receipt, parts: [], totalBboxMm: null };
+    }
+    try {
+      const glb = await readFile(outGlbPath);
+      const summary = parseGlbSummary(glb);
+      return {
+        receipt,
+        parts: summary.parts,
+        totalBboxMm: summary.totalBboxMm,
+        glb: new Uint8Array(glb)
+      };
+    } catch (err) {
+      return {
+        receipt: {
+          ...receipt,
+          ok: false,
+          stage: "glb",
+          error: err instanceof Error ? err.message : String(err)
+        },
+        parts: [],
+        totalBboxMm: null
+      };
+    }
+  } finally {
+    if (!workDir) await rm(dir, { recursive: true, force: true }).catch(() => void 0);
+  }
+}
+async function renderGlbViews(inputPath, outDir, cfg) {
+  const renderPath = cfg.renderPath ?? join2(cfg.runnerPath, "..", "render-views.py");
+  const receipt = await runPythonScript(
+    renderPath,
+    [inputPath, "--out-dir", outDir, "--size", String(cfg.size ?? 512)],
+    { ...cfg, timeoutMs: cfg.timeoutMs ?? 6e4 }
+  );
+  return receipt;
+}
+
+// src/core/store.ts
+import { mkdir, readFile as readFile2, readdir, rename, rm as rm2, stat, writeFile as writeFile2 } from "node:fs/promises";
+import { join as join3 } from "node:path";
+var tmpSeq = 0;
+async function atomicWriteFile(path, data) {
+  const tmp = `${path}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
+  try {
+    if (typeof data === "string") await writeFile2(tmp, data, "utf8");
+    else await writeFile2(tmp, data);
+    await rename(tmp, path);
+  } catch (err) {
+    await rm2(tmp, { force: true }).catch(() => void 0);
+    throw err;
+  }
+}
+var ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+var ProgramStore = class {
+  dir;
+  rootDir;
+  id;
+  constructor(rootDir, id) {
+    if (!ID_RE.test(id)) {
+      throw new Error(`ProgramStore: invalid id ${JSON.stringify(id)} (allowed: [A-Za-z0-9._-], first char alphanumeric)`);
+    }
+    this.rootDir = rootDir;
+    this.id = id;
+    this.dir = join3(rootDir, id);
+  }
+  revPath(rev) {
+    return join3(this.dir, "revs", `rev-${String(rev).padStart(3, "0")}.py`);
+  }
+  async readMeta() {
+    try {
+      const raw = await readFile2(join3(this.dir, "meta.json"), "utf8");
+      return JSON.parse(raw);
+    } catch {
+      return {
+        id: this.id,
+        createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        rev: 0,
+        history: []
+      };
+    }
+  }
+  async writeMeta(meta) {
+    await atomicWriteFile(join3(this.dir, "meta.json"), JSON.stringify(meta, null, 2));
+  }
+  async init() {
+    await mkdir(join3(this.dir, "revs"), { recursive: true });
+    await mkdir(join3(this.dir, "build"), { recursive: true });
+    await mkdir(join3(this.dir, "stills"), { recursive: true });
+    const meta = await this.readMeta();
+    await this.writeMeta(meta);
+  }
+  /**
+   * Logical undo/redo position. Legacy metas (no stacks) migrate to a linear
+   * fallback: every rev before the head is undoable, nothing is redoable.
+   */
+  positions(meta) {
+    const head = meta.head ?? meta.rev;
+    const undoStack = meta.undoStack ?? Array.from({ length: Math.max(head - 1, 0) }, (_, i) => i + 1);
+    return { head, undoStack: [...undoStack], redoStack: [...meta.redoStack ?? []] };
+  }
+  /**
+   * Materialize `source` as the next monotonic rev and move the logical head
+   * there. The stacks are supplied by the caller (save/undo/redo) so all three
+   * paths share one write shape and `meta.rev` never goes backwards.
+   */
+  async appendRev(source, note, stacks) {
+    await this.init();
+    const meta = await this.readMeta();
+    const rev = meta.rev + 1;
+    await atomicWriteFile(join3(this.dir, "program.py"), source);
+    await writeFile2(this.revPath(rev), source, "utf8");
+    const at = (/* @__PURE__ */ new Date()).toISOString();
+    meta.rev = rev;
+    meta.head = rev;
+    meta.undoStack = stacks.undoStack;
+    meta.redoStack = stacks.redoStack;
+    meta.updatedAt = at;
+    meta.history.push({ rev, at, ...note ? { note } : {} });
+    await this.writeMeta(meta);
+    return rev;
+  }
+  /**
+   * Save program.py as the next revision; returns the new rev number.
+   * Any fresh save extends the forward timeline and clears the redo branch.
+   */
+  async saveProgram(source, note) {
+    const meta = await this.readMeta();
+    const { head, undoStack } = this.positions(meta);
+    if (head >= 1) undoStack.push(head);
+    return this.appendRev(source, note, { undoStack, redoStack: [] });
+  }
+  async loadProgram() {
+    try {
+      const source = await readFile2(join3(this.dir, "program.py"), "utf8");
+      const meta = await this.readMeta();
+      return { source, rev: meta.rev };
+    } catch {
+      return null;
+    }
+  }
+  async listRevs() {
+    try {
+      const entries = await readdir(join3(this.dir, "revs"));
+      return entries.map((name2) => name2.match(/^rev-(\d+)\.py$/)).filter((m) => m !== null).map((m) => Number.parseInt(m[1], 10)).sort((a, b) => a - b);
+    } catch {
+      return [];
+    }
+  }
+  /** Restore an old revision's content as a NEW revision (append-only). */
+  async restoreRev(rev) {
+    const source = await readFile2(this.revPath(rev), "utf8");
+    return this.saveProgram(source, `restored rev-${rev}`);
+  }
+  /**
+   * Undo = step the logical head one state back (H7: stack-driven, never
+   * `rev - 1` file arithmetic — that ping-ponged between the last two states).
+   * The target's content is materialized as a new monotonic rev; the state we
+   * left becomes redoable. Returns null when nothing to undo.
+   */
+  async undo() {
+    const meta = await this.readMeta();
+    const { head, undoStack, redoStack } = this.positions(meta);
+    if (undoStack.length === 0) return null;
+    const target = undoStack.pop();
+    const source = await readFile2(this.revPath(target), "utf8");
+    if (head >= 1) redoStack.push(head);
+    return this.appendRev(source, `restored rev-${target}`, { undoStack, redoStack });
+  }
+  /**
+   * Redo = step the logical head one state forward along the redo branch
+   * (materialized as a new monotonic rev, mirroring undo). Returns null when
+   * nothing to redo — e.g. after a fresh save cleared the branch.
+   */
+  async redo() {
+    const meta = await this.readMeta();
+    const { head, undoStack, redoStack } = this.positions(meta);
+    if (redoStack.length === 0) return null;
+    const target = redoStack.pop();
+    const source = await readFile2(this.revPath(target), "utf8");
+    if (head >= 1) undoStack.push(head);
+    return this.appendRev(source, `redid rev-${target}`, { undoStack, redoStack });
+  }
+  async writeBuild(glb) {
+    return this.writeBuildFile("asset.glb", glb);
+  }
+  /** Write an arbitrary build asset (asset.glb | asset.stl) under build/ atomically. */
+  async writeBuildFile(name2, data) {
+    await mkdir(join3(this.dir, "build"), { recursive: true });
+    const path = join3(this.dir, "build", name2);
+    await atomicWriteFile(path, data);
+    return path;
+  }
+  async readBuild() {
+    return this.readBuildFile("asset.glb");
+  }
+  async readBuildFile(name2) {
+    try {
+      return await readFile2(join3(this.dir, "build", name2));
+    } catch {
+      return null;
+    }
+  }
+  /** stat of a build asset — (mtimeMs, size) keys the state() parse cache. null if absent. */
+  async statBuildFile(name2) {
+    try {
+      const s = await stat(join3(this.dir, "build", name2));
+      return { mtimeMs: s.mtimeMs, size: s.size };
+    } catch {
+      return null;
+    }
+  }
+  async removeBuildFile(name2) {
+    await rm2(join3(this.dir, "build", name2), { force: true }).catch(() => void 0);
+  }
+  get buildDir() {
+    return join3(this.dir, "build");
+  }
+  get stillsDir() {
+    return join3(this.dir, "stills");
+  }
+  async writeStill(name2, png) {
+    const safe = name2.replace(/[^A-Za-z0-9._-]/g, "_");
+    await mkdir(join3(this.dir, "stills"), { recursive: true });
+    const path = join3(this.dir, "stills", `${safe}.png`);
+    await writeFile2(path, png);
+    return path;
+  }
+  async meta() {
+    return this.readMeta();
+  }
+  async hasBuild() {
+    return this.hasBuildFile("asset.glb");
+  }
+  async hasBuildFile(name2) {
+    try {
+      const s = await stat(join3(this.dir, "build", name2));
+      return s.size > 0;
+    } catch {
+      return false;
+    }
+  }
+};
+
+// src/core/draft-client.ts
+var DraftError = class extends Error {
+  constructor(message, status, body, finishReason, completionTokens) {
+    super(message);
+    this.status = status;
+    this.body = body;
+    this.finishReason = finishReason;
+    this.completionTokens = completionTokens;
+    this.name = "DraftError";
+  }
+};
+var DEFAULT_SYSTEM_MESSAGE = "You are a Sandflow 3D model.";
+var DEFAULT_DRAFT_TEMPERATURE = 0.6;
+function buildDraftMessages(cfg, req) {
+  const header = buildDustHeader(req.header);
+  const textBlock = req.text && req.text.trim().length > 0 ? `${header}
+
+${req.text}` : header;
+  const content = [{ type: "text", text: textBlock }];
+  for (const url of req.images ?? []) {
+    content.push({ type: "image_url", image_url: { url } });
+  }
+  return [
+    { role: "system", content: cfg.systemMessage ?? DEFAULT_SYSTEM_MESSAGE },
+    { role: "user", content }
+  ];
+}
+async function generateDraft(cfg, req, fetchImpl = fetch) {
+  const url = `${cfg.baseUrl.replace(/\/+$/, "")}/chat/completions`;
+  const headers = { "content-type": "application/json" };
+  if (cfg.apiKey) headers.authorization = `Bearer ${cfg.apiKey}`;
+  const temperature = req.temperature ?? DEFAULT_DRAFT_TEMPERATURE;
+  const body = {
+    messages: buildDraftMessages(cfg, req),
+    ...cfg.model ? { model: cfg.model } : {},
+    max_tokens: req.maxTokens ?? 1200,
+    temperature,
+    stream: false
+  };
+  let res;
+  try {
+    res = await fetchImpl(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      signal: req.signal
+    });
+  } catch (err) {
+    throw new DraftError(`draft provider unreachable: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const text = await res.text();
+  if (!res.ok) {
+    throw new DraftError(`draft provider HTTP ${res.status}`, res.status, text.slice(0, 300));
+  }
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    throw new DraftError("draft provider returned non-JSON body", res.status, text.slice(0, 300));
+  }
+  const choice = json.choices?.[0];
+  const raw = choice?.message?.content;
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    const finishReason = choice?.finish_reason;
+    const completionTokens = typeof json.usage?.completion_tokens === "number" ? json.usage.completion_tokens : void 0;
+    const diag = [
+      finishReason !== void 0 ? `finish_reason=${finishReason}` : null,
+      completionTokens !== void 0 ? `completion_tokens=${completionTokens}` : null,
+      `temperature=${temperature}`
+    ].filter(Boolean).join(", ");
+    throw new DraftError(
+      `draft provider returned an empty completion (${diag})`,
+      res.status,
+      void 0,
+      finishReason,
+      completionTokens
+    );
+  }
+  return {
+    program: stripCodeFences(raw),
+    raw,
+    usage: json.usage,
+    finishReason: choice?.finish_reason
+  };
+}
+
+// src/core/pilot.ts
+var PILOT_PART_MANIFEST_CAP = 150;
+var PilotError = class extends Error {
+  constructor(message, status, body) {
+    super(message);
+    this.status = status;
+    this.body = body;
+    this.name = "PilotError";
+  }
+};
+var PILOT_SYSTEM_MESSAGE = "You are a visual QA pilot for parametric CAD renders. Judge geometry, lighting, and anomalies \u2014 not artistic taste. Reply with ONE JSON object only.";
+var VERDICT_KINDS = /* @__PURE__ */ new Set(["forward", "reset", "reshot_part"]);
+function manifestLines(req) {
+  const lines = [];
+  if (req.parts && req.parts.length > 0) {
+    const shown = req.parts.slice(0, PILOT_PART_MANIFEST_CAP);
+    const fmt = (p) => p.sizeMm ? `${p.name} (${p.sizeMm.map((v) => Math.round(v)).join("\xD7")} mm)` : p.name;
+    lines.push(`Parts: ${shown.map(fmt).join(", ")}.`);
+    const rest = req.partCount ?? req.parts.length;
+    if (rest > shown.length) {
+      lines.push(`\u2026and ${rest - shown.length} more parts NOT listed \u2014 never target them with contextPart.`);
+    }
+    lines.push("contextPart MUST be exactly one of the listed part names, or null.");
+  }
+  if (req.lights && req.lights.length > 0) {
+    const fmt = (l) => [l.name, l.type ?? null, l.powerLm !== null && l.powerLm !== void 0 ? `${Math.round(l.powerLm)} lm` : null].filter((v) => v !== null && v !== void 0).join(" ");
+    lines.push(`Lights: ${req.lights.map(fmt).join(", ")}.`);
+  }
+  return lines;
+}
+function buildPilotMessages(req) {
+  const ctx = [
+    req.rev !== void 0 ? `Revision ${req.rev}.` : void 0,
+    req.partCount !== void 0 ? `${req.partCount} named parts.` : void 0,
+    req.focus && req.focus.trim().length > 0 ? `Focus: ${req.focus.trim()}` : void 0
+  ].filter(Boolean).join(" ");
+  const text = [
+    ctx || "Judge this build.",
+    ...manifestLines(req),
+    "Reply with JSON exactly of the form:",
+    '{"verdict":"forward|reset|reshot_part","contextPart":null,"brightness":"ok|blown|dark","colors":"readable|washed|off","anomalies":[],"notes":null}',
+    "verdict=forward when the geometry is sound; reset when fundamentally wrong;",
+    "reshot_part with contextPart set when one sub-assembly needs a re-draft."
+  ].join("\n");
+  const content = [{ type: "text", text }];
+  for (const url of req.images) {
+    content.push({ type: "image_url", image_url: { url } });
+  }
+  return [
+    { role: "system", content: PILOT_SYSTEM_MESSAGE },
+    { role: "user", content }
+  ];
+}
+function extractVerdictJson(raw) {
+  const text = raw.trim();
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start === -1 || end <= start) {
+    throw new PilotError(`pilot returned no JSON object: ${text.slice(0, 160)}`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text.slice(start, end + 1));
+  } catch (err) {
+    throw new PilotError(
+      `pilot returned unparseable JSON: ${err instanceof Error ? err.message : String(err)} \u2014 raw: ${text.slice(0, 160)}`
+    );
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new PilotError(`pilot JSON is not an object: ${text.slice(0, 160)}`);
+  }
+  const obj = parsed;
+  const verdict = obj.verdict;
+  if (typeof verdict !== "string" || !VERDICT_KINDS.has(verdict)) {
+    throw new PilotError(`pilot verdict must be one of forward|reset|reshot_part, got ${JSON.stringify(verdict)}`);
+  }
+  const strOrNull = (v) => typeof v === "string" && v.trim().length > 0 ? v : null;
+  return {
+    verdict,
+    contextPart: strOrNull(obj.contextPart),
+    brightness: strOrNull(obj.brightness),
+    colors: strOrNull(obj.colors),
+    anomalies: Array.isArray(obj.anomalies) ? obj.anomalies.filter((a) => typeof a === "string") : [],
+    notes: strOrNull(obj.notes)
+  };
+}
+async function requestPilotVerdict(cfg, req, fetchImpl = fetch) {
+  const url = `${cfg.baseUrl.replace(/\/+$/, "")}/chat/completions`;
+  const headers = { "content-type": "application/json" };
+  if (cfg.apiKey) headers.authorization = `Bearer ${cfg.apiKey}`;
+  const body = {
+    messages: buildPilotMessages(req),
+    ...cfg.model ? { model: cfg.model } : {},
+    max_tokens: cfg.maxTokens ?? 2800,
+    temperature: 0,
+    stream: false
+  };
+  let res;
+  try {
+    res = await fetchImpl(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      signal: req.signal
+    });
+  } catch (err) {
+    throw new PilotError(`pilot provider unreachable: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const text = await res.text();
+  if (!res.ok) {
+    throw new PilotError(`pilot provider HTTP ${res.status}`, res.status, text.slice(0, 300));
+  }
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    throw new PilotError("pilot provider returned non-JSON body", res.status, text.slice(0, 300));
+  }
+  const choice = json.choices?.[0];
+  const raw = choice?.message?.content;
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    throw new PilotError(
+      "pilot returned an empty completion \u2014 reasoning model? raise pilotProvider.maxTokens",
+      res.status
+    );
+  }
+  return { verdict: extractVerdictJson(raw), raw, usage: json.usage, finishReason: choice?.finish_reason };
+}
+
+// src/core/program.ts
+var DEF_LINE_RE = /^def\s+([A-Za-z_]\w*)\s*\(/gm;
+var BLENDER_DUP_RE = /\.\d{3}$/;
+var NON_PART_VERBS = /* @__PURE__ */ new Set([
+  "material",
+  "color",
+  "print",
+  "len",
+  "str",
+  "int",
+  "float",
+  "range",
+  "enumerate",
+  "zip",
+  "dict",
+  "list",
+  "tuple",
+  "set",
+  "getattr",
+  "setattr",
+  "hasattr"
+]);
+function buildLineStarts(source) {
+  const starts = [0];
+  for (let i = 0; i < source.length; i++) {
+    if (source.charCodeAt(i) === 10) starts.push(i + 1);
+  }
+  return starts;
+}
+function offsetToLineFast(lineStarts, offset) {
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo <= hi) {
+    const mid = lo + hi >>> 1;
+    if (lineStarts[mid] <= offset) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return hi + 1;
+}
+function offsetToLine(source, offset) {
+  let line = 1;
+  const limit = Math.min(offset, source.length);
+  for (let i = 0; i < limit; i++) {
+    if (source.charCodeAt(i) === 10) line++;
+  }
+  return line;
+}
+function fullLineSlice(source, start, end, lineStarts) {
+  let lineStartOffset = start;
+  while (lineStartOffset > 0 && source.charCodeAt(lineStartOffset - 1) !== 10) lineStartOffset--;
+  let lineEndOffset = end;
+  while (lineEndOffset < source.length && source.charCodeAt(lineEndOffset) !== 10) lineEndOffset++;
+  const endOffset = Math.max(lineStartOffset, lineEndOffset - 1);
+  return {
+    text: source.slice(lineStartOffset, lineEndOffset),
+    lineStart: lineStarts ? offsetToLineFast(lineStarts, lineStartOffset) : offsetToLine(source, lineStartOffset),
+    lineEnd: lineStarts ? offsetToLineFast(lineStarts, endOffset) : offsetToLine(source, endOffset)
+  };
+}
+function readStringLiteral(source, pos, limit) {
+  const quote = source[pos];
+  if (quote !== '"' && quote !== "'") return null;
+  if (source[pos + 1] === quote && source[pos + 2] === quote) {
+    const close = source.indexOf(quote.repeat(3), pos + 3);
+    return { value: "", end: close === -1 ? limit : Math.min(close + 3, limit) };
+  }
+  let value = "";
+  let i = pos + 1;
+  while (i < limit) {
+    const ch = source[i];
+    if (ch === "\\" && i + 1 < limit) {
+      value += source[i + 1];
+      i += 2;
+      continue;
+    }
+    if (ch === quote) return { value, end: i + 1 };
+    if (ch === "\n") return null;
+    value += ch;
+    i++;
+  }
+  return null;
+}
+function scanVerbPartCalls(source, sliceStart, sliceEnd, lineStarts) {
+  const matches = [];
+  let i = sliceStart;
+  while (i < sliceEnd) {
+    const ch = source[i];
+    if (ch === "#") {
+      while (i < sliceEnd && source[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const str2 = readStringLiteral(source, i, sliceEnd);
+      i = str2 ? str2.end : i + 1;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      const identStart = i;
+      while (i < sliceEnd && /[A-Za-z0-9_.]/.test(source[i])) i++;
+      const fullIdent = source.slice(identStart, i);
+      let j = i;
+      while (j < sliceEnd && (source[j] === " " || source[j] === "	")) j++;
+      if (j < sliceEnd && source[j] === "(") {
+        const verb = fullIdent.includes(".") ? fullIdent.slice(fullIdent.lastIndexOf(".") + 1) : fullIdent;
+        const openParen = j;
+        let k = openParen + 1;
+        let depth = 1;
+        let argIndex = 0;
+        let argStart = k;
+        let foundName = null;
+        let closeParen = -1;
+        const checkArg = (rawStart, rawEnd, idx) => {
+          if (foundName !== null) return;
+          let a = rawStart;
+          while (a < rawEnd && /\s/.test(source[a])) a++;
+          if (a >= rawEnd) return;
+          if (idx === 0 && (source[a] === '"' || source[a] === "'")) {
+            const lit = readStringLiteral(source, a, rawEnd);
+            if (lit && lit.value.length > 0) {
+              let tail = lit.end;
+              while (tail < rawEnd && /\s/.test(source[tail])) tail++;
+              if (tail === rawEnd) foundName = lit.value;
+            }
+            return;
+          }
+          if (source.slice(a, rawEnd).startsWith("name")) {
+            let p = a + 4;
+            while (p < rawEnd && (source[p] === " " || source[p] === "	")) p++;
+            if (p < rawEnd && source[p] === "=" && source[p + 1] !== "=") {
+              p++;
+              while (p < rawEnd && (source[p] === " " || source[p] === "	")) p++;
+              if (p < rawEnd && (source[p] === '"' || source[p] === "'")) {
+                const lit = readStringLiteral(source, p, rawEnd);
+                if (lit && lit.value.length > 0) foundName = lit.value;
+              }
+            }
+          }
+        };
+        while (k < sliceEnd && depth > 0) {
+          const c = source[k];
+          if (c === "#") {
+            while (k < sliceEnd && source[k] !== "\n") k++;
+            continue;
+          }
+          if (c === '"' || c === "'") {
+            const lit = readStringLiteral(source, k, sliceEnd);
+            k = lit ? lit.end : k + 1;
+            continue;
+          }
+          if (c === "(" || c === "[" || c === "{") {
+            depth++;
+            k++;
+            continue;
+          }
+          if (c === ")" || c === "]" || c === "}") {
+            depth--;
+            if (depth === 0) {
+              checkArg(argStart, k, argIndex);
+              closeParen = k + 1;
+            }
+            k++;
+            continue;
+          }
+          if (c === "," && depth === 1) {
+            checkArg(argStart, k, argIndex);
+            argIndex++;
+            argStart = k + 1;
+            k++;
+            continue;
+          }
+          k++;
+        }
+        if (foundName !== null && !NON_PART_VERBS.has(verb) && closeParen > openParen) {
+          const slice = fullLineSlice(source, identStart, closeParen, lineStarts);
+          matches.push({
+            name: foundName,
+            verb,
+            callStart: identStart,
+            callEnd: closeParen,
+            lineStart: slice.lineStart,
+            lineEnd: slice.lineEnd,
+            snippet: slice.text
+          });
+        }
+        i = openParen + 1;
+        continue;
+      }
+      continue;
+    }
+    i++;
+  }
+  return matches;
+}
+function partSpans(source) {
+  const heads = [];
+  DEF_LINE_RE.lastIndex = 0;
+  let m;
+  while ((m = DEF_LINE_RE.exec(source)) !== null) {
+    heads.push({ name: m[1], start: m.index });
+  }
+  return heads.map((h, i) => {
+    const limit = i + 1 < heads.length ? heads[i + 1].start : source.length;
+    const nl = source.indexOf("\n", h.start);
+    let end = limit;
+    if (nl !== -1 && nl < limit) {
+      let pos = nl + 1;
+      while (pos < limit) {
+        const nextNl = source.indexOf("\n", pos);
+        const lineEnd = nextNl === -1 || nextNl > limit ? limit : nextNl;
+        const line = source.slice(pos, lineEnd);
+        if (line.length > 0 && !/^\s/.test(line) && !line.startsWith("#") && !line.startsWith("@")) {
+          end = pos;
+          break;
+        }
+        if (nextNl === -1 || nextNl >= limit) break;
+        pos = nextNl + 1;
+      }
+    }
+    while (end > h.start && /\s/.test(source[end - 1])) end--;
+    return { name: h.name, start: h.start, end };
+  });
+}
+function listParts(source) {
+  return partSpans(source).map((s) => s.name);
+}
+function resolvePartContext(source, partName) {
+  const spans = partSpans(source);
+  if (spans.length === 0 || !partName) return null;
+  const lookup = (target) => {
+    const defSpan = spans.find((s) => s.name === target);
+    if (defSpan) {
+      const defSource = source.slice(defSpan.start, defSpan.end);
+      const defLineStart = offsetToLine(source, defSpan.start);
+      const defLineEnd = offsetToLine(source, Math.max(defSpan.start, defSpan.end - 1));
+      return {
+        partName,
+        resolvedName: target,
+        defName: defSpan.name,
+        matchedBy: "def",
+        defSource,
+        snippet: defSource,
+        defLineStart,
+        defLineEnd,
+        lineStart: defLineStart,
+        lineEnd: defLineEnd
+      };
+    }
+    for (const span of spans) {
+      const verbMatches = scanVerbPartCalls(source, span.start, span.end);
+      const hit = verbMatches.find((v) => v.name === target);
+      if (hit) {
+        const defSource = source.slice(span.start, span.end);
+        const defLineStart = offsetToLine(source, span.start);
+        const defLineEnd = offsetToLine(source, Math.max(span.start, span.end - 1));
+        return {
+          partName,
+          resolvedName: target,
+          defName: span.name,
+          matchedBy: "verb",
+          defSource,
+          snippet: hit.snippet,
+          defLineStart,
+          defLineEnd,
+          lineStart: hit.lineStart,
+          lineEnd: hit.lineEnd,
+          verb: hit.verb
+        };
+      }
+    }
+    return null;
+  };
+  const direct = lookup(partName);
+  if (direct) return direct;
+  if (BLENDER_DUP_RE.test(partName)) {
+    return lookup(partName.replace(BLENDER_DUP_RE, ""));
+  }
+  return null;
+}
+function buildPartLocationHints(source, glbPartNames) {
+  const hints = {};
+  const spans = partSpans(source);
+  if (spans.length === 0) return hints;
+  const lineStarts = buildLineStarts(source);
+  const defIndex = /* @__PURE__ */ new Map();
+  const verbIndex = /* @__PURE__ */ new Map();
+  for (const span of spans) {
+    const defLineStart = offsetToLineFast(lineStarts, span.start);
+    const defLineEnd = offsetToLineFast(lineStarts, Math.max(span.start, span.end - 1));
+    if (!defIndex.has(span.name)) {
+      defIndex.set(span.name, {
+        defName: span.name,
+        matchedBy: "def",
+        lineStart: defLineStart,
+        lineEnd: defLineEnd
+      });
+    }
+    for (const hit of scanVerbPartCalls(source, span.start, span.end, lineStarts)) {
+      if (!verbIndex.has(hit.name)) {
+        verbIndex.set(hit.name, {
+          defName: span.name,
+          matchedBy: "verb",
+          lineStart: hit.lineStart,
+          lineEnd: hit.lineEnd,
+          verb: hit.verb
+        });
+      }
+    }
+  }
+  if (glbPartNames && glbPartNames.length > 0) {
+    for (const name2 of glbPartNames) {
+      if (!name2) continue;
+      let hit = defIndex.get(name2) ?? verbIndex.get(name2);
+      if (!hit && BLENDER_DUP_RE.test(name2)) {
+        const base = name2.replace(BLENDER_DUP_RE, "");
+        hit = defIndex.get(base) ?? verbIndex.get(base);
+      }
+      if (hit) hints[name2] = hit;
+    }
+    return hints;
+  }
+  for (const [k, v] of defIndex) hints[k] = v;
+  for (const [k, v] of verbIndex) {
+    if (!(k in hints)) hints[k] = v;
+  }
+  return hints;
+}
+function extractPartSource(source, part) {
+  return resolvePartContext(source, part)?.defSource ?? null;
+}
+function patchPartSource(source, part, newBlock, opts) {
+  const block = `${newBlock.replace(/\s+$/, "")}
+`;
+  const spans = partSpans(source);
+  let idx = spans.findIndex((s) => s.name === part);
+  if (idx === -1) {
+    const ctx = resolvePartContext(source, part);
+    if (ctx) {
+      const defIdx = spans.findIndex((s) => s.name === ctx.defName);
+      const incomingDefs = listParts(block);
+      if (defIdx !== -1 && (incomingDefs.length === 0 || incomingDefs.includes(ctx.defName))) {
+        idx = defIdx;
+      }
+    }
+  }
+  if (idx === -1) {
+    if (!opts?.create) {
+      throw new Error(
+        `patchPartSource: part "${part}" is not defined (defined: ${spans.map((s) => s.name).join(", ") || "(none)"})`
+      );
+    }
+    const firstDef = /^def\s/m.exec(source);
+    if (!firstDef) return `${source.replace(/\s+$/, "")}
+
+${block}`;
+    return `${source.slice(0, firstDef.index)}${block}
+${source.slice(firstDef.index)}`;
+  }
+  const span = spans[idx];
+  return `${source.slice(0, span.start)}${block.replace(/\n$/, "")}${source.slice(span.end)}`;
+}
+function buildContextEditPrompt(opts) {
+  const { context, prompt, editInstruction } = opts;
+  const header = context.matchedBy === "verb" && context.partName !== context.defName ? `Edit part "${context.partName}" (verb ${context.verb ?? "part"} at lines ${context.lineStart}-${context.lineEnd} inside \`def ${context.defName}\`).` : `Edit part "${context.partName}" (\`def ${context.defName}\`, lines ${context.defLineStart}-${context.defLineEnd}).`;
+  const lines = [header];
+  if (prompt && prompt.trim().length > 0) lines.push(prompt.trim());
+  if (editInstruction && editInstruction.trim().length > 0) {
+    lines.push(`Instruction: ${editInstruction.trim()}`);
+  }
+  lines.push(
+    "",
+    `Current \`def ${context.defName}\` source (return updated \`def ${context.defName}\` or full Sand3D program):`,
+    "```python",
+    context.defSource,
+    "```"
+  );
+  return lines.join("\n");
+}
+function spliceContextDraft(currentSource, defName, draftedProgram) {
+  const draftedDefs = listParts(draftedProgram);
+  if (draftedDefs.length === 0) {
+    throw new Error(
+      `spliceContextDraft: draft for "${defName}" contains no top-level def blocks \u2014 refusing to overwrite current program`
+    );
+  }
+  if (draftedDefs.length === 1 && draftedDefs[0] === defName) {
+    const updatedBlock = extractPartSource(draftedProgram, defName);
+    if (updatedBlock !== null) {
+      return patchPartSource(currentSource, defName, updatedBlock);
+    }
+  }
+  return draftedProgram;
+}
+
+// src/core/build-cache.ts
+import { createHash } from "node:crypto";
+function programKey(source) {
+  return createHash("sha256").update(source, "utf8").digest("hex");
+}
+var BuildCache = class {
+  map = /* @__PURE__ */ new Map();
+  cap;
+  constructor(cap = 50) {
+    this.cap = cap;
+  }
+  get(key) {
+    const hit = this.map.get(key);
+    if (hit !== void 0) {
+      this.map.delete(key);
+      this.map.set(key, hit);
+    }
+    return hit;
+  }
+  set(key, value) {
+    if (this.map.has(key)) this.map.delete(key);
+    this.map.set(key, value);
+    while (this.map.size > this.cap) {
+      const oldest = this.map.keys().next().value;
+      if (oldest === void 0) break;
+      this.map.delete(oldest);
+    }
+  }
+  get size() {
+    return this.map.size;
+  }
+  clear() {
+    this.map.clear();
+  }
+};
+
+// src/host/service.ts
+var ObserverTracker = class {
+  entries = [];
+  record(where, err) {
+    this.entries.push({
+      at: (/* @__PURE__ */ new Date()).toISOString(),
+      where,
+      message: err instanceof Error ? err.message : String(err)
+    });
+    if (this.entries.length > 50) this.entries = this.entries.slice(-50);
+  }
+  list() {
+    return [...this.entries];
+  }
+  last() {
+    return this.entries.length > 0 ? this.entries[this.entries.length - 1] : null;
+  }
+};
+var GLB_MAGIC = 1179937895;
+var TOOL_PARTS_CAP = 60;
+function compactBuildForTool(out) {
+  const parts = Array.isArray(out.parts) ? out.parts : null;
+  if (!parts || parts.length <= TOOL_PARTS_CAP) {
+    return parts ? { ...out, partCount: parts.length } : out;
+  }
+  const kept = parts.slice(0, TOOL_PARTS_CAP);
+  const keptNames = new Set(kept.map((p) => p.name));
+  const rawHints = out.partHints && typeof out.partHints === "object" && !Array.isArray(out.partHints) ? out.partHints : null;
+  const compactHints = rawHints ? Object.fromEntries(Object.entries(rawHints).filter(([k]) => keptNames.has(k))) : void 0;
+  return {
+    ...out,
+    partCount: parts.length,
+    partsTruncated: true,
+    parts: kept,
+    ...compactHints !== void 0 ? { partHints: compactHints } : {}
+  };
+}
+async function probeOpenAiEndpoint(baseUrl, fetchImpl) {
+  const origin = baseUrl.replace(/\/v1\/?$/i, "").replace(/\/+$/, "");
+  const v1 = baseUrl.replace(/\/+$/, "");
+  const timeout = () => AbortSignal.timeout(3e3);
+  let healthStatus = null;
+  const models = [];
+  try {
+    const h = await fetchImpl(`${origin}/health`, { signal: timeout() });
+    healthStatus = h.status;
+  } catch (err) {
+    return { reachable: false, healthStatus: null, models: [], error: msg(err) };
+  }
+  try {
+    const m = await fetchImpl(`${v1}/models`, { signal: timeout() });
+    if (m.ok) {
+      const data = await m.json();
+      for (const item of data.data ?? []) {
+        if (typeof item?.id === "string" && item.id) models.push(item.id);
+      }
+    }
+  } catch {
+  }
+  return { reachable: healthStatus !== null && healthStatus >= 200 && healthStatus < 500, healthStatus, models };
+}
+var SPRUE_WORKFLOW_HINT = "Use sprue_* tools only (never read workspace source or .dsh/sprue files). Loop: sprue_generate \u2192 sprue_preview (ephemeral internal stills; NEVER sprue_export to check work) \u2192 sprue_inspect \u2192 sprue_read_part + sprue_patch_part or sprue_generate(contextPart). Axis law: z-up mm. Naming law: GLB node names come from verb name args.";
+function msg(err) {
+  return err instanceof Error ? err.message : String(err);
+}
+var SprueService = class {
+  cfg;
+  modelId;
+  deps;
+  store = null;
+  /** Content-addressed build cache: sha256(source) → compiled result (in-memory LRU). */
+  buildCache = new BuildCache();
+  /** Hot cache for state(): the parsed asset.glb summary, keyed (mtimeMs:size). */
+  glbSummaryCache = null;
+  /** Hot cache for state(): partHints + partsDefined, keyed by (programKey:glbKey). */
+  partHintsCache = null;
+  /** Per-service promise-queue write mutex (M4): serializes store mutations. */
+  writeChain = Promise.resolve();
+  withWriteLock(fn) {
+    const prev = this.writeChain;
+    let release;
+    this.writeChain = new Promise((resolve2) => {
+      release = resolve2;
+    });
+    return prev.then(fn).finally(release);
+  }
+  constructor(cfg, deps = {}) {
+    this.cfg = cfg;
+    this.deps = deps;
+    this.modelId = deps.modelId ?? "current";
+  }
+  async ensure() {
+    if (!this.store) {
+      const store = new ProgramStore(this.cfg.storeDir, this.modelId);
+      await store.init();
+      this.store = store;
+    }
+    return this.store;
+  }
+  sidecarCfg(timeoutMs) {
+    return {
+      pythonBin: this.cfg.pythonBin,
+      runnerPath: this.cfg.runnerPath,
+      timeoutMs: timeoutMs ?? this.cfg.sidecarTimeoutMs,
+      spawnFn: this.deps.spawnFn
+    };
+  }
+  // ---------------------------------------------------------------- health
+  async health(opts) {
+    let storeInfo = {
+      dir: join4(this.cfg.storeDir, this.modelId),
+      rev: 0,
+      hasBuild: false,
+      updatedAt: null
+    };
+    try {
+      const store = await this.ensure();
+      const meta = await store.meta();
+      const hasBuild = await store.hasBuildFile("asset.glb") || await store.hasBuildFile("asset.stl");
+      storeInfo = { dir: store.dir, rev: meta.rev, hasBuild, updatedAt: meta.updatedAt };
+    } catch (err) {
+      this.deps.observer?.record("health.store", err);
+    }
+    const fetchImpl = this.deps.fetchImpl ?? fetch;
+    let providerProbe;
+    let pilotProbe;
+    if (opts?.probeProviders) {
+      providerProbe = await probeOpenAiEndpoint(this.cfg.provider.baseUrl, fetchImpl);
+      if (this.cfg.pilot?.baseUrl) {
+        pilotProbe = await probeOpenAiEndpoint(this.cfg.pilot.baseUrl, fetchImpl);
+      }
+    }
+    return {
+      ok: true,
+      plugin: PLUGIN_NAME,
+      version: PLUGIN_VERSION,
+      store: storeInfo,
+      sidecar: {
+        pythonBin: this.cfg.pythonBin,
+        available: existsSync2(this.cfg.pythonBin),
+        runner: existsSync2(this.cfg.runnerPath)
+      },
+      provider: {
+        baseUrl: this.cfg.provider.baseUrl,
+        model: this.cfg.provider.model ?? "(server default)",
+        ...providerProbe !== void 0 ? { live: providerProbe } : {}
+      },
+      pilot: this.cfg.pilot ? {
+        baseUrl: this.cfg.pilot.baseUrl,
+        model: this.cfg.pilot.model ?? "(server default)",
+        ...pilotProbe !== void 0 ? { live: pilotProbe } : {}
+      } : null,
+      observerErrors: this.deps.observer?.list().length ?? 0,
+      lastObserverError: this.deps.observer?.last() ?? null
+    };
+  }
+  // ----------------------------------------------------------------- state
+  async state() {
+    const store = await this.ensure();
+    const meta = await store.meta();
+    const hasGlb = await store.hasBuildFile("asset.glb");
+    const hasStl = !hasGlb && await store.hasBuildFile("asset.stl");
+    let parts = [];
+    let lights = [];
+    let totalBboxMm = null;
+    let glbKey = null;
+    if (hasGlb) {
+      const statInfo = await store.statBuildFile("asset.glb");
+      const cacheKey = statInfo ? `${statInfo.mtimeMs}:${statInfo.size}` : null;
+      glbKey = cacheKey;
+      if (cacheKey !== null && this.glbSummaryCache !== null && this.glbSummaryCache.key === cacheKey) {
+        parts = this.glbSummaryCache.parts;
+        lights = this.glbSummaryCache.lights;
+        totalBboxMm = this.glbSummaryCache.totalBboxMm;
+      } else {
+        const glb = await store.readBuildFile("asset.glb");
+        if (glb) {
+          try {
+            const summary = (this.deps.parseGlbSummary ?? parseGlbSummary)(glb);
+            parts = summary.parts;
+            lights = summary.lights ?? [];
+            totalBboxMm = summary.totalBboxMm;
+            if (cacheKey !== null) this.glbSummaryCache = { key: cacheKey, parts, lights, totalBboxMm };
+          } catch (err) {
+            this.deps.observer?.record("state.glb", err);
+          }
+        }
+      }
+    } else {
+      this.glbSummaryCache = null;
+    }
+    const program = await store.loadProgram();
+    let partsDefined = [];
+    let partHints = {};
+    if (program) {
+      const hintKey = `${programKey(program.source)}:${glbKey ?? "none"}`;
+      if (this.partHintsCache && this.partHintsCache.key === hintKey) {
+        partsDefined = this.partHintsCache.partsDefined;
+        partHints = this.partHintsCache.partHints;
+      } else {
+        partsDefined = listParts(program.source);
+        partHints = buildPartLocationHints(
+          program.source,
+          parts.length > 0 ? parts.map((p) => p.name) : void 0
+        );
+        this.partHintsCache = { key: hintKey, partsDefined, partHints };
+      }
+    } else {
+      this.partHintsCache = null;
+    }
+    const activeAsset = hasGlb ? "asset.glb" : hasStl ? "asset.stl" : null;
+    const activeStat = activeAsset ? await store.statBuildFile(activeAsset) : null;
+    const buildStamp = activeStat ? `${activeStat.mtimeMs}:${activeStat.size}` : null;
+    return {
+      rev: meta.rev,
+      updatedAt: meta.updatedAt,
+      hasBuild: hasGlb || hasStl,
+      buildKind: hasGlb ? "glb" : hasStl ? "stl" : null,
+      buildStamp,
+      partCount: parts.length,
+      parts,
+      lights,
+      totalBboxMm,
+      programChars: program?.source.length ?? 0,
+      partsDefined,
+      partHints,
+      workflow: SPRUE_WORKFLOW_HINT,
+      provider: {
+        baseUrl: this.cfg.provider.baseUrl,
+        model: this.cfg.provider.model ?? "(server default)"
+      }
+    };
+  }
+  // --------------------------------------------------------------- preview
+  /**
+   * Ephemeral visual check ([sprue · pilot]): render the current build into
+   * the store-internal `stills/` directory (overwritten in place) — NEVER
+   * writes to `<cwd>/sprue-exports/` or pollutes the user's project disk.
+   */
+  async preview() {
+    const store = await this.ensure();
+    const meta = await store.meta();
+    const hasGlb = await store.hasBuildFile("asset.glb");
+    const hasStl = !hasGlb && await store.hasBuildFile("asset.stl");
+    if (!hasGlb && !hasStl) {
+      return { ok: false, stage: "store", error: "no build yet \u2014 call sprue_generate first" };
+    }
+    const buildKind = hasGlb ? "glb" : "stl";
+    const inputPath = join4(store.buildDir, `asset.${buildKind}`);
+    const views = await renderGlbViews(inputPath, store.stillsDir, {
+      ...this.sidecarCfg(Math.max(this.cfg.sidecarTimeoutMs, 12e4))
+    });
+    if (!views.ok) {
+      return { ok: false, rev: meta.rev, stage: views.stage ?? "render", error: views.error ?? "preview render failed" };
+    }
+    let parts = [];
+    let totalBboxMm = null;
+    if (hasGlb) {
+      const st = await this.state();
+      parts = st.parts ?? [];
+      totalBboxMm = st.totalBboxMm ?? null;
+    }
+    return {
+      ok: true,
+      rev: meta.rev,
+      buildKind,
+      parts,
+      totalBboxMm,
+      stills: views.views ?? [],
+      ephemeral: true
+    };
+  }
+  // ----------------------------------------------------------------- pilot
+  /** Pilot shot bookkeeping: bounded per revision (maxShots); a new rev resets. */
+  pilotShots = { rev: -1, count: 0 };
+  /**
+   * Pilot visual critique ([sprue · pilot]): render fresh canonical stills,
+   * ask the configured pilotProvider (VLM) for a structured verdict, and
+   * return it with shot bookkeeping. Bounded: at most `maxShots` verdicts
+   * per revision — the model must change (generate/patch) to reset the
+   * budget. The pilot gates geometry; the operator gates taste.
+   */
+  async pilot(opts) {
+    const pilotCfg = this.cfg.pilot;
+    if (!pilotCfg?.baseUrl) {
+      return {
+        ok: false,
+        stage: "config",
+        error: "pilotProvider not configured \u2014 set pilotProvider.baseUrl (or SPRUE_PILOT_BASE_URL) to a vision LLM endpoint; the draft provider is a different model"
+      };
+    }
+    const store = await this.ensure();
+    const meta = await store.meta();
+    const hasGlb = await store.hasBuildFile("asset.glb");
+    const hasStl = !hasGlb && await store.hasBuildFile("asset.stl");
+    if (!hasGlb && !hasStl) {
+      return { ok: false, stage: "store", error: "no build yet \u2014 call sprue_generate first" };
+    }
+    const maxShots = pilotCfg.maxShots ?? 3;
+    if (this.pilotShots.rev === meta.rev && this.pilotShots.count >= maxShots) {
+      return {
+        ok: false,
+        rev: meta.rev,
+        stage: "pilot",
+        error: `pilot shot budget exhausted for rev ${meta.rev} (${maxShots} shots) \u2014 change the model (sprue_generate or sprue_patch_part) to reset the budget`
+      };
+    }
+    const buildKind = hasGlb ? "glb" : "stl";
+    const inputPath = join4(store.buildDir, `asset.${buildKind}`);
+    const views = await renderGlbViews(inputPath, store.stillsDir, {
+      ...this.sidecarCfg(Math.max(this.cfg.sidecarTimeoutMs, 12e4))
+    });
+    if (!views.ok) {
+      return { ok: false, rev: meta.rev, stage: views.stage ?? "render", error: views.error ?? "pilot render failed" };
+    }
+    const images = [];
+    for (const p of views.views ?? []) {
+      const data = await readFile3(p);
+      const mime = p.toLowerCase().endsWith(".png") ? "image/png" : "image/jpeg";
+      images.push(`data:${mime};base64,${data.toString("base64")}`);
+    }
+    const st = await this.state();
+    const stParts = Array.isArray(st.parts) ? st.parts : [];
+    const stLights = Array.isArray(st.lights) ? st.lights : [];
+    const partsManifest = stParts.slice(0, PILOT_PART_MANIFEST_CAP).map((p) => {
+      const b = p.bboxMm;
+      const sizeMm = b && b.min && b.max ? [b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]] : void 0;
+      return { name: p.name, ...sizeMm ? { sizeMm } : {} };
+    });
+    const lightsManifest = stLights.slice(0, 32).map((l) => ({
+      name: l.name,
+      type: l.type ?? null,
+      powerLm: l.powerLm ?? null
+    }));
+    let result;
+    try {
+      result = await requestPilotVerdict(
+        {
+          baseUrl: pilotCfg.baseUrl,
+          ...pilotCfg.model !== void 0 ? { model: pilotCfg.model } : {},
+          ...pilotCfg.apiKey !== void 0 ? { apiKey: pilotCfg.apiKey } : {},
+          maxTokens: pilotCfg.maxTokens
+        },
+        {
+          images,
+          rev: meta.rev,
+          partCount: stParts.length,
+          parts: partsManifest,
+          lights: lightsManifest,
+          ...opts?.focus !== void 0 ? { focus: opts.focus } : {}
+        },
+        this.deps.fetchImpl
+      );
+    } catch (err) {
+      this.deps.observer?.record("sprue_pilot", err);
+      return { ok: false, rev: meta.rev, stage: "pilot", error: err instanceof Error ? err.message : String(err) };
+    }
+    this.pilotShots = this.pilotShots.rev === meta.rev ? { rev: meta.rev, count: this.pilotShots.count + 1 } : { rev: meta.rev, count: 1 };
+    const extras = {};
+    if (result.verdict.contextPart) {
+      const program = await store.loadProgram();
+      const resolves = program ? resolvePartContext(program.source, result.verdict.contextPart) !== null : false;
+      extras.contextPartValid = resolves;
+      if (!resolves) {
+        extras.validParts = stParts.map((p) => p.name);
+        extras.note = `contextPart "${result.verdict.contextPart}" does not resolve to any part \u2014 re-issue with a name from validParts, or null.`;
+      }
+    }
+    return {
+      ok: true,
+      rev: meta.rev,
+      buildKind,
+      shotsUsed: this.pilotShots.count,
+      maxShots,
+      ...result.verdict,
+      ...extras,
+      usage: result.usage
+    };
+  }
+  // -------------------------------------------------------------- generate
+  async generate(input) {
+    return this.withWriteLock(() => this.generateLocked(input));
+  }
+  async generateLocked(input) {
+    const store = await this.ensure();
+    let currentSource = null;
+    let contextDefName = null;
+    let draftText = input.prompt;
+    if (input.contextPart) {
+      const current = await store.loadProgram();
+      if (!current) {
+        return {
+          ok: false,
+          stage: "draft",
+          error: "contextPart requires an existing program \u2014 call sprue_generate without contextPart first"
+        };
+      }
+      const ctx = resolvePartContext(current.source, input.contextPart);
+      if (!ctx) {
+        const defined = listParts(current.source);
+        return {
+          ok: false,
+          stage: "draft",
+          error: `contextPart "${input.contextPart}" not found in current program; defined defs: ${defined.join(", ") || "(none)"}`
+        };
+      }
+      currentSource = current.source;
+      contextDefName = ctx.defName;
+      draftText = buildContextEditPrompt({
+        prompt: input.prompt,
+        editInstruction: input.editInstruction,
+        context: ctx
+      });
+    } else if (input.editInstruction && input.editInstruction.trim().length > 0) {
+      draftText = draftText && draftText.trim().length > 0 ? `${draftText.trim()}
+Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
+    }
+    const shots = Math.max(1, Math.min(4, Math.trunc(input.shots ?? this.cfg.draftShots ?? 1)));
+    const note = input.contextPart ? `context:${input.contextPart}`.slice(0, 60) : input.prompt ? input.prompt.slice(0, 60) : void 0;
+    const headerOpts = {
+      ...input.largestDimension !== void 0 ? { largestDimension: input.largestDimension } : {},
+      ...input.bbox !== void 0 ? { bbox: input.bbox } : {}
+    };
+    try {
+      buildDustHeader(headerOpts);
+    } catch (err) {
+      this.deps.observer?.record("generate.draft", err);
+      return { ok: false, stage: "draft", error: msg(err) };
+    }
+    const providerCfg = {
+      baseUrl: this.cfg.provider.baseUrl,
+      ...this.cfg.provider.model !== void 0 ? { model: this.cfg.provider.model } : {},
+      ...this.cfg.provider.apiKey !== void 0 ? { apiKey: this.cfg.provider.apiKey } : {},
+      ...this.cfg.provider.systemMessage !== void 0 ? { systemMessage: this.cfg.provider.systemMessage } : {}
+    };
+    const maxTokens = input.maxTokens ?? this.cfg.maxTokens;
+    const spliceIfContext = (rawProgram) => currentSource !== null && contextDefName !== null ? spliceContextDraft(currentSource, contextDefName, rawProgram) : rawProgram;
+    if (shots === 1) {
+      let program;
+      try {
+        let draft;
+        try {
+          draft = await generateDraft(
+            providerCfg,
+            {
+              header: headerOpts,
+              text: draftText,
+              images: input.images,
+              maxTokens,
+              temperature: this.cfg.temperature
+            },
+            this.deps.fetchImpl
+          );
+        } catch (firstErr) {
+          const isEmpty = firstErr instanceof Error && firstErr.message.includes("empty completion");
+          if (!isEmpty) throw firstErr;
+          const retryTemp = Math.min(2, Math.max(this.cfg.temperature + 0.15, 0.7));
+          draft = await generateDraft(
+            providerCfg,
+            {
+              header: headerOpts,
+              text: draftText,
+              images: input.images,
+              maxTokens,
+              temperature: retryTemp
+            },
+            this.deps.fetchImpl
+          );
+        }
+        program = spliceIfContext(draft.program);
+      } catch (err) {
+        this.deps.observer?.record("generate.draft", err);
+        return { ok: false, stage: "draft", error: msg(err) };
+      }
+      const key = programKey(program);
+      const cached = this.buildCache.get(key);
+      let glb;
+      let parts;
+      let totalBboxMm;
+      let buildMs;
+      if (cached) {
+        glb = cached.glb;
+        parts = cached.parts;
+        totalBboxMm = cached.totalBboxMm;
+        buildMs = 0;
+      } else {
+        const t0 = Date.now();
+        const result = await compileProgram(program, this.sidecarCfg());
+        if (!result.receipt.ok || !result.glb) {
+          return {
+            ok: false,
+            stage: result.receipt.stage,
+            error: result.receipt.error,
+            ...result.receipt.line !== void 0 ? { line: result.receipt.line } : {},
+            ...result.receipt.def !== void 0 ? { def: result.receipt.def } : {},
+            buildMs: result.receipt.ms?.total ?? Date.now() - t0
+          };
+        }
+        glb = result.glb;
+        parts = result.parts;
+        totalBboxMm = result.totalBboxMm;
+        buildMs = result.receipt.ms?.total ?? Date.now() - t0;
+        this.buildCache.set(key, { glb, parts, totalBboxMm });
+      }
+      const rev2 = await store.saveProgram(program, note);
+      await store.writeBuildFile("asset.glb", glb);
+      await store.removeBuildFile("asset.stl");
+      return { ok: true, rev: rev2, parts, totalBboxMm, buildMs };
+    }
+    const baseTemp = Math.max(this.cfg.temperature, 0.5);
+    const draftResults = await Promise.allSettled(
+      Array.from({ length: shots }, (_, idx) => {
+        const temp = Math.min(2, +(baseTemp + idx * 0.15).toFixed(2));
+        return generateDraft(
+          providerCfg,
+          {
+            header: headerOpts,
+            text: draftText,
+            images: input.images,
+            maxTokens,
+            temperature: temp
+          },
+          this.deps.fetchImpl
+        );
+      })
+    );
+    const programs = [];
+    let lastDraftErr = null;
+    for (const r of draftResults) {
+      if (r.status === "fulfilled") programs.push(spliceIfContext(r.value.program));
+      else lastDraftErr = r.reason;
+    }
+    if (programs.length === 0) {
+      this.deps.observer?.record("generate.draft", lastDraftErr);
+      return {
+        ok: false,
+        stage: "draft",
+        error: msg(lastDraftErr ?? "all parallel draft shots failed"),
+        shotsAttempted: shots,
+        shotsSucceeded: 0
+      };
+    }
+    const compiled = await Promise.all(
+      programs.map(async (program) => {
+        const t0 = Date.now();
+        const result = await compileProgram(program, this.sidecarCfg());
+        return { program, result, buildMs: result.receipt.ms?.total ?? Date.now() - t0 };
+      })
+    );
+    const winners = compiled.filter((c) => c.result.receipt.ok && c.result.glb).sort((a, b) => b.result.parts.length - a.result.parts.length || a.buildMs - b.buildMs);
+    if (winners.length === 0) {
+      const first = compiled[0];
+      return {
+        ok: false,
+        stage: first.result.receipt.stage,
+        error: first.result.receipt.error,
+        buildMs: first.buildMs,
+        shotsAttempted: shots,
+        shotsSucceeded: 0
+      };
+    }
+    const best = winners[0];
+    const rev = await store.saveProgram(best.program, note);
+    this.buildCache.set(programKey(best.program), {
+      glb: best.result.glb,
+      parts: best.result.parts,
+      totalBboxMm: best.result.totalBboxMm
+    });
+    await store.writeBuildFile("asset.glb", best.result.glb);
+    await store.removeBuildFile("asset.stl");
+    return {
+      ok: true,
+      rev,
+      parts: best.result.parts,
+      totalBboxMm: best.result.totalBboxMm,
+      buildMs: best.buildMs,
+      shotsAttempted: shots,
+      shotsSucceeded: winners.length
+    };
+  }
+  // ----------------------------------------------------------------- build
+  async build() {
+    return this.withWriteLock(async () => {
+      const store = await this.ensure();
+      const current = await store.loadProgram();
+      if (!current) {
+        return { ok: false, stage: "store", error: "no program yet \u2014 call sprue_generate first" };
+      }
+      return this.runBuild(store, current.rev);
+    });
+  }
+  async runBuild(store, rev) {
+    const current = await store.loadProgram();
+    if (!current) return { ok: false, rev, stage: "store", error: "program missing from store \u2014 call sprue_generate first" };
+    const key = programKey(current.source);
+    const cached = this.buildCache.get(key);
+    let glb;
+    let parts;
+    let totalBboxMm;
+    let buildMs;
+    if (cached) {
+      glb = cached.glb;
+      parts = cached.parts;
+      totalBboxMm = cached.totalBboxMm;
+      buildMs = 0;
+    } else {
+      const t0 = Date.now();
+      const result = await compileProgram(current.source, this.sidecarCfg());
+      if (!result.receipt.ok) {
+        return {
+          ok: false,
+          rev,
+          stage: result.receipt.stage,
+          error: result.receipt.error,
+          ...result.receipt.line !== void 0 ? { line: result.receipt.line } : {},
+          ...result.receipt.def !== void 0 ? { def: result.receipt.def } : {},
+          buildMs: result.receipt.ms?.total ?? Date.now() - t0
+        };
+      }
+      glb = result.glb;
+      parts = result.parts;
+      totalBboxMm = result.totalBboxMm;
+      buildMs = result.receipt.ms?.total ?? Date.now() - t0;
+      this.buildCache.set(key, { glb, parts, totalBboxMm });
+    }
+    await store.writeBuildFile("asset.glb", glb);
+    await store.removeBuildFile("asset.stl");
+    return { ok: true, rev, parts, totalBboxMm, buildMs };
+  }
+  // ----------------------------------------------------------- read / patch
+  async readPart(part) {
+    const store = await this.ensure();
+    const current = await store.loadProgram();
+    if (!current) return { ok: false, error: "no program yet \u2014 call sprue_generate first" };
+    const defined = listParts(current.source);
+    if (!part) {
+      return {
+        ok: true,
+        rev: current.rev,
+        source: current.source,
+        parts: defined,
+        partHints: buildPartLocationHints(current.source)
+      };
+    }
+    const ctx = resolvePartContext(current.source, part);
+    if (ctx === null) {
+      return {
+        ok: false,
+        rev: current.rev,
+        error: `part "${part}" not found; defined: ${defined.join(", ") || "(none)"}`
+      };
+    }
+    return {
+      ok: true,
+      rev: current.rev,
+      part: ctx.partName,
+      resolvedName: ctx.resolvedName,
+      defName: ctx.defName,
+      matchedBy: ctx.matchedBy,
+      ...ctx.verb ? { verb: ctx.verb } : {},
+      source: ctx.defSource,
+      snippet: ctx.snippet,
+      lineStart: ctx.lineStart,
+      lineEnd: ctx.lineEnd,
+      defLineStart: ctx.defLineStart,
+      defLineEnd: ctx.defLineEnd,
+      parts: defined
+    };
+  }
+  async patch(input) {
+    return this.withWriteLock(async () => {
+      const store = await this.ensure();
+      const current = await store.loadProgram();
+      if (!current) {
+        return { ok: false, stage: "store", error: "no program yet \u2014 call sprue_generate first" };
+      }
+      let next;
+      try {
+        next = input.part ? patchPartSource(current.source, input.part, input.source, { create: true }) : input.source;
+      } catch (err) {
+        return { ok: false, rev: current.rev, stage: "patch", error: msg(err) };
+      }
+      const rev = await store.saveProgram(next, input.note ?? (input.part ? `patch:${input.part}` : "patch:full"));
+      return this.runBuild(store, rev);
+    });
+  }
+  // ------------------------------------------------------------- undo/save
+  async undo() {
+    return this.withWriteLock(async () => {
+      const store = await this.ensure();
+      const restored = await store.undo();
+      if (restored === null) return { ok: false, error: "nothing to undo (at revision 1)" };
+      const result = await this.runBuild(store, restored);
+      return { ok: true, rev: restored, result };
+    });
+  }
+  async save(note) {
+    return this.withWriteLock(async () => {
+      const store = await this.ensure();
+      const current = await store.loadProgram();
+      if (!current) return { ok: false, error: "no program yet \u2014 call sprue_generate first" };
+      const rev = await store.saveProgram(current.source, note ?? "checkpoint");
+      return { ok: true, rev };
+    });
+  }
+  async load() {
+    const store = await this.ensure();
+    const current = await store.loadProgram();
+    if (!current) return { ok: false, error: "no program yet \u2014 call sprue_generate first" };
+    return { ok: true, source: current.source, rev: current.rev };
+  }
+  /**
+   * Delete a stored model (program, revision history, build, stills) under
+   * storeDir. Destructive and irreversible. Removing the ACTIVE model also
+   * drops the in-memory build/summary caches, so a regenerated design never
+   * serves stale bytes. Ids are validated by ProgramStore (no traversal).
+   */
+  async remove(modelId) {
+    return this.withWriteLock(async () => {
+      const id = modelId ?? this.modelId;
+      let store;
+      try {
+        store = new ProgramStore(this.cfg.storeDir, id);
+      } catch (err) {
+        return { ok: false, stage: "store", error: msg(err) };
+      }
+      let isDir = false;
+      try {
+        isDir = (await stat2(store.dir)).isDirectory();
+      } catch {
+        isDir = false;
+      }
+      if (!isDir) {
+        return { ok: false, stage: "store", error: `no model "${id}" in ${this.cfg.storeDir}` };
+      }
+      let rev = 0;
+      try {
+        rev = (await store.meta()).rev;
+      } catch {
+      }
+      await rm3(store.dir, { recursive: true, force: true });
+      if (id === this.modelId) {
+        this.store = null;
+        this.glbSummaryCache = null;
+        this.partHintsCache = null;
+        this.buildCache.clear();
+        this.pilotShots = { rev: -1, count: 0 };
+      }
+      return { ok: true, modelId: id, dir: store.dir, rev };
+    });
+  }
+  // ------------------------------------------------------ import / export
+  async importMesh(input) {
+    return this.withWriteLock(() => this.importMeshLocked(input));
+  }
+  async importMeshLocked(input) {
+    const store = await this.ensure();
+    const ext = (input.name.match(/\.(glb|stl)$/i)?.[1] ?? "").toLowerCase();
+    if (!ext) return { ok: false, stage: "upload", error: "unsupported format \u2014 upload .glb or .stl" };
+    if (input.data.byteLength === 0) return { ok: false, stage: "upload", error: "empty upload" };
+    if (input.data.byteLength > this.cfg.maxUploadBytes) {
+      return { ok: false, stage: "upload", error: `upload exceeds ${this.cfg.maxUploadBytes} bytes` };
+    }
+    if (ext === "glb") {
+      const view = new DataView(input.data.buffer, input.data.byteOffset, Math.min(4, input.data.byteLength));
+      if (input.data.byteLength < 12 || view.getUint32(0, true) !== GLB_MAGIC) {
+        return { ok: false, stage: "upload", error: "not a GLB (bad magic)" };
+      }
+    }
+    await store.writeBuildFile(`asset.${ext}`, input.data);
+    await store.removeBuildFile(ext === "glb" ? "asset.stl" : "asset.glb");
+    let stills = [];
+    let renderError;
+    try {
+      const views = await renderGlbViews(join4(store.buildDir, `asset.${ext}`), store.stillsDir, {
+        ...this.sidecarCfg(Math.max(this.cfg.sidecarTimeoutMs, 12e4))
+      });
+      if (views.ok) stills = views.views ?? [];
+      else renderError = views.error ?? `render failed (${views.stage})`;
+    } catch (err) {
+      this.deps.observer?.record("import.render", err);
+      renderError = msg(err);
+    }
+    let parts = [];
+    if (ext === "glb") {
+      try {
+        parts = parseGlbSummary(input.data).parts;
+      } catch {
+      }
+    }
+    return {
+      ok: true,
+      kind: ext,
+      bytes: input.data.byteLength,
+      parts,
+      stills,
+      ...renderError !== void 0 ? { renderError } : {}
+    };
+  }
+  async exportMesh(format, name2 = "model") {
+    const store = await this.ensure();
+    const safe = name2.replace(/[^A-Za-z0-9._-]/g, "_") || "model";
+    mkdirSync(this.cfg.exportDir, { recursive: true });
+    if (format === "urdf") {
+      return { ok: false, error: "URDF export is not available in v0.1 (Dust contract uses joints=false)" };
+    }
+    const hasGlb = await store.hasBuildFile("asset.glb");
+    const hasStl = await store.hasBuildFile("asset.stl");
+    if (!hasGlb && !hasStl) return { ok: false, error: "no build yet \u2014 call sprue_generate first" };
+    const inputName = hasGlb ? "asset.glb" : "asset.stl";
+    const inputPath = join4(store.buildDir, inputName);
+    if (format === "glb") {
+      const data = await store.readBuildFile("asset.glb");
+      if (!data) return { ok: false, error: "no GLB build yet" };
+      const out = join4(this.cfg.exportDir, `${safe}.glb`);
+      writeFileSync(out, data);
+      return { ok: true, format, path: out, bytes: data.byteLength };
+    }
+    if (format === "stl" || format === "obj") {
+      const out = join4(this.cfg.exportDir, `${safe}.${format}`);
+      const receipt = await runPythonScript(
+        this.cfg.exportMeshPath,
+        [inputPath, "--format", format, "--out", out],
+        this.sidecarCfg()
+      );
+      if (!receipt.ok) return { ok: false, stage: receipt.stage, error: receipt.error ?? "export failed" };
+      return { ok: true, format, path: out, bytes: receipt.bytes ?? null };
+    }
+    if (format === "png") {
+      const views = await renderGlbViews(inputPath, this.cfg.exportDir, {
+        ...this.sidecarCfg(Math.max(this.cfg.sidecarTimeoutMs, 12e4))
+      });
+      if (!views.ok) return { ok: false, stage: views.stage, error: views.error ?? "render failed" };
+      return { ok: true, format, paths: views.views ?? [] };
+    }
+    return { ok: false, error: `unknown format "${format}" (glb | stl | obj | png)` };
+  }
+  /** GLB bytes of the current build (client viewer); null when no glb build. */
+  async glbBytes() {
+    const store = await this.ensure();
+    return store.readBuildFile("asset.glb");
+  }
+  /** Active build asset bytes (glb or stl) for /api/sprue/asset (M1: STL survives refresh). */
+  async assetBytes() {
+    const store = await this.ensure();
+    const glb = await store.readBuildFile("asset.glb");
+    if (glb) return { kind: "glb", data: glb };
+    const stl = await store.readBuildFile("asset.stl");
+    if (stl) return { kind: "stl", data: stl };
+    return null;
+  }
+};
+function createSprueService(cfg, deps = {}) {
+  return new SprueService(cfg, deps);
+}
+
+// src/host/index.ts
+var name = PLUGIN_NAME;
+var inject = [];
+function renderJson(_args, value) {
+  return [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }];
+}
+function msg2(err) {
+  return err instanceof Error ? err.message : String(err);
+}
+function sendJson(res, status, value) {
+  const body = JSON.stringify(value);
+  res.statusCode = status;
+  res.setHeader("cache-control", "no-store");
+  res.setHeader("content-type", "application/json; charset=utf-8");
+  res.setHeader("content-length", Buffer.byteLength(body));
+  res.end(body);
+}
+function readBody(req, limit) {
+  return new Promise((resolve2, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new Error(`body exceeds ${limit} bytes`));
+        try {
+          req.destroy();
+        } catch {
+        }
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve2(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+async function readJsonBody(req, limit = 1024 * 1024) {
+  const buf = await readBody(req, limit);
+  if (buf.length === 0) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(buf.toString("utf8"));
+  } catch {
+    const err = new Error("invalid JSON body");
+    err.status = 400;
+    throw err;
+  }
+  return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+}
+var CONTENT_TYPES = {
+  ".glb": "model/gltf-binary",
+  ".stl": "model/stl",
+  ".obj": "text/plain; charset=utf-8",
+  ".png": "image/png"
+};
+async function sendFile(res, filePath) {
+  const data = await readFile4(filePath);
+  const ext = filePath.slice(filePath.lastIndexOf(".")).toLowerCase();
+  res.statusCode = 200;
+  res.setHeader("content-type", CONTENT_TYPES[ext] ?? "application/octet-stream");
+  res.setHeader("content-disposition", `attachment; filename="${basename(filePath)}"`);
+  res.setHeader("content-length", data.byteLength);
+  res.end(data);
+}
+var SPRUE_TOOL_CATALOGS = {
+  draft: ["sprue_generate", "sprue_build", "sprue_inspect", "sprue_read_part", "sprue_patch_part"],
+  store: ["sprue_save", "sprue_load", "sprue_import", "sprue_export", "sprue_remove"],
+  pilot: ["sprue_preview", "sprue_pilot", "sprue_health"]
+};
+var EMPTY_OBJECT_SCHEMA = { type: "object", additionalProperties: false, properties: {} };
+function strOpt(v) {
+  return typeof v === "string" && v.trim().length > 0 ? v : void 0;
+}
+function intOpt(v) {
+  return typeof v === "number" && Number.isFinite(v) ? Math.trunc(v) : void 0;
+}
+function buildToolDefs(service, observer) {
+  const guard = async (where, run) => {
+    try {
+      return await run();
+    } catch (err) {
+      observer.record(where, err);
+      return { ok: false, error: msg2(err) };
+    }
+  };
+  return [
+    // ── Catalog 1: [sprue · draft] — Draft & Edit (single-model program lifecycle) ──
+    {
+      name: "sprue_generate",
+      description: "[sprue \xB7 draft] Draft or context-redraft a parametric 3D model via the pluggable draft_provider \u2192 sand3d program.py \u2192 sidecar build. Use sprue_* tools only (never read workspace source or .dsh/sprue files). Pass contextPart (+ optional editInstruction) to re-draft one named sub-assembly while keeping the rest of program.py intact. Returns revision, named parts, and world bbox in mm (z-up).",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          prompt: { type: "string", description: "Text description of the model or change to draft." },
+          images: {
+            type: "array",
+            items: { type: "string" },
+            description: "Optional reference images as data: URLs (vision input, max 4)."
+          },
+          largestDimension: {
+            type: "integer",
+            description: "Optional size constraint in mm (mutually exclusive with bbox)."
+          },
+          bbox: {
+            type: "object",
+            description: "Optional bounding box in mm (mutually exclusive with largestDimension).",
+            additionalProperties: false,
+            properties: {
+              min: { type: "array", items: { type: "integer" } },
+              max: { type: "array", items: { type: "integer" } }
+            }
+          },
+          maxTokens: { type: "integer", description: "Draft completion cap (default from config)." },
+          contextPart: {
+            type: "string",
+            description: "Optional GLB node name (from @part:...) or def name to send as current-source context for targeted sub-assembly re-drafting."
+          },
+          editInstruction: {
+            type: "string",
+            description: "Optional targeted edit instruction applied alongside contextPart (e.g. from @face:/@patch chips)."
+          },
+          shots: {
+            type: "integer",
+            description: "Optional parallel Best-of-N draft shots (1 = default single slot; 2\u20134 = parallel race when server runs -np N)."
+          }
+        },
+        required: ["prompt"]
+      },
+      output: { schema: { type: "object" }, render: renderJson },
+      execute: (args) => guard(
+        "sprue_generate",
+        async () => compactBuildForTool(
+          await service.generate({
+            prompt: strOpt(args.prompt),
+            ...Array.isArray(args.images) ? { images: args.images.map(String) } : {},
+            ...intOpt(args.largestDimension) !== void 0 ? { largestDimension: intOpt(args.largestDimension) } : {},
+            ...args.bbox !== null && typeof args.bbox === "object" ? { bbox: args.bbox } : {},
+            ...intOpt(args.maxTokens) !== void 0 ? { maxTokens: intOpt(args.maxTokens) } : {},
+            ...strOpt(args.contextPart) !== void 0 ? { contextPart: strOpt(args.contextPart) } : {},
+            ...strOpt(args.editInstruction) !== void 0 ? { editInstruction: strOpt(args.editInstruction) } : {},
+            ...intOpt(args.shots) !== void 0 ? { shots: intOpt(args.shots) } : {}
+          })
+        )
+      )
+    },
+    {
+      name: "sprue_build",
+      description: "[sprue \xB7 draft] Rebuild the current sand3d program via the sidecar (after edits or to refresh the mesh). Returns revision, named parts, and world bbox in mm (z-up).",
+      parameters: EMPTY_OBJECT_SCHEMA,
+      output: { schema: { type: "object" }, render: renderJson },
+      execute: () => guard(
+        "sprue_build",
+        async () => compactBuildForTool(await service.build())
+      )
+    },
+    {
+      name: "sprue_inspect",
+      description: "[sprue \xB7 draft] Inspect the active design in one call (no filesystem reads needed): revision, build kind, named GLB parts with world bboxes (mm, z-up), total bbox, defined defs, partHints mapping each GLB part to its program.py def and line range, and workflow rules.",
+      parameters: EMPTY_OBJECT_SCHEMA,
+      output: { schema: { type: "object" }, render: renderJson },
+      execute: () => guard("sprue_inspect", async () => compactBuildForTool(await service.state()))
+    },
+    {
+      name: "sprue_read_part",
+      description: "[sprue \xB7 draft] Read full program.py or resolve one part by GLB node name (from @part:...) or def name via the Naming Law: returns the enclosing def source, exact verb snippet, and 1-based line range ready for sprue_patch_part.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          part: {
+            type: "string",
+            description: "Part name (GLB node name from @part:... or top-level def name); omit for the whole program."
+          }
+        }
+      },
+      output: { schema: { type: "object" }, render: renderJson },
+      execute: (args) => guard("sprue_read_part", () => service.readPart(strOpt(args.part)))
+    },
+    {
+      name: "sprue_patch_part",
+      description: "[sprue \xB7 draft] Surgically patch one part\u2019s enclosing `def` block (addressed by def name or GLB node name from @part:...) or replace the whole program when `part` is omitted, then auto-rebuild. New code may import only sand3d and numpy.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          part: {
+            type: "string",
+            description: "Def name or GLB node name to replace (resolves to its enclosing def); omit to replace the whole program."
+          },
+          source: { type: "string", description: "Replacement source (a full `def <name>():` block, or whole program)." },
+          note: { type: "string", description: "Optional revision note." }
+        },
+        required: ["source"]
+      },
+      output: { schema: { type: "object" }, render: renderJson },
+      execute: (args) => guard(
+        "sprue_patch_part",
+        async () => compactBuildForTool(
+          await service.patch({
+            part: strOpt(args.part),
+            source: String(args.source ?? ""),
+            note: strOpt(args.note)
+          })
+        )
+      )
+    },
+    // ── Catalog 2: [sprue · store] — Store & IO (persistence and disk exchange) ──
+    {
+      name: "sprue_save",
+      description: "[sprue \xB7 store] Checkpoint the current program as a new revision in the store (no rebuild).",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: { note: { type: "string", description: "Optional revision note." } }
+      },
+      output: { schema: { type: "object" }, render: renderJson },
+      execute: (args) => guard("sprue_save", () => service.save(strOpt(args.note)))
+    },
+    {
+      name: "sprue_load",
+      description: "[sprue \xB7 store] Load the current program.py source and revision number from the store.",
+      parameters: EMPTY_OBJECT_SCHEMA,
+      output: { schema: { type: "object" }, render: renderJson },
+      execute: () => guard("sprue_load", () => service.load())
+    },
+    {
+      name: "sprue_import",
+      description: "[sprue \xB7 store] Import an existing .glb/.stl mesh file from disk as the active build (replaces the generated model; canonical 4-view stills are rendered for reference).",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          path: { type: "string", description: "Absolute path to a .glb or .stl file." }
+        },
+        required: ["path"]
+      },
+      output: { schema: { type: "object" }, render: renderJson },
+      execute: (args) => guard("sprue_import", async () => {
+        const path = strOpt(args.path);
+        if (!path) return { ok: false, stage: "upload", error: "path is required" };
+        const data = await readFile4(path);
+        return service.importMesh({ name: basename(path), data: new Uint8Array(data) });
+      })
+    },
+    {
+      name: "sprue_export",
+      description: "[sprue \xB7 store] Export the current build to <cwd>/sprue-exports/ as .glb, .stl, .obj, or four canonical .png views. ONLY call when the user explicitly asks to export/download files to disk \u2014 NEVER call just to preview or check your own render (use sprue_preview instead). URDF is not available in v0.1.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          format: { type: "string", enum: ["glb", "stl", "obj", "png"], description: "Export format." },
+          name: { type: "string", description: 'Output file base name (default "model").' }
+        },
+        required: ["format"]
+      },
+      output: { schema: { type: "object" }, render: renderJson },
+      execute: (args) => guard(
+        "sprue_export",
+        () => service.exportMesh(String(args.format ?? ""), strOpt(args.name) ?? "model")
+      )
+    },
+    {
+      name: "sprue_remove",
+      description: "[sprue \xB7 store] Delete a stored model (program, revision history, build, and stills) from the sprue store. Destructive and irreversible \u2014 export first if you may want it back.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          modelId: {
+            type: "string",
+            description: 'Model id to delete \u2014 the store subdirectory name (e.g. "current"). Must be explicit.'
+          }
+        },
+        required: ["modelId"]
+      },
+      output: { schema: { type: "object" }, render: renderJson },
+      execute: (args) => guard("sprue_remove", () => service.remove(strOpt(args.modelId)))
+    },
+    // ── Catalog 3: [sprue · pilot] — Pilot control loop (ephemeral visual checks & fast-shot decisions) ──
+    {
+      name: "sprue_preview",
+      description: "[sprue \xB7 pilot] Render ephemeral 4-view canonical stills into the internal sprue store (overwritten in place \u2014 never writes to sprue-exports/ or pollutes the user workspace) so a vision-capable agent/pilot can visually inspect the active model and decide forward, reset, or contextPart re-shot.",
+      parameters: EMPTY_OBJECT_SCHEMA,
+      output: { schema: { type: "object" }, render: renderJson },
+      execute: () => guard("sprue_preview", async () => compactBuildForTool(await service.preview()))
+    },
+    {
+      name: "sprue_pilot",
+      description: "[sprue \xB7 pilot] Ask the configured pilotProvider (vision LLM, distinct from the draft provider) to judge the current build from fresh canonical stills. The parts+lights manifest is sent with the request so contextPart is chosen from real names. Returns a structured verdict {verdict: forward|reset|reshot_part, contextPart, brightness, colors, anomalies, notes} plus shot bookkeeping; a hallucinated contextPart comes back with contextPartValid: false and the legal set in validParts. Bounded: maxShots verdicts per revision (default 3) \u2014 change the model (generate/patch) to reset. The pilot gates geometry; the operator gates taste.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          focus: {
+            type: "string",
+            description: 'Optional focus hint for the pilot (e.g. "check sun position and shadow side").'
+          }
+        }
+      },
+      output: { schema: { type: "object" }, render: renderJson },
+      execute: (args) => guard(
+        "sprue_pilot",
+        () => service.pilot({
+          ...strOpt(args.focus) !== void 0 ? { focus: strOpt(args.focus) } : {}
+        })
+      )
+    },
+    {
+      name: "sprue_health",
+      description: "[sprue \xB7 pilot] Probe sprue store status, sidecar availability, observer errors, and live HTTP reachability/models of draftProvider and pilotProvider. Use this instead of bash/curl whenever diagnosing provider or build issues.",
+      parameters: EMPTY_OBJECT_SCHEMA,
+      output: { schema: { type: "object" }, render: renderJson },
+      execute: () => guard("sprue_health", () => service.health({ probeProviders: true }))
+    }
+  ];
+}
+function registerSprueTools(ctx, tools, service, observer) {
+  for (const def of buildToolDefs(service, observer)) {
+    try {
+      const dispose = tools.register(def);
+      ctx.effect(() => dispose, `${PLUGIN_NAME}: tool ${def.name}`);
+    } catch (err) {
+      observer.record(`tool:${def.name}`, err);
+      ctx.logger?.(PLUGIN_NAME)?.warn?.("tool registration failed: %s", msg2(err));
+    }
+  }
+}
+function buildRouteDefs(service, cfg, observer) {
+  const requireMethod = (req, method) => {
+    if (req.method !== method) {
+      const err = new Error(`${method} required`);
+      err.status = 405;
+      throw err;
+    }
+  };
+  return [
+    {
+      path: "/api/sprue/health",
+      run: async (_req, res) => {
+        sendJson(res, 200, await service.health());
+      }
+    },
+    {
+      path: "/api/sprue/state",
+      run: async (req, res) => {
+        requireMethod(req, "GET");
+        const st = await service.state();
+        const etag = `"${st.rev ?? 0}:${st.buildKind ?? "none"}:${st.buildStamp ?? ""}:${st.programChars ?? 0}"`;
+        res.setHeader("etag", etag);
+        const inm = req.headers?.["if-none-match"];
+        if (typeof inm === "string" && inm.trim() === etag) {
+          res.statusCode = 304;
+          res.setHeader("cache-control", "no-store");
+          res.end();
+          return;
+        }
+        sendJson(res, 200, st);
+      }
+    },
+    {
+      path: "/api/sprue/glb",
+      run: async (req, res) => {
+        requireMethod(req, "GET");
+        const data = await service.glbBytes();
+        if (!data) {
+          sendJson(res, 404, { ok: false, error: "no build yet" });
+          return;
+        }
+        res.statusCode = 200;
+        res.setHeader("cache-control", "no-store");
+        res.setHeader("content-type", "model/gltf-binary");
+        res.setHeader("content-length", data.byteLength);
+        res.end(Buffer.from(data));
+      }
+    },
+    {
+      path: "/api/sprue/asset",
+      run: async (req, res) => {
+        requireMethod(req, "GET");
+        const asset = await service.assetBytes();
+        if (!asset) {
+          sendJson(res, 404, { ok: false, error: "no build yet" });
+          return;
+        }
+        res.statusCode = 200;
+        res.setHeader("cache-control", "no-store");
+        res.setHeader("content-type", asset.kind === "stl" ? "model/stl" : "model/gltf-binary");
+        res.setHeader("x-sprue-build-kind", asset.kind);
+        res.setHeader("content-length", asset.data.byteLength);
+        res.end(Buffer.from(asset.data));
+      }
+    },
+    {
+      path: "/api/sprue/generate",
+      run: async (req, res) => {
+        requireMethod(req, "POST");
+        const body = await readJsonBody(req);
+        sendJson(res, 200, await service.generate(body));
+      }
+    },
+    {
+      path: "/api/sprue/build",
+      run: async (req, res) => {
+        requireMethod(req, "POST");
+        sendJson(res, 200, await service.build());
+      }
+    },
+    {
+      path: "/api/sprue/undo",
+      run: async (req, res) => {
+        requireMethod(req, "POST");
+        sendJson(res, 200, await service.undo());
+      }
+    },
+    {
+      path: "/api/sprue/upload",
+      run: async (req, res) => {
+        requireMethod(req, "POST");
+        const rawLen = req.headers?.["content-length"];
+        const declaredLen = typeof rawLen === "string" ? Number(rawLen) : Number.NaN;
+        if (Number.isFinite(declaredLen) && declaredLen > cfg.maxUploadBytes) {
+          sendJson(res, 413, { ok: false, stage: "upload", error: `upload exceeds ${cfg.maxUploadBytes} bytes` });
+          return;
+        }
+        const url = new URL(req.url ?? "/", "http://localhost");
+        const name2 = strOpt(url.searchParams.get("name")) ?? "upload.glb";
+        const data = await readBody(req, cfg.maxUploadBytes);
+        sendJson(res, 200, await service.importMesh({ name: name2, data: new Uint8Array(data) }));
+      }
+    },
+    {
+      path: "/api/sprue/export",
+      run: async (req, res) => {
+        requireMethod(req, "GET");
+        const url = new URL(req.url ?? "/", "http://localhost");
+        const format = strOpt(url.searchParams.get("format")) ?? "glb";
+        const name2 = strOpt(url.searchParams.get("name")) ?? "model";
+        const out = await service.exportMesh(format, name2);
+        if (!out.ok) {
+          sendJson(res, 422, out);
+          return;
+        }
+        const filePath = out.path ?? out.paths?.[0];
+        if (!filePath) {
+          sendJson(res, 422, out);
+          return;
+        }
+        await sendFile(res, filePath);
+      }
+    },
+    {
+      path: "/api/sprue/model",
+      run: async (req, res) => {
+        requireMethod(req, "DELETE");
+        const url = new URL(req.url ?? "/", "http://localhost");
+        const modelId = strOpt(url.searchParams.get("modelId"));
+        const out = await service.remove(modelId);
+        sendJson(res, out.ok ? 200 : 422, out);
+      }
+    }
+  ];
+}
+function registerSprueRoutes(ctx, webServer, service, cfg, observer) {
+  for (const def of buildRouteDefs(service, cfg, observer)) {
+    const dispose = webServer.register({
+      kind: "exact",
+      path: def.path,
+      handler: async (req, res) => {
+        try {
+          await def.run(req, res);
+        } catch (err) {
+          observer.record(`route:${def.path}`, err);
+          const status = typeof err.status === "number" ? err.status : 500;
+          if (!res.headersSent) {
+            sendJson(res, status, { ok: false, error: msg2(err) });
+          } else {
+            try {
+              res.end();
+            } catch {
+            }
+          }
+        }
+      }
+    });
+    ctx.effect(() => dispose, `${PLUGIN_NAME}: route ${def.path}`);
+  }
+}
+function withOptionalService(ctx, key, isValid, fn) {
+  const read = (c) => {
+    try {
+      const svc = c[key];
+      return isValid(svc) ? svc : void 0;
+    } catch {
+      return void 0;
+    }
+  };
+  if (typeof ctx.inject === "function") {
+    ctx.inject([key], (innerCtx) => {
+      const svc = read(innerCtx);
+      if (svc) fn(innerCtx, svc);
+    });
+  } else {
+    const svc = read(ctx);
+    if (svc) fn(ctx, svc);
+  }
+}
+function apply(ctx, rawConfig) {
+  let cfg;
+  try {
+    cfg = resolveSprueConfig(rawConfig);
+  } catch (err) {
+    ctx.logger?.(PLUGIN_NAME)?.error?.("config resolution failed \u2014 plugin inactive: %s", msg2(err));
+    return;
+  }
+  const observer = new ObserverTracker();
+  const service = new SprueService(cfg, { observer });
+  if (typeof ctx.provide === "function") {
+    try {
+      ;
+      ctx.provide("sprue", service);
+    } catch (err) {
+      observer.record("provide:sprue", err);
+    }
+  }
+  withOptionalService(
+    ctx,
+    "tools",
+    (v) => Boolean(v && typeof v.register === "function"),
+    (toolCtx, tools) => {
+      try {
+        registerSprueTools(toolCtx, tools, service, observer);
+      } catch (err) {
+        observer.record("tools", err);
+        toolCtx.logger?.(PLUGIN_NAME)?.warn?.("tool registration failed: %s", msg2(err));
+      }
+    }
+  );
+  withOptionalService(
+    ctx,
+    "webServer",
+    (v) => Boolean(v && typeof v.register === "function"),
+    (routeCtx, webServer) => {
+      try {
+        registerSprueRoutes(routeCtx, webServer, service, cfg, observer);
+      } catch (err) {
+        observer.record("routes", err);
+        routeCtx.logger?.(PLUGIN_NAME)?.error?.("route registration failed: %s", msg2(err));
+      }
+    }
+  );
+}
+export {
+  ObserverTracker,
+  SPRUE_TOOL_CATALOGS,
+  SprueService,
+  TOOL_PARTS_CAP,
+  apply,
+  compactBuildForTool,
+  createSprueService,
+  inject,
+  name,
+  resolveSprueConfig
+};
+//# sourceMappingURL=index.js.map

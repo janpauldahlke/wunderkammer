@@ -1,0 +1,128 @@
+// src/core/store.ts
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+var SLUG_RE = /^[a-z][a-z0-9_-]{0,63}$/;
+var DEF_RE = /^def\s+([A-Za-z_]\w*)\s*\(/gm;
+var tmpSeq = 0;
+async function atomicWrite(path, content) {
+  const tmp = `${path}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
+  try {
+    await writeFile(tmp, content, "utf8");
+    await rename(tmp, path);
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => void 0);
+    throw err;
+  }
+}
+function normalizeSlug(raw) {
+  const s = raw.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "_").replace(/^_+/, "");
+  if (!SLUG_RE.test(s)) {
+    throw new Error(`kitbox: invalid asset slug ${JSON.stringify(raw)} (must start with a-z, allowed a-z0-9_-, max 64 chars)`);
+  }
+  return s;
+}
+function extractTopLevelDefs(source) {
+  const defs = [];
+  DEF_RE.lastIndex = 0;
+  let m;
+  while ((m = DEF_RE.exec(source)) !== null) {
+    defs.push(m[1]);
+  }
+  return defs;
+}
+var KitboxStore = class {
+  rootDir;
+  writeChain = Promise.resolve();
+  constructor(rootDir) {
+    this.rootDir = rootDir;
+  }
+  withLock(fn) {
+    const prev = this.writeChain;
+    let release;
+    this.writeChain = new Promise((resolve) => {
+      release = resolve;
+    });
+    return prev.then(fn).finally(release);
+  }
+  indexPath() {
+    return join(this.rootDir, "index.json");
+  }
+  assetPath(slug) {
+    return join(this.rootDir, "assets", `${slug}.py`);
+  }
+  async readIndex() {
+    try {
+      const raw = await readFile(this.indexPath(), "utf8");
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.version === 1 && parsed.assets && typeof parsed.assets === "object") {
+        return parsed;
+      }
+    } catch {
+    }
+    return { version: 1, assets: {} };
+  }
+  async writeIndex(idx) {
+    await mkdir(join(this.rootDir, "assets"), { recursive: true });
+    await atomicWrite(this.indexPath(), JSON.stringify(idx, null, 2));
+  }
+  async save(input) {
+    return this.withLock(async () => {
+      const slug = normalizeSlug(input.slug);
+      const source = input.source.trimEnd() + "\n";
+      const defs = extractTopLevelDefs(source);
+      if (defs.length === 0) {
+        throw new Error(`kitbox: asset "${slug}" contains no top-level def blocks`);
+      }
+      await mkdir(join(this.rootDir, "assets"), { recursive: true });
+      await atomicWrite(this.assetPath(slug), source);
+      const idx = await this.readIndex();
+      const meta = {
+        slug,
+        entryDef: defs[0],
+        defs,
+        tags: (input.tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean),
+        ...input.notes ? { notes: input.notes.trim() } : {},
+        ...input.bboxMm !== void 0 ? { bboxMm: input.bboxMm } : {},
+        chars: source.length,
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      idx.assets[slug] = meta;
+      await this.writeIndex(idx);
+      return meta;
+    });
+  }
+  async list(tag) {
+    const idx = await this.readIndex();
+    const cleanTag = tag?.trim().toLowerCase();
+    return Object.values(idx.assets).filter((a) => !cleanTag ? true : a.tags.includes(cleanTag)).sort((a, b) => a.slug.localeCompare(b.slug));
+  }
+  async get(slugRaw) {
+    const slug = normalizeSlug(slugRaw);
+    const idx = await this.readIndex();
+    const meta = idx.assets[slug];
+    if (!meta) return null;
+    try {
+      const source = await readFile(this.assetPath(slug), "utf8");
+      return { meta, source };
+    } catch {
+      return null;
+    }
+  }
+  async remove(slugRaw) {
+    return this.withLock(async () => {
+      const slug = normalizeSlug(slugRaw);
+      const idx = await this.readIndex();
+      if (!(slug in idx.assets)) return false;
+      delete idx.assets[slug];
+      await rm(this.assetPath(slug), { force: true });
+      await this.writeIndex(idx);
+      return true;
+    });
+  }
+};
+export {
+  KitboxStore,
+  extractTopLevelDefs,
+  normalizeSlug
+};
+//# sourceMappingURL=core.mjs.map

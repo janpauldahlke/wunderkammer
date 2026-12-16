@@ -1,0 +1,174 @@
+/**
+ * dsh-kitbox pure core — named Musterstück asset vault (<root>/assets/<slug>.py + index.json).
+ *
+ * Allows an agent or operator to draft single objects cleanly on dsh-sprue,
+ * stash winners into the Kitbox by slug, and later compose them onto dsh-plinth
+ * without ever overwriting the live scene or writing ad-hoc splice scripts.
+ */
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+
+export interface KitboxBboxMm {
+  min: [number, number, number]
+  max: [number, number, number]
+}
+
+export interface KitboxAssetMeta {
+  slug: string
+  entryDef: string
+  defs: string[]
+  tags: string[]
+  notes?: string
+  bboxMm?: KitboxBboxMm | null
+  chars: number
+  updatedAt: string
+}
+
+export interface KitboxIndex {
+  version: 1
+  assets: Record<string, KitboxAssetMeta>
+}
+
+const SLUG_RE = /^[a-z][a-z0-9_-]{0,63}$/
+const DEF_RE = /^def\s+([A-Za-z_]\w*)\s*\(/gm
+
+let tmpSeq = 0
+
+async function atomicWrite(path: string, content: string): Promise<void> {
+  const tmp = `${path}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`
+  try {
+    await writeFile(tmp, content, 'utf8')
+    await rename(tmp, path)
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => undefined)
+    throw err
+  }
+}
+
+export function normalizeSlug(raw: string): string {
+  const s = raw.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/^_+/, '')
+  if (!SLUG_RE.test(s)) {
+    throw new Error(`kitbox: invalid asset slug ${JSON.stringify(raw)} (must start with a-z, allowed a-z0-9_-, max 64 chars)`)
+  }
+  return s
+}
+
+export function extractTopLevelDefs(source: string): string[] {
+  const defs: string[] = []
+  DEF_RE.lastIndex = 0
+  let m: RegExpExecArray | null
+  while ((m = DEF_RE.exec(source)) !== null) {
+    defs.push(m[1]!)
+  }
+  return defs
+}
+
+export class KitboxStore {
+  readonly rootDir: string
+  private writeChain: Promise<void> = Promise.resolve()
+
+  constructor(rootDir: string) {
+    this.rootDir = rootDir
+  }
+
+  private withLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.writeChain
+    let release!: () => void
+    this.writeChain = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    return prev.then(fn).finally(release)
+  }
+
+  private indexPath(): string {
+    return join(this.rootDir, 'index.json')
+  }
+
+  private assetPath(slug: string): string {
+    return join(this.rootDir, 'assets', `${slug}.py`)
+  }
+
+  private async readIndex(): Promise<KitboxIndex> {
+    try {
+      const raw = await readFile(this.indexPath(), 'utf8')
+      const parsed = JSON.parse(raw) as KitboxIndex
+      if (parsed && parsed.version === 1 && parsed.assets && typeof parsed.assets === 'object') {
+        return parsed
+      }
+    } catch {
+      /* empty index */
+    }
+    return { version: 1, assets: {} }
+  }
+
+  private async writeIndex(idx: KitboxIndex): Promise<void> {
+    await mkdir(join(this.rootDir, 'assets'), { recursive: true })
+    await atomicWrite(this.indexPath(), JSON.stringify(idx, null, 2))
+  }
+
+  async save(input: {
+    slug: string
+    source: string
+    tags?: string[]
+    notes?: string
+    bboxMm?: KitboxBboxMm | null
+  }): Promise<KitboxAssetMeta> {
+    return this.withLock(async () => {
+      const slug = normalizeSlug(input.slug)
+      const source = input.source.trimEnd() + '\n'
+      const defs = extractTopLevelDefs(source)
+      if (defs.length === 0) {
+        throw new Error(`kitbox: asset "${slug}" contains no top-level def blocks`)
+      }
+      await mkdir(join(this.rootDir, 'assets'), { recursive: true })
+      await atomicWrite(this.assetPath(slug), source)
+      const idx = await this.readIndex()
+      const meta: KitboxAssetMeta = {
+        slug,
+        entryDef: defs[0]!,
+        defs,
+        tags: (input.tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean),
+        ...(input.notes ? { notes: input.notes.trim() } : {}),
+        ...(input.bboxMm !== undefined ? { bboxMm: input.bboxMm } : {}),
+        chars: source.length,
+        updatedAt: new Date().toISOString(),
+      }
+      idx.assets[slug] = meta
+      await this.writeIndex(idx)
+      return meta
+    })
+  }
+
+  async list(tag?: string): Promise<KitboxAssetMeta[]> {
+    const idx = await this.readIndex()
+    const cleanTag = tag?.trim().toLowerCase()
+    return Object.values(idx.assets)
+      .filter((a) => (!cleanTag ? true : a.tags.includes(cleanTag)))
+      .sort((a, b) => a.slug.localeCompare(b.slug))
+  }
+
+  async get(slugRaw: string): Promise<{ meta: KitboxAssetMeta; source: string } | null> {
+    const slug = normalizeSlug(slugRaw)
+    const idx = await this.readIndex()
+    const meta = idx.assets[slug]
+    if (!meta) return null
+    try {
+      const source = await readFile(this.assetPath(slug), 'utf8')
+      return { meta, source }
+    } catch {
+      return null
+    }
+  }
+
+  async remove(slugRaw: string): Promise<boolean> {
+    return this.withLock(async () => {
+      const slug = normalizeSlug(slugRaw)
+      const idx = await this.readIndex()
+      if (!(slug in idx.assets)) return false
+      delete idx.assets[slug]
+      await rm(this.assetPath(slug), { force: true })
+      await this.writeIndex(idx)
+      return true
+    })
+  }
+}

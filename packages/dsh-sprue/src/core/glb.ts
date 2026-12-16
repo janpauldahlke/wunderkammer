@@ -1,0 +1,328 @@
+/**
+ * Deterministic GLB inspection — parse the JSON chunk, walk the node tree with
+ * TRS composition, and report per-part world-space bounding boxes.
+ *
+ * Cost Law: part names, bbox_mm and build receipts are verified in Node —
+ * never by looking at rendered images.
+ *
+ * Axis law (M2 fixture probe): sand3d is z-up, glTF is y-up. sand3d's export
+ * maps glTF(x, y, z) ↔ sand3d(x, -z, y) — verified against simple/medium/multi
+ * fixtures. GLB is metric (mm scaled to metres on export); this parser reports
+ * bounding boxes in SAND3D convention: millimetres, z-up.
+ *
+ * Node-name law (M0 receipt): GLB node names come exclusively from the
+ * sand3d verb's `name` argument — `def <part>():` names do NOT survive.
+ * Note: GLB scene order is NOT program source order — sort by name when it matters.
+ */
+
+export interface Bbox {
+  min: [number, number, number]
+  max: [number, number, number]
+}
+
+export interface GlbPart {
+  name: string
+  bboxMm: Bbox
+}
+
+export interface GlbLight {
+  name: string
+  /** 'point' | 'spot' | 'directional' (KHR_lights_punctual type, else s3d kind). */
+  type: string | null
+  /** Source lumens — extras.s3d_light.power, else intensity · 4π fallback. */
+  powerLm: number | null
+  /** glTF candela intensity. */
+  intensityCd: number | null
+  /** sRGB hex from extras.s3d_light.color, else null (unknown). */
+  colorHex: string | null
+  /** extras.s3d_light.shadow, else null (unknown). */
+  shadow: boolean | null
+  /** World position, sand3d convention (mm, z-up). */
+  positionMm: [number, number, number]
+}
+
+export interface GlbSummary {
+  parts: GlbPart[]
+  lights: GlbLight[]
+  totalBboxMm: Bbox | null
+}
+
+/** glTF-style column-major 4x4 matrix. */
+type Mat4 = number[]
+
+interface GltfAccessor {
+  min?: number[]
+  max?: number[]
+}
+
+interface GltfMesh {
+  name?: string
+  primitives?: Array<{ attributes?: { POSITION?: number } }>
+}
+
+interface GltfNode {
+  name?: string
+  mesh?: number
+  children?: number[]
+  matrix?: number[]
+  translation?: number[]
+  rotation?: number[]
+  scale?: number[]
+  extensions?: { KHR_lights_punctual?: { light?: number } }
+}
+
+interface GltfLightDef {
+  name?: string
+  type?: string
+  intensity?: number
+  color?: number[]
+  extras?: {
+    s3d_light?: {
+      kind?: string
+      power?: number
+      color?: string
+      shadow?: boolean
+      size?: number
+    }
+  }
+}
+
+interface GltfJson {
+  accessors?: GltfAccessor[]
+  meshes?: GltfMesh[]
+  nodes?: GltfNode[]
+  scenes?: Array<{ nodes?: number[] }>
+  scene?: number
+  /** Spec placement for punctual-light defs (root-level). */
+  lights?: GltfLightDef[]
+  /** sand3d placement (also where three.js GLTFLoader._loadLight reads): extensions.KHR_lights_punctual.lights. */
+  extensions?: { KHR_lights_punctual?: { lights?: GltfLightDef[] } }
+}
+
+function identity(): Mat4 {
+  return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+}
+
+/** Column-major mat4 multiply: out = a · b. */
+function mul(a: Mat4, b: Mat4): Mat4 {
+  const out = new Array<number>(16)
+  for (let c = 0; c < 4; c++) {
+    for (let r = 0; r < 4; r++) {
+      let sum = 0
+      for (let k = 0; k < 4; k++) sum += a[k * 4 + r]! * b[c * 4 + k]!
+      out[c * 4 + r] = sum
+    }
+  }
+  return out
+}
+
+/** Compose translation · rotation(quaternion xyzw) · scale, column-major. */
+function fromTRS(
+  t: number[] | undefined,
+  q: number[] | undefined,
+  s: number[] | undefined,
+): Mat4 {
+  const tx = t?.[0] ?? 0
+  const ty = t?.[1] ?? 0
+  const tz = t?.[2] ?? 0
+  const sx = s?.[0] ?? 1
+  const sy = s?.[1] ?? 1
+  const sz = s?.[2] ?? 1
+  const [qx = 0, qy = 0, qz = 0, qw = 1] = q ?? []
+
+  const x2 = qx + qx
+  const y2 = qy + qy
+  const z2 = qz + qz
+  const wx = qw * x2
+  const wy = qw * y2
+  const wz = qw * z2
+  const xx = qx * x2
+  const xy = qx * y2
+  const xz = qx * z2
+  const yy = qy * y2
+  const yz = qy * z2
+  const zz = qz * z2
+
+  // column-major: te[c*4+r]; rotation rows follow the standard R.
+  return [
+    (1 - (yy + zz)) * sx, (xy + wz) * sx, (xz - wy) * sx, 0,
+    (xy - wz) * sy, (1 - (xx + zz)) * sy, (yz + wx) * sy, 0,
+    (xz + wy) * sz, (yz - wx) * sz, (1 - (xx + yy)) * sz, 0,
+    tx, ty, tz, 1,
+  ]
+}
+
+function nodeMatrix(node: GltfNode): Mat4 {
+  if (node.matrix && node.matrix.length === 16) return node.matrix.slice()
+  return fromTRS(node.translation, node.rotation, node.scale)
+}
+
+function transformPoint(m: Mat4, p: [number, number, number]): [number, number, number] {
+  const [x, y, z] = p
+  return [
+    m[0]! * x + m[4]! * y + m[8]! * z + m[12]!,
+    m[1]! * x + m[5]! * y + m[9]! * z + m[13]!,
+    m[2]! * x + m[6]! * y + m[10]! * z + m[14]!,
+  ]
+}
+
+function unionBbox(a: Bbox, b: Bbox): Bbox {
+  return {
+    min: [
+      Math.min(a.min[0], b.min[0]),
+      Math.min(a.min[1], b.min[1]),
+      Math.min(a.min[2], b.min[2]),
+    ],
+    max: [
+      Math.max(a.max[0], b.max[0]),
+      Math.max(a.max[1], b.max[1]),
+      Math.max(a.max[2], b.max[2]),
+    ],
+  }
+}
+
+/** Normalize -0 → +0: the harness walkJsonValue rejects -0 ("value is not
+ *  lossless JSON") and blanks the entire tool response. Extents touching an
+ *  axis plane (a part sitting exactly on z=0) produce -0 through the negation
+ *  below; every reported number passes through this gate. */
+function nz(v: number): number {
+  return v === 0 ? 0 : v
+}
+
+/**
+ * Convert a glTF (y-up, metres) bbox to sand3d convention (z-up, millimetres):
+ * sand3d(x, y, z) = glTF(x, -z, y) — see axis law in the module docblock.
+ */
+function gltfBoxToSand3dMm(box: Bbox): Bbox {
+  return {
+    min: [nz(box.min[0] * 1000), nz(-box.max[2] * 1000), nz(box.min[1] * 1000)],
+    max: [nz(box.max[0] * 1000), nz(-box.min[2] * 1000), nz(box.max[1] * 1000)],
+  }
+}
+
+/**
+ * Parse a GLB buffer and summarize named mesh parts with world-space
+ * bounding boxes in millimetres. Throws on malformed input.
+ */
+export function parseGlbSummary(input: Uint8Array | ArrayBuffer): GlbSummary {
+  const buf = input instanceof Uint8Array ? input : new Uint8Array(input)
+  if (buf.length < 12) throw new Error('glb: buffer shorter than 12-byte header')
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+  if (dv.getUint32(0, true) !== 0x46546c67) throw new Error('glb: bad magic (not glTF)')
+  const version = dv.getUint32(4, true)
+  if (version !== 2) throw new Error(`glb: unsupported version ${version}`)
+  const totalLength = dv.getUint32(8, true)
+  if (totalLength > buf.length) throw new Error('glb: declared length exceeds buffer')
+
+  let json: GltfJson | null = null
+  let offset = 12
+  while (offset + 8 <= totalLength) {
+    const chunkLength = dv.getUint32(offset, true)
+    const chunkType = dv.getUint32(offset + 4, true)
+    const dataStart = offset + 8
+    if (dataStart + chunkLength > buf.length) throw new Error('glb: chunk exceeds buffer')
+    if (chunkType === 0x4e4f534a) {
+      json = JSON.parse(new TextDecoder().decode(buf.subarray(dataStart, dataStart + chunkLength))) as GltfJson
+    }
+    offset = dataStart + chunkLength + ((4 - (chunkLength % 4)) % 4)
+  }
+  if (!json) throw new Error('glb: no JSON chunk found')
+
+  const accessors = json.accessors ?? []
+  const meshes = json.meshes ?? []
+  const nodes = json.nodes ?? []
+
+  // Punctual lights: sand3d writes defs under extensions.KHR_lights_punctual.lights
+  // (the same place three.js GLTFLoader._loadLight reads them); the glTF spec
+  // location is a root-level `lights` — accept both placements.
+  const lightDefs: GltfLightDef[] =
+    json.extensions?.KHR_lights_punctual?.lights ?? json.lights ?? []
+  const lights: GlbLight[] = []
+
+  // per-mesh local bbox (metres) from POSITION accessor min/max, unioned over primitives
+  const meshLocal: Array<Bbox | null> = meshes.map((mesh) => {
+    let box: Bbox | null = null
+    for (const prim of mesh.primitives ?? []) {
+      const posIndex = prim.attributes?.POSITION
+      if (posIndex === undefined) continue
+      const acc = accessors[posIndex]
+      if (!acc?.min || !acc?.max || acc.min.length < 3 || acc.max.length < 3) continue
+      const primBox: Bbox = {
+        min: [acc.min[0]!, acc.min[1]!, acc.min[2]!],
+        max: [acc.max[0]!, acc.max[1]!, acc.max[2]!],
+      }
+      box = box ? unionBbox(box, primBox) : primBox
+    }
+    return box
+  })
+
+  const parts: GlbPart[] = []
+  const sceneIndex = json.scene ?? 0
+  const sceneRoots = json.scenes?.[sceneIndex]?.nodes ?? []
+
+  const visit = (nodeIndex: number, parentMatrix: Mat4): void => {
+    if (nodeIndex < 0 || nodeIndex >= nodes.length) return
+    const node = nodes[nodeIndex]!
+    const world = mul(parentMatrix, nodeMatrix(node))
+    if (node.mesh !== undefined && node.mesh < meshes.length) {
+      const local = meshLocal[node.mesh]
+      if (local) {
+        // transform the 8 local-bbox corners into world space
+        const corners: Array<[number, number, number]> = []
+        for (const cx of [local.min[0], local.max[0]]) {
+          for (const cy of [local.min[1], local.max[1]]) {
+            for (const cz of [local.min[2], local.max[2]]) {
+              corners.push([cx, cy, cz])
+            }
+          }
+        }
+        let worldBox: Bbox | null = null
+        for (const corner of corners) {
+          const p = transformPoint(world, corner)
+          worldBox = worldBox
+            ? {
+                min: [
+                  Math.min(worldBox.min[0], p[0]),
+                  Math.min(worldBox.min[1], p[1]),
+                  Math.min(worldBox.min[2], p[2]),
+                ],
+                max: [
+                  Math.max(worldBox.max[0], p[0]),
+                  Math.max(worldBox.max[1], p[1]),
+                  Math.max(worldBox.max[2], p[2]),
+                ],
+              }
+            : { min: p, max: p }
+        }
+        parts.push({
+          // naming law: node names come from the verb's `name` arg — node.name is authoritative
+          name: node.name || meshes[node.mesh]!.name || `mesh_${node.mesh}`,
+          bboxMm: gltfBoxToSand3dMm(worldBox!),
+        })
+      }
+    }
+    const lightIdx = node.extensions?.KHR_lights_punctual?.light
+    if (lightIdx !== undefined && lightDefs[lightIdx] !== undefined) {
+      const def = lightDefs[lightIdx]!
+      const p = transformPoint(world, [0, 0, 0])
+      const s3d = def.extras?.s3d_light
+      lights.push({
+        name: node.name || def.name || `light_${lightIdx}`,
+        type: def.type ?? s3d?.kind ?? null,
+        powerLm: s3d?.power ?? (def.intensity !== undefined ? def.intensity * 4 * Math.PI : null),
+        intensityCd: def.intensity ?? null,
+        colorHex: s3d?.color ?? null,
+        shadow: s3d?.shadow ?? null,
+        positionMm: [nz(p[0] * 1000), nz(-p[2] * 1000), nz(p[1] * 1000)],
+      })
+    }
+    for (const child of node.children ?? []) visit(child, world)
+  }
+
+  for (const root of sceneRoots) visit(root, identity())
+
+  let total: Bbox | null = null
+  for (const part of parts) total = total ? unionBbox(total, part.bboxMm) : part.bboxMm
+
+  return { parts, lights, totalBboxMm: total }
+}

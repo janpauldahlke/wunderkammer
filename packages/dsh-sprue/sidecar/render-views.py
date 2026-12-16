@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Render the four canonical Dust views (A/B/C/D) of a .glb/.stl for
+Four-Views reverse-engineering mode. Stdlib + bpy only; stdout JSON receipt.
+
+Canonical angles (dust-sand3d-research.md):
+    A: az  45° el +35.26°   B: az 225° el +35.26°
+    C: az 135° el -35.26°   D: az 315° el -35.26°
+
+Usage:
+    python render-views.py <input.glb|input.stl> --out-dir DIR [--size 512]
+"""
+import argparse
+import json
+import math
+import pathlib
+import sys
+
+CANON = [("A", 45.0, 35.26), ("B", 225.0, 35.26), ("C", 135.0, -35.26), ("D", 315.0, -35.26)]
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(description="Render 4 canonical views of a mesh.")
+    ap.add_argument("input", type=pathlib.Path)
+    ap.add_argument("--out-dir", type=pathlib.Path, required=True)
+    ap.add_argument("--size", type=int, default=512)
+    args = ap.parse_args(argv)
+
+    if not args.input.exists():
+        print(json.dumps({"ok": False, "error": f"input not found: {args.input}"}))
+        return 5
+    suffix = args.input.suffix.lower()
+    if suffix not in (".glb", ".gltf", ".stl"):
+        print(json.dumps({"ok": False, "error": f"unsupported input type {suffix}"}))
+        return 5
+
+    import bpy
+    import mathutils
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+
+    if suffix in (".glb", ".gltf"):
+        bpy.ops.import_scene.gltf(filepath=str(args.input))
+    else:
+        bpy.ops.wm.stl_import(filepath=str(args.input))
+
+    # world-space bbox over all mesh objects
+    mins = [1e18] * 3
+    maxs = [-1e18] * 3
+    mesh_count = 0
+    for ob in bpy.data.objects:
+        if ob.type != "MESH":
+            continue
+        mesh_count += 1
+        for corner in ob.bound_box:
+            wc = ob.matrix_world @ mathutils.Vector(corner)
+            for i in range(3):
+                mins[i] = min(mins[i], wc[i])
+                maxs[i] = max(maxs[i], wc[i])
+    if mesh_count == 0:
+        print(json.dumps({"ok": False, "error": "no mesh objects in input"}))
+        return 3
+
+    center = mathutils.Vector([(mins[i] + maxs[i]) / 2 for i in range(3)])
+    diag = mathutils.Vector([maxs[i] - mins[i] for i in range(3)]).length
+    radius = diag * 1.6 + 1e-6
+
+    # white world + sun (Dust images are flattened onto white anyway)
+    if scene.world is None:
+        scene.world = bpy.data.worlds.new("World")
+    world = scene.world
+    world.use_nodes = True
+    bg = world.node_tree.nodes.get("Background")
+    if bg is not None:
+        bg.inputs[0].default_value = (1.0, 1.0, 1.0, 1.0)
+        bg.inputs[1].default_value = 1.0
+
+    sun_data = bpy.data.lights.new("Sun", type="SUN")
+    sun_data.energy = 3.0
+    sun = bpy.data.objects.new("Sun", sun_data)
+    scene.collection.objects.link(sun)
+    sun.rotation_euler = (math.radians(50.0), 0.0, math.radians(30.0))
+
+    scene.render.engine = "BLENDER_EEVEE"  # 5.2 id; BLENDER_EEVEE_NEXT does not exist
+    scene.render.resolution_x = args.size
+    scene.render.resolution_y = args.size
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.film_transparent = False
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    views = []
+    for label, az_deg, el_deg in CANON:
+        az = math.radians(az_deg)
+        el = math.radians(el_deg)
+        loc = center + mathutils.Vector((
+            radius * math.cos(el) * math.cos(az),
+            radius * math.cos(el) * math.sin(az),
+            radius * math.sin(el),
+        ))
+        cam_data = bpy.data.cameras.new(f"Cam{label}")
+        cam = bpy.data.objects.new(f"Cam{label}", cam_data)
+        scene.collection.objects.link(cam)
+        cam.location = loc
+        direction = center - loc
+        cam.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+        scene.camera = cam
+
+        out_path = args.out_dir / f"view-{label}.png"
+        scene.render.filepath = str(out_path)
+        bpy.ops.render.render(write_still=True)
+        views.append(str(out_path))
+
+    print(json.dumps({
+        "ok": True,
+        "views": views,
+        "size": args.size,
+        "center": [round(v, 4) for v in center],
+        "diag": round(diag, 4),
+        "meshes": mesh_count,
+    }))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

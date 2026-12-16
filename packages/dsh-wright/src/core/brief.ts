@@ -1,0 +1,132 @@
+/**
+ * dsh-wright pure core — compaction-proof SceneBrief + hard .dsh/* store shield.
+ */
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { join, normalize } from 'node:path'
+
+export type StudioMode = 'plan' | 'build' | 'review'
+export type LockAuthority = 'auto' | 'human'
+
+export interface SceneBrief {
+  rev: number
+  mode: StudioMode
+  lockedBy: LockAuthority
+  goal: string
+  scale: string
+  zones: string[]
+  palette: string[]
+  constraints: string[]
+  pinnedAssets: string[]
+  updatedAt: string
+}
+
+const PROTECTED_RE = /(?:^|[/\\])\.dsh(?:[/\\](?:sprue|kitbox|plinth|wright)(?:[/\\]|$)|$)/i
+const MUTATING_FS_TOOLS = new Set(['write', 'edit', 'apply_patch'])
+
+let tmpSeq = 0
+
+async function atomicWrite(path: string, content: string): Promise<void> {
+  const tmp = `${path}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`
+  try {
+    await writeFile(tmp, content, 'utf8')
+    await rename(tmp, path)
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => undefined)
+    throw err
+  }
+}
+
+export function isProtectedStorePath(rawPath: unknown): boolean {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) return false
+  const norm = normalize(rawPath.trim())
+  return PROTECTED_RE.test(norm)
+}
+
+export function checkStoreShield(toolName: string, args: Record<string, unknown> | null | undefined): string | null {
+  if (!MUTATING_FS_TOOLS.has(toolName)) return null
+  const candidate = args?.file_path ?? args?.path ?? args?.target
+  if (isProtectedStorePath(candidate)) {
+    return `dsh-wright store shield: direct ${toolName} on protected Wunderkammer store (${String(candidate)}) is forbidden — use sprue_*, kitbox_*, plinth_*, or wright_* tools instead`
+  }
+  return null
+}
+
+export function createDefaultBrief(): SceneBrief {
+  return {
+    rev: 0,
+    mode: 'build',
+    lockedBy: 'auto',
+    goal: '',
+    scale: 'z-up mm',
+    zones: [],
+    palette: [],
+    constraints: [],
+    pinnedAssets: [],
+    updatedAt: new Date().toISOString(),
+  }
+}
+
+/** Render compact <= 560-char KV-cache-safe SceneBrief compass. */
+export function renderCompass(brief: SceneBrief): string {
+  const parts = [
+    `[WUNDERKAMMER · ${brief.mode.toUpperCase()}${brief.lockedBy === 'human' ? ' (PINNED)' : ''}]`,
+    brief.goal ? `Goal: ${brief.goal}` : null,
+    brief.scale ? `Scale: ${brief.scale}` : null,
+    brief.zones.length > 0 ? `Zones: ${brief.zones.join(', ')}` : null,
+    brief.palette.length > 0 ? `Palette: ${brief.palette.join(', ')}` : null,
+    brief.pinnedAssets.length > 0 ? `Kitbox: ${brief.pinnedAssets.slice(0, 12).join(', ')}` : null,
+    brief.constraints.length > 0 ? `Rules: ${brief.constraints.join('; ')}` : null,
+  ].filter(Boolean)
+  const text = parts.join(' | ')
+  return text.length > 560 ? `${text.slice(0, 557)}...` : text
+}
+
+export class WrightStore {
+  readonly rootDir: string
+  private writeChain: Promise<void> = Promise.resolve()
+
+  constructor(rootDir: string) {
+    this.rootDir = rootDir
+  }
+
+  private withLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.writeChain
+    let release!: () => void
+    this.writeChain = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    return prev.then(fn).finally(release)
+  }
+
+  private statePath(): string {
+    return join(this.rootDir, 'state.json')
+  }
+
+  async read(): Promise<SceneBrief> {
+    try {
+      const raw = await readFile(this.statePath(), 'utf8')
+      const parsed = JSON.parse(raw) as Partial<SceneBrief>
+      return { ...createDefaultBrief(), ...parsed }
+    } catch {
+      return createDefaultBrief()
+    }
+  }
+
+  async update(patch: Partial<Omit<SceneBrief, 'rev' | 'updatedAt'>>, actor: LockAuthority = 'auto'): Promise<SceneBrief> {
+    return this.withLock(async () => {
+      const cur = await this.read()
+      if (patch.mode && patch.mode !== cur.mode && cur.lockedBy === 'human' && actor === 'auto') {
+        throw new Error(`dsh-wright: mode is pinned to "${cur.mode}" by human — cannot shift to "${patch.mode}" automatically`)
+      }
+      const next: SceneBrief = {
+        ...cur,
+        ...patch,
+        rev: cur.rev + 1,
+        updatedAt: new Date().toISOString(),
+      }
+      await mkdir(this.rootDir, { recursive: true })
+      await atomicWrite(this.statePath(), JSON.stringify(next, null, 2))
+      return next
+    })
+  }
+}

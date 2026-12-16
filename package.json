@@ -1,0 +1,58 @@
+{
+  "name": "wunderkammer",
+  "version": "0.1.0",
+  "description": "Wunderkammer — A zero-fork parametric 3D model-kit & diorama Studio built on DeepSeek Harness (dsh-sprue · dsh-kitbox · dsh-plinth · dsh-wright · dsh-wunderkammer-shell).",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "README.md",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/janpauldahlke/wunderkammer.git"
+  },
+  "homepage": "https://github.com/janpauldahlke/wunderkammer#readme",
+  "bugs": {
+    "url": "https://github.com/janpauldahlke/wunderkammer/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "start": "./scripts/start-studio.sh",
+    "sync:studio": "./scripts/start-studio.sh --sync-packages",
+    "build": "pnpm run build:packages",
+    "build:packages": "pnpm --filter \"./packages/*\" --if-present run build && pnpm --filter dsh-build-tools --if-present run typecheck",
+    "test": "node --test \"test/**/*.test.mjs\" && pnpm run test:packages",
+    "test:packages": "pnpm --filter \"./packages/*\" --workspace-concurrency=1 --if-present run test",
+    "verify:conformance": "node ./scripts/verify-conformance.mjs",
+    "prepublishOnly": "pnpm run build && pnpm test && pnpm run verify:conformance"
+  },
+  "packageManager": "pnpm@11.28.5",
+  "keywords": [
+    "wunderkammer",
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "cordis",
+    "sand3d",
+    "3d-studio",
+    "parametric-cad",
+    "diorama",
+    "model-kit"
+  ],
+  "author": {
+    "name": "Jan (HagbardCeline)",
+    "email": "janpauldahlke@gmail.com"
+  },
+  "license": "AGPL-3.0-or-later",
+  "engines": {
+    "node": ">=20"
+  }
+}

@@ -1,0 +1,206 @@
+/**
+ * dsh-sprue host config — pure resolution (testable, zero I/O beyond env).
+ *
+ * MVP law (handover L33): the LLM is a pluggable OpenAI-compatible
+ * `draft_provider` — never hardcoded. Model identity lives only here, in
+ * config; defaults point at the local Dust 4B endpoint but every value is
+ * overridable via plugin config or SPRUE_* env.
+ *
+ * Storage law: sprue writes only under its own namespace —
+ * store `$DSH_HOME/sprue/<model-id>/`, exports `<cwd>/sprue-exports/`
+ * (both overridable). Never any other plugin's directory.
+ */
+import { existsSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+export interface SprueProviderConfig {
+  /** OpenAI-compatible base URL, e.g. http://127.0.0.1:8080/v1. */
+  baseUrl: string
+  /** Optional model id; the server default applies when omitted. */
+  model?: string
+  apiKey?: string
+  /** Override the fixed Sandflow system message only for experiments. */
+  systemMessage?: string
+}
+
+export interface SpruePilotConfig {
+  /** OpenAI-compatible VLM base URL, e.g. http://127.0.0.1:8080/v1. */
+  baseUrl: string
+  /** Optional model id; the server default applies when omitted. */
+  model?: string
+  apiKey?: string
+  /** Verdict completion cap (reasoning models need headroom). */
+  maxTokens: number
+  /** Max verdict shots per revision before the model must change. */
+  maxShots: number
+}
+
+export interface SprueConfig {
+  provider: SprueProviderConfig
+  /** Pilot (visual QA VLM); null when unconfigured. Distinct model from provider. */
+  pilot?: SpruePilotConfig | null
+  /** Program store root (per-design dirs live underneath). */
+  storeDir: string
+  /** Export destination for sprue_export / the client Export menu. */
+  exportDir: string
+  pythonBin: string
+  runnerPath: string
+  exportMeshPath: string
+  sidecarTimeoutMs: number
+  maxTokens: number
+  temperature: number
+  /** Default parallel Best-of-N draft shots (1 = single slot; 2–4 = parallel race). */
+  draftShots?: number
+  maxUploadBytes: number
+}
+
+const KNOWN_KEYS = new Set([
+  'draftProvider',
+  'draft_provider',
+  'provider',
+  'pilotProvider',
+  'pilot_provider',
+  'pilot',
+  'storeDir',
+  'exportDir',
+  'pythonBin',
+  'runnerPath',
+  'exportMeshPath',
+  'sidecarTimeoutMs',
+  'maxTokens',
+  'temperature',
+  'draftShots',
+  'maxUploadBytes',
+])
+
+const PROVIDER_KEYS = new Set(['baseUrl', 'model', 'apiKey', 'systemMessage'])
+
+const PILOT_KEYS = new Set(['baseUrl', 'model', 'apiKey', 'maxTokens', 'maxShots'])
+
+/** Plugin root = parent of lib/ (the host bundle is lib/index.js). */
+export function pluginRoot(): string {
+  return dirname(dirname(fileURLToPath(import.meta.url)))
+}
+
+function str(v: unknown): string | undefined {
+  return typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined
+}
+
+function num(v: unknown): number | undefined {
+  if (typeof v === 'number' && Number.isFinite(v)) return v
+  if (typeof v === 'string' && v.trim().length > 0) {
+    const n = Number(v)
+    if (Number.isFinite(n)) return n
+  }
+  return undefined
+}
+
+function intInRange(v: number, min: number, max: number, label: string): number {
+  const n = Math.trunc(v)
+  if (n < min || n > max) throw new Error(`sprue config: ${label} must be an integer in [${min}, ${max}], got ${v}`)
+  return n
+}
+
+export function resolveSprueConfig(
+  raw?: Record<string, unknown> | null,
+  env: NodeJS.ProcessEnv = process.env,
+): SprueConfig {
+  const src = raw ?? {}
+  for (const key of Object.keys(src)) {
+    if (!KNOWN_KEYS.has(key)) throw new Error(`sprue config: unknown key "${key}"`)
+  }
+  const rawProvider = (src.draftProvider ?? src.draft_provider ?? src.provider ?? {}) as Record<string, unknown>
+  if (rawProvider === null || typeof rawProvider !== 'object') {
+    throw new Error('sprue config: draftProvider must be an object')
+  }
+  for (const key of Object.keys(rawProvider)) {
+    if (!PROVIDER_KEYS.has(key)) throw new Error(`sprue config: unknown draftProvider key "${key}"`)
+  }
+
+  // Pilot (visual QA VLM) — optional, and a distinct model from the draft
+  // provider (e.g. Dust drafts, Qwen4 pilots). No default baseUrl: when
+  // absent, sprue_pilot reports an actionable config error instead of
+  // silently judging with the drafting model.
+  const rawPilot = (src.pilotProvider ?? src.pilot_provider ?? src.pilot ?? {}) as Record<string, unknown>
+  if (rawPilot === null || typeof rawPilot !== 'object') {
+    throw new Error('sprue config: pilotProvider must be an object')
+  }
+  for (const key of Object.keys(rawPilot)) {
+    if (!PILOT_KEYS.has(key)) throw new Error(`sprue config: unknown pilotProvider key "${key}"`)
+  }
+  let pilot: SpruePilotConfig | null = null
+  const pilotBaseUrl = str(rawPilot.baseUrl) ?? str(env.SPRUE_PILOT_BASE_URL)
+  if (pilotBaseUrl !== undefined) {
+    if (!/^https?:\/\//i.test(pilotBaseUrl)) {
+      throw new Error(`sprue config: pilotProvider.baseUrl must be an http(s) URL, got "${pilotBaseUrl}"`)
+    }
+    const pilotModel = str(rawPilot.model) ?? str(env.SPRUE_PILOT_MODEL)
+    const pilotApiKey = str(rawPilot.apiKey) ?? str(env.SPRUE_PILOT_API_KEY)
+    pilot = {
+      baseUrl: pilotBaseUrl,
+      ...(pilotModel !== undefined ? { model: pilotModel } : {}),
+      ...(pilotApiKey !== undefined ? { apiKey: pilotApiKey } : {}),
+      maxTokens: intInRange(
+        num(rawPilot.maxTokens) ?? num(env.SPRUE_PILOT_MAX_TOKENS) ?? 2_800,
+        256,
+        8_192,
+        'pilotProvider.maxTokens',
+      ),
+      maxShots: intInRange(
+        num(rawPilot.maxShots) ?? num(env.SPRUE_PILOT_MAX_SHOTS) ?? 3,
+        1,
+        20,
+        'pilotProvider.maxShots',
+      ),
+    }
+  }
+
+  const baseUrl =
+    str(rawProvider.baseUrl) ?? str(env.SPRUE_DRAFT_BASE_URL) ?? 'http://127.0.0.1:8080/v1'
+  if (!/^https?:\/\//i.test(baseUrl)) {
+    throw new Error(`sprue config: draftProvider.baseUrl must be an http(s) URL, got "${baseUrl}"`)
+  }
+
+  const dshHome = str(env.DSH_HOME) ?? join(homedir(), '.dsh')
+  const storeDirRaw = str(src.storeDir) ?? str(env.SPRUE_STORE_DIR) ?? join(dshHome, 'sprue')
+  const storeDir = resolve(storeDirRaw)
+  if (!isAbsolute(storeDir)) throw new Error('sprue config: storeDir must resolve to an absolute path')
+
+  const exportDir = resolve(str(src.exportDir) ?? str(env.SPRUE_EXPORT_DIR) ?? join(process.cwd(), 'sprue-exports'))
+  const root = pluginRoot()
+  const model = str(rawProvider.model) ?? str(env.SPRUE_DRAFT_MODEL)
+  const apiKey = str(rawProvider.apiKey) ?? str(env.SPRUE_DRAFT_API_KEY)
+  const systemMessage = str(rawProvider.systemMessage)
+
+  return {
+    provider: {
+      baseUrl,
+      ...(model !== undefined ? { model } : {}),
+      ...(apiKey !== undefined ? { apiKey } : {}),
+      ...(systemMessage !== undefined ? { systemMessage } : {}),
+    },
+    pilot,
+    storeDir,
+    exportDir,
+    pythonBin: (() => {
+      const explicit = str(src.pythonBin) ?? str(env.SPRUE_SIDECAR_PYTHON)
+      if (explicit) return explicit
+      const managed = join(dshHome, 'sprue', 'runtime', 'bin', 'python')
+      if (existsSync(managed)) return managed
+      return join(root, 'sidecar', 'venv', 'bin', 'python')
+    })(),
+    runnerPath: str(src.runnerPath) ?? join(root, 'sidecar', 'runner.py'),
+    exportMeshPath: str(src.exportMeshPath) ?? join(root, 'sidecar', 'export-mesh.py'),
+    sidecarTimeoutMs: intInRange(num(src.sidecarTimeoutMs) ?? num(env.SPRUE_SIDECAR_TIMEOUT_MS) ?? 30_000, 1_000, 600_000, 'sidecarTimeoutMs'),
+    maxTokens: intInRange(num(src.maxTokens) ?? 1_200, 1, 8_192, 'maxTokens'),
+    temperature: (() => {
+      const t = num(src.temperature) ?? num(env.SPRUE_DRAFT_TEMPERATURE) ?? 0.6
+      if (t < 0 || t > 2) throw new Error(`sprue config: temperature must be in [0, 2], got ${t}`)
+      return t
+    })(),
+    draftShots: intInRange(num(src.draftShots) ?? num(env.SPRUE_DRAFT_SHOTS) ?? 1, 1, 4, 'draftShots'),
+    maxUploadBytes: intInRange(num(src.maxUploadBytes) ?? 64 * 1024 * 1024, 1, 512 * 1024 * 1024, 'maxUploadBytes'),
+  }
+}

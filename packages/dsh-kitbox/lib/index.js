@@ -1,0 +1,361 @@
+// src/host/index.ts
+import { homedir } from "node:os";
+import { join as join2, resolve } from "node:path";
+
+// src/core/store.ts
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+var SLUG_RE = /^[a-z][a-z0-9_-]{0,63}$/;
+var DEF_RE = /^def\s+([A-Za-z_]\w*)\s*\(/gm;
+var tmpSeq = 0;
+async function atomicWrite(path, content) {
+  const tmp = `${path}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
+  try {
+    await writeFile(tmp, content, "utf8");
+    await rename(tmp, path);
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => void 0);
+    throw err;
+  }
+}
+function normalizeSlug(raw) {
+  const s = raw.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "_").replace(/^_+/, "");
+  if (!SLUG_RE.test(s)) {
+    throw new Error(`kitbox: invalid asset slug ${JSON.stringify(raw)} (must start with a-z, allowed a-z0-9_-, max 64 chars)`);
+  }
+  return s;
+}
+function extractTopLevelDefs(source) {
+  const defs = [];
+  DEF_RE.lastIndex = 0;
+  let m;
+  while ((m = DEF_RE.exec(source)) !== null) {
+    defs.push(m[1]);
+  }
+  return defs;
+}
+var KitboxStore = class {
+  rootDir;
+  writeChain = Promise.resolve();
+  constructor(rootDir) {
+    this.rootDir = rootDir;
+  }
+  withLock(fn) {
+    const prev = this.writeChain;
+    let release;
+    this.writeChain = new Promise((resolve2) => {
+      release = resolve2;
+    });
+    return prev.then(fn).finally(release);
+  }
+  indexPath() {
+    return join(this.rootDir, "index.json");
+  }
+  assetPath(slug) {
+    return join(this.rootDir, "assets", `${slug}.py`);
+  }
+  async readIndex() {
+    try {
+      const raw = await readFile(this.indexPath(), "utf8");
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.version === 1 && parsed.assets && typeof parsed.assets === "object") {
+        return parsed;
+      }
+    } catch {
+    }
+    return { version: 1, assets: {} };
+  }
+  async writeIndex(idx) {
+    await mkdir(join(this.rootDir, "assets"), { recursive: true });
+    await atomicWrite(this.indexPath(), JSON.stringify(idx, null, 2));
+  }
+  async save(input) {
+    return this.withLock(async () => {
+      const slug = normalizeSlug(input.slug);
+      const source = input.source.trimEnd() + "\n";
+      const defs = extractTopLevelDefs(source);
+      if (defs.length === 0) {
+        throw new Error(`kitbox: asset "${slug}" contains no top-level def blocks`);
+      }
+      await mkdir(join(this.rootDir, "assets"), { recursive: true });
+      await atomicWrite(this.assetPath(slug), source);
+      const idx = await this.readIndex();
+      const meta = {
+        slug,
+        entryDef: defs[0],
+        defs,
+        tags: (input.tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean),
+        ...input.notes ? { notes: input.notes.trim() } : {},
+        ...input.bboxMm !== void 0 ? { bboxMm: input.bboxMm } : {},
+        chars: source.length,
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      idx.assets[slug] = meta;
+      await this.writeIndex(idx);
+      return meta;
+    });
+  }
+  async list(tag) {
+    const idx = await this.readIndex();
+    const cleanTag = tag?.trim().toLowerCase();
+    return Object.values(idx.assets).filter((a) => !cleanTag ? true : a.tags.includes(cleanTag)).sort((a, b) => a.slug.localeCompare(b.slug));
+  }
+  async get(slugRaw) {
+    const slug = normalizeSlug(slugRaw);
+    const idx = await this.readIndex();
+    const meta = idx.assets[slug];
+    if (!meta) return null;
+    try {
+      const source = await readFile(this.assetPath(slug), "utf8");
+      return { meta, source };
+    } catch {
+      return null;
+    }
+  }
+  async remove(slugRaw) {
+    return this.withLock(async () => {
+      const slug = normalizeSlug(slugRaw);
+      const idx = await this.readIndex();
+      if (!(slug in idx.assets)) return false;
+      delete idx.assets[slug];
+      await rm(this.assetPath(slug), { force: true });
+      await this.writeIndex(idx);
+      return true;
+    });
+  }
+};
+
+// src/host/index.ts
+var name = "dsh-kitbox";
+var inject = [];
+function msg(err) {
+  return err instanceof Error ? err.message : String(err);
+}
+function renderJson(_args, value) {
+  return [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }];
+}
+function sendJson(res, status, value) {
+  const body = JSON.stringify(value);
+  res.statusCode = status;
+  res.setHeader("cache-control", "no-store");
+  res.setHeader("content-type", "application/json; charset=utf-8");
+  res.setHeader("content-length", Buffer.byteLength(body));
+  res.end(body);
+}
+function withOptionalService(ctx, key, isValid, fn) {
+  const read = (c) => {
+    try {
+      const svc = c?.[key];
+      return isValid(svc) ? svc : void 0;
+    } catch {
+      return void 0;
+    }
+  };
+  if (typeof ctx.inject === "function") {
+    ctx.inject([key], (innerCtx) => {
+      const svc = read(innerCtx);
+      if (svc) fn(innerCtx, svc);
+    });
+  } else {
+    const svc = read(ctx);
+    if (svc) fn(ctx, svc);
+  }
+}
+function apply(ctx, rawConfig) {
+  const dshHome = process.env.DSH_HOME?.trim() || join2(homedir(), ".dsh-wunderkammer");
+  const storeDir = resolve(
+    typeof rawConfig?.storeDir === "string" && rawConfig.storeDir.trim() ? rawConfig.storeDir.trim() : process.env.KITBOX_STORE_DIR?.trim() || join2(dshHome, "kitbox")
+  );
+  const store = new KitboxStore(storeDir);
+  let spruePeer = null;
+  const errors = [];
+  const recordErr = (where, err) => {
+    errors.push({ at: (/* @__PURE__ */ new Date()).toISOString(), where, message: msg(err) });
+    if (errors.length > 50) errors.splice(0, errors.length - 50);
+  };
+  if (typeof ctx.provide === "function") {
+    try {
+      ctx.provide("kitbox", store);
+    } catch (err) {
+      recordErr("provide:kitbox", err);
+    }
+  }
+  withOptionalService(
+    ctx,
+    "sprue",
+    (v) => Boolean(v && typeof v.load === "function"),
+    (_c, svc) => {
+      spruePeer = svc;
+    }
+  );
+  const guard = async (where, run) => {
+    try {
+      return await run();
+    } catch (err) {
+      recordErr(where, err);
+      return { ok: false, error: msg(err) };
+    }
+  };
+  const toolDefs = [
+    {
+      name: "kitbox_save",
+      description: "[kitbox \xB7 vault] Save a named reusable Sand3D Musterst\xFCck asset (source Python with >=1 top-level def) into the Kitbox vault for later composition on dsh-plinth.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          slug: { type: "string", description: 'Unique asset slug (lowercase a-z0-9_-, e.g. "lamppost", "pine_tree").' },
+          source: { type: "string", description: "Complete Sand3D Python source defining the reusable asset." },
+          tags: { type: "array", items: { type: "string" }, description: 'Optional theme/zone tags (e.g. ["winter", "street"]).' },
+          notes: { type: "string", description: "Optional brief note about scale or anchor convention." }
+        },
+        required: ["slug", "source"]
+      },
+      output: { schema: { type: "object" }, render: renderJson },
+      execute: (args) => guard("kitbox_save", async () => ({
+        ok: true,
+        asset: await store.save({
+          slug: String(args.slug ?? ""),
+          source: String(args.source ?? ""),
+          ...Array.isArray(args.tags) ? { tags: args.tags.map(String) } : {},
+          ...typeof args.notes === "string" ? { notes: args.notes } : {}
+        })
+      }))
+    },
+    {
+      name: "kitbox_stash_current",
+      description: "[kitbox \xB7 vault] Stash the current active dsh-sprue single-object draft straight into the Kitbox vault by slug (captures program.py + measured bboxMm with zero manual copy-paste).",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          slug: { type: "string", description: 'Asset slug to save under (e.g. "gift_sled", "cafe_chair").' },
+          tags: { type: "array", items: { type: "string" }, description: "Optional theme/zone tags." },
+          notes: { type: "string", description: "Optional note." }
+        },
+        required: ["slug"]
+      },
+      output: { schema: { type: "object" }, render: renderJson },
+      execute: (args) => guard("kitbox_stash_current", async () => {
+        if (!spruePeer) {
+          return { ok: false, error: "dsh-sprue peer service unavailable \u2014 pass source to kitbox_save instead" };
+        }
+        const loaded = await spruePeer.load();
+        if (!loaded?.ok || typeof loaded.source !== "string") {
+          return { ok: false, error: loaded?.error ?? "no active sprue program to stash" };
+        }
+        const st = await spruePeer.state().catch(() => ({ totalBboxMm: null }));
+        const asset = await store.save({
+          slug: String(args.slug ?? ""),
+          source: loaded.source,
+          bboxMm: st?.totalBboxMm ?? null,
+          ...Array.isArray(args.tags) ? { tags: args.tags.map(String) } : {},
+          ...typeof args.notes === "string" ? { notes: args.notes } : {}
+        });
+        return { ok: true, fromRev: loaded.rev ?? null, asset };
+      })
+    },
+    {
+      name: "kitbox_list",
+      description: "[kitbox \xB7 vault] List all saved reusable Musterst\xFCck assets in the Kitbox (optionally filtered by tag).",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          tag: { type: "string", description: "Optional tag filter." }
+        }
+      },
+      output: { schema: { type: "object" }, render: renderJson },
+      execute: (args) => guard("kitbox_list", async () => {
+        const assets = await store.list(typeof args.tag === "string" ? args.tag : void 0);
+        return { ok: true, count: assets.length, assets };
+      })
+    },
+    {
+      name: "kitbox_get",
+      description: "[kitbox \xB7 vault] Read one Kitbox asset metadata and Sand3D source by slug.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          slug: { type: "string", description: "Asset slug to retrieve." }
+        },
+        required: ["slug"]
+      },
+      output: { schema: { type: "object" }, render: renderJson },
+      execute: (args) => guard("kitbox_get", async () => {
+        const found = await store.get(String(args.slug ?? ""));
+        if (!found) return { ok: false, error: `kitbox asset "${String(args.slug ?? "")}" not found` };
+        return { ok: true, ...found };
+      })
+    },
+    {
+      name: "kitbox_remove",
+      description: "[kitbox \xB7 vault] Remove an asset from the Kitbox vault by slug.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          slug: { type: "string", description: "Asset slug to delete." }
+        },
+        required: ["slug"]
+      },
+      output: { schema: { type: "object" }, render: renderJson },
+      execute: (args) => guard("kitbox_remove", async () => {
+        const removed = await store.remove(String(args.slug ?? ""));
+        return { ok: removed, slug: String(args.slug ?? "") };
+      })
+    }
+  ];
+  withOptionalService(
+    ctx,
+    "tools",
+    (v) => Boolean(v && typeof v.register === "function"),
+    (toolCtx, tools) => {
+      for (const def of toolDefs) {
+        const dispose = tools.register(def);
+        toolCtx.effect(() => dispose, `${name}: tool ${def.name}`);
+      }
+    }
+  );
+  withOptionalService(
+    ctx,
+    "webServer",
+    (v) => Boolean(v && typeof v.register === "function"),
+    (routeCtx, webServer) => {
+      const disposeHealth = webServer.register({
+        kind: "exact",
+        path: "/api/kitbox/health",
+        handler: async (_req, res) => {
+          const assets = await store.list();
+          sendJson(res, 200, {
+            ok: true,
+            plugin: name,
+            version: "0.1.0",
+            storeDir,
+            assetCount: assets.length,
+            sprueConnected: spruePeer !== null,
+            observerErrors: errors.length,
+            lastObserverError: errors[errors.length - 1] ?? null
+          });
+        }
+      });
+      routeCtx.effect(() => disposeHealth, `${name}: route /api/kitbox/health`);
+      const disposeList = webServer.register({
+        kind: "exact",
+        path: "/api/kitbox/assets",
+        handler: async (_req, res) => {
+          sendJson(res, 200, { ok: true, assets: await store.list() });
+        }
+      });
+      routeCtx.effect(() => disposeList, `${name}: route /api/kitbox/assets`);
+    }
+  );
+}
+export {
+  KitboxStore,
+  apply,
+  inject,
+  name
+};
+//# sourceMappingURL=index.js.map
