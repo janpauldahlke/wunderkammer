@@ -20,7 +20,8 @@ import {
   buildDustHeader,
   buildPartLocationHints,
   BuildCache,
-  compileProgram,
+  createHttpCompilerBackend,
+  createLocalPythonBackend,
   generateDraft,
   listParts,
   parseGlbSummary,
@@ -29,11 +30,10 @@ import {
   programKey,
   ProgramStore,
   requestPilotVerdict,
-  renderGlbViews,
   resolvePartContext,
-  runPythonScript,
   spliceContextDraft,
   type Bbox,
+  type CompilerBackend,
   type DraftProviderConfig,
   type GlbLight,
   type GlbPart,
@@ -72,9 +72,11 @@ export class ObserverTracker {
 }
 
 export interface SprueServiceDeps {
+  /** Injectable compiler backend (ADR-001); defaults to HTTP when cfg.compiler is set, else local Python. */
+  compiler?: CompilerBackend
   /** Injectable spawner (unit tests); defaults to child_process.spawn. */
   spawnFn?: SpawnFn
-  /** Injectable fetch for the draft provider (unit tests). */
+  /** Injectable fetch for the draft provider / pilot / HTTP compiler (unit tests). */
   fetchImpl?: typeof fetch
   /** Injectable GLB summary parser (unit tests count parse calls); defaults to the real parser. */
   parseGlbSummary?: typeof parseGlbSummary
@@ -206,11 +208,29 @@ export class SprueService {
     return prev.then(fn).finally(release)
   }
 
+  private readonly compiler: CompilerBackend
+
   constructor(cfg: SprueConfig, deps: SprueServiceDeps = {}) {
     this.cfg = cfg
     this.deps = deps
     this.modelId = deps.modelId ?? 'current'
     if (deps.modelId) this.activeLoaded = true
+    this.compiler =
+      deps.compiler ??
+      (cfg.compiler
+        ? createHttpCompilerBackend({
+            baseUrl: cfg.compiler.baseUrl,
+            ...(cfg.compiler.apiKey !== undefined ? { apiKey: cfg.compiler.apiKey } : {}),
+            timeoutMs: cfg.sidecarTimeoutMs,
+            ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+          })
+        : createLocalPythonBackend({
+            pythonBin: cfg.pythonBin,
+            runnerPath: cfg.runnerPath,
+            exportMeshPath: cfg.exportMeshPath,
+            timeoutMs: cfg.sidecarTimeoutMs,
+            ...(deps.spawnFn ? { spawnFn: deps.spawnFn } : {}),
+          }))
   }
 
   private activeSceneFile(): string {
@@ -252,15 +272,6 @@ export class SprueService {
     return this.store
   }
 
-  private sidecarCfg(timeoutMs?: number) {
-    return {
-      pythonBin: this.cfg.pythonBin,
-      runnerPath: this.cfg.runnerPath,
-      timeoutMs: timeoutMs ?? this.cfg.sidecarTimeoutMs,
-      spawnFn: this.deps.spawnFn,
-    }
-  }
-
   // ---------------------------------------------------------------- health
 
   async health(opts?: { probeProviders?: boolean }): Promise<Record<string, unknown>> {
@@ -288,15 +299,17 @@ export class SprueService {
         pilotProbe = await probeOpenAiEndpoint(this.cfg.pilot.baseUrl, fetchImpl)
       }
     }
+    const compilerHealth = await this.compiler.health({ probe: opts?.probeProviders })
     return {
       ok: true,
       plugin: PLUGIN_NAME,
       version: PLUGIN_VERSION,
       store: storeInfo,
+      compiler: compilerHealth,
       sidecar: {
         pythonBin: this.cfg.pythonBin,
-        available: existsSync(this.cfg.pythonBin),
-        runner: existsSync(this.cfg.runnerPath),
+        available: this.compiler.kind === 'http' ? compilerHealth.available : existsSync(this.cfg.pythonBin),
+        runner: this.compiler.kind === 'http' ? true : existsSync(this.cfg.runnerPath),
       },
       provider: {
         baseUrl: this.cfg.provider.baseUrl,
@@ -421,8 +434,8 @@ export class SprueService {
     }
     const buildKind = hasGlb ? 'glb' : 'stl'
     const inputPath = join(store.buildDir, `asset.${buildKind}`)
-    const views = await renderGlbViews(inputPath, store.stillsDir, {
-      ...this.sidecarCfg(Math.max(this.cfg.sidecarTimeoutMs, 120_000)),
+    const views = await this.compiler.renderViews(inputPath, store.stillsDir, {
+      timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 120_000),
     })
     if (!views.ok) {
       return { ok: false, rev: meta.rev, stage: views.stage ?? 'render', error: views.error ?? 'preview render failed' }
@@ -485,8 +498,8 @@ export class SprueService {
     }
     const buildKind = hasGlb ? 'glb' : 'stl'
     const inputPath = join(store.buildDir, `asset.${buildKind}`)
-    const views = await renderGlbViews(inputPath, store.stillsDir, {
-      ...this.sidecarCfg(Math.max(this.cfg.sidecarTimeoutMs, 120_000)),
+    const views = await this.compiler.renderViews(inputPath, store.stillsDir, {
+      timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 120_000),
     })
     if (!views.ok) {
       return { ok: false, rev: meta.rev, stage: views.stage ?? 'render', error: views.error ?? 'pilot render failed' }
@@ -695,7 +708,7 @@ export class SprueService {
         buildMs = 0
       } else {
         const t0 = Date.now()
-        const result = await compileProgram(program, this.sidecarCfg())
+        const result = await this.compiler.compile(program)
         if (!result.receipt.ok || !result.glb) {
           return {
             ok: false,
@@ -758,7 +771,7 @@ export class SprueService {
     const compiled = await Promise.all(
       programs.map(async (program) => {
         const t0 = Date.now()
-        const result = await compileProgram(program, this.sidecarCfg())
+        const result = await this.compiler.compile(program)
         return { program, result, buildMs: result.receipt.ms?.total ?? Date.now() - t0 }
       }),
     )
@@ -830,7 +843,7 @@ export class SprueService {
       buildMs = 0 // cache hit — no compilation happened
     } else {
       const t0 = Date.now()
-      const result = await compileProgram(current.source, this.sidecarCfg())
+      const result = await this.compiler.compile(current.source)
       if (!result.receipt.ok) {
         return {
           ok: false,
@@ -1142,8 +1155,8 @@ export class SprueService {
     let stills: string[] = []
     let renderError: string | undefined
     try {
-      const views = await renderGlbViews(join(store.buildDir, `asset.${ext}`), store.stillsDir, {
-        ...this.sidecarCfg(Math.max(this.cfg.sidecarTimeoutMs, 120_000)),
+      const views = await this.compiler.renderViews(join(store.buildDir, `asset.${ext}`), store.stillsDir, {
+        timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 120_000),
       })
       if (views.ok) stills = views.views ?? []
       else renderError = views.error ?? `render failed (${views.stage})`
@@ -1193,17 +1206,13 @@ export class SprueService {
     }
     if (format === 'stl' || format === 'obj') {
       const out = join(this.cfg.exportDir, `${safe}.${format}`)
-      const receipt = await runPythonScript(
-        this.cfg.exportMeshPath,
-        [inputPath, '--format', format, '--out', out],
-        this.sidecarCfg(),
-      )
+      const receipt = await this.compiler.exportMesh(inputPath, out, format)
       if (!receipt.ok) return { ok: false, stage: receipt.stage, error: receipt.error ?? 'export failed' }
       return { ok: true, format, path: out, bytes: receipt.bytes ?? null }
     }
     if (format === 'png') {
-      const views = await renderGlbViews(inputPath, this.cfg.exportDir, {
-        ...this.sidecarCfg(Math.max(this.cfg.sidecarTimeoutMs, 120_000)),
+      const views = await this.compiler.renderViews(inputPath, this.cfg.exportDir, {
+        timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 120_000),
       })
       if (!views.ok) return { ok: false, stage: views.stage, error: views.error ?? 'render failed' }
       return { ok: true, format, paths: views.views ?? [] }

@@ -37,10 +37,18 @@ export interface SpruePilotConfig {
   maxShots: number
 }
 
+export interface SprueCompilerConfig {
+  /** Standalone Sand3D HTTP compiler base URL (e.g. http://127.0.0.1:8083). */
+  baseUrl: string
+  apiKey?: string
+}
+
 export interface SprueConfig {
   provider: SprueProviderConfig
   /** Pilot (visual QA VLM); null when unconfigured. Distinct model from provider. */
   pilot?: SpruePilotConfig | null
+  /** Optional external HTTP compiler backend (ADR-001); null uses local Python sidecar. */
+  compiler?: SprueCompilerConfig | null
   /** Program store root (per-design dirs live underneath). */
   storeDir: string
   /** Export destination for sprue_export / the client Export menu. */
@@ -65,6 +73,9 @@ const KNOWN_KEYS = new Set([
   'pilotProvider',
   'pilot_provider',
   'pilot',
+  'compilerProvider',
+  'compiler_provider',
+  'compiler',
   'storeDir',
   'exportDir',
   'pythonBin',
@@ -81,6 +92,8 @@ const KNOWN_KEYS = new Set([
 const PROVIDER_KEYS = new Set(['baseUrl', 'model', 'apiKey', 'systemMessage'])
 
 const PILOT_KEYS = new Set(['baseUrl', 'model', 'apiKey', 'maxTokens', 'maxShots'])
+
+const COMPILER_KEYS = new Set(['baseUrl', 'apiKey'])
 
 /** Plugin root = parent of lib/ (the host bundle is lib/index.js). */
 export function pluginRoot(): string {
@@ -160,6 +173,26 @@ export function resolveSprueConfig(
     }
   }
 
+  const rawCompiler = (src.compilerProvider ?? src.compiler_provider ?? src.compiler ?? {}) as Record<string, unknown>
+  if (rawCompiler === null || typeof rawCompiler !== 'object') {
+    throw new Error('sprue config: compilerProvider must be an object')
+  }
+  for (const key of Object.keys(rawCompiler)) {
+    if (!COMPILER_KEYS.has(key)) throw new Error(`sprue config: unknown compilerProvider key "${key}"`)
+  }
+  let compiler: SprueCompilerConfig | null = null
+  const compilerBaseUrl = str(rawCompiler.baseUrl) ?? str(env.SPRUE_COMPILER_URL)
+  if (compilerBaseUrl !== undefined) {
+    if (!/^https?:\/\//i.test(compilerBaseUrl)) {
+      throw new Error(`sprue config: compilerProvider.baseUrl must be an http(s) URL, got "${compilerBaseUrl}"`)
+    }
+    const compilerApiKey = str(rawCompiler.apiKey) ?? str(env.SPRUE_COMPILER_API_KEY)
+    compiler = {
+      baseUrl: compilerBaseUrl,
+      ...(compilerApiKey !== undefined ? { apiKey: compilerApiKey } : {}),
+    }
+  }
+
   const baseUrl =
     str(rawProvider.baseUrl) ?? str(env.SPRUE_DRAFT_BASE_URL) ?? 'http://127.0.0.1:8080/v1'
   if (!/^https?:\/\//i.test(baseUrl)) {
@@ -185,6 +218,7 @@ export function resolveSprueConfig(
       ...(systemMessage !== undefined ? { systemMessage } : {}),
     },
     pilot,
+    compiler,
     storeDir,
     exportDir,
     pythonBin: (() => {

@@ -22,6 +22,8 @@ export interface SidecarConfig {
   runnerPath: string
   /** Hard timeout for the build; default 30_000 ms. */
   timeoutMs?: number
+  /** Explicit RNG seed passed to runner.py via --seed (default: omitted -> runner default 0). */
+  seed?: number
   env?: Record<string, string>
   /** Injectable spawner for unit tests; defaults to child_process.spawn. */
   spawnFn?: SpawnFn
@@ -230,7 +232,9 @@ export async function runRunner(
   outGlbPath: string,
   cfg: SidecarConfig,
 ): Promise<SidecarReceipt> {
-  return runPythonScript(cfg.runnerPath, [programPath, '-o', outGlbPath], cfg)
+  const args = [programPath, '-o', outGlbPath]
+  if (cfg.seed !== undefined) args.push('--seed', String(Math.trunc(cfg.seed)))
+  return runPythonScript(cfg.runnerPath, args, cfg)
 }
 
 /**
