@@ -29,15 +29,17 @@ test('rejects from-imports outside sand3d', () => {
   assert.equal(r.violations[0].rule, 'import')
 })
 
-test('allows numpy imports, still rejects random (guard law 2026-12-16)', () => {
+test('allows sand3d, numpy, math, and random imports; still rejects os/subprocess', () => {
   assert.equal(guardProgram('import numpy\nimport sand3d as s3d\n').ok, true)
   assert.equal(guardProgram('import numpy as np\n').ok, true)
   assert.equal(guardProgram('from numpy import linalg\n').ok, true)
+  assert.equal(guardProgram('import math\nfrom math import sin, pi\n').ok, true)
+  assert.equal(guardProgram('import random\nfrom random import uniform\n').ok, true)
   // from-import regression: the imported NAME must not be flagged as a module
   assert.equal(guardProgram('from sand3d import sphere\n').ok, true)
-  const r = guardProgram('import random\n')
+  const r = guardProgram('import pathlib\n')
   assert.equal(r.ok, false)
-  assert.match(r.violations[0].detail, /random/)
+  assert.match(r.violations[0].detail, /pathlib/)
 })
 
 test('rejects banned bare calls', () => {
@@ -72,7 +74,7 @@ test('reports multiple violations with line numbers', () => {
 
 test('formatViolations produces one human line', () => {
   const r = guardProgram('import os\n')
-  assert.equal(formatViolations(r), 'line 1: import of os is not allowed; only sand3d and numpy')
+  assert.equal(formatViolations(r), 'line 1: import of os is not allowed; only sand3d, numpy, math, and random')
 })
 
 test('L3: # inside hex color strings is not stripped as a comment, and from+import on same line is caught', () => {

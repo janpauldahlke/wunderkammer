@@ -171,18 +171,21 @@ export function SpruePane(): React.JSX.Element {
     }
   }, [])
 
-  const refreshAsset = useCallback(async (kind: 'glb' | 'stl') => {
+  const refreshAsset = useCallback(async (kind: 'glb' | 'stl', sig: string): Promise<boolean> => {
     const viewer = viewerRef.current
-    if (!viewer) return
+    if (!viewer) return false
     try {
-      const res = await fetch(kind === 'glb' ? '/api/sprue/glb' : '/api/sprue/asset')
-      if (!res.ok) return
+      const base = kind === 'glb' ? '/api/sprue/glb' : '/api/sprue/asset'
+      const res = await fetch(`${base}?v=${encodeURIComponent(sig)}`, { cache: 'no-store' })
+      if (!res.ok) return false
       const buf = await res.arrayBuffer()
       if (kind === 'glb') await viewer.loadGlb(buf)
       else viewer.loadStl(buf)
       viewer.setWireframe(wireframeRef.current)
-    } catch {
-      /* stage keeps the previous model */
+      return true
+    } catch (err) {
+      console.warn('[dsh-sprue] refreshAsset failed; will retry on next poll:', err)
+      return false
     }
   }, [])
 
@@ -195,11 +198,10 @@ export function SpruePane(): React.JSX.Element {
     try {
       const headers: Record<string, string> = {}
       if (etagRef.current) headers['if-none-match'] = etagRef.current
-      const res = await fetch('/api/sprue/state', { headers })
+      const res = await fetch('/api/sprue/state', { headers, cache: 'no-store' })
       if (res.status === 304) return
       if (!res.ok) return
       const nextEtag = res.headers.get('etag')
-      if (nextEtag) etagRef.current = nextEtag
       const next = (await res.json()) as SprueState
       // Skip the re-render when nothing changed: hand back the previous object
       // identity so React bails out. An unconditional setState here would
@@ -209,13 +211,23 @@ export function SpruePane(): React.JSX.Element {
       // sprue_import swaps refresh the viewer even when rev does not bump.
       const sig = `${next.activeScene ?? 'current'}:${next.rev}:${next.buildKind}:${next.buildStamp ?? ''}`
       if (sig !== lastSigRef.current) {
-        lastSigRef.current = sig
         if (next.buildKind === 'glb' || next.buildKind === 'stl') {
-          await refreshAsset(next.buildKind)
-        } else if (viewerRef.current?.stageKind() !== null) {
+          const ok = await refreshAsset(next.buildKind, sig)
+          if (ok) {
+            lastSigRef.current = sig
+            if (nextEtag) etagRef.current = nextEtag
+          } else {
+            // Do not cache the ETag when asset fetch/parse failed — next poll retries.
+            etagRef.current = ''
+          }
+          return
+        }
+        lastSigRef.current = sig
+        if (viewerRef.current?.stageKind() !== null) {
           viewerRef.current?.clearStage()
         }
       }
+      if (nextEtag) etagRef.current = nextEtag
     } catch {
       /* host unreachable — keep last known state */
     } finally {
@@ -229,14 +241,18 @@ export function SpruePane(): React.JSX.Element {
     return () => clearInterval(id)
   }, [poll])
 
-  // Catch up immediately when the tab becomes visible again, instead of
-  // waiting up to 2s for the next interval tick.
+  // Catch up immediately when the tab becomes visible or window regains focus,
+  // instead of waiting up to 2s for the next interval tick.
   useEffect(() => {
-    const onVisibility = () => {
+    const onWake = () => {
       if (!document.hidden) void poll()
     }
-    document.addEventListener('visibilitychange', onVisibility)
-    return () => document.removeEventListener('visibilitychange', onVisibility)
+    document.addEventListener('visibilitychange', onWake)
+    window.addEventListener('focus', onWake)
+    return () => {
+      document.removeEventListener('visibilitychange', onWake)
+      window.removeEventListener('focus', onWake)
+    }
   }, [poll])
 
   // ------------------------------------------------------------- actions

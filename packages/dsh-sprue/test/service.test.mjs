@@ -888,8 +888,8 @@ test('generate (2-slot parallel Best-of-N): survives 1 guard-rejected shot and k
     const body = JSON.parse(init.body)
     temps.push(body.temperature)
     call++
-    // Shot 1 violates AST guard (import random); Shot 2 is valid Sand3D
-    const content = call === 1 ? 'import random\nimport sand3d as s3d\ndef main(): return s3d.box("a",1,1,1)\n' : PROGRAM
+    // Shot 1 violates AST guard (import os); Shot 2 is valid Sand3D
+    const content = call === 1 ? 'import os\nimport sand3d as s3d\ndef main(): return s3d.box("a",1,1,1)\n' : PROGRAM
     return new Response(JSON.stringify({ choices: [{ message: { content }, finish_reason: 'stop' }] }), { status: 200 })
   }
   const svc = new SprueService(cfg, { spawnFn, fetchImpl })

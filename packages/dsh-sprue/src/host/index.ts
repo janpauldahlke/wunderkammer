@@ -246,7 +246,7 @@ function buildToolDefs(service: SprueService, observer: ObserverTracker): ToolDe
     {
       name: 'sprue_patch_part',
       description:
-        '[sprue · draft] Surgically patch one part’s enclosing `def` block (addressed by def name or GLB node name from @part:...) or replace the whole program when `part` is omitted, then auto-rebuild. New code may import only sand3d and numpy.',
+        '[sprue · draft] Surgically patch one part’s enclosing `def` block (addressed by def name or GLB node name from @part:...) or replace/seed the whole program when `part` is omitted, then auto-rebuild. New code may import only sand3d, numpy, math, and random.',
       parameters: {
         type: 'object',
         additionalProperties: false,

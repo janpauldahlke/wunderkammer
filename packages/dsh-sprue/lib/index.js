@@ -188,6 +188,8 @@ function stripCodeFences(text) {
 }
 
 // src/core/ast-guard.ts
+var ALLOWED_IMPORTS = /* @__PURE__ */ new Set(["sand3d", "numpy", "math", "random"]);
+var ALLOWED_IMPORTS_LABEL = "sand3d, numpy, math, and random";
 var BANNED_CALLS = /* @__PURE__ */ new Set(["eval", "exec", "compile", "__import__", "open", "input"]);
 var ALLOWED_DUNDER = /* @__PURE__ */ new Set(["__version__"]);
 function stripStringsAndComment(raw) {
@@ -205,22 +207,22 @@ function guardProgram(source) {
     let m;
     const lineWithoutFrom = line.replace(fromRe, (_full, mod) => {
       const root = mod.split(".")[0];
-      if (root !== "sand3d" && root !== "numpy") {
+      if (!ALLOWED_IMPORTS.has(root)) {
         violations.push({
           line: lineNo,
           rule: "import",
-          detail: `import of ${mod} is not allowed; only sand3d and numpy`
+          detail: `import of ${mod} is not allowed; only ${ALLOWED_IMPORTS_LABEL}`
         });
       }
       return " ";
     });
     while ((m = importRe.exec(lineWithoutFrom)) !== null) {
       const root = m[1].split(".")[0];
-      if (root !== "sand3d" && root !== "numpy") {
+      if (!ALLOWED_IMPORTS.has(root)) {
         violations.push({
           line: lineNo,
           rule: "import",
-          detail: `import of ${m[1]} is not allowed; only sand3d and numpy`
+          detail: `import of ${m[1]} is not allowed; only ${ALLOWED_IMPORTS_LABEL}`
         });
       }
     }
@@ -2191,14 +2193,14 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
     return this.withWriteLock(async () => {
       const store = await this.ensure();
       const current = await store.loadProgram();
-      if (!current) {
+      if (!current && input.part) {
         return { ok: false, stage: "store", error: "no program yet \u2014 call sprue_generate first" };
       }
       let next;
       try {
         next = input.part ? patchPartSource(current.source, input.part, input.source, { create: true }) : input.source;
       } catch (err) {
-        return { ok: false, rev: current.rev, stage: "patch", error: msg(err) };
+        return { ok: false, rev: current?.rev ?? 0, stage: "patch", error: msg(err) };
       }
       const rev = await store.saveProgram(next, input.note ?? (input.part ? `patch:${input.part}` : "patch:full"));
       return this.runBuild(store, rev);
@@ -2678,7 +2680,7 @@ function buildToolDefs(service, observer) {
     },
     {
       name: "sprue_patch_part",
-      description: "[sprue \xB7 draft] Surgically patch one part\u2019s enclosing `def` block (addressed by def name or GLB node name from @part:...) or replace the whole program when `part` is omitted, then auto-rebuild. New code may import only sand3d and numpy.",
+      description: "[sprue \xB7 draft] Surgically patch one part\u2019s enclosing `def` block (addressed by def name or GLB node name from @part:...) or replace/seed the whole program when `part` is omitted, then auto-rebuild. New code may import only sand3d, numpy, math, and random.",
       parameters: {
         type: "object",
         additionalProperties: false,

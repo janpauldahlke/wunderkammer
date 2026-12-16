@@ -899,16 +899,16 @@ export class SprueService {
     return this.withWriteLock(async () => {
       const store = await this.ensure()
       const current = await store.loadProgram()
-      if (!current) {
+      if (!current && input.part) {
         return { ok: false, stage: 'store', error: 'no program yet — call sprue_generate first' }
       }
       let next: string
       try {
         next = input.part
-          ? patchPartSource(current.source, input.part, input.source, { create: true })
+          ? patchPartSource(current!.source, input.part, input.source, { create: true })
           : input.source
       } catch (err) {
-        return { ok: false, rev: current.rev, stage: 'patch', error: msg(err) }
+        return { ok: false, rev: current?.rev ?? 0, stage: 'patch', error: msg(err) }
       }
       const rev = await store.saveProgram(next, input.note ?? (input.part ? `patch:${input.part}` : 'patch:full'))
       return this.runBuild(store, rev)

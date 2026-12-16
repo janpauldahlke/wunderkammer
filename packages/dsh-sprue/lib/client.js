@@ -35430,17 +35430,21 @@ function SpruePane() {
       viewer.dispose();
     };
   }, []);
-  const refreshAsset = (0, import_react.useCallback)(async (kind) => {
+  const refreshAsset = (0, import_react.useCallback)(async (kind, sig) => {
     const viewer = viewerRef.current;
-    if (!viewer) return;
+    if (!viewer) return false;
     try {
-      const res = await fetch(kind === "glb" ? "/api/sprue/glb" : "/api/sprue/asset");
-      if (!res.ok) return;
+      const base = kind === "glb" ? "/api/sprue/glb" : "/api/sprue/asset";
+      const res = await fetch(`${base}?v=${encodeURIComponent(sig)}`, { cache: "no-store" });
+      if (!res.ok) return false;
       const buf = await res.arrayBuffer();
       if (kind === "glb") await viewer.loadGlb(buf);
       else viewer.loadStl(buf);
       viewer.setWireframe(wireframeRef.current);
-    } catch {
+      return true;
+    } catch (err) {
+      console.warn("[dsh-sprue] refreshAsset failed; will retry on next poll:", err);
+      return false;
     }
   }, []);
   const poll = (0, import_react.useCallback)(async () => {
@@ -35450,22 +35454,30 @@ function SpruePane() {
     try {
       const headers = {};
       if (etagRef.current) headers["if-none-match"] = etagRef.current;
-      const res = await fetch("/api/sprue/state", { headers });
+      const res = await fetch("/api/sprue/state", { headers, cache: "no-store" });
       if (res.status === 304) return;
       if (!res.ok) return;
       const nextEtag = res.headers.get("etag");
-      if (nextEtag) etagRef.current = nextEtag;
       const next = await res.json();
       setState((prev) => prev !== null && JSON.stringify(prev) === JSON.stringify(next) ? prev : next);
       const sig = `${next.activeScene ?? "current"}:${next.rev}:${next.buildKind}:${next.buildStamp ?? ""}`;
       if (sig !== lastSigRef.current) {
-        lastSigRef.current = sig;
         if (next.buildKind === "glb" || next.buildKind === "stl") {
-          await refreshAsset(next.buildKind);
-        } else if (viewerRef.current?.stageKind() !== null) {
+          const ok = await refreshAsset(next.buildKind, sig);
+          if (ok) {
+            lastSigRef.current = sig;
+            if (nextEtag) etagRef.current = nextEtag;
+          } else {
+            etagRef.current = "";
+          }
+          return;
+        }
+        lastSigRef.current = sig;
+        if (viewerRef.current?.stageKind() !== null) {
           viewerRef.current?.clearStage();
         }
       }
+      if (nextEtag) etagRef.current = nextEtag;
     } catch {
     } finally {
       pollInFlightRef.current = false;
@@ -35477,11 +35489,15 @@ function SpruePane() {
     return () => clearInterval(id);
   }, [poll]);
   (0, import_react.useEffect)(() => {
-    const onVisibility = () => {
+    const onWake = () => {
       if (!document.hidden) void poll();
     };
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => document.removeEventListener("visibilitychange", onVisibility);
+    document.addEventListener("visibilitychange", onWake);
+    window.addEventListener("focus", onWake);
+    return () => {
+      document.removeEventListener("visibilitychange", onWake);
+      window.removeEventListener("focus", onWake);
+    };
   }, [poll]);
   const runAction = (0, import_react.useCallback)(
     async (kind, fn, okMsg) => {

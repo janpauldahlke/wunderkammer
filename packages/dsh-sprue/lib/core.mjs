@@ -55,6 +55,8 @@ function fitImageDimensions(width, height) {
 }
 
 // src/core/ast-guard.ts
+var ALLOWED_IMPORTS = /* @__PURE__ */ new Set(["sand3d", "numpy", "math", "random"]);
+var ALLOWED_IMPORTS_LABEL = "sand3d, numpy, math, and random";
 var BANNED_CALLS = /* @__PURE__ */ new Set(["eval", "exec", "compile", "__import__", "open", "input"]);
 var ALLOWED_DUNDER = /* @__PURE__ */ new Set(["__version__"]);
 function stripStringsAndComment(raw) {
@@ -72,22 +74,22 @@ function guardProgram(source) {
     let m;
     const lineWithoutFrom = line.replace(fromRe, (_full, mod) => {
       const root = mod.split(".")[0];
-      if (root !== "sand3d" && root !== "numpy") {
+      if (!ALLOWED_IMPORTS.has(root)) {
         violations.push({
           line: lineNo,
           rule: "import",
-          detail: `import of ${mod} is not allowed; only sand3d and numpy`
+          detail: `import of ${mod} is not allowed; only ${ALLOWED_IMPORTS_LABEL}`
         });
       }
       return " ";
     });
     while ((m = importRe.exec(lineWithoutFrom)) !== null) {
       const root = m[1].split(".")[0];
-      if (root !== "sand3d" && root !== "numpy") {
+      if (!ALLOWED_IMPORTS.has(root)) {
         violations.push({
           line: lineNo,
           rule: "import",
-          detail: `import of ${m[1]} is not allowed; only sand3d and numpy`
+          detail: `import of ${m[1]} is not allowed; only ${ALLOWED_IMPORTS_LABEL}`
         });
       }
     }

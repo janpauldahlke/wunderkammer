@@ -507,4 +507,24 @@ test('P2+P3: studioMode trims redundant store tools and sprue_scene + /api/sprue
   assert.equal(rClear.activeScene, 'garden_set')
   assert.equal(rClear.rev, 0)
   assert.equal(rClear.hasBuild, false)
+
+  // W1-01: on an empty/cleared stage, part-level patch rejects with stage=store,
+  // while full-program patch (used by kitbox_load & plinth_compose) seeds rev 1.
+  const patchTool = tools.find((t) => t.name === 'sprue_patch_part')
+  const partRes = await patchTool.execute({
+    part: 'rim',
+    source: 'def rim():\n    return s3d.box("r", 10, 10, 10)\n',
+  })
+  assert.equal(partRes.ok, false)
+  assert.equal(partRes.stage, 'store')
+
+  const fullRes = await patchTool.execute({
+    source: 'import sand3d as s3d\ndef pot():\n    return s3d.box("p", 10, 10, 10)\n',
+    note: 'kitbox: loaded pot',
+  })
+  // No blender venv in unit test, so build stage may fail, but it MUST NOT fail at stage=store
+  // and program.py MUST be saved as rev 1 on the cleared stage.
+  assert.notEqual(fullRes.stage, 'store')
+  assert.equal(fullRes.rev, 1)
+  assert.equal(existsSync(join(storeDir, 'garden_set', 'program.py')), true)
 })

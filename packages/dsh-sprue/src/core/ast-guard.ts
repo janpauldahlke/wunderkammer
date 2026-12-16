@@ -5,8 +5,8 @@
  * clear messages without paying bpy spawn cost.
  *
  * Mirrors sidecar/runner.py guard law:
- * - `sand3d` and `numpy` imports allowed (numpy RNG seeded by the runner for
- *   deterministic rebuilds; `random` stays banned),
+ * - `sand3d`, `numpy`, `math`, and `random` imports allowed (both numpy and
+ *   stdlib `random` RNGs are seeded to 0 by the runner for deterministic rebuilds),
  * - banned bare calls: eval, exec, compile, __import__, open, input,
  * - dunder attribute access banned except `__version__`.
  *
@@ -22,6 +22,8 @@ export interface GuardViolation {
 
 export type GuardResult = { ok: true } | { ok: false; violations: GuardViolation[] }
 
+const ALLOWED_IMPORTS = new Set(['sand3d', 'numpy', 'math', 'random'])
+const ALLOWED_IMPORTS_LABEL = 'sand3d, numpy, math, and random'
 const BANNED_CALLS = new Set(['eval', 'exec', 'compile', '__import__', 'open', 'input'])
 const ALLOWED_DUNDER = new Set(['__version__'])
 
@@ -40,7 +42,7 @@ export function guardProgram(source: string): GuardResult {
     // strip string contents & line comments (the Python AST guard remains the authority)
     const line = stripStringsAndComment(raw)
 
-    // 1. imports: sand3d + numpy only.
+    // 1. imports: sand3d, numpy, math, and random only.
     //    Mask `from X import ...` spans after checking X so `import Y` inside a
     //    from-import isn't double-matched, while a second `; import os` on the
     //    same line IS still caught (L3).
@@ -48,23 +50,23 @@ export function guardProgram(source: string): GuardResult {
     const importRe = /\bimport\s+([A-Za-z_][\w.]*)/g
     let m: RegExpExecArray | null
     const lineWithoutFrom = line.replace(fromRe, (_full, mod: string) => {
-      const root = mod.split('.')[0]
-      if (root !== 'sand3d' && root !== 'numpy') {
+      const root = mod.split('.')[0]!
+      if (!ALLOWED_IMPORTS.has(root)) {
         violations.push({
           line: lineNo,
           rule: 'import',
-          detail: `import of ${mod} is not allowed; only sand3d and numpy`,
+          detail: `import of ${mod} is not allowed; only ${ALLOWED_IMPORTS_LABEL}`,
         })
       }
       return ' '
     })
     while ((m = importRe.exec(lineWithoutFrom)) !== null) {
-      const root = m[1]!.split('.')[0]
-      if (root !== 'sand3d' && root !== 'numpy') {
+      const root = m[1]!.split('.')[0]!
+      if (!ALLOWED_IMPORTS.has(root)) {
         violations.push({
           line: lineNo,
           rule: 'import',
-          detail: `import of ${m[1]!} is not allowed; only sand3d and numpy`,
+          detail: `import of ${m[1]!} is not allowed; only ${ALLOWED_IMPORTS_LABEL}`,
         })
       }
     }
