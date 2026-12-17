@@ -66,12 +66,36 @@ test('patchPartSource replaces a block in place, leaving siblings intact', () =>
   assert.ok(extractPartSource(next, 'peg')?.includes('s3d.box("peg"'))
 })
 
-test('patchPartSource creates an undefined part before the first def', () => {
+test('patchPartSource creates an undefined part AFTER existing defs (never displacing root)', () => {
   const next = patchPartSource(SYNTHETIC, 'boss', 'def boss():\n    return s3d.box("boss", 6, 6, 6)\n', {
     create: true,
   })
-  assert.deepEqual(listParts(next), ['boss', 'main', 'plate', 'peg'])
-  assert.ok(next.indexOf('def boss') < next.indexOf('def main'))
+  assert.deepEqual(listParts(next), ['main', 'plate', 'peg', 'boss'])
+  assert.ok(next.indexOf('def main') < next.indexOf('def boss'))
+})
+
+test('Sprint B: patchPartSource deduplicates shadowed duplicate defs when replacing', () => {
+  const withDups = [
+    'import sand3d as s3d',
+    '',
+    'def scene():',
+    '    return peg()',
+    '',
+    'def peg():',
+    '    return s3d.box("peg", 8, 8, 10)',
+    '',
+    'def plate():',
+    '    return s3d.box("plate", 40, 40, 4)',
+    '',
+    'def peg():',
+    '    return s3d.box("peg", 99, 99, 99)',
+    '',
+  ].join('\n')
+  const patched = patchPartSource(withDups, 'peg', 'def peg():\n    return s3d.box("peg", 12, 12, 20)\n')
+  assert.deepEqual(listParts(patched), ['scene', 'peg', 'plate'])
+  assert.ok(patched.includes('12, 12, 20'))
+  assert.ok(!patched.includes('8, 8, 10'))
+  assert.ok(!patched.includes('99, 99, 99'))
 })
 
 test('patchPartSource throws for a missing part without create', () => {

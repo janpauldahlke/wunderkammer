@@ -138,7 +138,7 @@ test('module exports the dsh plugin surface', () => {
   assert.ok(Array.isArray(mod.inject))
 })
 
-test('apply registers 14 tools + 14 routes with disposers', async () => {
+test('apply registers 15 tools + 14 routes with disposers', async () => {
   const storeDir = makeTempDir('sprue-host-')
   const { ctx, routes, tools, disposers } = makeCtx()
 
@@ -172,9 +172,10 @@ test('apply registers 14 tools + 14 routes with disposers', async () => {
     assert.equal(typeof r.handler, 'function')
   }
 
-  // tools: 14 sprue_* tools, closed schemas, 3-category catalog prefix, render + execute present
+  // tools: 15 sprue_* tools, closed schemas, 3-category catalog prefix, render + execute present
   const toolNames = tools.map((t) => t.name).sort()
   assert.deepEqual(toolNames, [
+    'sprue_api',
     'sprue_build',
     'sprue_export',
     'sprue_generate',
@@ -224,9 +225,23 @@ test('apply registers 14 tools + 14 routes with disposers', async () => {
   const expTool = tools.find((t) => t.name === 'sprue_export')
   assert.match(expTool.description, /sprue_preview/)
 
-  // disposers: 14 tools + 14 routes, all callable
-  assert.equal(disposers.length, 28)
+  // disposers: 15 tools + 14 routes, all callable
+  assert.equal(disposers.length, 29)
   for (const d of disposers) assert.equal(typeof d, 'function')
+
+  // sprue_api: read-only reference tool returns verified sand3d 1.7.0 docs by topic
+  const apiTool = tools.find((t) => t.name === 'sprue_api')
+  const apiAll = await apiTool.execute({})
+  assert.equal(apiAll.ok, true)
+  assert.equal(apiAll.sand3dVersion, '1.7.0')
+  assert.equal(apiAll.topic, 'all')
+  assert.match(apiAll.reference, /cylinder\(name, d, h\)/)
+  assert.match(apiAll.reference, /opacity=/)
+  const apiWater = await apiTool.execute({ topic: 'water' })
+  assert.equal(apiWater.ok, true)
+  assert.equal(apiWater.topic, 'water')
+  assert.match(apiWater.reference, /s3d\.waves/)
+  assert.ok(apiWater.reference.length < apiAll.reference.length, 'scoped topic is more compact than all')
 
   // health route → 200 with store/provider/observer shape
   const healthRoute = routes.find((r) => r.path === '/api/sprue/health')
@@ -404,7 +419,7 @@ test('Cordis 5 strict Proxy: tools and webServer both register via ctx.inject wi
     draftProvider: { baseUrl: 'http://127.0.0.1:9/v1' },
   })
 
-  assert.equal(tools.length, 14, 'all 14 sprue_* tools must register under strict Cordis 5 inject proxy')
+  assert.equal(tools.length, 15, 'all 15 sprue_* tools must register under strict Cordis 5 inject proxy')
   assert.equal(routes.length, 14, 'all 14 /api/sprue/* routes must register under strict Cordis 5 inject proxy')
 
   // health must report 0 observer errors
@@ -462,9 +477,10 @@ test('P2+P3: studioMode trims redundant store tools and sprue_scene + /api/sprue
     studioMode: true,
   })
 
-  // studioMode hides sprue_save/load/remove (14 - 3 = 11 tools)
+  // studioMode hides sprue_save/load/remove (15 - 3 = 12 tools)
   const names = new Set(tools.map((t) => t.name))
-  assert.equal(tools.length, 11)
+  assert.equal(tools.length, 12)
+  assert.equal(names.has('sprue_api'), true)
   assert.equal(names.has('sprue_scene'), true)
   assert.equal(names.has('sprue_save'), false)
   assert.equal(names.has('sprue_load'), false)

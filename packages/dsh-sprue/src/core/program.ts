@@ -489,9 +489,11 @@ export function extractPartSource(source: string, part: string): string | null {
  * Replace a part block with `newBlock` (trailing whitespace normalized to one
  * newline). Honors the Naming Law: if `part` is a GLB verb name inside an
  * enclosing `def <defName>():` and `newBlock` defines `def <defName>(`,
- * replaces that enclosing `def` in place instead of creating a duplicate.
- * With `create: true`, a genuinely undefined part is inserted before the first
- * top-level `def`. Throws when undefined and `create` is false.
+ * replaces that enclosing `def` in place instead of creating a duplicate, and
+ * removes any shadowed duplicate spans of the same def name.
+ * With `create: true`, a genuinely undefined part is appended AFTER existing
+ * top-level defs so it never displaces the root entry def (`def scene()`).
+ * Throws when undefined and `create` is false.
  */
 export function patchPartSource(
   source: string,
@@ -521,12 +523,25 @@ export function patchPartSource(
         `patchPartSource: part "${part}" is not defined (defined: ${spans.map((s) => s.name).join(', ') || '(none)'})`,
       )
     }
-    const firstDef = /^def\s/m.exec(source)
-    if (!firstDef) return `${source.replace(/\s+$/, '')}\n\n${block}`
-    return `${source.slice(0, firstDef.index)}${block}\n${source.slice(firstDef.index)}`
+    if (spans.length === 0) return `${source.replace(/\s+$/, '')}\n\n${block}`
+    const last = spans[spans.length - 1]!
+    const tail = source.slice(last.end)
+    return `${source.slice(0, last.end)}\n\n${block.replace(/\n$/, '')}${tail.length > 0 ? tail : '\n'}`
   }
-  const span = spans[idx]!
-  return `${source.slice(0, span.start)}${block.replace(/\n$/, '')}${source.slice(span.end)}`
+
+  const targetName = spans[idx]!.name
+  const matching = spans.filter((s) => s.name === targetName)
+  const replacement = block.replace(/\n$/, '')
+  let out = source
+  for (let i = matching.length - 1; i >= 1; i--) {
+    const dup = matching[i]!
+    let cutStart = dup.start
+    while (cutStart > 0 && out[cutStart - 1] === '\n') cutStart--
+    const tail = out.slice(dup.end)
+    out = `${out.slice(0, cutStart)}${tail.length > 0 ? tail : '\n'}`
+  }
+  const primary = matching[0]!
+  return `${out.slice(0, primary.start)}${replacement}${out.slice(primary.end)}`
 }
 
 /**

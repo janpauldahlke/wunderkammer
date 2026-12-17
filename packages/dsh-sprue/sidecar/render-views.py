@@ -69,8 +69,9 @@ def main(argv):
     if scene.world is None:
         scene.world = bpy.data.worlds.new("World")
     world = scene.world
-    world.use_nodes = True
-    bg = world.node_tree.nodes.get("Background")
+    if world.node_tree is None:
+        world.use_nodes = True
+    bg = world.node_tree.nodes.get("Background") if world.node_tree is not None else None
     if bg is not None:
         bg.inputs[0].default_value = (1.0, 1.0, 1.0, 1.0)
         bg.inputs[1].default_value = 1.0
@@ -98,6 +99,8 @@ def main(argv):
             radius * math.sin(el),
         ))
         cam_data = bpy.data.cameras.new(f"Cam{label}")
+        cam_data.clip_start = max(diag * 0.002, 0.001)
+        cam_data.clip_end = max(diag * 20.0, 1000.0)
         cam = bpy.data.objects.new(f"Cam{label}", cam_data)
         scene.collection.objects.link(cam)
         cam.location = loc

@@ -14,6 +14,7 @@ import { readFile } from 'node:fs/promises'
 import { basename } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { PLUGIN_NAME } from '../shared/types.ts'
+import { getSprueApiRef, SPRUE_API_TOPICS } from '../core/api-ref.ts'
 import { resolveSprueConfig, type SprueConfig } from './config.ts'
 import { compactBuildForTool, ObserverTracker, SprueService, type GenerateInput } from './service.ts'
 
@@ -108,7 +109,7 @@ async function sendFile(res: any, filePath: string): Promise<void> {
  * - `pilot`  — Pilot control loop: ephemeral stills (sprue_preview) + VLM verdict (sprue_pilot)
  */
 export const SPRUE_TOOL_CATALOGS = {
-  draft: ['sprue_generate', 'sprue_build', 'sprue_inspect', 'sprue_read_part', 'sprue_patch_part'] as const,
+  draft: ['sprue_api', 'sprue_generate', 'sprue_build', 'sprue_inspect', 'sprue_read_part', 'sprue_patch_part'] as const,
   store: ['sprue_scene', 'sprue_save', 'sprue_load', 'sprue_import', 'sprue_export', 'sprue_remove'] as const,
   pilot: ['sprue_preview', 'sprue_pilot', 'sprue_health'] as const,
 } as const
@@ -146,6 +147,25 @@ function buildToolDefs(service: SprueService, observer: ObserverTracker): ToolDe
 
   return [
     // ── Catalog 1: [sprue · draft] — Draft & Edit (single-model program lifecycle) ──
+    {
+      name: 'sprue_api',
+      description:
+        '[sprue · draft] Read-only Sand3D 1.7.0 API quick-reference (exact signatures, diameter conventions, material presets, light lux/lm rules, face names, displace/waves meta-patterns, and common gotchas). Call before guessing any Sand3D verb or kwarg.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          topic: {
+            type: 'string',
+            enum: [...SPRUE_API_TOPICS],
+            description:
+              'Reference topic to return (default "all"). Use a specific topic for compact output: primitives, placement, materials, lights, joints, terrain, water, gotchas.',
+          },
+        },
+      },
+      output: { schema: { type: 'object' }, render: renderJson },
+      execute: (args) => guard('sprue_api', async () => getSprueApiRef(strOpt(args.topic))),
+    },
     {
       name: 'sprue_generate',
       description:

@@ -254,14 +254,14 @@ test('patch: replaces a named def block and rebuilds as a new rev', async () => 
   assert.ok(loaded.source.includes('def main():'), 'main untouched')
 })
 
-test('patch: unknown part is created before the first def', async () => {
+test('patch: unknown part is appended after existing defs (never displacing root)', async () => {
   const cfg = makeCfg()
   const { spawnFn } = makeSpawn()
   const svc = new SprueService(cfg, { spawnFn, fetchImpl: makeFetch() })
   await svc.generate({ prompt: 'x' })
   await svc.patch({ part: 'boss', source: 'def boss():\n    return s3d.box("boss", 6, 6, 6)\n' })
   const loaded = await svc.load()
-  assert.ok(loaded.source.indexOf('def boss') < loaded.source.indexOf('def main'))
+  assert.ok(loaded.source.indexOf('def main') < loaded.source.indexOf('def boss'))
 })
 
 test('readPart: whole program, named block, missing part', async () => {

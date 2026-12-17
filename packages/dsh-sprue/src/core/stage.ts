@@ -55,23 +55,30 @@ export function stageFrameMetrics(size: [number, number, number], fovDeg: number
 }
 
 export interface StageGrid {
-  /** Overall grid extent, mm (rounded up to whole 50 mm blocks). */
+  /** Overall grid extent, mm (rounded up to whole 5×cell blocks, min 10×cell). */
   size: number
-  /** GridHelper divisions — cell size is always 10 mm. */
+  /** GridHelper divisions — always bounded in [10, 100] across all scales. */
   divisions: number
-  /** Cell size, mm. */
+  /** Adaptive power-of-10 decade cell size, mm (10, 100, 1000, 10000, ...). */
   cell: number
 }
 
 /**
- * Pure floor-grid maths for a MILLIMETRE-sized stage bbox: 10 mm cells,
- * extent = model footprint × 1.6 rounded up to 50 mm blocks. Before H2 a
- * metre-valued model floored maxDim at 10 and rendered a 50 m grid under a
- * 6 cm part; now the grid is 100 mm with 10 mm cells, as documented.
+ * Pure floor-grid maths for a MILLIMETRE-sized stage bbox: adaptive power-of-10
+ * decade cells (`10`, `100`, `1000`, `10000`, `100000`, `1000000` mm, …) so
+ * `divisions` stays bounded in `[10, 100]` from tiny parts (60 mm → 10 mm cells)
+ * through rooms (10 m → 1 m cells) to km-scale terrains (10 km → 1 km cells),
+ * preventing multi-million-vertex WebGL GridHelper allocations.
  */
 export function stageGridMetrics(size: [number, number, number]): StageGrid {
   const maxDim = Math.max(size[0], size[2], 10)
-  const extent = Math.ceil((maxDim * 1.6) / 50) * 50
-  const divisions = Math.max(extent / 10, 2)
-  return { size: extent, divisions, cell: 10 }
+  const target = maxDim * 1.6
+  let cell = 10
+  while (Math.ceil(target / (cell * 5)) * 5 > 100) {
+    cell *= 10
+  }
+  const block = cell * 5
+  const extent = Math.max(Math.ceil(target / block) * block, cell * 10)
+  const divisions = Math.round(extent / cell)
+  return { size: extent, divisions, cell }
 }

@@ -34771,9 +34771,15 @@ function stageFrameMetrics(size, fovDeg) {
 }
 function stageGridMetrics(size) {
   const maxDim = Math.max(size[0], size[2], 10);
-  const extent = Math.ceil(maxDim * 1.6 / 50) * 50;
-  const divisions = Math.max(extent / 10, 2);
-  return { size: extent, divisions, cell: 10 };
+  const target = maxDim * 1.6;
+  let cell = 10;
+  while (Math.ceil(target / (cell * 5)) * 5 > 100) {
+    cell *= 10;
+  }
+  const block = cell * 5;
+  const extent = Math.max(Math.ceil(target / block) * block, cell * 10);
+  const divisions = Math.round(extent / cell);
+  return { size: extent, divisions, cell };
 }
 
 // src/client/viewer.ts

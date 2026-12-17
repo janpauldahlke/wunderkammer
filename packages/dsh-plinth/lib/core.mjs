@@ -97,6 +97,8 @@ function generateScatter(req) {
 
 // src/core/compose.ts
 var DEF_RE = /^def\s+([A-Za-z_]\w*)\s*\(/gm;
+var TOP_CONST_RE = /^([A-Za-z_]\w*)\s*=(?!=)/gm;
+var SKIP_CONST_NAMES = /* @__PURE__ */ new Set(["s3d", "np", "math", "random", "sand3d", "numpy"]);
 var IMPORT_LINE_RE = /^(?:import\s+\S.*|from\s+\S+\s+import\s+.*)$/gm;
 var SAFE_EXTRA_IMPORT_RE = /^(?:from\s+(?:sand3d|numpy|math|random)(?:\.\w+)*\s+import\s+\S.*|import\s+(?:sand3d|numpy|math|random)(?:\.\w+)*(?:\s+as\s+[A-Za-z_]\w*)?)$/;
 var STANDARD_IMPORTS = /* @__PURE__ */ new Set([
@@ -132,8 +134,16 @@ function namespaceAssetSource(slug, source) {
     throw new Error(`plinth: asset "${slug}" defines no top-level functions`);
   }
   const renameMap = new Map(defs.map((d) => [d, `${prefix}__${d}`]));
+  TOP_CONST_RE.lastIndex = 0;
+  while ((m = TOP_CONST_RE.exec(stripped)) !== null) {
+    const cname = m[1];
+    if (!SKIP_CONST_NAMES.has(cname) && !renameMap.has(cname)) {
+      renameMap.set(cname, `${prefix}__${cname}`);
+    }
+  }
   let out = "";
   let i = 0;
+  let parenDepth = 0;
   const n = stripped.length;
   while (i < n) {
     const ch = stripped[i];
@@ -163,12 +173,27 @@ function namespaceAssetSource(slug, source) {
       i = j;
       continue;
     }
+    if (ch === "(" || ch === "[" || ch === "{") {
+      parenDepth++;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === ")" || ch === "]" || ch === "}") {
+      parenDepth = Math.max(0, parenDepth - 1);
+      out += ch;
+      i++;
+      continue;
+    }
     if (/[A-Za-z_]/.test(ch)) {
       const prev = i > 0 ? stripped[i - 1] : "";
       let j = i + 1;
       while (j < n && /[A-Za-z0-9_]/.test(stripped[j])) j++;
       const word = stripped.slice(i, j);
-      const mapped = prev !== "." ? renameMap.get(word) : void 0;
+      let k = j;
+      while (k < n && (stripped[k] === " " || stripped[k] === "	")) k++;
+      const isKwargKey = parenDepth > 0 && stripped[k] === "=" && stripped[k + 1] !== "=";
+      const mapped = prev !== "." && !isKwargKey ? renameMap.get(word) : void 0;
       out += mapped ?? word;
       i = j;
       continue;

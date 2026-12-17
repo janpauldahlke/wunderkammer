@@ -43,17 +43,41 @@ test('H2: large scenes scale the clamps (12 m forest site)', () => {
   assert.equal(f.maxDistance, f.distance * 12)
 })
 
-test('H2: stageGridMetrics renders 10 mm cells sized to the model', () => {
+test('H2 + Sprint B: stageGridMetrics scales cell by power-of-10 decades and bounds divisions in [10, 100]', () => {
+  // 60 mm part → 10 mm cells, 100 mm extent, 10 divisions
   const g = stageGridMetrics([60, 40, 12])
   assert.equal(g.cell, 10)
-  assert.equal(g.size, 100, '60×1.6 = 96 → round up to a 50 mm block')
+  assert.equal(g.size, 100)
   assert.equal(g.divisions, 10)
-  // a metre-valued mistake still floors to a sane 50 mm grid, never 50 m
+
+  // tiny / metre-valued mistake still floors cleanly to 100 mm with 10 mm cells
   const tiny = stageGridMetrics([0.06, 0.04, 0.012])
-  assert.equal(tiny.size, 50)
-  assert.equal(tiny.divisions, 5)
-  // huge scene: 3 m × 1.6 = 4.8 m grid, 480 cells of 10 mm
-  const big = stageGridMetrics([3000, 3000, 500])
-  assert.equal(big.size, 4800)
-  assert.equal(big.divisions, 480)
+  assert.equal(tiny.cell, 10)
+  assert.equal(tiny.size, 100)
+  assert.equal(tiny.divisions, 10)
+
+  // 12 m room/forest site → 1 m (1000 mm) cells, 20 m extent, 20 divisions
+  const room = stageGridMetrics([12_000, 3_000, 8_000])
+  assert.equal(room.cell, 1_000)
+  assert.equal(room.size, 20_000)
+  assert.equal(room.divisions, 20)
+
+  // 2 km landscape → 100 m (100_000 mm) cells, 3.5 km extent, 35 divisions (was 320,000!)
+  const twoKm = stageGridMetrics([2_000_000, 300_000, 2_000_000])
+  assert.equal(twoKm.cell, 100_000)
+  assert.equal(twoKm.size, 3_500_000)
+  assert.equal(twoKm.divisions, 35)
+
+  // 10 km terrain → 1 km (1_000_000 mm) cells, 20 km extent, 20 divisions (was 1,600,000!)
+  const tenKm = stageGridMetrics([10_000_000, 1_000_000, 10_000_000])
+  assert.equal(tenKm.cell, 1_000_000)
+  assert.equal(tenKm.size, 20_000_000)
+  assert.equal(tenKm.divisions, 20)
+
+  // Sweep across 7 orders of magnitude: divisions always in [10, 100] and size === cell * divisions
+  for (const dim of [1, 10, 50, 60, 500, 625, 650, 3_000, 10_000, 12_000, 250_000, 2_000_000, 10_000_000]) {
+    const m = stageGridMetrics([dim, dim / 2, dim])
+    assert.ok(m.divisions >= 10 && m.divisions <= 100, `dim=${dim}: divisions=${m.divisions} out of [10, 100]`)
+    assert.equal(m.size, m.cell * m.divisions, `dim=${dim}: size must equal cell * divisions`)
+  }
 })

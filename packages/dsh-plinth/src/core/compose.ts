@@ -47,6 +47,8 @@ export interface ComposeSceneInput {
 }
 
 const DEF_RE = /^def\s+([A-Za-z_]\w*)\s*\(/gm
+const TOP_CONST_RE = /^([A-Za-z_]\w*)\s*=(?!=)/gm
+const SKIP_CONST_NAMES = new Set(['s3d', 'np', 'math', 'random', 'sand3d', 'numpy'])
 const IMPORT_LINE_RE = /^(?:import\s+\S.*|from\s+\S+\s+import\s+.*)$/gm
 const SAFE_EXTRA_IMPORT_RE =
   /^(?:from\s+(?:sand3d|numpy|math|random)(?:\.\w+)*\s+import\s+\S.*|import\s+(?:sand3d|numpy|math|random)(?:\.\w+)*(?:\s+as\s+[A-Za-z_]\w*)?)$/
@@ -103,10 +105,18 @@ export function namespaceAssetSource(
     throw new Error(`plinth: asset "${slug}" defines no top-level functions`)
   }
   const renameMap = new Map<string, string>(defs.map((d) => [d, `${prefix}__${d}`]))
+  TOP_CONST_RE.lastIndex = 0
+  while ((m = TOP_CONST_RE.exec(stripped)) !== null) {
+    const cname = m[1]!
+    if (!SKIP_CONST_NAMES.has(cname) && !renameMap.has(cname)) {
+      renameMap.set(cname, `${prefix}__${cname}`)
+    }
+  }
 
   // Tokenize Python lines preserving comments and string literals verbatim
   let out = ''
   let i = 0
+  let parenDepth = 0
   const n = stripped.length
   while (i < n) {
     const ch = stripped[i]!
@@ -136,12 +146,28 @@ export function namespaceAssetSource(
       i = j
       continue
     }
+    if (ch === '(' || ch === '[' || ch === '{') {
+      parenDepth++
+      out += ch
+      i++
+      continue
+    }
+    if (ch === ')' || ch === ']' || ch === '}') {
+      parenDepth = Math.max(0, parenDepth - 1)
+      out += ch
+      i++
+      continue
+    }
     if (/[A-Za-z_]/.test(ch)) {
       const prev = i > 0 ? stripped[i - 1]! : ''
       let j = i + 1
       while (j < n && /[A-Za-z0-9_]/.test(stripped[j]!)) j++
       const word = stripped.slice(i, j)
-      const mapped = prev !== '.' ? renameMap.get(word) : undefined
+      // Skip kwarg keys like `foo(COLOR=...)` inside parentheses/calls
+      let k = j
+      while (k < n && (stripped[k] === ' ' || stripped[k] === '\t')) k++
+      const isKwargKey = parenDepth > 0 && stripped[k] === '=' && stripped[k + 1] !== '='
+      const mapped = prev !== '.' && !isKwargKey ? renameMap.get(word) : undefined
       out += mapped ?? word
       i = j
       continue
