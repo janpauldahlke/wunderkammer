@@ -31,6 +31,31 @@ function sendJson(res: any, status: number, value: unknown): void {
   res.end(body)
 }
 
+function readJsonBody(req: any, limit = 64 * 1024): Promise<Json> {
+  return new Promise((resolveBody, reject) => {
+    const chunks: Buffer[] = []
+    let size = 0
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length
+      if (size > limit) {
+        reject(new Error(`body exceeds ${limit} bytes`))
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      if (chunks.length === 0) return resolveBody({})
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        resolveBody(parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Json) : {})
+      } catch {
+        reject(new Error('invalid JSON body'))
+      }
+    })
+    req.on('error', reject)
+  })
+}
+
 interface SprueLike {
   load(): Promise<{ ok?: boolean; source?: string; rev?: number; error?: string }>
   state(): Promise<{ totalBboxMm?: KitboxBboxMm | null }>
@@ -406,6 +431,42 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
         },
       })
       routeCtx.effect(() => disposeList, `${name}: route /api/kitbox/assets`)
+
+      const disposeLoad = webServer.register({
+        kind: 'exact',
+        path: '/api/kitbox/load',
+        handler: async (req: any, res: any) => {
+          if (req.method !== 'POST') {
+            sendJson(res, 405, { ok: false, error: 'POST required' })
+            return
+          }
+          try {
+            const body = await readJsonBody(req)
+            const slug = typeof body.slug === 'string' ? body.slug.trim() : ''
+            if (!slug) {
+              sendJson(res, 400, { ok: false, error: 'slug is required' })
+              return
+            }
+            if (!spruePeer || typeof spruePeer.patch !== 'function') {
+              sendJson(res, 503, { ok: false, error: 'dsh-sprue peer service unavailable' })
+              return
+            }
+            const found = await store.get(slug)
+            if (!found) {
+              sendJson(res, 404, { ok: false, error: `kitbox asset "${slug}" not found` })
+              return
+            }
+            const buildRes = await spruePeer.patch({
+              source: found.source,
+              note: `kitbox: loaded ${found.meta.slug}`,
+            })
+            sendJson(res, buildRes?.ok === false ? 422 : 200, compactBuild({ ...buildRes, loadedSlug: found.meta.slug }))
+          } catch (err) {
+            sendJson(res, 400, { ok: false, error: msg(err) })
+          }
+        },
+      })
+      routeCtx.effect(() => disposeLoad, `${name}: route /api/kitbox/load`)
     },
   )
 }

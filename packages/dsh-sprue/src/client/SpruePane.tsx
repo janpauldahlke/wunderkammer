@@ -35,6 +35,37 @@ interface SceneSummary {
   updatedAt: string | null
 }
 
+interface RevEntry {
+  rev: number
+  at: string | null
+  note?: string
+  defs: string[]
+  addedDefs: string[]
+  removedDefs: string[]
+}
+
+interface KitboxAsset {
+  slug: string
+  entryDef?: string
+  tags?: string[]
+  notes?: string
+  bboxMm?: Bbox | null
+  updatedAt?: string
+}
+
+type StudioMode = 'plan' | 'build' | 'review'
+
+interface WrightState {
+  brief: {
+    mode: StudioMode
+    lockedBy: 'human' | 'auto'
+    goal?: string
+    scale?: string
+  }
+  activeScene?: string | null
+  compass?: string
+}
+
 interface SprueState {
   activeScene?: string
   rev: number
@@ -50,7 +81,8 @@ interface SprueState {
   provider: { baseUrl: string; model: string } | null
 }
 
-type Busy = null | 'generate' | 'build' | 'undo' | 'upload' | 'export' | 'remove' | 'scene'
+type Busy = null | 'generate' | 'build' | 'undo' | 'restore' | 'upload' | 'export' | 'remove' | 'scene' | 'kitbox' | 'wright'
+type InfoTab = 'parts' | 'history' | 'kitbox'
 
 // ----------------------------------------------------------------- styling
 
@@ -60,6 +92,10 @@ const C = {
   border: '1px solid rgba(128,128,128,0.28)',
   chipBg: 'rgba(77,163,255,0.14)',
   chipBorder: '1px solid rgba(77,163,255,0.45)',
+  accentBg: 'rgba(212,161,76,0.20)',
+  accentBorder: '1px solid rgba(212,161,76,0.58)',
+  accentText: 'var(--dsw-accent, #d4a14c)',
+  added: '#81c995',
   error: '#f28b82',
 }
 
@@ -134,6 +170,13 @@ export function SpruePane(): React.JSX.Element {
 
   const [state, setState] = useState<SprueState | null>(null)
   const [scenes, setScenes] = useState<SceneSummary[]>([])
+  const [revs, setRevs] = useState<RevEntry[]>([])
+  const [revCursor, setRevCursor] = useState<number | null>(null)
+  const lastSteppedRevRef = useRef<number | null>(null)
+  const [kitboxAssets, setKitboxAssets] = useState<KitboxAsset[] | null>(null)
+  const [kitboxFilter, setKitboxFilter] = useState('')
+  const [wright, setWright] = useState<WrightState | null>(null)
+  const [infoTab, setInfoTab] = useState<InfoTab>('parts')
   const [busy, setBusy] = useState<Busy>(null)
   const [status, setStatus] = useState<string>('')
   const [error, setError] = useState<string | null>(null)
@@ -411,7 +454,7 @@ export function SpruePane(): React.JSX.Element {
 
   const fetchScenes = useCallback(async () => {
     try {
-      const res = await fetch('/api/sprue/scenes')
+      const res = await fetch('/api/sprue/scenes', { cache: 'no-store' })
       if (!res.ok) return
       const data = (await res.json()) as { scenes?: SceneSummary[] }
       if (Array.isArray(data.scenes)) setScenes(data.scenes)
@@ -420,9 +463,146 @@ export function SpruePane(): React.JSX.Element {
     }
   }, [])
 
+  const fetchRevs = useCallback(async () => {
+    try {
+      const res = await fetch('/api/sprue/revs', { cache: 'no-store' })
+      if (!res.ok) return
+      const data = (await res.json()) as { ok?: boolean; revs?: RevEntry[]; currentRev?: number }
+      if (data.ok && Array.isArray(data.revs)) {
+        setRevs(data.revs)
+        const cur = typeof data.currentRev === 'number' ? data.currentRev : null
+        if (cur !== null && cur !== lastSteppedRevRef.current) {
+          setRevCursor(cur)
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }, [])
+
+  const fetchKitbox = useCallback(async () => {
+    try {
+      const res = await fetch('/api/kitbox/assets', { cache: 'no-store' })
+      if (!res.ok) return
+      const data = (await res.json()) as { ok?: boolean; assets?: KitboxAsset[] }
+      if (data.ok && Array.isArray(data.assets)) {
+        setKitboxAssets((prev) => (prev !== null && JSON.stringify(prev) === JSON.stringify(data.assets) ? prev : data.assets!))
+      }
+    } catch {
+      /* fail-open when dsh-kitbox is not installed */
+    }
+  }, [])
+
+  const fetchWright = useCallback(async () => {
+    try {
+      const res = await fetch('/api/wright/state', { cache: 'no-store' })
+      if (!res.ok) return
+      const data = (await res.json()) as { ok?: boolean; brief?: WrightState['brief']; activeScene?: string | null; compass?: string }
+      if (data.ok && data.brief) {
+        const next: WrightState = { brief: data.brief, activeScene: data.activeScene ?? null, compass: data.compass }
+        setWright((prev) => (prev !== null && JSON.stringify(prev) === JSON.stringify(next) ? prev : next))
+      }
+    } catch {
+      /* fail-open when dsh-wright is not installed */
+    }
+  }, [])
+
   useEffect(() => {
     void fetchScenes()
-  }, [fetchScenes, state?.activeScene, state?.rev])
+    void fetchRevs()
+    void fetchKitbox()
+    void fetchWright()
+  }, [fetchScenes, fetchRevs, fetchKitbox, fetchWright, state?.activeScene, state?.rev])
+
+  useEffect(() => {
+    const id = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return
+      void fetchWright()
+    }, 6_000)
+    return () => clearInterval(id)
+  }, [fetchWright])
+
+  useEffect(() => {
+    if (infoTab === 'kitbox') void fetchKitbox()
+    if (infoTab === 'history') void fetchRevs()
+  }, [infoTab, fetchKitbox, fetchRevs])
+
+  const doRestoreRev = useCallback(
+    async (targetRev: number) => {
+      await runAction(
+        'restore',
+        async () => {
+          const res = await fetch('/api/sprue/restore', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ rev: targetRev }),
+          })
+          const body = (await res.json()) as { ok?: boolean; error?: string; rev?: number; restoredFrom?: number }
+          if (body.ok !== false && typeof body.rev === 'number') {
+            lastSteppedRevRef.current = body.rev
+            setRevCursor(targetRev)
+          }
+          return body
+        },
+        (r) => `restored r${targetRev} → r${r.rev ?? '?'}`,
+      )
+      await fetchRevs()
+    },
+    [runAction, fetchRevs],
+  )
+
+  const doLoadKitbox = useCallback(
+    async (slug: string) => {
+      await runAction(
+        'kitbox',
+        async () => {
+          const res = await fetch('/api/kitbox/load', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ slug }),
+          })
+          return (await res.json()) as { ok?: boolean; error?: string; rev?: number; loadedSlug?: string }
+        },
+        (r) => `loaded kitbox "${slug}" → r${r.rev ?? '?'}`,
+      )
+      setSelected(null)
+      etagRef.current = ''
+      await fetchRevs()
+    },
+    [runAction, fetchRevs],
+  )
+
+  const doSetWrightMode = useCallback(
+    async (mode: StudioMode, lockedBy: 'human' | 'auto') => {
+      setBusy('wright')
+      setError(null)
+      try {
+        const res = await fetch('/api/wright/mode', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mode, lockedBy }),
+        })
+        const data = (await res.json()) as {
+          ok?: boolean
+          error?: string
+          brief?: WrightState['brief']
+          activeScene?: string | null
+          compass?: string
+        }
+        if (data.ok === false) {
+          setError(data.error ?? 'failed to update posture')
+        } else if (data.brief) {
+          setWright({ brief: data.brief, activeScene: data.activeScene ?? null, compass: data.compass })
+          setStatus(`posture: ${data.brief.mode}${data.brief.lockedBy === 'human' ? ' (pinned)' : ' (auto)'}`)
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err))
+      } finally {
+        setBusy(null)
+      }
+    },
+    [],
+  )
 
   const doSceneAction = useCallback(
     async (action: 'new' | 'switch' | 'save_as' | 'clear', scene?: string) => {
@@ -467,6 +647,29 @@ export function SpruePane(): React.JSX.Element {
   const statusLine = error ?? status
   const statusColor = error ? C.error : C.textSecondary
 
+  const activeRevNum = revCursor ?? state?.rev ?? 0
+  const revIdx = revs.findIndex((r) => r.rev === activeRevNum)
+  const prevRev = revIdx > 0 ? revs[revIdx - 1] : null
+  const nextRev = revIdx >= 0 && revIdx < revs.length - 1 ? revs[revIdx + 1] : null
+  const filteredKitbox = (kitboxAssets ?? []).filter((a) => {
+    const q = kitboxFilter.trim().toLowerCase()
+    if (!q) return true
+    return (
+      a.slug.toLowerCase().includes(q) ||
+      (a.tags ?? []).some((t) => t.toLowerCase().includes(q)) ||
+      (a.notes ?? '').toLowerCase().includes(q)
+    )
+  })
+
+  const openInfoTab = (tab: InfoTab) => {
+    if (infoTab === tab && showInfo) {
+      setInfoTab('parts')
+      return
+    }
+    setInfoTab(tab)
+    if (!showInfo) setLayoutIdx(0) // jump from Full → 70/30 so the shelf/history is visible
+  }
+
   return (
     <div
       style={{
@@ -478,19 +681,19 @@ export function SpruePane(): React.JSX.Element {
         fontSize: 12,
       }}
     >
-      {/* scene bar: switch / new / save as / clear */}
+      {/* scene bar: switch / new / save as / clear + live Wright posture pill */}
       <div
         style={{
           display: 'flex',
           gap: 6,
-          padding: '6px 8px 0',
+          padding: '6px 8px 4px',
           alignItems: 'center',
           flexWrap: 'wrap',
         }}
       >
         <span style={{ fontSize: 11, color: C.textSecondary }}>Scene:</span>
         <select
-          style={{ ...btnStyle, maxWidth: 180, background: 'rgba(128,128,128,0.12)' }}
+          style={{ ...btnStyle, maxWidth: 168, background: 'rgba(128,128,128,0.12)' }}
           value={state?.activeScene ?? 'current'}
           disabled={busy !== null}
           onChange={(e) => {
@@ -525,7 +728,7 @@ export function SpruePane(): React.JSX.Element {
             const name = globalThis.prompt?.('Save current scene as (slug):', `${state?.activeScene ?? 'scene'}_copy`)
             if (name && name.trim()) void doSceneAction('save_as', name.trim())
           }}
-          title="Save a named snapshot of the current scene"
+          title="Save a named snapshot of the current scene (stays on active scene)"
         >
           Save As
         </button>
@@ -541,57 +744,164 @@ export function SpruePane(): React.JSX.Element {
         >
           Clear
         </button>
+
+        {/* Live Wright SceneBrief / Posture pill (Plan | Build | Review + Pinned lock) */}
+        {wright && (
+          <div
+            style={{
+              marginLeft: 'auto',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 3,
+            }}
+            title={wright.compass || wright.brief.goal || 'Wright Studio posture'}
+          >
+            <div
+              style={{
+                display: 'inline-flex',
+                border: C.border,
+                borderRadius: 4,
+                overflow: 'hidden',
+              }}
+            >
+              {(['plan', 'build', 'review'] as const).map((m) => {
+                const active = wright.brief.mode === m
+                return (
+                  <button
+                    key={m}
+                    style={{
+                      border: 'none',
+                      padding: '2px 6px',
+                      fontSize: 10,
+                      cursor: 'pointer',
+                      textTransform: 'capitalize',
+                      background: active ? C.accentBg : 'transparent',
+                      color: active ? C.accentText : C.textSecondary,
+                      fontWeight: active ? 600 : 400,
+                    }}
+                    disabled={busy !== null}
+                    onClick={() => void doSetWrightMode(m, 'human')}
+                    title={`Pin studio posture to ${m}`}
+                  >
+                    {m}
+                  </button>
+                )
+              })}
+            </div>
+            <button
+              style={{
+                ...btnStyle,
+                padding: '2px 6px',
+                fontSize: 10,
+                border: wright.brief.lockedBy === 'human' ? C.accentBorder : C.border,
+                background: wright.brief.lockedBy === 'human' ? C.accentBg : 'transparent',
+                color: wright.brief.lockedBy === 'human' ? C.accentText : C.textSecondary,
+              }}
+              disabled={busy !== null}
+              onClick={() =>
+                void doSetWrightMode(
+                  wright.brief.mode,
+                  wright.brief.lockedBy === 'human' ? 'auto' : 'human',
+                )
+              }
+              title={
+                wright.brief.lockedBy === 'human'
+                  ? 'Human-pinned: agent cannot override posture (click to release to Auto)'
+                  : 'Auto posture: agent may shift posture (click to pin)'
+              }
+            >
+              {wright.brief.lockedBy === 'human' ? '🔒 Pinned' : 'Auto'}
+            </button>
+          </div>
+        )}
       </div>
 
-      {/* toolbar: prompt + generate / inline contextPart edit */}
-      <div style={{ display: 'flex', gap: 6, padding: '8px 8px 4px' }}>
-        <input
-          style={inputStyle}
-          value={prompt}
-          placeholder={
-            selected ? `Edit "${selected.partName}" (or click New)…` : 'Describe the model (mm, z-up)…'
-          }
-          onChange={(e) => setPrompt(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') doGenerate(Boolean(selected))
-          }}
-        />
-        {selected ? (
-          <>
-            <button
-              style={{ ...btnStyle, opacity: busy ? 0.5 : 1 }}
-              disabled={busy !== null}
-              onClick={() => doGenerate(true)}
-              title={`Re-draft only "${selected.partName}" via M7 contextPart`}
-            >
-              {busy === 'generate' ? 'Drafting…' : 'Edit Part'}
-            </button>
+      {/* toolbar: opt-in Dust prompt bar (shown only when draftProvider is configured) */}
+      {state?.provider && (
+        <div style={{ display: 'flex', gap: 6, padding: '4px 8px 4px' }}>
+          <input
+            style={inputStyle}
+            value={prompt}
+            placeholder={
+              selected ? `Edit "${selected.partName}" (or click New)…` : 'Describe the model (mm, z-up)…'
+            }
+            onChange={(e) => setPrompt(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') doGenerate(Boolean(selected))
+            }}
+          />
+          {selected ? (
+            <>
+              <button
+                style={{ ...btnStyle, opacity: busy ? 0.5 : 1 }}
+                disabled={busy !== null}
+                onClick={() => doGenerate(true)}
+                title={`Re-draft only "${selected.partName}" via M7 contextPart`}
+              >
+                {busy === 'generate' ? 'Drafting…' : 'Edit Part'}
+              </button>
+              <button
+                style={{ ...btnStyle, opacity: busy ? 0.5 : 1 }}
+                disabled={busy !== null}
+                onClick={() => doGenerate(false)}
+                title="Draft a brand-new model from scratch"
+              >
+                New
+              </button>
+            </>
+          ) : (
             <button
               style={{ ...btnStyle, opacity: busy ? 0.5 : 1 }}
               disabled={busy !== null}
               onClick={() => doGenerate(false)}
-              title="Draft a brand-new model from scratch"
             >
-              New
+              {busy === 'generate' ? 'Drafting…' : 'Generate'}
             </button>
-          </>
-        ) : (
-          <button
-            style={{ ...btnStyle, opacity: busy ? 0.5 : 1 }}
-            disabled={busy !== null}
-            onClick={() => doGenerate(false)}
-          >
-            {busy === 'generate' ? 'Drafting…' : 'Generate'}
-          </button>
-        )}
-      </div>
+          )}
+        </div>
+      )}
 
-      {/* toolbar: actions */}
-      <div style={{ display: 'flex', gap: 6, padding: '0 8px 6px', flexWrap: 'wrap', alignItems: 'center' }}>
+      {/* toolbar: actions + revision ◀ / ▶ stepper + Kitbox shelf toggle */}
+      <div style={{ display: 'flex', gap: 6, padding: '4px 8px 6px', flexWrap: 'wrap', alignItems: 'center' }}>
         <button style={btnStyle} disabled={busy !== null} onClick={doBuild}>
           {busy === 'build' ? 'Building…' : 'Build'}
         </button>
-        <button style={btnStyle} disabled={busy !== null} onClick={doUndo}>
+
+        {/* Revision ◀ / ▶ stepper (5c / F8) */}
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+          <button
+            style={{ ...btnStyle, padding: '2px 6px', opacity: prevRev ? 1 : 0.4 }}
+            disabled={busy !== null || !prevRev}
+            onClick={() => prevRev && void doRestoreRev(prevRev.rev)}
+            title={prevRev ? `Step back to r${prevRev.rev}${prevRev.note ? ` (${prevRev.note})` : ''}` : 'At earliest revision'}
+          >
+            ◀
+          </button>
+          <button
+            style={{
+              ...btnStyle,
+              padding: '2px 6px',
+              fontFamily: 'monospace',
+              background: infoTab === 'history' && showInfo ? C.accentBg : 'transparent',
+              border: infoTab === 'history' && showInfo ? C.accentBorder : C.border,
+            }}
+            disabled={busy !== null}
+            onClick={() => openInfoTab('history')}
+            title="Toggle revision history & def diffs"
+          >
+            r{activeRevNum}/{revs.length || state?.rev || 0}
+          </button>
+          <button
+            style={{ ...btnStyle, padding: '2px 6px', opacity: nextRev ? 1 : 0.4 }}
+            disabled={busy !== null || !nextRev}
+            onClick={() => nextRev && void doRestoreRev(nextRev.rev)}
+            title={nextRev ? `Step forward to r${nextRev.rev}${nextRev.note ? ` (${nextRev.note})` : ''}` : 'At latest revision'}
+          >
+            ▶
+          </button>
+        </div>
+
+        <button style={btnStyle} disabled={busy !== null} onClick={doUndo} title="Undo last change">
           {busy === 'undo' ? 'Undoing…' : 'Undo'}
         </button>
         <button style={{ ...btnStyle, background: wireframe ? 'rgba(128,128,128,0.25)' : 'transparent' }} onClick={toggleWireframe}>
@@ -611,6 +921,19 @@ export function SpruePane(): React.JSX.Element {
         >
           {LAYOUT_LABELS[layoutIdx]}
         </button>
+        {kitboxAssets !== null && (
+          <button
+            style={{
+              ...btnStyle,
+              background: infoTab === 'kitbox' && showInfo ? C.accentBg : 'transparent',
+              border: infoTab === 'kitbox' && showInfo ? C.accentBorder : C.border,
+            }}
+            onClick={() => openInfoTab('kitbox')}
+            title="Toggle Kitbox Musterstücke shelf"
+          >
+            Kitbox ({kitboxAssets.length})
+          </button>
+        )}
         <button style={btnStyle} disabled={busy !== null} onClick={() => fileRef.current?.click()}>
           {busy === 'upload' ? 'Importing…' : 'Upload'}
         </button>
@@ -775,7 +1098,7 @@ export function SpruePane(): React.JSX.Element {
           <div
             style={{
               flex: `${1 - ratio} 1 0%`,
-              minHeight: 64,
+              minHeight: 72,
               marginTop: 6,
               overflowY: 'auto',
               border: C.border,
@@ -784,45 +1107,245 @@ export function SpruePane(): React.JSX.Element {
               fontSize: 11,
             }}
           >
-            <div style={{ color: C.textSecondary, marginBottom: 4 }}>
-              rev {state?.rev ?? 0} · {state?.buildKind ?? 'no build'} · {state?.partsDefined.length ?? 0} defs ·{' '}
-              {state?.provider?.model ?? 'direct Sand3D'}
+            {/* Info panel micro-tabs: Parts | History | Kitbox */}
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                marginBottom: 6,
+                paddingBottom: 4,
+                borderBottom: C.border,
+                flexWrap: 'wrap',
+              }}
+            >
+              {(
+                [
+                  { id: 'parts', label: `Parts (${state?.parts.length ?? 0})` },
+                  { id: 'history', label: `History (${revs.length})` },
+                  ...(kitboxAssets !== null ? [{ id: 'kitbox', label: `Kitbox (${kitboxAssets.length})` }] : []),
+                ] as Array<{ id: InfoTab; label: string }>
+              ).map((tab) => {
+                const active = infoTab === tab.id
+                return (
+                  <button
+                    key={tab.id}
+                    style={{
+                      border: active ? C.accentBorder : '1px solid transparent',
+                      borderRadius: 4,
+                      padding: '1px 6px',
+                      fontSize: 10,
+                      cursor: 'pointer',
+                      background: active ? C.accentBg : 'transparent',
+                      color: active ? C.accentText : C.textSecondary,
+                      fontWeight: active ? 600 : 400,
+                    }}
+                    onClick={() => setInfoTab(tab.id)}
+                  >
+                    {tab.label}
+                  </button>
+                )
+              })}
+              <span style={{ marginLeft: 'auto', fontSize: 10, color: C.textSecondary }}>
+                r{state?.rev ?? 0} · {state?.buildKind ?? 'empty'} · {state?.partsDefined.length ?? 0} defs ·{' '}
+                {state?.provider?.model ?? 'direct Sand3D'}
+              </span>
             </div>
-            {(state?.parts.length ?? 0) === 0 ? (
-              <div style={{ color: C.textSecondary }}>
-                {state?.buildKind === 'stl' ? 'imported mesh (no named parts)' : 'no parts yet'}
-              </div>
-            ) : (
-              <table style={{ borderCollapse: 'collapse', width: '100%' }}>
-                <tbody>
-                  {(state?.parts ?? []).map((p) => {
-                    const b = p.bboxMm
-                    const w = b.max[0] - b.min[0]
-                    const d = b.max[1] - b.min[1]
-                    const h = b.max[2] - b.min[2]
-                    const isSelected = selected?.partName === p.name
+
+            {infoTab === 'parts' && (
+              <>
+                {(state?.parts.length ?? 0) === 0 ? (
+                  <div style={{ color: C.textSecondary }}>
+                    {state?.buildKind === 'stl' ? 'imported mesh (no named parts)' : 'no parts yet'}
+                  </div>
+                ) : (
+                  <table style={{ borderCollapse: 'collapse', width: '100%' }}>
+                    <tbody>
+                      {(state?.parts ?? []).map((p) => {
+                        const b = p.bboxMm
+                        const w = b.max[0] - b.min[0]
+                        const d = b.max[1] - b.min[1]
+                        const h = b.max[2] - b.min[2]
+                        const isSelected = selected?.partName === p.name
+                        return (
+                          <tr
+                            key={p.name}
+                            style={{
+                              cursor: 'pointer',
+                              background: isSelected ? C.chipBg : 'transparent',
+                            }}
+                            onClick={() => {
+                              viewerRef.current?.highlightByName(p.name)
+                              setSelected({ partName: p.name, ref: `@part:${p.name}` })
+                            }}
+                            title="Click to select & highlight in the stage"
+                          >
+                            <td style={{ padding: '2px 8px 2px 0', fontFamily: 'monospace', fontSize: 11 }}>{p.name}</td>
+                            <td style={{ padding: '2px 0', color: C.textSecondary, fontFamily: 'monospace', fontSize: 10 }}>
+                              {w.toFixed(0)}×{d.toFixed(0)}×{h.toFixed(0)} mm
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                )}
+              </>
+            )}
+
+            {infoTab === 'history' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                {revs.length === 0 ? (
+                  <div style={{ color: C.textSecondary }}>no revisions yet</div>
+                ) : (
+                  [...revs].reverse().map((r) => {
+                    const isActive = r.rev === activeRevNum
                     return (
-                      <tr
-                        key={p.name}
+                      <div
+                        key={r.rev}
                         style={{
-                          cursor: 'pointer',
-                          background: isSelected ? C.chipBg : 'transparent',
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          padding: '3px 5px',
+                          borderRadius: 4,
+                          background: isActive ? C.accentBg : 'transparent',
+                          border: isActive ? C.accentBorder : '1px solid transparent',
                         }}
-                        onClick={() => {
-                          viewerRef.current?.highlightByName(p.name)
-                          setSelected({ partName: p.name, ref: `@part:${p.name}` })
-                        }}
-                        title="Click to select & highlight in the stage"
                       >
-                        <td style={{ padding: '2px 8px 2px 0', fontFamily: 'monospace', fontSize: 11 }}>{p.name}</td>
-                        <td style={{ padding: '2px 0', color: C.textSecondary, fontFamily: 'monospace', fontSize: 10 }}>
-                          {w.toFixed(0)}×{d.toFixed(0)}×{h.toFixed(0)} mm
-                        </td>
-                      </tr>
+                        <span style={{ fontFamily: 'monospace', fontWeight: 600, minWidth: 28 }}>r{r.rev}</span>
+                        <span
+                          style={{
+                            flex: 1,
+                            minWidth: 0,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                            color: r.note ? C.text : C.textSecondary,
+                          }}
+                          title={r.note || `${r.defs.length} defs`}
+                        >
+                          {r.note ?? `${r.defs.length} defs`}
+                        </span>
+                        {r.addedDefs.length > 0 && (
+                          <span style={{ fontFamily: 'monospace', fontSize: 10, color: C.added }} title={`Added: ${r.addedDefs.join(', ')}`}>
+                            +{r.addedDefs.join(',')}
+                          </span>
+                        )}
+                        {r.removedDefs.length > 0 && (
+                          <span style={{ fontFamily: 'monospace', fontSize: 10, color: C.error }} title={`Removed: ${r.removedDefs.join(', ')}`}>
+                            -{r.removedDefs.join(',')}
+                          </span>
+                        )}
+                        <button
+                          style={{ ...btnStyle, padding: '1px 6px', fontSize: 10 }}
+                          disabled={busy !== null}
+                          onClick={() => void doRestoreRev(r.rev)}
+                          title={`Restore revision ${r.rev} onto the stage`}
+                        >
+                          Restore
+                        </button>
+                      </div>
                     )
-                  })}
-                </tbody>
-              </table>
+                  })
+                )}
+              </div>
+            )}
+
+            {infoTab === 'kitbox' && kitboxAssets !== null && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                  <input
+                    style={{ ...inputStyle, fontSize: 11, padding: '2px 6px' }}
+                    value={kitboxFilter}
+                    placeholder="Filter Musterstücke by slug or tag…"
+                    onChange={(e) => setKitboxFilter(e.target.value)}
+                  />
+                  <button
+                    style={{ ...btnStyle, padding: '2px 6px', fontSize: 10 }}
+                    onClick={() => void fetchKitbox()}
+                    title="Refresh Kitbox shelf"
+                  >
+                    ↻
+                  </button>
+                </div>
+                {filteredKitbox.length === 0 ? (
+                  <div style={{ color: C.textSecondary }}>
+                    {kitboxAssets.length === 0 ? 'no saved Kitbox assets yet' : 'no matching assets'}
+                  </div>
+                ) : (
+                  filteredKitbox.map((a) => {
+                    const dim = bboxReadout(a.bboxMm ?? null)
+                    return (
+                      <div
+                        key={a.slug}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          padding: '3px 5px',
+                          borderRadius: 4,
+                          border: C.border,
+                        }}
+                      >
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                            <span style={{ fontFamily: 'monospace', fontWeight: 600 }}>{a.slug}</span>
+                            {dim && (
+                              <span style={{ fontFamily: 'monospace', fontSize: 10, color: C.textSecondary }}>
+                                {dim}
+                              </span>
+                            )}
+                            {(a.tags ?? []).map((t) => (
+                              <span
+                                key={t}
+                                style={{
+                                  fontSize: 9,
+                                  padding: '0 4px',
+                                  borderRadius: 3,
+                                  background: 'rgba(128,128,128,0.18)',
+                                  color: C.textSecondary,
+                                }}
+                              >
+                                {t}
+                              </span>
+                            ))}
+                          </div>
+                          {a.notes && (
+                            <div
+                              style={{
+                                fontSize: 10,
+                                color: C.textSecondary,
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                              title={a.notes}
+                            >
+                              {a.notes}
+                            </div>
+                          )}
+                        </div>
+                        <button
+                          style={{
+                            ...btnStyle,
+                            padding: '2px 7px',
+                            fontSize: 10,
+                            border: C.accentBorder,
+                            background: C.accentBg,
+                            color: C.accentText,
+                          }}
+                          disabled={busy !== null}
+                          onClick={() => void doLoadKitbox(a.slug)}
+                          title={`Load "${a.slug}" onto the active stage`}
+                        >
+                          Load
+                        </button>
+                      </div>
+                    )
+                  })
+                )}
+              </div>
             )}
           </div>
         )}

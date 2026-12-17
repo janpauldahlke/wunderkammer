@@ -35,7 +35,7 @@ test('KitboxStore save/list/get/remove lifecycle and slug validation', async () 
   assert.throws(() => normalizeSlug('123bad'), /invalid asset slug/)
 })
 
-test('dsh-kitbox host registers 7 tools + 2 routes, stashes from sprue peer, forks variants, and loads back onto sprue', async () => {
+test('dsh-kitbox host registers 7 tools + 3 routes, stashes from sprue peer, forks variants, and loads back onto sprue', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'kitbox-host-'))
   dirs.push(dir)
   const tools = []
@@ -59,7 +59,7 @@ test('dsh-kitbox host registers 7 tools + 2 routes, stashes from sprue peer, for
   hostMod.apply(ctx, { storeDir: dir })
   assert.ok(provided.kitbox)
   assert.equal(tools.length, 7)
-  assert.equal(routes.length, 2)
+  assert.equal(routes.length, 3)
 
   const stash = tools.find((t) => t.name === 'kitbox_stash_current')
   const res = await stash.execute({ slug: 'snow_bench', tags: ['plaza'] })
@@ -94,4 +94,29 @@ test('dsh-kitbox host registers 7 tools + 2 routes, stashes from sprue peer, for
   assert.equal(res3.ok, true)
   assert.equal(res3.loadedSlug, 'snow_bench')
   assert.ok(patched && patched.source.includes('def bench()'))
+
+  // POST /api/kitbox/load loads asset onto sprue via HTTP for Studio UI shelf
+  const loadRoute = routes.find((r) => r.path === '/api/kitbox/load')
+  assert.ok(loadRoute)
+  const chunks = [Buffer.from(JSON.stringify({ slug: 'long_bench' }))]
+  const req = {
+    method: 'POST',
+    on(ev, cb) {
+      if (ev === 'data') chunks.forEach(cb)
+      if (ev === 'end') cb()
+    },
+  }
+  let httpStatus = 0
+  let httpBody = ''
+  const resHttp = {
+    setHeader() {},
+    end(b) { httpBody = String(b) },
+    set statusCode(s) { httpStatus = s },
+    get statusCode() { return httpStatus },
+  }
+  await loadRoute.handler(req, resHttp)
+  assert.equal(httpStatus, 200)
+  const parsed = JSON.parse(httpBody)
+  assert.equal(parsed.ok, true)
+  assert.equal(parsed.loadedSlug, 'long_bench')
 })
