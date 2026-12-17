@@ -19,3 +19,8 @@ Wunderkammer is a zero-fork parametric 3D model-kit and diorama studio built on 
    - Compile-before-save in `sprue_generate` and strict 0-def rejection in `spliceContextDraft()` (failed drafts never clobber `program.py`).
    - Compact tool-response capping (`TOOL_PARTS_CAP = 60`) to prevent context bloat and compaction thrash.
    - External MIT `dsh-cache-pilot` mounted headless (`uiMode: 'headless'`) with `CR-CP-02` local context math and `$0` internal Akqui pricing.
+
+## Visual Review Routing (`sprue_preview` vs `sprue_pilot`)
+
+- **`sprue_preview`** runs **only the local Blender/sidecar renderer** (`renderGlbViews`) to write canonical PNG stills into `~/.dsh-wunderkammer/sprue/<scene>/stills/` and returns their paths + bounding boxes. Zero LLM calls occur; the main agent only ingests pixels if it explicitly calls `read_image` on those stills (which adds image tokens to the main conversation).
+- **`sprue_pilot`** renders the same canonical stills locally, base64-encodes them, and sends them in a **separate, stateless VLM API request** to `pilotProvider` (`SPRUE_PILOT_BASE_URL` / `pilotProvider.baseUrl`, e.g. Gemma-4-12B on `:8082`) — **never** to `draftProvider` (Dust on `:8081`, which is strictly for Sand3D code generation). The main agent receives only the compact JSON verdict (`verdict`, `issues`, `contextPart`, `suggestedFix`), keeping the main session's KV-cache prefix clean and avoiding image-token bloat.

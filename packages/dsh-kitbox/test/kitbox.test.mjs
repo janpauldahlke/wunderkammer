@@ -35,12 +35,13 @@ test('KitboxStore save/list/get/remove lifecycle and slug validation', async () 
   assert.throws(() => normalizeSlug('123bad'), /invalid asset slug/)
 })
 
-test('dsh-kitbox host registers 5 tools + 2 routes and stashes from sprue peer', async () => {
+test('dsh-kitbox host registers 6 tools + 2 routes, stashes from sprue peer, and loads back onto sprue', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'kitbox-host-'))
   dirs.push(dir)
   const tools = []
   const routes = []
   const provided = {}
+  let patched = null
   const ctx = {
     provide: (k, v) => { provided[k] = v },
     effect: (fn) => fn(),
@@ -49,11 +50,15 @@ test('dsh-kitbox host registers 5 tools + 2 routes and stashes from sprue peer',
     sprue: {
       load: async () => ({ ok: true, rev: 7, source: 'import sand3d as s3d\n\ndef bench():\n    return s3d.box("seat", 1500, 450, 450)\n' }),
       state: async () => ({ totalBboxMm: { min: [-750, -225, 0], max: [750, 225, 450] } }),
+      patch: async (input) => {
+        patched = input
+        return { ok: true, rev: 8, parts: [{ name: 'seat' }] }
+      },
     },
   }
   hostMod.apply(ctx, { storeDir: dir })
   assert.ok(provided.kitbox)
-  assert.equal(tools.length, 5)
+  assert.equal(tools.length, 6)
   assert.equal(routes.length, 2)
 
   const stash = tools.find((t) => t.name === 'kitbox_stash_current')
@@ -61,4 +66,17 @@ test('dsh-kitbox host registers 5 tools + 2 routes and stashes from sprue peer',
   assert.equal(res.ok, true)
   assert.equal(res.fromRev, 7)
   assert.equal(res.asset.entryDef, 'bench')
+
+  // kitbox_save with omitted source also stashes from sprue
+  const save = tools.find((t) => t.name === 'kitbox_save')
+  const res2 = await save.execute({ slug: 'snow_bench_copy' })
+  assert.equal(res2.ok, true)
+  assert.equal(res2.fromRev, 7)
+
+  // kitbox_load restores saved asset onto sprue workbench
+  const load = tools.find((t) => t.name === 'kitbox_load')
+  const res3 = await load.execute({ slug: 'snow_bench' })
+  assert.equal(res3.ok, true)
+  assert.equal(res3.loadedSlug, 'snow_bench')
+  assert.ok(patched && patched.source.includes('def bench()'))
 })

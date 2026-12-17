@@ -109,9 +109,12 @@ async function sendFile(res: any, filePath: string): Promise<void> {
  */
 export const SPRUE_TOOL_CATALOGS = {
   draft: ['sprue_generate', 'sprue_build', 'sprue_inspect', 'sprue_read_part', 'sprue_patch_part'] as const,
-  store: ['sprue_save', 'sprue_load', 'sprue_import', 'sprue_export', 'sprue_remove'] as const,
+  store: ['sprue_scene', 'sprue_save', 'sprue_load', 'sprue_import', 'sprue_export', 'sprue_remove'] as const,
   pilot: ['sprue_preview', 'sprue_pilot', 'sprue_health'] as const,
 } as const
+
+/** Tools hidden when cfg.studioMode === true (superseded by sprue_scene + dsh-kitbox). */
+const STUDIO_MODE_HIDDEN_TOOLS = new Set(['sprue_save', 'sprue_load', 'sprue_remove'])
 
 interface ToolDef {
   name: string
@@ -243,7 +246,7 @@ function buildToolDefs(service: SprueService, observer: ObserverTracker): ToolDe
     {
       name: 'sprue_patch_part',
       description:
-        '[sprue · draft] Surgically patch one part’s enclosing `def` block (addressed by def name or GLB node name from @part:...) or replace the whole program when `part` is omitted, then auto-rebuild. New code may import only sand3d and numpy.',
+        '[sprue · draft] Surgically patch one part’s enclosing `def` block (addressed by def name or GLB node name from @part:...) or replace/seed the whole program when `part` is omitted, then auto-rebuild. New code may import only sand3d, numpy, math, and random.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -270,7 +273,45 @@ function buildToolDefs(service: SprueService, observer: ObserverTracker): ToolDe
         ),
     },
 
-    // ── Catalog 2: [sprue · store] — Store & IO (persistence and disk exchange) ──
+    // ── Catalog 2: [sprue · store] — Store & IO (scene lifecycle, persistence & disk exchange) ──
+    {
+      name: 'sprue_scene',
+      description:
+        '[sprue · store] Manage named workbench scenes: list all scenes, create a fresh empty scene (new), switch to another scene (switch), snapshot the current scene under a new name (save_as), or clear the active stage (clear). Shared with the human UI scene switcher.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['list', 'new', 'switch', 'save_as', 'clear'],
+            description: 'Scene operation to perform.',
+          },
+          scene: {
+            type: 'string',
+            description: 'Scene slug (required for new, switch, save_as; e.g. "garden_diorama", "workbench").',
+          },
+          note: {
+            type: 'string',
+            description: 'Optional note when saving a scene snapshot (save_as).',
+          },
+        },
+        required: ['action'],
+      },
+      output: { schema: { type: 'object' }, render: renderJson },
+      execute: (args) =>
+        guard('sprue_scene', async () => {
+          const action = String(args.action ?? '')
+          const scene = strOpt(args.scene)
+          if (action === 'list') return service.listScenes()
+          if (action === 'clear') return service.clearScene()
+          if (!scene) return { ok: false, stage: 'store', error: `scene slug is required for action "${action}"` }
+          if (action === 'new') return service.newScene(scene)
+          if (action === 'switch') return service.switchScene(scene)
+          if (action === 'save_as') return service.saveSceneAs(scene, strOpt(args.note))
+          return { ok: false, stage: 'store', error: `unknown scene action "${action}"` }
+        }),
+    },
     {
       name: 'sprue_save',
       description: '[sprue · store] Checkpoint the current program as a new revision in the store (no rebuild).',
@@ -399,7 +440,9 @@ function registerSprueTools(
   service: SprueService,
   observer: ObserverTracker,
 ): void {
+  const studioMode = service.cfg.studioMode === true
   for (const def of buildToolDefs(service, observer)) {
+    if (studioMode && STUDIO_MODE_HIDDEN_TOOLS.has(def.name)) continue
     try {
       const dispose = tools.register(def)
       ctx.effect(() => dispose, `${PLUGIN_NAME}: tool ${def.name}`)
@@ -435,7 +478,7 @@ function buildRouteDefs(service: SprueService, cfg: SprueConfig, observer: Obser
       run: async (req, res) => {
         requireMethod(req, 'GET')
         const st = await service.state()
-        const etag = `"${st.rev ?? 0}:${st.buildKind ?? 'none'}:${st.buildStamp ?? ''}:${st.programChars ?? 0}"`
+        const etag = `"${st.activeScene ?? 'current'}:${st.rev ?? 0}:${st.buildKind ?? 'none'}:${st.buildStamp ?? ''}:${st.programChars ?? 0}"`
         res.setHeader('etag', etag)
         const inm = req.headers?.['if-none-match']
         if (typeof inm === 'string' && inm.trim() === etag) {
@@ -542,6 +585,38 @@ function buildRouteDefs(service: SprueService, cfg: SprueConfig, observer: Obser
           return
         }
         await sendFile(res, filePath)
+      },
+    },
+    {
+      path: '/api/sprue/scenes',
+      run: async (req, res) => {
+        requireMethod(req, 'GET')
+        sendJson(res, 200, await service.listScenes())
+      },
+    },
+    {
+      path: '/api/sprue/scene',
+      run: async (req, res) => {
+        requireMethod(req, 'POST')
+        const body = await readJsonBody(req)
+        const action = strOpt(body.action)
+        const scene = strOpt(body.scene)
+        const note = strOpt(body.note)
+        let out: Record<string, unknown>
+        if (action === 'clear') {
+          out = await service.clearScene()
+        } else if (!scene) {
+          out = { ok: false, stage: 'store', error: 'scene slug is required' }
+        } else if (action === 'new') {
+          out = await service.newScene(scene)
+        } else if (action === 'switch') {
+          out = await service.switchScene(scene)
+        } else if (action === 'save_as') {
+          out = await service.saveSceneAs(scene, note)
+        } else {
+          out = { ok: false, stage: 'store', error: `unknown scene action "${action ?? ''}"` }
+        }
+        sendJson(res, out.ok ? 200 : 422, out)
       },
     },
     {

@@ -1,6 +1,6 @@
 // src/host/index.ts
-import { readFile as readFile4 } from "node:fs/promises";
-import { basename } from "node:path";
+import { readFile as readFile5 } from "node:fs/promises";
+import { basename as basename2 } from "node:path";
 
 // src/shared/types.ts
 var PLUGIN_NAME = "dsh-sprue";
@@ -18,6 +18,9 @@ var KNOWN_KEYS = /* @__PURE__ */ new Set([
   "pilotProvider",
   "pilot_provider",
   "pilot",
+  "compilerProvider",
+  "compiler_provider",
+  "compiler",
   "storeDir",
   "exportDir",
   "pythonBin",
@@ -27,10 +30,12 @@ var KNOWN_KEYS = /* @__PURE__ */ new Set([
   "maxTokens",
   "temperature",
   "draftShots",
-  "maxUploadBytes"
+  "maxUploadBytes",
+  "studioMode"
 ]);
 var PROVIDER_KEYS = /* @__PURE__ */ new Set(["baseUrl", "model", "apiKey", "systemMessage"]);
 var PILOT_KEYS = /* @__PURE__ */ new Set(["baseUrl", "model", "apiKey", "maxTokens", "maxShots"]);
+var COMPILER_KEYS = /* @__PURE__ */ new Set(["baseUrl", "apiKey"]);
 function pluginRoot() {
   return dirname(dirname(fileURLToPath(import.meta.url)));
 }
@@ -95,6 +100,25 @@ function resolveSprueConfig(raw, env = process.env) {
       )
     };
   }
+  const rawCompiler = src.compilerProvider ?? src.compiler_provider ?? src.compiler ?? {};
+  if (rawCompiler === null || typeof rawCompiler !== "object") {
+    throw new Error("sprue config: compilerProvider must be an object");
+  }
+  for (const key of Object.keys(rawCompiler)) {
+    if (!COMPILER_KEYS.has(key)) throw new Error(`sprue config: unknown compilerProvider key "${key}"`);
+  }
+  let compiler = null;
+  const compilerBaseUrl = str(rawCompiler.baseUrl) ?? str(env.SPRUE_COMPILER_URL);
+  if (compilerBaseUrl !== void 0) {
+    if (!/^https?:\/\//i.test(compilerBaseUrl)) {
+      throw new Error(`sprue config: compilerProvider.baseUrl must be an http(s) URL, got "${compilerBaseUrl}"`);
+    }
+    const compilerApiKey = str(rawCompiler.apiKey) ?? str(env.SPRUE_COMPILER_API_KEY);
+    compiler = {
+      baseUrl: compilerBaseUrl,
+      ...compilerApiKey !== void 0 ? { apiKey: compilerApiKey } : {}
+    };
+  }
   const baseUrl = str(rawProvider.baseUrl) ?? str(env.SPRUE_DRAFT_BASE_URL) ?? "http://127.0.0.1:8080/v1";
   if (!/^https?:\/\//i.test(baseUrl)) {
     throw new Error(`sprue config: draftProvider.baseUrl must be an http(s) URL, got "${baseUrl}"`);
@@ -116,6 +140,7 @@ function resolveSprueConfig(raw, env = process.env) {
       ...systemMessage !== void 0 ? { systemMessage } : {}
     },
     pilot,
+    compiler,
     storeDir,
     exportDir,
     pythonBin: (() => {
@@ -135,14 +160,15 @@ function resolveSprueConfig(raw, env = process.env) {
       return t;
     })(),
     draftShots: intInRange(num(src.draftShots) ?? num(env.SPRUE_DRAFT_SHOTS) ?? 1, 1, 4, "draftShots"),
-    maxUploadBytes: intInRange(num(src.maxUploadBytes) ?? 64 * 1024 * 1024, 1, 512 * 1024 * 1024, "maxUploadBytes")
+    maxUploadBytes: intInRange(num(src.maxUploadBytes) ?? 64 * 1024 * 1024, 1, 512 * 1024 * 1024, "maxUploadBytes"),
+    studioMode: src.studioMode === true || env.SPRUE_STUDIO_MODE === "1"
   };
 }
 
 // src/host/service.ts
-import { existsSync as existsSync2, mkdirSync, writeFileSync } from "node:fs";
-import { readFile as readFile3, rm as rm3, stat as stat2 } from "node:fs/promises";
-import { join as join4 } from "node:path";
+import { existsSync as existsSync3, mkdirSync, writeFileSync } from "node:fs";
+import { mkdir as mkdir3, readFile as readFile4, readdir as readdir2, rm as rm3, stat as stat2, writeFile as writeFile4 } from "node:fs/promises";
+import { join as join5 } from "node:path";
 
 // src/core/header.ts
 function buildDustHeader(options = {}) {
@@ -186,6 +212,8 @@ function stripCodeFences(text) {
 }
 
 // src/core/ast-guard.ts
+var ALLOWED_IMPORTS = /* @__PURE__ */ new Set(["sand3d", "numpy", "math", "random"]);
+var ALLOWED_IMPORTS_LABEL = "sand3d, numpy, math, and random";
 var BANNED_CALLS = /* @__PURE__ */ new Set(["eval", "exec", "compile", "__import__", "open", "input"]);
 var ALLOWED_DUNDER = /* @__PURE__ */ new Set(["__version__"]);
 function stripStringsAndComment(raw) {
@@ -203,22 +231,22 @@ function guardProgram(source) {
     let m;
     const lineWithoutFrom = line.replace(fromRe, (_full, mod) => {
       const root = mod.split(".")[0];
-      if (root !== "sand3d" && root !== "numpy") {
+      if (!ALLOWED_IMPORTS.has(root)) {
         violations.push({
           line: lineNo,
           rule: "import",
-          detail: `import of ${mod} is not allowed; only sand3d and numpy`
+          detail: `import of ${mod} is not allowed; only ${ALLOWED_IMPORTS_LABEL}`
         });
       }
       return " ";
     });
     while ((m = importRe.exec(lineWithoutFrom)) !== null) {
       const root = m[1].split(".")[0];
-      if (root !== "sand3d" && root !== "numpy") {
+      if (!ALLOWED_IMPORTS.has(root)) {
         violations.push({
           line: lineNo,
           rule: "import",
-          detail: `import of ${m[1]} is not allowed; only sand3d and numpy`
+          detail: `import of ${m[1]} is not allowed; only ${ALLOWED_IMPORTS_LABEL}`
         });
       }
     }
@@ -577,7 +605,9 @@ async function runPythonScript(scriptPath, scriptArgs, cfg) {
   }
 }
 async function runRunner(programPath, outGlbPath, cfg) {
-  return runPythonScript(cfg.runnerPath, [programPath, "-o", outGlbPath], cfg);
+  const args = [programPath, "-o", outGlbPath];
+  if (cfg.seed !== void 0) args.push("--seed", String(Math.trunc(cfg.seed)));
+  return runPythonScript(cfg.runnerPath, args, cfg);
 }
 async function compileProgram(source, cfg, workDir) {
   const guard = guardProgram(source);
@@ -637,15 +667,283 @@ async function renderGlbViews(inputPath, outDir, cfg) {
   return receipt;
 }
 
+// src/core/compiler.ts
+import { existsSync as existsSync2 } from "node:fs";
+import { mkdir, readFile as readFile2, writeFile as writeFile2 } from "node:fs/promises";
+import { basename, extname, join as join3 } from "node:path";
+function createLocalPythonBackend(cfg) {
+  const toSidecar = (timeoutMs) => ({
+    pythonBin: cfg.pythonBin,
+    runnerPath: cfg.runnerPath,
+    timeoutMs: timeoutMs ?? cfg.timeoutMs,
+    ...cfg.spawnFn ? { spawnFn: cfg.spawnFn } : {}
+  });
+  return {
+    kind: "local-python",
+    compile(source, opts) {
+      return compileProgram(source, { ...toSidecar(opts?.timeoutMs), ...opts?.seed !== void 0 ? { seed: opts.seed } : {} });
+    },
+    renderViews(inputPath, outDir, opts) {
+      return renderGlbViews(inputPath, outDir, {
+        ...toSidecar(opts?.timeoutMs ?? Math.max(cfg.timeoutMs, 12e4)),
+        ...opts?.size !== void 0 ? { size: opts.size } : {}
+      });
+    },
+    exportMesh(inputPath, outPath, format, opts) {
+      return runPythonScript(cfg.exportMeshPath, [inputPath, "--format", format, "--out", outPath], toSidecar(opts?.timeoutMs));
+    },
+    async health() {
+      const available = existsSync2(cfg.pythonBin);
+      const runner = existsSync2(cfg.runnerPath);
+      return {
+        kind: "local-python",
+        available,
+        pythonBin: cfg.pythonBin,
+        runner
+      };
+    }
+  };
+}
+function authHeaders(apiKey) {
+  return {
+    "content-type": "application/json",
+    ...apiKey ? { authorization: `Bearer ${apiKey}` } : {}
+  };
+}
+async function fetchJsonWithTimeout(url, init, timeoutMs, fetchImpl) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    const res = await fetchImpl(url, { ...init, signal: ac.signal });
+    const text = await res.text();
+    let body = null;
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        body = parsed;
+      }
+    } catch {
+      body = null;
+    }
+    return { status: res.status, ok: res.ok, body, text };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+function createHttpCompilerBackend(cfg) {
+  const baseUrl = cfg.baseUrl.replace(/\/+$/, "");
+  const fetchImpl = cfg.fetchImpl ?? fetch;
+  return {
+    kind: "http",
+    async compile(source, opts) {
+      const timeoutMs = opts?.timeoutMs ?? cfg.timeoutMs;
+      const seed = opts?.seed ?? 0;
+      try {
+        const res = await fetchJsonWithTimeout(
+          `${baseUrl}/compile`,
+          {
+            method: "POST",
+            headers: authHeaders(cfg.apiKey),
+            body: JSON.stringify({ source, seed })
+          },
+          timeoutMs,
+          fetchImpl
+        );
+        const rec = res.body?.receipt ?? res.body ?? {};
+        if (!res.ok || res.body?.ok === false || rec.ok === false) {
+          return {
+            receipt: {
+              ok: false,
+              stage: typeof rec.stage === "string" ? rec.stage : "compile",
+              error: typeof rec.error === "string" ? rec.error : typeof res.body?.error === "string" ? res.body.error : `compiler HTTP ${res.status}: ${res.text.slice(0, 200)}`,
+              ...typeof rec.line === "number" ? { line: rec.line } : {},
+              ...typeof rec.def === "string" ? { def: rec.def } : {},
+              exitCode: res.ok ? 0 : res.status
+            },
+            parts: [],
+            totalBboxMm: null
+          };
+        }
+        const glbB64 = typeof res.body?.glbBase64 === "string" ? res.body.glbBase64 : null;
+        if (!glbB64) {
+          return {
+            receipt: {
+              ok: false,
+              stage: "glb",
+              error: "compiler returned ok without glbBase64 payload",
+              exitCode: 0
+            },
+            parts: [],
+            totalBboxMm: null
+          };
+        }
+        const glb = new Uint8Array(Buffer.from(glbB64, "base64"));
+        const summary = parseGlbSummary(glb);
+        return {
+          receipt: {
+            ...rec,
+            ok: true,
+            bytes: glb.byteLength,
+            exitCode: 0
+          },
+          parts: summary.parts,
+          totalBboxMm: summary.totalBboxMm,
+          glb
+        };
+      } catch (err) {
+        const isAbort = err instanceof Error && err.name === "AbortError";
+        return {
+          receipt: {
+            ok: false,
+            stage: isAbort ? "timeout" : "http",
+            error: isAbort ? `compiler exceeded ${timeoutMs} ms` : err instanceof Error ? err.message : String(err),
+            exitCode: null
+          },
+          parts: [],
+          totalBboxMm: null
+        };
+      }
+    },
+    async renderViews(inputPath, outDir, opts) {
+      const timeoutMs = opts?.timeoutMs ?? Math.max(cfg.timeoutMs, 12e4);
+      try {
+        const raw = await readFile2(inputPath);
+        const kind = extname(inputPath).toLowerCase() === ".stl" ? "stl" : "glb";
+        const res = await fetchJsonWithTimeout(
+          `${baseUrl}/render-views`,
+          {
+            method: "POST",
+            headers: authHeaders(cfg.apiKey),
+            body: JSON.stringify({
+              assetBase64: raw.toString("base64"),
+              kind,
+              size: opts?.size ?? 512
+            })
+          },
+          timeoutMs,
+          fetchImpl
+        );
+        if (!res.ok || res.body?.ok === false) {
+          return {
+            ok: false,
+            stage: typeof res.body?.stage === "string" ? res.body.stage : "render",
+            error: typeof res.body?.error === "string" ? res.body.error : `compiler render HTTP ${res.status}: ${res.text.slice(0, 200)}`,
+            exitCode: res.ok ? 0 : res.status
+          };
+        }
+        const rawViews = Array.isArray(res.body?.views) ? res.body.views : [];
+        await mkdir(outDir, { recursive: true });
+        const written = [];
+        for (let i = 0; i < rawViews.length; i++) {
+          const item = rawViews[i];
+          if (!item || typeof item.pngBase64 !== "string") continue;
+          const safeName = basename(typeof item.name === "string" && item.name.trim() ? item.name : `view-${i}.png`);
+          const dest = join3(outDir, safeName);
+          await writeFile2(dest, Buffer.from(item.pngBase64, "base64"));
+          written.push(dest);
+        }
+        return { ok: true, views: written, exitCode: 0 };
+      } catch (err) {
+        const isAbort = err instanceof Error && err.name === "AbortError";
+        return {
+          ok: false,
+          stage: isAbort ? "timeout" : "render",
+          error: isAbort ? `compiler render exceeded ${timeoutMs} ms` : err instanceof Error ? err.message : String(err),
+          exitCode: null
+        };
+      }
+    },
+    async exportMesh(inputPath, outPath, format, opts) {
+      const timeoutMs = opts?.timeoutMs ?? cfg.timeoutMs;
+      try {
+        const raw = await readFile2(inputPath);
+        const kind = extname(inputPath).toLowerCase() === ".stl" ? "stl" : "glb";
+        const res = await fetchJsonWithTimeout(
+          `${baseUrl}/export-mesh`,
+          {
+            method: "POST",
+            headers: authHeaders(cfg.apiKey),
+            body: JSON.stringify({
+              assetBase64: raw.toString("base64"),
+              kind,
+              format
+            })
+          },
+          timeoutMs,
+          fetchImpl
+        );
+        if (!res.ok || res.body?.ok === false) {
+          return {
+            ok: false,
+            stage: typeof res.body?.stage === "string" ? res.body.stage : "export",
+            error: typeof res.body?.error === "string" ? res.body.error : `compiler export HTTP ${res.status}: ${res.text.slice(0, 200)}`,
+            exitCode: res.ok ? 0 : res.status
+          };
+        }
+        const meshB64 = typeof res.body?.meshBase64 === "string" ? res.body.meshBase64 : null;
+        if (!meshB64) {
+          return { ok: false, stage: "export", error: "compiler returned ok without meshBase64 payload", exitCode: 0 };
+        }
+        const bytes = Buffer.from(meshB64, "base64");
+        await writeFile2(outPath, bytes);
+        return { ok: true, bytes: bytes.byteLength, exitCode: 0 };
+      } catch (err) {
+        const isAbort = err instanceof Error && err.name === "AbortError";
+        return {
+          ok: false,
+          stage: isAbort ? "timeout" : "export",
+          error: isAbort ? `compiler export exceeded ${timeoutMs} ms` : err instanceof Error ? err.message : String(err),
+          exitCode: null
+        };
+      }
+    },
+    async health(opts) {
+      if (!opts?.probe) {
+        return { kind: "http", available: true, baseUrl };
+      }
+      try {
+        const res = await fetchJsonWithTimeout(
+          `${baseUrl}/health`,
+          { method: "GET", headers: cfg.apiKey ? { authorization: `Bearer ${cfg.apiKey}` } : {} },
+          Math.min(cfg.timeoutMs, 5e3),
+          fetchImpl
+        );
+        if (!res.ok || res.body?.ok === false) {
+          return {
+            kind: "http",
+            available: false,
+            baseUrl,
+            error: typeof res.body?.error === "string" ? res.body.error : `HTTP ${res.status}`
+          };
+        }
+        const versions = res.body?.versions && typeof res.body.versions === "object" ? res.body.versions : void 0;
+        return {
+          kind: "http",
+          available: true,
+          baseUrl,
+          ...versions ? { versions } : {}
+        };
+      } catch (err) {
+        return {
+          kind: "http",
+          available: false,
+          baseUrl,
+          error: err instanceof Error ? err.message : String(err)
+        };
+      }
+    }
+  };
+}
+
 // src/core/store.ts
-import { mkdir, readFile as readFile2, readdir, rename, rm as rm2, stat, writeFile as writeFile2 } from "node:fs/promises";
-import { join as join3 } from "node:path";
+import { mkdir as mkdir2, readFile as readFile3, readdir, rename, rm as rm2, stat, writeFile as writeFile3 } from "node:fs/promises";
+import { join as join4 } from "node:path";
 var tmpSeq = 0;
 async function atomicWriteFile(path, data) {
   const tmp = `${path}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
   try {
-    if (typeof data === "string") await writeFile2(tmp, data, "utf8");
-    else await writeFile2(tmp, data);
+    if (typeof data === "string") await writeFile3(tmp, data, "utf8");
+    else await writeFile3(tmp, data);
     await rename(tmp, path);
   } catch (err) {
     await rm2(tmp, { force: true }).catch(() => void 0);
@@ -663,14 +961,14 @@ var ProgramStore = class {
     }
     this.rootDir = rootDir;
     this.id = id;
-    this.dir = join3(rootDir, id);
+    this.dir = join4(rootDir, id);
   }
   revPath(rev) {
-    return join3(this.dir, "revs", `rev-${String(rev).padStart(3, "0")}.py`);
+    return join4(this.dir, "revs", `rev-${String(rev).padStart(3, "0")}.py`);
   }
   async readMeta() {
     try {
-      const raw = await readFile2(join3(this.dir, "meta.json"), "utf8");
+      const raw = await readFile3(join4(this.dir, "meta.json"), "utf8");
       return JSON.parse(raw);
     } catch {
       return {
@@ -683,12 +981,12 @@ var ProgramStore = class {
     }
   }
   async writeMeta(meta) {
-    await atomicWriteFile(join3(this.dir, "meta.json"), JSON.stringify(meta, null, 2));
+    await atomicWriteFile(join4(this.dir, "meta.json"), JSON.stringify(meta, null, 2));
   }
   async init() {
-    await mkdir(join3(this.dir, "revs"), { recursive: true });
-    await mkdir(join3(this.dir, "build"), { recursive: true });
-    await mkdir(join3(this.dir, "stills"), { recursive: true });
+    await mkdir2(join4(this.dir, "revs"), { recursive: true });
+    await mkdir2(join4(this.dir, "build"), { recursive: true });
+    await mkdir2(join4(this.dir, "stills"), { recursive: true });
     const meta = await this.readMeta();
     await this.writeMeta(meta);
   }
@@ -710,8 +1008,8 @@ var ProgramStore = class {
     await this.init();
     const meta = await this.readMeta();
     const rev = meta.rev + 1;
-    await atomicWriteFile(join3(this.dir, "program.py"), source);
-    await writeFile2(this.revPath(rev), source, "utf8");
+    await atomicWriteFile(join4(this.dir, "program.py"), source);
+    await writeFile3(this.revPath(rev), source, "utf8");
     const at = (/* @__PURE__ */ new Date()).toISOString();
     meta.rev = rev;
     meta.head = rev;
@@ -734,7 +1032,7 @@ var ProgramStore = class {
   }
   async loadProgram() {
     try {
-      const source = await readFile2(join3(this.dir, "program.py"), "utf8");
+      const source = await readFile3(join4(this.dir, "program.py"), "utf8");
       const meta = await this.readMeta();
       return { source, rev: meta.rev };
     } catch {
@@ -743,7 +1041,7 @@ var ProgramStore = class {
   }
   async listRevs() {
     try {
-      const entries = await readdir(join3(this.dir, "revs"));
+      const entries = await readdir(join4(this.dir, "revs"));
       return entries.map((name2) => name2.match(/^rev-(\d+)\.py$/)).filter((m) => m !== null).map((m) => Number.parseInt(m[1], 10)).sort((a, b) => a - b);
     } catch {
       return [];
@@ -751,7 +1049,7 @@ var ProgramStore = class {
   }
   /** Restore an old revision's content as a NEW revision (append-only). */
   async restoreRev(rev) {
-    const source = await readFile2(this.revPath(rev), "utf8");
+    const source = await readFile3(this.revPath(rev), "utf8");
     return this.saveProgram(source, `restored rev-${rev}`);
   }
   /**
@@ -765,7 +1063,7 @@ var ProgramStore = class {
     const { head, undoStack, redoStack } = this.positions(meta);
     if (undoStack.length === 0) return null;
     const target = undoStack.pop();
-    const source = await readFile2(this.revPath(target), "utf8");
+    const source = await readFile3(this.revPath(target), "utf8");
     if (head >= 1) redoStack.push(head);
     return this.appendRev(source, `restored rev-${target}`, { undoStack, redoStack });
   }
@@ -779,7 +1077,7 @@ var ProgramStore = class {
     const { head, undoStack, redoStack } = this.positions(meta);
     if (redoStack.length === 0) return null;
     const target = redoStack.pop();
-    const source = await readFile2(this.revPath(target), "utf8");
+    const source = await readFile3(this.revPath(target), "utf8");
     if (head >= 1) undoStack.push(head);
     return this.appendRev(source, `redid rev-${target}`, { undoStack, redoStack });
   }
@@ -788,8 +1086,8 @@ var ProgramStore = class {
   }
   /** Write an arbitrary build asset (asset.glb | asset.stl) under build/ atomically. */
   async writeBuildFile(name2, data) {
-    await mkdir(join3(this.dir, "build"), { recursive: true });
-    const path = join3(this.dir, "build", name2);
+    await mkdir2(join4(this.dir, "build"), { recursive: true });
+    const path = join4(this.dir, "build", name2);
     await atomicWriteFile(path, data);
     return path;
   }
@@ -798,7 +1096,7 @@ var ProgramStore = class {
   }
   async readBuildFile(name2) {
     try {
-      return await readFile2(join3(this.dir, "build", name2));
+      return await readFile3(join4(this.dir, "build", name2));
     } catch {
       return null;
     }
@@ -806,26 +1104,26 @@ var ProgramStore = class {
   /** stat of a build asset — (mtimeMs, size) keys the state() parse cache. null if absent. */
   async statBuildFile(name2) {
     try {
-      const s = await stat(join3(this.dir, "build", name2));
+      const s = await stat(join4(this.dir, "build", name2));
       return { mtimeMs: s.mtimeMs, size: s.size };
     } catch {
       return null;
     }
   }
   async removeBuildFile(name2) {
-    await rm2(join3(this.dir, "build", name2), { force: true }).catch(() => void 0);
+    await rm2(join4(this.dir, "build", name2), { force: true }).catch(() => void 0);
   }
   get buildDir() {
-    return join3(this.dir, "build");
+    return join4(this.dir, "build");
   }
   get stillsDir() {
-    return join3(this.dir, "stills");
+    return join4(this.dir, "stills");
   }
   async writeStill(name2, png) {
     const safe = name2.replace(/[^A-Za-z0-9._-]/g, "_");
-    await mkdir(join3(this.dir, "stills"), { recursive: true });
-    const path = join3(this.dir, "stills", `${safe}.png`);
-    await writeFile2(path, png);
+    await mkdir2(join4(this.dir, "stills"), { recursive: true });
+    const path = join4(this.dir, "stills", `${safe}.png`);
+    await writeFile3(path, png);
     return path;
   }
   async meta() {
@@ -836,7 +1134,7 @@ var ProgramStore = class {
   }
   async hasBuildFile(name2) {
     try {
-      const s = await stat(join3(this.dir, "build", name2));
+      const s = await stat(join4(this.dir, "build", name2));
       return s.size > 0;
     } catch {
       return false;
@@ -1557,6 +1855,7 @@ var SprueService = class {
   cfg;
   modelId;
   deps;
+  activeLoaded = false;
   store = null;
   /** Content-addressed build cache: sha256(source) → compiled result (in-memory LRU). */
   buildCache = new BuildCache();
@@ -1574,12 +1873,51 @@ var SprueService = class {
     });
     return prev.then(fn).finally(release);
   }
+  compiler;
   constructor(cfg, deps = {}) {
     this.cfg = cfg;
     this.deps = deps;
     this.modelId = deps.modelId ?? "current";
+    if (deps.modelId) this.activeLoaded = true;
+    this.compiler = deps.compiler ?? (cfg.compiler ? createHttpCompilerBackend({
+      baseUrl: cfg.compiler.baseUrl,
+      ...cfg.compiler.apiKey !== void 0 ? { apiKey: cfg.compiler.apiKey } : {},
+      timeoutMs: cfg.sidecarTimeoutMs,
+      ...deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}
+    }) : createLocalPythonBackend({
+      pythonBin: cfg.pythonBin,
+      runnerPath: cfg.runnerPath,
+      exportMeshPath: cfg.exportMeshPath,
+      timeoutMs: cfg.sidecarTimeoutMs,
+      ...deps.spawnFn ? { spawnFn: deps.spawnFn } : {}
+    }));
+  }
+  activeSceneFile() {
+    return join5(this.cfg.storeDir, "active-scene.json");
+  }
+  async persistActiveScene(sceneId) {
+    await mkdir3(this.cfg.storeDir, { recursive: true });
+    await writeFile4(this.activeSceneFile(), JSON.stringify({ activeScene: sceneId }, null, 2), "utf8");
+  }
+  resetActiveCaches() {
+    this.store = null;
+    this.glbSummaryCache = null;
+    this.partHintsCache = null;
+    this.pilotShots = { rev: -1, count: 0 };
   }
   async ensure() {
+    if (!this.activeLoaded) {
+      this.activeLoaded = true;
+      try {
+        const raw = await readFile4(this.activeSceneFile(), "utf8");
+        const parsed = JSON.parse(raw);
+        if (typeof parsed?.activeScene === "string" && parsed.activeScene.trim().length > 0) {
+          new ProgramStore(this.cfg.storeDir, parsed.activeScene.trim());
+          this.modelId = parsed.activeScene.trim();
+        }
+      } catch {
+      }
+    }
     if (!this.store) {
       const store = new ProgramStore(this.cfg.storeDir, this.modelId);
       await store.init();
@@ -1587,18 +1925,10 @@ var SprueService = class {
     }
     return this.store;
   }
-  sidecarCfg(timeoutMs) {
-    return {
-      pythonBin: this.cfg.pythonBin,
-      runnerPath: this.cfg.runnerPath,
-      timeoutMs: timeoutMs ?? this.cfg.sidecarTimeoutMs,
-      spawnFn: this.deps.spawnFn
-    };
-  }
   // ---------------------------------------------------------------- health
   async health(opts) {
     let storeInfo = {
-      dir: join4(this.cfg.storeDir, this.modelId),
+      dir: join5(this.cfg.storeDir, this.modelId),
       rev: 0,
       hasBuild: false,
       updatedAt: null
@@ -1620,15 +1950,17 @@ var SprueService = class {
         pilotProbe = await probeOpenAiEndpoint(this.cfg.pilot.baseUrl, fetchImpl);
       }
     }
+    const compilerHealth = await this.compiler.health({ probe: opts?.probeProviders });
     return {
       ok: true,
       plugin: PLUGIN_NAME,
       version: PLUGIN_VERSION,
       store: storeInfo,
+      compiler: compilerHealth,
       sidecar: {
         pythonBin: this.cfg.pythonBin,
-        available: existsSync2(this.cfg.pythonBin),
-        runner: existsSync2(this.cfg.runnerPath)
+        available: this.compiler.kind === "http" ? compilerHealth.available : existsSync3(this.cfg.pythonBin),
+        runner: this.compiler.kind === "http" ? true : existsSync3(this.cfg.runnerPath)
       },
       provider: {
         baseUrl: this.cfg.provider.baseUrl,
@@ -1702,6 +2034,7 @@ var SprueService = class {
     const activeStat = activeAsset ? await store.statBuildFile(activeAsset) : null;
     const buildStamp = activeStat ? `${activeStat.mtimeMs}:${activeStat.size}` : null;
     return {
+      activeScene: this.modelId,
       rev: meta.rev,
       updatedAt: meta.updatedAt,
       hasBuild: hasGlb || hasStl,
@@ -1736,9 +2069,9 @@ var SprueService = class {
       return { ok: false, stage: "store", error: "no build yet \u2014 call sprue_generate first" };
     }
     const buildKind = hasGlb ? "glb" : "stl";
-    const inputPath = join4(store.buildDir, `asset.${buildKind}`);
-    const views = await renderGlbViews(inputPath, store.stillsDir, {
-      ...this.sidecarCfg(Math.max(this.cfg.sidecarTimeoutMs, 12e4))
+    const inputPath = join5(store.buildDir, `asset.${buildKind}`);
+    const views = await this.compiler.renderViews(inputPath, store.stillsDir, {
+      timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 12e4)
     });
     if (!views.ok) {
       return { ok: false, rev: meta.rev, stage: views.stage ?? "render", error: views.error ?? "preview render failed" };
@@ -1796,16 +2129,16 @@ var SprueService = class {
       };
     }
     const buildKind = hasGlb ? "glb" : "stl";
-    const inputPath = join4(store.buildDir, `asset.${buildKind}`);
-    const views = await renderGlbViews(inputPath, store.stillsDir, {
-      ...this.sidecarCfg(Math.max(this.cfg.sidecarTimeoutMs, 12e4))
+    const inputPath = join5(store.buildDir, `asset.${buildKind}`);
+    const views = await this.compiler.renderViews(inputPath, store.stillsDir, {
+      timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 12e4)
     });
     if (!views.ok) {
       return { ok: false, rev: meta.rev, stage: views.stage ?? "render", error: views.error ?? "pilot render failed" };
     }
     const images = [];
     for (const p of views.views ?? []) {
-      const data = await readFile3(p);
+      const data = await readFile4(p);
       const mime = p.toLowerCase().endsWith(".png") ? "image/png" : "image/jpeg";
       images.push(`data:${mime};base64,${data.toString("base64")}`);
     }
@@ -1975,7 +2308,7 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
         buildMs = 0;
       } else {
         const t0 = Date.now();
-        const result = await compileProgram(program, this.sidecarCfg());
+        const result = await this.compiler.compile(program);
         if (!result.receipt.ok || !result.glb) {
           return {
             ok: false,
@@ -2033,7 +2366,7 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
     const compiled = await Promise.all(
       programs.map(async (program) => {
         const t0 = Date.now();
-        const result = await compileProgram(program, this.sidecarCfg());
+        const result = await this.compiler.compile(program);
         return { program, result, buildMs: result.receipt.ms?.total ?? Date.now() - t0 };
       })
     );
@@ -2095,7 +2428,7 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
       buildMs = 0;
     } else {
       const t0 = Date.now();
-      const result = await compileProgram(current.source, this.sidecarCfg());
+      const result = await this.compiler.compile(current.source);
       if (!result.receipt.ok) {
         return {
           ok: false,
@@ -2161,14 +2494,14 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
     return this.withWriteLock(async () => {
       const store = await this.ensure();
       const current = await store.loadProgram();
-      if (!current) {
+      if (!current && input.part) {
         return { ok: false, stage: "store", error: "no program yet \u2014 call sprue_generate first" };
       }
       let next;
       try {
         next = input.part ? patchPartSource(current.source, input.part, input.source, { create: true }) : input.source;
       } catch (err) {
-        return { ok: false, rev: current.rev, stage: "patch", error: msg(err) };
+        return { ok: false, rev: current?.rev ?? 0, stage: "patch", error: msg(err) };
       }
       const rev = await store.saveProgram(next, input.note ?? (input.part ? `patch:${input.part}` : "patch:full"));
       return this.runBuild(store, rev);
@@ -2239,6 +2572,127 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
       return { ok: true, modelId: id, dir: store.dir, rev };
     });
   }
+  // ------------------------------------------------------ scene lifecycle
+  /** List all named scenes under storeDir + which one is active. */
+  async listScenes() {
+    await this.ensure();
+    const scenes = [];
+    try {
+      const entries = await readdir2(this.cfg.storeDir, { withFileTypes: true });
+      for (const ent of entries) {
+        if (!ent.isDirectory() || ent.name.startsWith(".") || ent.name === "runtime") continue;
+        let s;
+        try {
+          s = new ProgramStore(this.cfg.storeDir, ent.name);
+        } catch {
+          continue;
+        }
+        try {
+          const meta = await s.meta();
+          const hasBuild = await s.hasBuildFile("asset.glb") || await s.hasBuildFile("asset.stl");
+          scenes.push({ id: ent.name, rev: meta.rev, hasBuild, updatedAt: meta.updatedAt ?? null });
+        } catch {
+          scenes.push({ id: ent.name, rev: 0, hasBuild: false, updatedAt: null });
+        }
+      }
+    } catch {
+    }
+    if (!scenes.some((s) => s.id === this.modelId)) {
+      scenes.push({ id: this.modelId, rev: 0, hasBuild: false, updatedAt: null });
+    }
+    scenes.sort((a, b) => a.id.localeCompare(b.id));
+    return { ok: true, activeScene: this.modelId, count: scenes.length, scenes };
+  }
+  /** Switch the active scene to an existing or named scene slot. */
+  async switchScene(sceneId) {
+    return this.withWriteLock(async () => {
+      const id = sceneId.trim();
+      let target;
+      try {
+        target = new ProgramStore(this.cfg.storeDir, id);
+      } catch (err) {
+        return { ok: false, stage: "store", error: msg(err) };
+      }
+      await target.init();
+      this.modelId = id;
+      this.activeLoaded = true;
+      this.resetActiveCaches();
+      this.store = target;
+      await this.persistActiveScene(id);
+      const meta = await target.meta();
+      const hasBuild = await target.hasBuildFile("asset.glb") || await target.hasBuildFile("asset.stl");
+      return { ok: true, activeScene: id, rev: meta.rev, hasBuild };
+    });
+  }
+  /** Create a fresh empty scene and make it active (fails if non-empty scene already exists). */
+  async newScene(sceneId) {
+    return this.withWriteLock(async () => {
+      const id = sceneId.trim();
+      let target;
+      try {
+        target = new ProgramStore(this.cfg.storeDir, id);
+      } catch (err) {
+        return { ok: false, stage: "store", error: msg(err) };
+      }
+      const existingProg = await target.loadProgram();
+      const existingBuild = await target.hasBuildFile("asset.glb") || await target.hasBuildFile("asset.stl");
+      if (existingProg || existingBuild) {
+        return {
+          ok: false,
+          stage: "store",
+          error: `scene "${id}" already exists \u2014 use switch to open it or choose a different name`
+        };
+      }
+      await target.init();
+      this.modelId = id;
+      this.activeLoaded = true;
+      this.resetActiveCaches();
+      this.store = target;
+      await this.persistActiveScene(id);
+      return { ok: true, activeScene: id, rev: 0, hasBuild: false };
+    });
+  }
+  /** Snapshot the current scene under a target scene name and switch to it. */
+  async saveSceneAs(sceneId, note) {
+    return this.withWriteLock(async () => {
+      const fromScene = this.modelId;
+      const id = sceneId.trim();
+      const curStore = await this.ensure();
+      const current = await curStore.loadProgram();
+      if (!current) {
+        return { ok: false, stage: "store", error: "no active program to save \u2014 draft or load a scene first" };
+      }
+      let target;
+      try {
+        target = new ProgramStore(this.cfg.storeDir, id);
+      } catch (err) {
+        return { ok: false, stage: "store", error: msg(err) };
+      }
+      const rev = await target.saveProgram(current.source, note ?? `saved from ${fromScene}`);
+      const glb = await curStore.readBuildFile("asset.glb");
+      if (glb) await target.writeBuildFile("asset.glb", glb);
+      const stl = !glb ? await curStore.readBuildFile("asset.stl") : null;
+      if (stl) await target.writeBuildFile("asset.stl", stl);
+      this.modelId = id;
+      this.activeLoaded = true;
+      this.resetActiveCaches();
+      this.store = target;
+      await this.persistActiveScene(id);
+      return { ok: true, fromScene, activeScene: id, rev, hasBuild: Boolean(glb || stl) };
+    });
+  }
+  /** Clear the active scene stage (removes program/build/stills and resets rev to 0 while keeping scene active). */
+  async clearScene() {
+    return this.withWriteLock(async () => {
+      const store = await this.ensure();
+      await rm3(store.dir, { recursive: true, force: true });
+      this.resetActiveCaches();
+      const fresh = new ProgramStore(this.cfg.storeDir, this.modelId);
+      await fresh.init();
+      this.store = fresh;
+      return { ok: true, activeScene: this.modelId, rev: 0, hasBuild: false };
+    });
+  }
   // ------------------------------------------------------ import / export
   async importMesh(input) {
     return this.withWriteLock(() => this.importMeshLocked(input));
@@ -2262,8 +2716,8 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
     let stills = [];
     let renderError;
     try {
-      const views = await renderGlbViews(join4(store.buildDir, `asset.${ext}`), store.stillsDir, {
-        ...this.sidecarCfg(Math.max(this.cfg.sidecarTimeoutMs, 12e4))
+      const views = await this.compiler.renderViews(join5(store.buildDir, `asset.${ext}`), store.stillsDir, {
+        timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 12e4)
       });
       if (views.ok) stills = views.views ?? [];
       else renderError = views.error ?? `render failed (${views.stage})`;
@@ -2298,27 +2752,23 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
     const hasStl = await store.hasBuildFile("asset.stl");
     if (!hasGlb && !hasStl) return { ok: false, error: "no build yet \u2014 call sprue_generate first" };
     const inputName = hasGlb ? "asset.glb" : "asset.stl";
-    const inputPath = join4(store.buildDir, inputName);
+    const inputPath = join5(store.buildDir, inputName);
     if (format === "glb") {
       const data = await store.readBuildFile("asset.glb");
       if (!data) return { ok: false, error: "no GLB build yet" };
-      const out = join4(this.cfg.exportDir, `${safe}.glb`);
+      const out = join5(this.cfg.exportDir, `${safe}.glb`);
       writeFileSync(out, data);
       return { ok: true, format, path: out, bytes: data.byteLength };
     }
     if (format === "stl" || format === "obj") {
-      const out = join4(this.cfg.exportDir, `${safe}.${format}`);
-      const receipt = await runPythonScript(
-        this.cfg.exportMeshPath,
-        [inputPath, "--format", format, "--out", out],
-        this.sidecarCfg()
-      );
+      const out = join5(this.cfg.exportDir, `${safe}.${format}`);
+      const receipt = await this.compiler.exportMesh(inputPath, out, format);
       if (!receipt.ok) return { ok: false, stage: receipt.stage, error: receipt.error ?? "export failed" };
       return { ok: true, format, path: out, bytes: receipt.bytes ?? null };
     }
     if (format === "png") {
-      const views = await renderGlbViews(inputPath, this.cfg.exportDir, {
-        ...this.sidecarCfg(Math.max(this.cfg.sidecarTimeoutMs, 12e4))
+      const views = await this.compiler.renderViews(inputPath, this.cfg.exportDir, {
+        timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 12e4)
       });
       if (!views.ok) return { ok: false, stage: views.stage, error: views.error ?? "render failed" };
       return { ok: true, format, paths: views.views ?? [] };
@@ -2401,19 +2851,20 @@ var CONTENT_TYPES = {
   ".png": "image/png"
 };
 async function sendFile(res, filePath) {
-  const data = await readFile4(filePath);
+  const data = await readFile5(filePath);
   const ext = filePath.slice(filePath.lastIndexOf(".")).toLowerCase();
   res.statusCode = 200;
   res.setHeader("content-type", CONTENT_TYPES[ext] ?? "application/octet-stream");
-  res.setHeader("content-disposition", `attachment; filename="${basename(filePath)}"`);
+  res.setHeader("content-disposition", `attachment; filename="${basename2(filePath)}"`);
   res.setHeader("content-length", data.byteLength);
   res.end(data);
 }
 var SPRUE_TOOL_CATALOGS = {
   draft: ["sprue_generate", "sprue_build", "sprue_inspect", "sprue_read_part", "sprue_patch_part"],
-  store: ["sprue_save", "sprue_load", "sprue_import", "sprue_export", "sprue_remove"],
+  store: ["sprue_scene", "sprue_save", "sprue_load", "sprue_import", "sprue_export", "sprue_remove"],
   pilot: ["sprue_preview", "sprue_pilot", "sprue_health"]
 };
+var STUDIO_MODE_HIDDEN_TOOLS = /* @__PURE__ */ new Set(["sprue_save", "sprue_load", "sprue_remove"]);
 var EMPTY_OBJECT_SCHEMA = { type: "object", additionalProperties: false, properties: {} };
 function strOpt(v) {
   return typeof v === "string" && v.trim().length > 0 ? v : void 0;
@@ -2526,7 +2977,7 @@ function buildToolDefs(service, observer) {
     },
     {
       name: "sprue_patch_part",
-      description: "[sprue \xB7 draft] Surgically patch one part\u2019s enclosing `def` block (addressed by def name or GLB node name from @part:...) or replace the whole program when `part` is omitted, then auto-rebuild. New code may import only sand3d and numpy.",
+      description: "[sprue \xB7 draft] Surgically patch one part\u2019s enclosing `def` block (addressed by def name or GLB node name from @part:...) or replace/seed the whole program when `part` is omitted, then auto-rebuild. New code may import only sand3d, numpy, math, and random.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -2552,7 +3003,43 @@ function buildToolDefs(service, observer) {
         )
       )
     },
-    // ── Catalog 2: [sprue · store] — Store & IO (persistence and disk exchange) ──
+    // ── Catalog 2: [sprue · store] — Store & IO (scene lifecycle, persistence & disk exchange) ──
+    {
+      name: "sprue_scene",
+      description: "[sprue \xB7 store] Manage named workbench scenes: list all scenes, create a fresh empty scene (new), switch to another scene (switch), snapshot the current scene under a new name (save_as), or clear the active stage (clear). Shared with the human UI scene switcher.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          action: {
+            type: "string",
+            enum: ["list", "new", "switch", "save_as", "clear"],
+            description: "Scene operation to perform."
+          },
+          scene: {
+            type: "string",
+            description: 'Scene slug (required for new, switch, save_as; e.g. "garden_diorama", "workbench").'
+          },
+          note: {
+            type: "string",
+            description: "Optional note when saving a scene snapshot (save_as)."
+          }
+        },
+        required: ["action"]
+      },
+      output: { schema: { type: "object" }, render: renderJson },
+      execute: (args) => guard("sprue_scene", async () => {
+        const action = String(args.action ?? "");
+        const scene = strOpt(args.scene);
+        if (action === "list") return service.listScenes();
+        if (action === "clear") return service.clearScene();
+        if (!scene) return { ok: false, stage: "store", error: `scene slug is required for action "${action}"` };
+        if (action === "new") return service.newScene(scene);
+        if (action === "switch") return service.switchScene(scene);
+        if (action === "save_as") return service.saveSceneAs(scene, strOpt(args.note));
+        return { ok: false, stage: "store", error: `unknown scene action "${action}"` };
+      })
+    },
     {
       name: "sprue_save",
       description: "[sprue \xB7 store] Checkpoint the current program as a new revision in the store (no rebuild).",
@@ -2586,8 +3073,8 @@ function buildToolDefs(service, observer) {
       execute: (args) => guard("sprue_import", async () => {
         const path = strOpt(args.path);
         if (!path) return { ok: false, stage: "upload", error: "path is required" };
-        const data = await readFile4(path);
-        return service.importMesh({ name: basename(path), data: new Uint8Array(data) });
+        const data = await readFile5(path);
+        return service.importMesh({ name: basename2(path), data: new Uint8Array(data) });
       })
     },
     {
@@ -2664,7 +3151,9 @@ function buildToolDefs(service, observer) {
   ];
 }
 function registerSprueTools(ctx, tools, service, observer) {
+  const studioMode = service.cfg.studioMode === true;
   for (const def of buildToolDefs(service, observer)) {
+    if (studioMode && STUDIO_MODE_HIDDEN_TOOLS.has(def.name)) continue;
     try {
       const dispose = tools.register(def);
       ctx.effect(() => dispose, `${PLUGIN_NAME}: tool ${def.name}`);
@@ -2694,7 +3183,7 @@ function buildRouteDefs(service, cfg, observer) {
       run: async (req, res) => {
         requireMethod(req, "GET");
         const st = await service.state();
-        const etag = `"${st.rev ?? 0}:${st.buildKind ?? "none"}:${st.buildStamp ?? ""}:${st.programChars ?? 0}"`;
+        const etag = `"${st.activeScene ?? "current"}:${st.rev ?? 0}:${st.buildKind ?? "none"}:${st.buildStamp ?? ""}:${st.programChars ?? 0}"`;
         res.setHeader("etag", etag);
         const inm = req.headers?.["if-none-match"];
         if (typeof inm === "string" && inm.trim() === etag) {
@@ -2795,6 +3284,38 @@ function buildRouteDefs(service, cfg, observer) {
           return;
         }
         await sendFile(res, filePath);
+      }
+    },
+    {
+      path: "/api/sprue/scenes",
+      run: async (req, res) => {
+        requireMethod(req, "GET");
+        sendJson(res, 200, await service.listScenes());
+      }
+    },
+    {
+      path: "/api/sprue/scene",
+      run: async (req, res) => {
+        requireMethod(req, "POST");
+        const body = await readJsonBody(req);
+        const action = strOpt(body.action);
+        const scene = strOpt(body.scene);
+        const note = strOpt(body.note);
+        let out;
+        if (action === "clear") {
+          out = await service.clearScene();
+        } else if (!scene) {
+          out = { ok: false, stage: "store", error: "scene slug is required" };
+        } else if (action === "new") {
+          out = await service.newScene(scene);
+        } else if (action === "switch") {
+          out = await service.switchScene(scene);
+        } else if (action === "save_as") {
+          out = await service.saveSceneAs(scene, note);
+        } else {
+          out = { ok: false, stage: "store", error: `unknown scene action "${action ?? ""}"` };
+        }
+        sendJson(res, out.ok ? 200 : 422, out);
       }
     },
     {

@@ -1,3 +1,5 @@
 - insert:
   - id: dsh-sprue
     name: dsh-sprue
+    config:
+      studioMode: true

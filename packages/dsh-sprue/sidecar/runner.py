@@ -27,7 +27,7 @@ import traceback
 
 _T0 = time.perf_counter()
 
-ALLOWED_IMPORTS = {"sand3d", "numpy"}  # numpy allowed 2026-12-16 (operator GO); RNG seeded in main()
+ALLOWED_IMPORTS = {"sand3d", "numpy", "math", "random"}  # pure math/RNG; numpy + random seeded to 0 in main()
 BANNED_CALLS = {"eval", "exec", "compile", "__import__", "open", "input"}
 ALLOWED_DUNDER_ATTRS = {"__version__"}  # e.g. s3d.__version__ is fine
 
@@ -108,6 +108,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("program", type=pathlib.Path)
     ap.add_argument("-o", "--out", type=pathlib.Path, default=None,
                     help="output GLB path (default: <program stem>.glb next to the program)")
+    ap.add_argument("--seed", type=int, default=0,
+                    help="explicit RNG seed for deterministic random/numpy execution (default: 0)")
     args = ap.parse_args(argv)
 
     program_path = args.program
@@ -136,12 +138,14 @@ def main(argv: list[str]) -> int:
     import bpy
     bpy.ops.wm.read_factory_settings(use_empty=True)
 
-    # 4. exec the program (numpy allowed; legacy RNG seeded so unseeded
-    #    np.random.* calls stay deterministic across cache-miss rebuilds)
+    # 4. exec the program (sand3d/numpy/math/random allowed; RNGs seeded from
+    #    explicit --seed arg so rebuilds are deterministic by contract)
     namespace: dict = {}
+    import random as _random
+    _random.seed(args.seed)
     try:
         import numpy as _np
-        _np.random.seed(0)
+        _np.random.seed(args.seed)
     except ImportError:  # venv ships numpy; belt-and-braces only
         pass
     try:

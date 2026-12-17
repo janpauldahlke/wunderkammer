@@ -138,7 +138,7 @@ test('module exports the dsh plugin surface', () => {
   assert.ok(Array.isArray(mod.inject))
 })
 
-test('apply registers 13 tools + 10 routes with disposers', async () => {
+test('apply registers 14 tools + 12 routes with disposers', async () => {
   const storeDir = makeTempDir('sprue-host-')
   const { ctx, routes, tools, disposers } = makeCtx()
 
@@ -149,7 +149,7 @@ test('apply registers 13 tools + 10 routes with disposers', async () => {
     pythonBin: join(storeDir, 'no-such-python'),
   })
 
-  // routes: 10 exact paths
+  // routes: 12 exact paths
   const paths = routes.map((r) => r.path).sort()
   assert.deepEqual(paths, [
     '/api/sprue/asset',
@@ -159,6 +159,8 @@ test('apply registers 13 tools + 10 routes with disposers', async () => {
     '/api/sprue/glb',
     '/api/sprue/health',
     '/api/sprue/model',
+    '/api/sprue/scene',
+    '/api/sprue/scenes',
     '/api/sprue/state',
     '/api/sprue/undo',
     '/api/sprue/upload',
@@ -168,7 +170,7 @@ test('apply registers 13 tools + 10 routes with disposers', async () => {
     assert.equal(typeof r.handler, 'function')
   }
 
-  // tools: 13 sprue_* tools, closed schemas, 3-category catalog prefix, render + execute present
+  // tools: 14 sprue_* tools, closed schemas, 3-category catalog prefix, render + execute present
   const toolNames = tools.map((t) => t.name).sort()
   assert.deepEqual(toolNames, [
     'sprue_build',
@@ -184,6 +186,7 @@ test('apply registers 13 tools + 10 routes with disposers', async () => {
     'sprue_read_part',
     'sprue_remove',
     'sprue_save',
+    'sprue_scene',
   ])
   // 3-category linguistic catalog convention below `sprue_*` top-level
   assert.ok(mod.SPRUE_TOOL_CATALOGS, 'SPRUE_TOOL_CATALOGS exported')
@@ -220,7 +223,7 @@ test('apply registers 13 tools + 10 routes with disposers', async () => {
   assert.match(expTool.description, /sprue_preview/)
 
   // disposers: 13 tools + 10 routes, all callable
-  assert.equal(disposers.length, 23)
+  assert.equal(disposers.length, 26)
   for (const d of disposers) assert.equal(typeof d, 'function')
 
   // health route → 200 with store/provider/observer shape
@@ -303,7 +306,7 @@ test('apply works without a tools service (routes still register)', () => {
   const { ctx, routes } = makeCtx()
   delete ctx.tools
   mod.apply(ctx, { storeDir, draftProvider: { baseUrl: 'http://127.0.0.1:9/v1' } })
-  assert.equal(routes.length, 10)
+  assert.equal(routes.length, 12)
 })
 
 test('DELETE /api/sprue/model removes the active model; method + missing-model guards', async () => {
@@ -399,8 +402,8 @@ test('Cordis 5 strict Proxy: tools and webServer both register via ctx.inject wi
     draftProvider: { baseUrl: 'http://127.0.0.1:9/v1' },
   })
 
-  assert.equal(tools.length, 13, 'all 13 sprue_* tools must register under strict Cordis 5 inject proxy')
-  assert.equal(routes.length, 10, 'all 10 /api/sprue/* routes must register under strict Cordis 5 inject proxy')
+  assert.equal(tools.length, 14, 'all 14 sprue_* tools must register under strict Cordis 5 inject proxy')
+  assert.equal(routes.length, 12, 'all 12 /api/sprue/* routes must register under strict Cordis 5 inject proxy')
 
   // health must report 0 observer errors
   const healthRoute = routes.find((r) => r.path === '/api/sprue/health')
@@ -445,4 +448,83 @@ test('M1+L5: /api/sprue/asset serves uploaded STL across refresh and upload pre-
   assert.equal(resAsset.headers['x-sprue-build-kind'], 'stl')
   assert.equal(resAsset.headers['cache-control'], 'no-store')
   assert.equal(resAsset.body.toString('utf8'), stlBytes.toString('utf8'))
+})
+
+test('P2+P3: studioMode trims redundant store tools and sprue_scene + /api/sprue/scene manage scene lifecycle', async () => {
+  const storeDir = makeTempDir('sprue-scenes-')
+  const { ctx, routes, tools } = makeCtx()
+  mod.apply(ctx, {
+    storeDir,
+    exportDir: join(storeDir, 'exports'),
+    draftProvider: { baseUrl: 'http://127.0.0.1:9/v1' },
+    studioMode: true,
+  })
+
+  // studioMode hides sprue_save/load/remove (14 - 3 = 11 tools)
+  const names = new Set(tools.map((t) => t.name))
+  assert.equal(tools.length, 11)
+  assert.equal(names.has('sprue_scene'), true)
+  assert.equal(names.has('sprue_save'), false)
+  assert.equal(names.has('sprue_load'), false)
+  assert.equal(names.has('sprue_remove'), false)
+
+  const sceneTool = tools.find((t) => t.name === 'sprue_scene')
+  // Create new scene via tool
+  const rNew = await sceneTool.execute({ action: 'new', scene: 'garden_set' })
+  assert.equal(rNew.ok, true)
+  assert.equal(rNew.activeScene, 'garden_set')
+
+  // Seed a program in garden_set, then save_as -> garden_backup
+  writeFileSync(join(storeDir, 'garden_set', 'program.py'), 'import sand3d as s3d\ndef pot():\n    return s3d.box("p", 10, 10, 10)\n')
+  const rSaveAs = await sceneTool.execute({ action: 'save_as', scene: 'garden_backup', note: 'v1' })
+  assert.equal(rSaveAs.ok, true)
+  assert.equal(rSaveAs.activeScene, 'garden_backup')
+  assert.equal(rSaveAs.fromScene, 'garden_set')
+
+  // List scenes via HTTP GET /api/sprue/scenes
+  const listRoute = routes.find((r) => r.path === '/api/sprue/scenes')
+  const resList = mockRes()
+  await listRoute.handler(mockReq({ method: 'GET', url: '/api/sprue/scenes' }), resList)
+  const listed = JSON.parse(resList.body)
+  assert.equal(listed.ok, true)
+  assert.equal(listed.activeScene, 'garden_backup')
+  assert.ok(listed.scenes.some((s) => s.id === 'garden_set'))
+  assert.ok(listed.scenes.some((s) => s.id === 'garden_backup'))
+
+  // Switch back to garden_set via HTTP POST /api/sprue/scene
+  const sceneRoute = routes.find((r) => r.path === '/api/sprue/scene')
+  const resSwitch = mockRes()
+  await sceneRoute.handler(
+    mockReq({ method: 'POST', url: '/api/sprue/scene', body: JSON.stringify({ action: 'switch', scene: 'garden_set' }) }),
+    resSwitch,
+  )
+  assert.equal(resSwitch.statusCode, 200)
+  assert.equal(JSON.parse(resSwitch.body).activeScene, 'garden_set')
+
+  // Clear active scene via tool
+  const rClear = await sceneTool.execute({ action: 'clear' })
+  assert.equal(rClear.ok, true)
+  assert.equal(rClear.activeScene, 'garden_set')
+  assert.equal(rClear.rev, 0)
+  assert.equal(rClear.hasBuild, false)
+
+  // W1-01: on an empty/cleared stage, part-level patch rejects with stage=store,
+  // while full-program patch (used by kitbox_load & plinth_compose) seeds rev 1.
+  const patchTool = tools.find((t) => t.name === 'sprue_patch_part')
+  const partRes = await patchTool.execute({
+    part: 'rim',
+    source: 'def rim():\n    return s3d.box("r", 10, 10, 10)\n',
+  })
+  assert.equal(partRes.ok, false)
+  assert.equal(partRes.stage, 'store')
+
+  const fullRes = await patchTool.execute({
+    source: 'import sand3d as s3d\ndef pot():\n    return s3d.box("p", 10, 10, 10)\n',
+    note: 'kitbox: loaded pot',
+  })
+  // No blender venv in unit test, so build stage may fail, but it MUST NOT fail at stage=store
+  // and program.py MUST be saved as rev 1 on the cleared stage.
+  assert.notEqual(fullRes.stage, 'store')
+  assert.equal(fullRes.rev, 1)
+  assert.equal(existsSync(join(storeDir, 'garden_set', 'program.py')), true)
 })

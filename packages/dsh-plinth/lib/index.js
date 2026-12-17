@@ -237,6 +237,24 @@ function msg(err) {
 function renderJson(_args, value) {
   return [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }];
 }
+var PLINTH_PARTS_CAP = 60;
+function compactBuild(out) {
+  const parts = Array.isArray(out.parts) ? out.parts : null;
+  if (!parts || parts.length <= PLINTH_PARTS_CAP) {
+    return parts ? { ...out, partCount: parts.length } : out;
+  }
+  const kept = parts.slice(0, PLINTH_PARTS_CAP);
+  const keptNames = new Set(kept.map((p) => p?.name).filter((n) => typeof n === "string"));
+  const rawHints = out.partHints && typeof out.partHints === "object" && !Array.isArray(out.partHints) ? out.partHints : null;
+  const compactHints = rawHints ? Object.fromEntries(Object.entries(rawHints).filter(([k]) => keptNames.has(k))) : void 0;
+  return {
+    ...out,
+    partCount: parts.length,
+    partsTruncated: true,
+    parts: kept,
+    ...compactHints !== void 0 ? { partHints: compactHints } : {}
+  };
+}
 function sendJson(res, status, value) {
   const body = JSON.stringify(value);
   res.statusCode = status;
@@ -423,12 +441,12 @@ function apply(ctx) {
           source: composed.source,
           note: typeof args.note === "string" && args.note.trim() ? args.note.trim() : `plinth: ${composed.assetCount} assets, ${composed.placementCount} placements`
         });
-        return {
+        return compactBuild({
           ...buildRes,
           composedAssets: composed.assetCount,
           composedPlacements: composed.placementCount,
           programChars: composed.source.length
-        };
+        });
       })
     }
   ];

@@ -74,7 +74,11 @@ test('dsh-plinth host wires kitbox -> compose -> sprue.patch', async () => {
     sprue: {
       patch: async ({ source }) => {
         patchedSource = source
-        return { ok: true, rev: 5 }
+        return {
+          ok: true,
+          rev: 5,
+          parts: Array.from({ length: 85 }, (_, i) => ({ name: `part_${i}`, bboxMm: { min: [0, 0, 0], max: [1, 1, 1] } })),
+        }
       },
     },
   }
@@ -86,5 +90,8 @@ test('dsh-plinth host wires kitbox -> compose -> sprue.patch', async () => {
   })
   assert.equal(res.ok, true)
   assert.equal(res.rev, 5)
+  assert.equal(res.partCount, 85)
+  assert.equal(res.partsTruncated, true)
+  assert.equal(res.parts.length, 60)
   assert.ok(patchedSource.includes('kb_street_lamp__lamp()'))
 })

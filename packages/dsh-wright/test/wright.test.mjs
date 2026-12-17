@@ -33,11 +33,12 @@ test('WrightStore persists SceneBrief, enforces human lock, and keeps compass <=
   await assert.rejects(() => store.update({ mode: 'build' }, 'auto'), /pinned to "review"/)
 })
 
-test('dsh-wright host registers tools, routes, and store shield guard', async () => {
+test('dsh-wright host registers tools, routes, DSH-compliant store shield guard, and systemPrompt context', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wright-host-'))
   dirs.push(dir)
   const tools = []
   let guardFn = null
+  let promptCtxEntry = null
   const ctx = {
     provide: () => {},
     effect: (fn) => fn(),
@@ -45,11 +46,26 @@ test('dsh-wright host registers tools, routes, and store shield guard', async ()
       register: (t) => { tools.push(t); return () => {} },
       guard: (fn) => { guardFn = fn; return () => {} },
     },
+    systemPrompt: {
+      context: (entry) => { promptCtxEntry = entry; return () => {} },
+    },
     webServer: { register: () => () => {} },
   }
   hostMod.apply(ctx, { storeDir: dir })
   assert.equal(tools.length, 2)
   assert.ok(guardFn)
-  assert.equal(guardFn({ name: 'write', args: { file_path: '.dsh/sprue/current/program.py' } }).allow, false)
-  assert.equal(guardFn({ name: 'write', args: { file_path: 'README.md' } }).allow, true)
+
+  // DSH ToolGuard contract: undefined = allow, { reason: string } = deny, reads `arguments`.
+  const denial = guardFn({ name: 'write', arguments: { file_path: '.dsh/sprue/current/program.py' } })
+  assert.ok(denial && typeof denial.reason === 'string' && denial.reason.includes('store shield'))
+  assert.equal(guardFn({ name: 'write', arguments: { file_path: 'README.md' } }), undefined)
+  assert.equal(guardFn({ name: 'working_directory', arguments: {} }), undefined)
+
+  // Compaction-proof SceneBrief compass registered on systemPrompt.context
+  assert.ok(promptCtxEntry && promptCtxEntry.required === true && promptCtxEntry.interpolate === false)
+  const briefTool = tools.find((t) => t.name === 'wright_brief')
+  await briefTool.execute({ goal: '15-asset gardening diorama', zones: ['potting', 'wildlife'] })
+  const rendered = promptCtxEntry.text()
+  assert.ok(rendered.includes('15-asset gardening diorama'))
+  assert.ok(rendered.length <= 560)
 })

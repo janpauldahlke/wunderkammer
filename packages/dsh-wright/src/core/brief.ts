@@ -84,9 +84,15 @@ export function renderCompass(brief: SceneBrief): string {
 export class WrightStore {
   readonly rootDir: string
   private writeChain: Promise<void> = Promise.resolve()
+  private cached: SceneBrief | null = null
 
   constructor(rootDir: string) {
     this.rootDir = rootDir
+  }
+
+  /** Last known SceneBrief in memory (sync accessor for systemPrompt.context). */
+  getCached(): SceneBrief | null {
+    return this.cached
   }
 
   private withLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -106,9 +112,13 @@ export class WrightStore {
     try {
       const raw = await readFile(this.statePath(), 'utf8')
       const parsed = JSON.parse(raw) as Partial<SceneBrief>
-      return { ...createDefaultBrief(), ...parsed }
+      const brief = { ...createDefaultBrief(), ...parsed }
+      this.cached = brief
+      return brief
     } catch {
-      return createDefaultBrief()
+      const brief = createDefaultBrief()
+      this.cached = brief
+      return brief
     }
   }
 
@@ -126,6 +136,7 @@ export class WrightStore {
       }
       await mkdir(this.rootDir, { recursive: true })
       await atomicWrite(this.statePath(), JSON.stringify(next, null, 2))
+      this.cached = next
       return next
     })
   }

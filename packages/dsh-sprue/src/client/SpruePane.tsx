@@ -28,7 +28,15 @@ interface SpruePart {
   bboxMm: Bbox
 }
 
+interface SceneSummary {
+  id: string
+  rev: number
+  hasBuild: boolean
+  updatedAt: string | null
+}
+
 interface SprueState {
+  activeScene?: string
   rev: number
   updatedAt?: string
   hasBuild: boolean
@@ -42,7 +50,7 @@ interface SprueState {
   provider: { baseUrl: string; model: string }
 }
 
-type Busy = null | 'generate' | 'build' | 'undo' | 'upload' | 'export' | 'remove'
+type Busy = null | 'generate' | 'build' | 'undo' | 'upload' | 'export' | 'remove' | 'scene'
 
 // ----------------------------------------------------------------- styling
 
@@ -125,6 +133,7 @@ export function SpruePane(): React.JSX.Element {
   const pollInFlightRef = useRef<boolean>(false)
 
   const [state, setState] = useState<SprueState | null>(null)
+  const [scenes, setScenes] = useState<SceneSummary[]>([])
   const [busy, setBusy] = useState<Busy>(null)
   const [status, setStatus] = useState<string>('')
   const [error, setError] = useState<string | null>(null)
@@ -162,18 +171,21 @@ export function SpruePane(): React.JSX.Element {
     }
   }, [])
 
-  const refreshAsset = useCallback(async (kind: 'glb' | 'stl') => {
+  const refreshAsset = useCallback(async (kind: 'glb' | 'stl', sig: string): Promise<boolean> => {
     const viewer = viewerRef.current
-    if (!viewer) return
+    if (!viewer) return false
     try {
-      const res = await fetch(kind === 'glb' ? '/api/sprue/glb' : '/api/sprue/asset')
-      if (!res.ok) return
+      const base = kind === 'glb' ? '/api/sprue/glb' : '/api/sprue/asset'
+      const res = await fetch(`${base}?v=${encodeURIComponent(sig)}`, { cache: 'no-store' })
+      if (!res.ok) return false
       const buf = await res.arrayBuffer()
       if (kind === 'glb') await viewer.loadGlb(buf)
       else viewer.loadStl(buf)
       viewer.setWireframe(wireframeRef.current)
-    } catch {
-      /* stage keeps the previous model */
+      return true
+    } catch (err) {
+      console.warn('[dsh-sprue] refreshAsset failed; will retry on next poll:', err)
+      return false
     }
   }, [])
 
@@ -186,27 +198,36 @@ export function SpruePane(): React.JSX.Element {
     try {
       const headers: Record<string, string> = {}
       if (etagRef.current) headers['if-none-match'] = etagRef.current
-      const res = await fetch('/api/sprue/state', { headers })
+      const res = await fetch('/api/sprue/state', { headers, cache: 'no-store' })
       if (res.status === 304) return
       if (!res.ok) return
       const nextEtag = res.headers.get('etag')
-      if (nextEtag) etagRef.current = nextEtag
       const next = (await res.json()) as SprueState
       // Skip the re-render when nothing changed: hand back the previous object
       // identity so React bails out. An unconditional setState here would
       // re-render the whole pane every 2s forever.
       setState((prev) => (prev !== null && JSON.stringify(prev) === JSON.stringify(next) ? prev : next))
-      // Reload key includes buildStamp (H5): sprue_import rewrites the asset
-      // without bumping rev, so rev:buildKind alone misses imported-model swaps.
-      const sig = `${next.rev}:${next.buildKind}:${next.buildStamp ?? ''}`
+      // Reload key includes activeScene + buildStamp (H5): scene switches or
+      // sprue_import swaps refresh the viewer even when rev does not bump.
+      const sig = `${next.activeScene ?? 'current'}:${next.rev}:${next.buildKind}:${next.buildStamp ?? ''}`
       if (sig !== lastSigRef.current) {
-        lastSigRef.current = sig
         if (next.buildKind === 'glb' || next.buildKind === 'stl') {
-          await refreshAsset(next.buildKind)
-        } else if (viewerRef.current?.stageKind() !== null) {
+          const ok = await refreshAsset(next.buildKind, sig)
+          if (ok) {
+            lastSigRef.current = sig
+            if (nextEtag) etagRef.current = nextEtag
+          } else {
+            // Do not cache the ETag when asset fetch/parse failed — next poll retries.
+            etagRef.current = ''
+          }
+          return
+        }
+        lastSigRef.current = sig
+        if (viewerRef.current?.stageKind() !== null) {
           viewerRef.current?.clearStage()
         }
       }
+      if (nextEtag) etagRef.current = nextEtag
     } catch {
       /* host unreachable — keep last known state */
     } finally {
@@ -220,14 +241,18 @@ export function SpruePane(): React.JSX.Element {
     return () => clearInterval(id)
   }, [poll])
 
-  // Catch up immediately when the tab becomes visible again, instead of
-  // waiting up to 2s for the next interval tick.
+  // Catch up immediately when the tab becomes visible or window regains focus,
+  // instead of waiting up to 2s for the next interval tick.
   useEffect(() => {
-    const onVisibility = () => {
+    const onWake = () => {
       if (!document.hidden) void poll()
     }
-    document.addEventListener('visibilitychange', onVisibility)
-    return () => document.removeEventListener('visibilitychange', onVisibility)
+    document.addEventListener('visibilitychange', onWake)
+    window.addEventListener('focus', onWake)
+    return () => {
+      document.removeEventListener('visibilitychange', onWake)
+      window.removeEventListener('focus', onWake)
+    }
   }, [poll])
 
   // ------------------------------------------------------------- actions
@@ -384,6 +409,49 @@ export function SpruePane(): React.JSX.Element {
     [poll],
   )
 
+  const fetchScenes = useCallback(async () => {
+    try {
+      const res = await fetch('/api/sprue/scenes')
+      if (!res.ok) return
+      const data = (await res.json()) as { scenes?: SceneSummary[] }
+      if (Array.isArray(data.scenes)) setScenes(data.scenes)
+    } catch {
+      /* ignore */
+    }
+  }, [])
+
+  useEffect(() => {
+    void fetchScenes()
+  }, [fetchScenes, state?.activeScene, state?.rev])
+
+  const doSceneAction = useCallback(
+    async (action: 'new' | 'switch' | 'save_as' | 'clear', scene?: string) => {
+      await runAction(
+        'scene',
+        async () => {
+          const res = await fetch('/api/sprue/scene', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ action, ...(scene ? { scene } : {}) }),
+          })
+          return (await res.json()) as { ok?: boolean; error?: string; activeScene?: string }
+        },
+        (r) => {
+          const label = (r as { activeScene?: string }).activeScene ?? scene ?? state?.activeScene ?? 'current'
+          if (action === 'clear') return `cleared scene "${label}"`
+          if (action === 'new') return `new scene "${label}"`
+          if (action === 'save_as') return `saved as "${label}"`
+          return `switched to "${label}"`
+        },
+      )
+      setSelected(null)
+      etagRef.current = ''
+      await fetchScenes()
+      await poll()
+    },
+    [runAction, fetchScenes, poll, state?.activeScene],
+  )
+
   const toggleWireframe = useCallback(() => {
     setWireframe((w) => {
       viewerRef.current?.setWireframe(!w)
@@ -410,6 +478,71 @@ export function SpruePane(): React.JSX.Element {
         fontSize: 12,
       }}
     >
+      {/* scene bar: switch / new / save as / clear */}
+      <div
+        style={{
+          display: 'flex',
+          gap: 6,
+          padding: '6px 8px 0',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+        }}
+      >
+        <span style={{ fontSize: 11, color: C.textSecondary }}>Scene:</span>
+        <select
+          style={{ ...btnStyle, maxWidth: 180, background: 'rgba(128,128,128,0.12)' }}
+          value={state?.activeScene ?? 'current'}
+          disabled={busy !== null}
+          onChange={(e) => {
+            const target = e.target.value
+            if (target && target !== (state?.activeScene ?? 'current')) {
+              void doSceneAction('switch', target)
+            }
+          }}
+          title="Switch active workbench scene"
+        >
+          {(scenes.length > 0 ? scenes : [{ id: state?.activeScene ?? 'current', rev: state?.rev ?? 0, hasBuild: Boolean(state?.hasBuild), updatedAt: null }]).map((s) => (
+            <option key={s.id} value={s.id}>
+              {s.id} (r{s.rev})
+            </option>
+          ))}
+        </select>
+        <button
+          style={btnStyle}
+          disabled={busy !== null}
+          onClick={() => {
+            const name = globalThis.prompt?.('New scene name (letters, digits, _, -):', '')
+            if (name && name.trim()) void doSceneAction('new', name.trim())
+          }}
+          title="Create a fresh empty scene"
+        >
+          + New
+        </button>
+        <button
+          style={btnStyle}
+          disabled={busy !== null || !state?.programChars}
+          onClick={() => {
+            const name = globalThis.prompt?.('Save current scene as (slug):', `${state?.activeScene ?? 'scene'}_copy`)
+            if (name && name.trim()) void doSceneAction('save_as', name.trim())
+          }}
+          title="Save a named snapshot of the current scene"
+        >
+          Save As
+        </button>
+        <button
+          style={btnStyle}
+          disabled={busy !== null}
+          onClick={() => {
+            if (globalThis.confirm?.(`Clear scene "${state?.activeScene ?? 'current'}"? This empties the stage.`)) {
+              void doSceneAction('clear')
+            }
+          }}
+          title="Clear the active scene stage"
+        >
+          Clear
+        </button>
+      </div>
+
       {/* toolbar: prompt + generate / inline contextPart edit */}
       <div style={{ display: 'flex', gap: 6, padding: '8px 8px 4px' }}>
         <input

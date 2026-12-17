@@ -13,14 +13,15 @@
  * - Storage: only under cfg.storeDir (sprue's own namespace).
  */
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
-import { readFile, rm, stat } from 'node:fs/promises'
+import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
   buildContextEditPrompt,
   buildDustHeader,
   buildPartLocationHints,
   BuildCache,
-  compileProgram,
+  createHttpCompilerBackend,
+  createLocalPythonBackend,
   generateDraft,
   listParts,
   parseGlbSummary,
@@ -29,11 +30,10 @@ import {
   programKey,
   ProgramStore,
   requestPilotVerdict,
-  renderGlbViews,
   resolvePartContext,
-  runPythonScript,
   spliceContextDraft,
   type Bbox,
+  type CompilerBackend,
   type DraftProviderConfig,
   type GlbLight,
   type GlbPart,
@@ -72,9 +72,11 @@ export class ObserverTracker {
 }
 
 export interface SprueServiceDeps {
+  /** Injectable compiler backend (ADR-001); defaults to HTTP when cfg.compiler is set, else local Python. */
+  compiler?: CompilerBackend
   /** Injectable spawner (unit tests); defaults to child_process.spawn. */
   spawnFn?: SpawnFn
-  /** Injectable fetch for the draft provider (unit tests). */
+  /** Injectable fetch for the draft provider / pilot / HTTP compiler (unit tests). */
   fetchImpl?: typeof fetch
   /** Injectable GLB summary parser (unit tests count parse calls); defaults to the real parser. */
   parseGlbSummary?: typeof parseGlbSummary
@@ -184,8 +186,9 @@ function msg(err: unknown): string {
 
 export class SprueService {
   readonly cfg: SprueConfig
-  readonly modelId: string
+  modelId: string
   private readonly deps: SprueServiceDeps
+  private activeLoaded = false
   private store: ProgramStore | null = null
   /** Content-addressed build cache: sha256(source) → compiled result (in-memory LRU). */
   private readonly buildCache = new BuildCache()
@@ -205,28 +208,68 @@ export class SprueService {
     return prev.then(fn).finally(release)
   }
 
+  private readonly compiler: CompilerBackend
+
   constructor(cfg: SprueConfig, deps: SprueServiceDeps = {}) {
     this.cfg = cfg
     this.deps = deps
     this.modelId = deps.modelId ?? 'current'
+    if (deps.modelId) this.activeLoaded = true
+    this.compiler =
+      deps.compiler ??
+      (cfg.compiler
+        ? createHttpCompilerBackend({
+            baseUrl: cfg.compiler.baseUrl,
+            ...(cfg.compiler.apiKey !== undefined ? { apiKey: cfg.compiler.apiKey } : {}),
+            timeoutMs: cfg.sidecarTimeoutMs,
+            ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+          })
+        : createLocalPythonBackend({
+            pythonBin: cfg.pythonBin,
+            runnerPath: cfg.runnerPath,
+            exportMeshPath: cfg.exportMeshPath,
+            timeoutMs: cfg.sidecarTimeoutMs,
+            ...(deps.spawnFn ? { spawnFn: deps.spawnFn } : {}),
+          }))
+  }
+
+  private activeSceneFile(): string {
+    return join(this.cfg.storeDir, 'active-scene.json')
+  }
+
+  private async persistActiveScene(sceneId: string): Promise<void> {
+    await mkdir(this.cfg.storeDir, { recursive: true })
+    await writeFile(this.activeSceneFile(), JSON.stringify({ activeScene: sceneId }, null, 2), 'utf8')
+  }
+
+  private resetActiveCaches(): void {
+    this.store = null
+    this.glbSummaryCache = null
+    this.partHintsCache = null
+    this.pilotShots = { rev: -1, count: 0 }
   }
 
   private async ensure(): Promise<ProgramStore> {
+    if (!this.activeLoaded) {
+      this.activeLoaded = true
+      try {
+        const raw = await readFile(this.activeSceneFile(), 'utf8')
+        const parsed = JSON.parse(raw) as { activeScene?: unknown }
+        if (typeof parsed?.activeScene === 'string' && parsed.activeScene.trim().length > 0) {
+          // Validate via ProgramStore constructor before adopting
+          new ProgramStore(this.cfg.storeDir, parsed.activeScene.trim())
+          this.modelId = parsed.activeScene.trim()
+        }
+      } catch {
+        /* default to current */
+      }
+    }
     if (!this.store) {
       const store = new ProgramStore(this.cfg.storeDir, this.modelId)
       await store.init()
       this.store = store
     }
     return this.store
-  }
-
-  private sidecarCfg(timeoutMs?: number) {
-    return {
-      pythonBin: this.cfg.pythonBin,
-      runnerPath: this.cfg.runnerPath,
-      timeoutMs: timeoutMs ?? this.cfg.sidecarTimeoutMs,
-      spawnFn: this.deps.spawnFn,
-    }
   }
 
   // ---------------------------------------------------------------- health
@@ -256,15 +299,17 @@ export class SprueService {
         pilotProbe = await probeOpenAiEndpoint(this.cfg.pilot.baseUrl, fetchImpl)
       }
     }
+    const compilerHealth = await this.compiler.health({ probe: opts?.probeProviders })
     return {
       ok: true,
       plugin: PLUGIN_NAME,
       version: PLUGIN_VERSION,
       store: storeInfo,
+      compiler: compilerHealth,
       sidecar: {
         pythonBin: this.cfg.pythonBin,
-        available: existsSync(this.cfg.pythonBin),
-        runner: existsSync(this.cfg.runnerPath),
+        available: this.compiler.kind === 'http' ? compilerHealth.available : existsSync(this.cfg.pythonBin),
+        runner: this.compiler.kind === 'http' ? true : existsSync(this.cfg.runnerPath),
       },
       provider: {
         baseUrl: this.cfg.provider.baseUrl,
@@ -351,6 +396,7 @@ export class SprueService {
     const activeStat = activeAsset ? await store.statBuildFile(activeAsset) : null
     const buildStamp = activeStat ? `${activeStat.mtimeMs}:${activeStat.size}` : null
     return {
+      activeScene: this.modelId,
       rev: meta.rev,
       updatedAt: meta.updatedAt,
       hasBuild: hasGlb || hasStl,
@@ -388,8 +434,8 @@ export class SprueService {
     }
     const buildKind = hasGlb ? 'glb' : 'stl'
     const inputPath = join(store.buildDir, `asset.${buildKind}`)
-    const views = await renderGlbViews(inputPath, store.stillsDir, {
-      ...this.sidecarCfg(Math.max(this.cfg.sidecarTimeoutMs, 120_000)),
+    const views = await this.compiler.renderViews(inputPath, store.stillsDir, {
+      timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 120_000),
     })
     if (!views.ok) {
       return { ok: false, rev: meta.rev, stage: views.stage ?? 'render', error: views.error ?? 'preview render failed' }
@@ -452,8 +498,8 @@ export class SprueService {
     }
     const buildKind = hasGlb ? 'glb' : 'stl'
     const inputPath = join(store.buildDir, `asset.${buildKind}`)
-    const views = await renderGlbViews(inputPath, store.stillsDir, {
-      ...this.sidecarCfg(Math.max(this.cfg.sidecarTimeoutMs, 120_000)),
+    const views = await this.compiler.renderViews(inputPath, store.stillsDir, {
+      timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 120_000),
     })
     if (!views.ok) {
       return { ok: false, rev: meta.rev, stage: views.stage ?? 'render', error: views.error ?? 'pilot render failed' }
@@ -662,7 +708,7 @@ export class SprueService {
         buildMs = 0
       } else {
         const t0 = Date.now()
-        const result = await compileProgram(program, this.sidecarCfg())
+        const result = await this.compiler.compile(program)
         if (!result.receipt.ok || !result.glb) {
           return {
             ok: false,
@@ -725,7 +771,7 @@ export class SprueService {
     const compiled = await Promise.all(
       programs.map(async (program) => {
         const t0 = Date.now()
-        const result = await compileProgram(program, this.sidecarCfg())
+        const result = await this.compiler.compile(program)
         return { program, result, buildMs: result.receipt.ms?.total ?? Date.now() - t0 }
       }),
     )
@@ -797,7 +843,7 @@ export class SprueService {
       buildMs = 0 // cache hit — no compilation happened
     } else {
       const t0 = Date.now()
-      const result = await compileProgram(current.source, this.sidecarCfg())
+      const result = await this.compiler.compile(current.source)
       if (!result.receipt.ok) {
         return {
           ok: false,
@@ -866,16 +912,16 @@ export class SprueService {
     return this.withWriteLock(async () => {
       const store = await this.ensure()
       const current = await store.loadProgram()
-      if (!current) {
+      if (!current && input.part) {
         return { ok: false, stage: 'store', error: 'no program yet — call sprue_generate first' }
       }
       let next: string
       try {
         next = input.part
-          ? patchPartSource(current.source, input.part, input.source, { create: true })
+          ? patchPartSource(current!.source, input.part, input.source, { create: true })
           : input.source
       } catch (err) {
-        return { ok: false, rev: current.rev, stage: 'patch', error: msg(err) }
+        return { ok: false, rev: current?.rev ?? 0, stage: 'patch', error: msg(err) }
       }
       const rev = await store.saveProgram(next, input.note ?? (input.part ? `patch:${input.part}` : 'patch:full'))
       return this.runBuild(store, rev)
@@ -953,6 +999,134 @@ export class SprueService {
     })
   }
 
+  // ------------------------------------------------------ scene lifecycle
+
+  /** List all named scenes under storeDir + which one is active. */
+  async listScenes(): Promise<Record<string, unknown>> {
+    await this.ensure()
+    const scenes: Array<{ id: string; rev: number; hasBuild: boolean; updatedAt: string | null }> = []
+    try {
+      const entries = await readdir(this.cfg.storeDir, { withFileTypes: true })
+      for (const ent of entries) {
+        if (!ent.isDirectory() || ent.name.startsWith('.') || ent.name === 'runtime') continue
+        let s: ProgramStore
+        try {
+          s = new ProgramStore(this.cfg.storeDir, ent.name)
+        } catch {
+          continue
+        }
+        try {
+          const meta = await s.meta()
+          const hasBuild = (await s.hasBuildFile('asset.glb')) || (await s.hasBuildFile('asset.stl'))
+          scenes.push({ id: ent.name, rev: meta.rev, hasBuild, updatedAt: meta.updatedAt ?? null })
+        } catch {
+          scenes.push({ id: ent.name, rev: 0, hasBuild: false, updatedAt: null })
+        }
+      }
+    } catch {
+      /* empty storeDir */
+    }
+    if (!scenes.some((s) => s.id === this.modelId)) {
+      scenes.push({ id: this.modelId, rev: 0, hasBuild: false, updatedAt: null })
+    }
+    scenes.sort((a, b) => a.id.localeCompare(b.id))
+    return { ok: true, activeScene: this.modelId, count: scenes.length, scenes }
+  }
+
+  /** Switch the active scene to an existing or named scene slot. */
+  async switchScene(sceneId: string): Promise<Record<string, unknown>> {
+    return this.withWriteLock(async () => {
+      const id = sceneId.trim()
+      let target: ProgramStore
+      try {
+        target = new ProgramStore(this.cfg.storeDir, id)
+      } catch (err) {
+        return { ok: false, stage: 'store', error: msg(err) }
+      }
+      await target.init()
+      this.modelId = id
+      this.activeLoaded = true
+      this.resetActiveCaches()
+      this.store = target
+      await this.persistActiveScene(id)
+      const meta = await target.meta()
+      const hasBuild = (await target.hasBuildFile('asset.glb')) || (await target.hasBuildFile('asset.stl'))
+      return { ok: true, activeScene: id, rev: meta.rev, hasBuild }
+    })
+  }
+
+  /** Create a fresh empty scene and make it active (fails if non-empty scene already exists). */
+  async newScene(sceneId: string): Promise<Record<string, unknown>> {
+    return this.withWriteLock(async () => {
+      const id = sceneId.trim()
+      let target: ProgramStore
+      try {
+        target = new ProgramStore(this.cfg.storeDir, id)
+      } catch (err) {
+        return { ok: false, stage: 'store', error: msg(err) }
+      }
+      const existingProg = await target.loadProgram()
+      const existingBuild = (await target.hasBuildFile('asset.glb')) || (await target.hasBuildFile('asset.stl'))
+      if (existingProg || existingBuild) {
+        return {
+          ok: false,
+          stage: 'store',
+          error: `scene "${id}" already exists — use switch to open it or choose a different name`,
+        }
+      }
+      await target.init()
+      this.modelId = id
+      this.activeLoaded = true
+      this.resetActiveCaches()
+      this.store = target
+      await this.persistActiveScene(id)
+      return { ok: true, activeScene: id, rev: 0, hasBuild: false }
+    })
+  }
+
+  /** Snapshot the current scene under a target scene name and switch to it. */
+  async saveSceneAs(sceneId: string, note?: string): Promise<Record<string, unknown>> {
+    return this.withWriteLock(async () => {
+      const fromScene = this.modelId
+      const id = sceneId.trim()
+      const curStore = await this.ensure()
+      const current = await curStore.loadProgram()
+      if (!current) {
+        return { ok: false, stage: 'store', error: 'no active program to save — draft or load a scene first' }
+      }
+      let target: ProgramStore
+      try {
+        target = new ProgramStore(this.cfg.storeDir, id)
+      } catch (err) {
+        return { ok: false, stage: 'store', error: msg(err) }
+      }
+      const rev = await target.saveProgram(current.source, note ?? `saved from ${fromScene}`)
+      const glb = await curStore.readBuildFile('asset.glb')
+      if (glb) await target.writeBuildFile('asset.glb', glb)
+      const stl = !glb ? await curStore.readBuildFile('asset.stl') : null
+      if (stl) await target.writeBuildFile('asset.stl', stl)
+      this.modelId = id
+      this.activeLoaded = true
+      this.resetActiveCaches()
+      this.store = target
+      await this.persistActiveScene(id)
+      return { ok: true, fromScene, activeScene: id, rev, hasBuild: Boolean(glb || stl) }
+    })
+  }
+
+  /** Clear the active scene stage (removes program/build/stills and resets rev to 0 while keeping scene active). */
+  async clearScene(): Promise<Record<string, unknown>> {
+    return this.withWriteLock(async () => {
+      const store = await this.ensure()
+      await rm(store.dir, { recursive: true, force: true })
+      this.resetActiveCaches()
+      const fresh = new ProgramStore(this.cfg.storeDir, this.modelId)
+      await fresh.init()
+      this.store = fresh
+      return { ok: true, activeScene: this.modelId, rev: 0, hasBuild: false }
+    })
+  }
+
   // ------------------------------------------------------ import / export
 
   async importMesh(input: { name: string; data: Uint8Array }): Promise<Record<string, unknown>> {
@@ -981,8 +1155,8 @@ export class SprueService {
     let stills: string[] = []
     let renderError: string | undefined
     try {
-      const views = await renderGlbViews(join(store.buildDir, `asset.${ext}`), store.stillsDir, {
-        ...this.sidecarCfg(Math.max(this.cfg.sidecarTimeoutMs, 120_000)),
+      const views = await this.compiler.renderViews(join(store.buildDir, `asset.${ext}`), store.stillsDir, {
+        timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 120_000),
       })
       if (views.ok) stills = views.views ?? []
       else renderError = views.error ?? `render failed (${views.stage})`
@@ -1032,17 +1206,13 @@ export class SprueService {
     }
     if (format === 'stl' || format === 'obj') {
       const out = join(this.cfg.exportDir, `${safe}.${format}`)
-      const receipt = await runPythonScript(
-        this.cfg.exportMeshPath,
-        [inputPath, '--format', format, '--out', out],
-        this.sidecarCfg(),
-      )
+      const receipt = await this.compiler.exportMesh(inputPath, out, format)
       if (!receipt.ok) return { ok: false, stage: receipt.stage, error: receipt.error ?? 'export failed' }
       return { ok: true, format, path: out, bytes: receipt.bytes ?? null }
     }
     if (format === 'png') {
-      const views = await renderGlbViews(inputPath, this.cfg.exportDir, {
-        ...this.sidecarCfg(Math.max(this.cfg.sidecarTimeoutMs, 120_000)),
+      const views = await this.compiler.renderViews(inputPath, this.cfg.exportDir, {
+        timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 120_000),
       })
       if (!views.ok) return { ok: false, stage: views.stage, error: views.error ?? 'render failed' }
       return { ok: true, format, paths: views.views ?? [] }
