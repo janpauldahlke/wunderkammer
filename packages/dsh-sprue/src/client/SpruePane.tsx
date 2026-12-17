@@ -87,16 +87,16 @@ type InfoTab = 'parts' | 'history' | 'kitbox'
 // ----------------------------------------------------------------- styling
 
 const C = {
-  text: 'var(--text-primary, #e8eaed)',
-  textSecondary: 'var(--text-secondary, #9aa4b2)',
-  border: '1px solid rgba(128,128,128,0.28)',
-  chipBg: 'rgba(77,163,255,0.14)',
-  chipBorder: '1px solid rgba(77,163,255,0.45)',
-  accentBg: 'rgba(212,161,76,0.20)',
-  accentBorder: '1px solid rgba(212,161,76,0.58)',
-  accentText: 'var(--dsw-accent, #d4a14c)',
-  added: '#81c995',
-  error: '#f28b82',
+  text: 'var(--dsw-alias-label-primary, inherit)',
+  textSecondary: 'var(--dsw-alias-label-secondary, inherit)',
+  border: '1px solid var(--dsw-alias-border-l3, rgba(128,128,128,0.4))',
+  borderStrong: '1px solid var(--dsw-alias-border-selected, var(--dsw-alias-border-l3, currentColor))',
+  controlBg: 'var(--dsw-alias-bg-layer-1, transparent)',
+  activeBg: 'var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.16))',
+  chipBg: 'var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.14))',
+  chipBorder: '1px solid var(--dsw-alias-border-l3, rgba(128,128,128,0.45))',
+  added: 'var(--dsw-alias-state-success-primary, #1f7a3e)',
+  error: 'var(--dsw-alias-state-error-primary, #c62828)',
 }
 
 const btnStyle: React.CSSProperties = {
@@ -106,16 +106,16 @@ const btnStyle: React.CSSProperties = {
   fontSize: 11,
   cursor: 'pointer',
   lineHeight: 1.4,
-  background: 'transparent',
-  color: 'inherit',
+  background: C.controlBg,
+  color: C.text,
   whiteSpace: 'nowrap',
 }
 
 const inputStyle: React.CSSProperties = {
-  background: 'rgba(128,128,128,0.12)',
+  background: C.controlBg,
   border: C.border,
   borderRadius: 4,
-  color: 'inherit',
+  color: C.text,
   fontSize: 12,
   padding: '3px 6px',
   minWidth: 0,
@@ -693,7 +693,7 @@ export function SpruePane(): React.JSX.Element {
       >
         <span style={{ fontSize: 11, color: C.textSecondary }}>Scene:</span>
         <select
-          style={{ ...btnStyle, maxWidth: 168, background: 'rgba(128,128,128,0.12)' }}
+          style={{ ...btnStyle, maxWidth: 168 }}
           value={state?.activeScene ?? 'current'}
           disabled={busy !== null}
           onChange={(e) => {
@@ -775,8 +775,8 @@ export function SpruePane(): React.JSX.Element {
                       fontSize: 10,
                       cursor: 'pointer',
                       textTransform: 'capitalize',
-                      background: active ? C.accentBg : 'transparent',
-                      color: active ? C.accentText : C.textSecondary,
+                      background: active ? C.activeBg : 'transparent',
+                      color: active ? C.text : C.textSecondary,
                       fontWeight: active ? 600 : 400,
                     }}
                     disabled={busy !== null}
@@ -793,9 +793,9 @@ export function SpruePane(): React.JSX.Element {
                 ...btnStyle,
                 padding: '2px 6px',
                 fontSize: 10,
-                border: wright.brief.lockedBy === 'human' ? C.accentBorder : C.border,
-                background: wright.brief.lockedBy === 'human' ? C.accentBg : 'transparent',
-                color: wright.brief.lockedBy === 'human' ? C.accentText : C.textSecondary,
+                border: wright.brief.lockedBy === 'human' ? C.borderStrong : C.border,
+                background: wright.brief.lockedBy === 'human' ? C.activeBg : 'transparent',
+                color: wright.brief.lockedBy === 'human' ? C.text : C.textSecondary,
               }}
               disabled={busy !== null}
               onClick={() =>
@@ -882,8 +882,8 @@ export function SpruePane(): React.JSX.Element {
               ...btnStyle,
               padding: '2px 6px',
               fontFamily: 'monospace',
-              background: infoTab === 'history' && showInfo ? C.accentBg : 'transparent',
-              border: infoTab === 'history' && showInfo ? C.accentBorder : C.border,
+              background: infoTab === 'history' && showInfo ? C.activeBg : 'transparent',
+              border: infoTab === 'history' && showInfo ? C.borderStrong : C.border,
             }}
             disabled={busy !== null}
             onClick={() => openInfoTab('history')}
@@ -925,8 +925,8 @@ export function SpruePane(): React.JSX.Element {
           <button
             style={{
               ...btnStyle,
-              background: infoTab === 'kitbox' && showInfo ? C.accentBg : 'transparent',
-              border: infoTab === 'kitbox' && showInfo ? C.accentBorder : C.border,
+              background: infoTab === 'kitbox' && showInfo ? C.activeBg : 'transparent',
+              border: infoTab === 'kitbox' && showInfo ? C.borderStrong : C.border,
             }}
             onClick={() => openInfoTab('kitbox')}
             title="Toggle Kitbox Musterstücke shelf"
@@ -952,7 +952,7 @@ export function SpruePane(): React.JSX.Element {
           <option value="png">.png views</option>
         </select>
         <button
-          style={{ ...btnStyle, color: '#f28b82', borderColor: 'rgba(242, 139, 130, 0.45)' }}
+          style={{ ...btnStyle, color: C.error, borderColor: C.error }}
           disabled={busy !== null}
           onClick={doRemove}
           title="Delete the current model — program, revisions, build and stills (irreversible)"
@@ -1131,13 +1131,13 @@ export function SpruePane(): React.JSX.Element {
                   <button
                     key={tab.id}
                     style={{
-                      border: active ? C.accentBorder : '1px solid transparent',
+                      border: active ? C.borderStrong : '1px solid transparent',
                       borderRadius: 4,
                       padding: '1px 6px',
                       fontSize: 10,
                       cursor: 'pointer',
-                      background: active ? C.accentBg : 'transparent',
-                      color: active ? C.accentText : C.textSecondary,
+                      background: active ? C.activeBg : 'transparent',
+                      color: active ? C.text : C.textSecondary,
                       fontWeight: active ? 600 : 400,
                     }}
                     onClick={() => setInfoTab(tab.id)}
@@ -1209,8 +1209,8 @@ export function SpruePane(): React.JSX.Element {
                           gap: 6,
                           padding: '3px 5px',
                           borderRadius: 4,
-                          background: isActive ? C.accentBg : 'transparent',
-                          border: isActive ? C.accentBorder : '1px solid transparent',
+                          background: isActive ? C.activeBg : 'transparent',
+                          border: isActive ? C.borderStrong : '1px solid transparent',
                         }}
                       >
                         <span style={{ fontFamily: 'monospace', fontWeight: 600, minWidth: 28 }}>r{r.rev}</span>
@@ -1331,9 +1331,9 @@ export function SpruePane(): React.JSX.Element {
                             ...btnStyle,
                             padding: '2px 7px',
                             fontSize: 10,
-                            border: C.accentBorder,
-                            background: C.accentBg,
-                            color: C.accentText,
+                            border: C.borderStrong,
+                            background: C.activeBg,
+                            color: C.text,
                           }}
                           disabled={busy !== null}
                           onClick={() => void doLoadKitbox(a.slug)}
