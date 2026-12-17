@@ -138,7 +138,7 @@ test('module exports the dsh plugin surface', () => {
   assert.ok(Array.isArray(mod.inject))
 })
 
-test('apply registers 14 tools + 12 routes with disposers', async () => {
+test('apply registers 14 tools + 14 routes with disposers', async () => {
   const storeDir = makeTempDir('sprue-host-')
   const { ctx, routes, tools, disposers } = makeCtx()
 
@@ -149,7 +149,7 @@ test('apply registers 14 tools + 12 routes with disposers', async () => {
     pythonBin: join(storeDir, 'no-such-python'),
   })
 
-  // routes: 12 exact paths
+  // routes: 14 exact paths
   const paths = routes.map((r) => r.path).sort()
   assert.deepEqual(paths, [
     '/api/sprue/asset',
@@ -159,6 +159,8 @@ test('apply registers 14 tools + 12 routes with disposers', async () => {
     '/api/sprue/glb',
     '/api/sprue/health',
     '/api/sprue/model',
+    '/api/sprue/restore',
+    '/api/sprue/revs',
     '/api/sprue/scene',
     '/api/sprue/scenes',
     '/api/sprue/state',
@@ -222,8 +224,8 @@ test('apply registers 14 tools + 12 routes with disposers', async () => {
   const expTool = tools.find((t) => t.name === 'sprue_export')
   assert.match(expTool.description, /sprue_preview/)
 
-  // disposers: 13 tools + 10 routes, all callable
-  assert.equal(disposers.length, 26)
+  // disposers: 14 tools + 14 routes, all callable
+  assert.equal(disposers.length, 28)
   for (const d of disposers) assert.equal(typeof d, 'function')
 
   // health route → 200 with store/provider/observer shape
@@ -306,7 +308,7 @@ test('apply works without a tools service (routes still register)', () => {
   const { ctx, routes } = makeCtx()
   delete ctx.tools
   mod.apply(ctx, { storeDir, draftProvider: { baseUrl: 'http://127.0.0.1:9/v1' } })
-  assert.equal(routes.length, 12)
+  assert.equal(routes.length, 14)
 })
 
 test('DELETE /api/sprue/model removes the active model; method + missing-model guards', async () => {
@@ -403,7 +405,7 @@ test('Cordis 5 strict Proxy: tools and webServer both register via ctx.inject wi
   })
 
   assert.equal(tools.length, 14, 'all 14 sprue_* tools must register under strict Cordis 5 inject proxy')
-  assert.equal(routes.length, 12, 'all 12 /api/sprue/* routes must register under strict Cordis 5 inject proxy')
+  assert.equal(routes.length, 14, 'all 14 /api/sprue/* routes must register under strict Cordis 5 inject proxy')
 
   // health must report 0 observer errors
   const healthRoute = routes.find((r) => r.path === '/api/sprue/health')
@@ -568,4 +570,24 @@ test('Sprint A: Dust draftProvider is disabled by default in studioMode (opt-in 
   assert.equal(body.ok, false)
   assert.equal(body.stage, 'config')
   assert.match(body.error, /disabled by default/i)
+
+  // M3 clean HTTP export: GET /api/sprue/export streams GLB without creating exportDir on disk
+  const exportDir = join(storeDir, 'exports')
+  const buildDir = join(storeDir, 'current', 'build')
+  mkdirSync(buildDir, { recursive: true })
+  writeFileSync(join(buildDir, 'asset.glb'), Buffer.from('glTF\x02\x00\x00\x00\x0c\x00\x00\x00'))
+  const expRoute = routes.find((r) => r.path === '/api/sprue/export')
+  const resExp = mockRes()
+  await expRoute.handler(mockReq({ method: 'GET', url: '/api/sprue/export?format=glb&name=clean_test' }), resExp)
+  assert.equal(resExp.statusCode, 200)
+  assert.equal(resExp.headers['content-type'], 'model/gltf-binary')
+  assert.equal(existsSync(exportDir), false, 'HTTP export must never write into exportDir')
+
+  // F8 / 5c backend: GET /api/sprue/revs lists revisions + def diffs
+  const revsRoute = routes.find((r) => r.path === '/api/sprue/revs')
+  const resRevs = mockRes()
+  await revsRoute.handler(mockReq({ method: 'GET', url: '/api/sprue/revs' }), resRevs)
+  const revsBody = JSON.parse(resRevs.body)
+  assert.equal(revsBody.ok, true)
+  assert.equal(Array.isArray(revsBody.revs), true)
 })

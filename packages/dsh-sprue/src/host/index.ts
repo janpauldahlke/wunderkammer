@@ -590,22 +590,38 @@ function buildRouteDefs(service: SprueService, cfg: SprueConfig, observer: Obser
         const url = new URL(req.url ?? '/', 'http://localhost')
         const format = strOpt(url.searchParams.get('format')) ?? 'glb'
         const name = strOpt(url.searchParams.get('name')) ?? 'model'
-        const out = (await service.exportMesh(format, name)) as {
-          ok?: boolean
-          path?: string
-          paths?: string[]
-        }
+        const out = await service.exportMeshBytes(format, name)
         if (!out.ok) {
           sendJson(res, 422, out)
           return
         }
-        // png: the service wrote all four views; serve view A inline
-        const filePath = out.path ?? out.paths?.[0]
-        if (!filePath) {
-          sendJson(res, 422, out)
+        res.statusCode = 200
+        res.setHeader('cache-control', 'no-store')
+        res.setHeader('content-type', out.contentType)
+        res.setHeader('content-disposition', `attachment; filename="${out.filename}"`)
+        res.setHeader('content-length', out.data.byteLength)
+        res.end(Buffer.from(out.data))
+      },
+    },
+    {
+      path: '/api/sprue/revs',
+      run: async (req, res) => {
+        requireMethod(req, 'GET')
+        sendJson(res, 200, await service.listRevs())
+      },
+    },
+    {
+      path: '/api/sprue/restore',
+      run: async (req, res) => {
+        requireMethod(req, 'POST')
+        const body = await readJsonBody(req)
+        const rev = intOpt(body.rev)
+        if (rev === undefined) {
+          sendJson(res, 400, { ok: false, stage: 'store', error: 'integer rev is required' })
           return
         }
-        await sendFile(res, filePath)
+        const out = await service.restoreRev(rev)
+        sendJson(res, out.ok ? 200 : 422, out)
       },
     },
     {

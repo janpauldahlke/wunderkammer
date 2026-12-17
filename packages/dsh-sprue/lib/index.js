@@ -171,7 +171,8 @@ function resolveSprueConfig(raw, env = process.env) {
 
 // src/host/service.ts
 import { existsSync as existsSync3, mkdirSync, writeFileSync } from "node:fs";
-import { mkdir as mkdir3, readFile as readFile4, readdir as readdir2, rm as rm3, stat as stat2, writeFile as writeFile4 } from "node:fs/promises";
+import { mkdir as mkdir3, mkdtemp as mkdtemp2, readFile as readFile4, readdir as readdir2, rm as rm3, stat as stat2, writeFile as writeFile4 } from "node:fs/promises";
+import { tmpdir as tmpdir2 } from "node:os";
 import { join as join5 } from "node:path";
 
 // src/core/header.ts
@@ -1049,6 +1050,13 @@ var ProgramStore = class {
       return entries.map((name2) => name2.match(/^rev-(\d+)\.py$/)).filter((m) => m !== null).map((m) => Number.parseInt(m[1], 10)).sort((a, b) => a - b);
     } catch {
       return [];
+    }
+  }
+  async readRev(rev) {
+    try {
+      return await readFile3(this.revPath(rev), "utf8");
+    } catch {
+      return null;
     }
   }
   /** Restore an old revision's content as a NEW revision (append-only). */
@@ -2553,7 +2561,54 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
       const restored = await store.undo();
       if (restored === null) return { ok: false, error: "nothing to undo (at revision 1)" };
       const result = await this.runBuild(store, restored);
-      return { ok: true, rev: restored, result };
+      return { ok: true, activeScene: this.modelId, rev: restored, result };
+    });
+  }
+  /** List revision history with per-rev defined defs and added/removed def diffs (F8 / 5c). */
+  async listRevs() {
+    const store = await this.ensure();
+    const meta = await store.meta();
+    const revs = [];
+    let prevDefs = /* @__PURE__ */ new Set();
+    for (const h of meta.history) {
+      const src = await store.readRev(h.rev);
+      const defs = src ? listParts(src) : [];
+      const curSet = new Set(defs);
+      const addedDefs = defs.filter((d) => !prevDefs.has(d));
+      const removedDefs = [...prevDefs].filter((d) => !curSet.has(d));
+      revs.push({
+        rev: h.rev,
+        at: h.at ?? null,
+        ...h.note ? { note: h.note } : {},
+        defs,
+        addedDefs,
+        removedDefs
+      });
+      prevDefs = curSet;
+    }
+    return {
+      ok: true,
+      activeScene: this.modelId,
+      currentRev: meta.rev,
+      count: revs.length,
+      revs
+    };
+  }
+  /** Restore a specific revision as a new monotonic rev and rebuild it (5c stepper backend). */
+  async restoreRev(targetRev) {
+    return this.withWriteLock(async () => {
+      const store = await this.ensure();
+      const revNum = Math.trunc(targetRev);
+      if (!Number.isFinite(revNum) || revNum < 1) {
+        return { ok: false, activeScene: this.modelId, stage: "store", error: `invalid rev "${targetRev}"` };
+      }
+      const existing = await store.readRev(revNum);
+      if (existing === null) {
+        return { ok: false, activeScene: this.modelId, stage: "store", error: `revision ${revNum} not found` };
+      }
+      const nextRev = await store.restoreRev(revNum);
+      const result = await this.runBuild(store, nextRev);
+      return { ok: result.ok, activeScene: this.modelId, restoredFrom: revNum, rev: nextRev, result };
     });
   }
   async save(note) {
@@ -2834,6 +2889,56 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
     }
     return { ok: false, error: `unknown format "${format}" (glb | stl | obj | png)` };
   }
+  /**
+   * M3 clean HTTP export: compile/render into an ephemeral temp dir and return
+   * raw bytes so browser `Export…` clicks never pollute `<cwd>/sprue-exports/`.
+   */
+  async exportMeshBytes(format, name2 = "model") {
+    const store = await this.ensure();
+    const safe = name2.replace(/[^A-Za-z0-9._-]/g, "_") || "model";
+    if (format === "urdf") {
+      return { ok: false, error: "URDF export is not available in v0.1 (Dust contract uses joints=false)" };
+    }
+    const hasGlb = await store.hasBuildFile("asset.glb");
+    const hasStl = await store.hasBuildFile("asset.stl");
+    if (!hasGlb && !hasStl) return { ok: false, stage: "store", error: "no build yet \u2014 build a model first" };
+    if (format === "glb") {
+      const data = await store.readBuildFile("asset.glb");
+      if (!data) return { ok: false, stage: "store", error: "no GLB build yet" };
+      return { ok: true, format, filename: `${safe}.glb`, contentType: "model/gltf-binary", data };
+    }
+    const inputName = hasGlb ? "asset.glb" : "asset.stl";
+    const inputPath = join5(store.buildDir, inputName);
+    const tmpDir = await mkdtemp2(join5(tmpdir2(), "sprue-http-export-"));
+    try {
+      if (format === "stl" || format === "obj") {
+        const out = join5(tmpDir, `${safe}.${format}`);
+        const receipt = await this.compiler.exportMesh(inputPath, out, format);
+        if (!receipt.ok) return { ok: false, stage: receipt.stage, error: receipt.error ?? "export failed" };
+        const data = new Uint8Array(await readFile4(out));
+        return {
+          ok: true,
+          format,
+          filename: `${safe}.${format}`,
+          contentType: format === "stl" ? "model/stl" : "text/plain; charset=utf-8",
+          data
+        };
+      }
+      if (format === "png") {
+        const views = await this.compiler.renderViews(inputPath, tmpDir, {
+          timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 12e4)
+        });
+        if (!views.ok || !views.views?.[0]) {
+          return { ok: false, stage: views.stage ?? "render", error: views.error ?? "render failed" };
+        }
+        const data = new Uint8Array(await readFile4(views.views[0]));
+        return { ok: true, format, filename: `${safe}-view-A.png`, contentType: "image/png", data };
+      }
+      return { ok: false, error: `unknown format "${format}" (glb | stl | obj | png)` };
+    } finally {
+      await rm3(tmpDir, { recursive: true, force: true }).catch(() => void 0);
+    }
+  }
   /** GLB bytes of the current build (client viewer); null when no glb build. */
   async glbBytes() {
     const store = await this.ensure();
@@ -2902,21 +3007,6 @@ async function readJsonBody(req, limit = 1024 * 1024) {
     throw err;
   }
   return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-}
-var CONTENT_TYPES = {
-  ".glb": "model/gltf-binary",
-  ".stl": "model/stl",
-  ".obj": "text/plain; charset=utf-8",
-  ".png": "image/png"
-};
-async function sendFile(res, filePath) {
-  const data = await readFile5(filePath);
-  const ext = filePath.slice(filePath.lastIndexOf(".")).toLowerCase();
-  res.statusCode = 200;
-  res.setHeader("content-type", CONTENT_TYPES[ext] ?? "application/octet-stream");
-  res.setHeader("content-disposition", `attachment; filename="${basename2(filePath)}"`);
-  res.setHeader("content-length", data.byteLength);
-  res.end(data);
 }
 var SPRUE_TOOL_CATALOGS = {
   draft: ["sprue_generate", "sprue_build", "sprue_inspect", "sprue_read_part", "sprue_patch_part"],
@@ -3353,17 +3443,38 @@ function buildRouteDefs(service, cfg, observer) {
         const url = new URL(req.url ?? "/", "http://localhost");
         const format = strOpt(url.searchParams.get("format")) ?? "glb";
         const name2 = strOpt(url.searchParams.get("name")) ?? "model";
-        const out = await service.exportMesh(format, name2);
+        const out = await service.exportMeshBytes(format, name2);
         if (!out.ok) {
           sendJson(res, 422, out);
           return;
         }
-        const filePath = out.path ?? out.paths?.[0];
-        if (!filePath) {
-          sendJson(res, 422, out);
+        res.statusCode = 200;
+        res.setHeader("cache-control", "no-store");
+        res.setHeader("content-type", out.contentType);
+        res.setHeader("content-disposition", `attachment; filename="${out.filename}"`);
+        res.setHeader("content-length", out.data.byteLength);
+        res.end(Buffer.from(out.data));
+      }
+    },
+    {
+      path: "/api/sprue/revs",
+      run: async (req, res) => {
+        requireMethod(req, "GET");
+        sendJson(res, 200, await service.listRevs());
+      }
+    },
+    {
+      path: "/api/sprue/restore",
+      run: async (req, res) => {
+        requireMethod(req, "POST");
+        const body = await readJsonBody(req);
+        const rev = intOpt(body.rev);
+        if (rev === void 0) {
+          sendJson(res, 400, { ok: false, stage: "store", error: "integer rev is required" });
           return;
         }
-        await sendFile(res, filePath);
+        const out = await service.restoreRev(rev);
+        sendJson(res, out.ok ? 200 : 422, out);
       }
     },
     {

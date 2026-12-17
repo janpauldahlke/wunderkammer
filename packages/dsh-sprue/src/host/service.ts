@@ -13,7 +13,8 @@
  * - Storage: only under cfg.storeDir (sprue's own namespace).
  */
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
-import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   buildContextEditPrompt,
@@ -981,7 +982,63 @@ export class SprueService {
       const restored = await store.undo()
       if (restored === null) return { ok: false, error: 'nothing to undo (at revision 1)' }
       const result = await this.runBuild(store, restored)
-      return { ok: true, rev: restored, result }
+      return { ok: true, activeScene: this.modelId, rev: restored, result }
+    })
+  }
+
+  /** List revision history with per-rev defined defs and added/removed def diffs (F8 / 5c). */
+  async listRevs(): Promise<Record<string, unknown>> {
+    const store = await this.ensure()
+    const meta = await store.meta()
+    const revs: Array<{
+      rev: number
+      at: string | null
+      note?: string
+      defs: string[]
+      addedDefs: string[]
+      removedDefs: string[]
+    }> = []
+    let prevDefs = new Set<string>()
+    for (const h of meta.history) {
+      const src = await store.readRev(h.rev)
+      const defs = src ? listParts(src) : []
+      const curSet = new Set(defs)
+      const addedDefs = defs.filter((d) => !prevDefs.has(d))
+      const removedDefs = [...prevDefs].filter((d) => !curSet.has(d))
+      revs.push({
+        rev: h.rev,
+        at: h.at ?? null,
+        ...(h.note ? { note: h.note } : {}),
+        defs,
+        addedDefs,
+        removedDefs,
+      })
+      prevDefs = curSet
+    }
+    return {
+      ok: true,
+      activeScene: this.modelId,
+      currentRev: meta.rev,
+      count: revs.length,
+      revs,
+    }
+  }
+
+  /** Restore a specific revision as a new monotonic rev and rebuild it (5c stepper backend). */
+  async restoreRev(targetRev: number): Promise<Record<string, unknown>> {
+    return this.withWriteLock(async () => {
+      const store = await this.ensure()
+      const revNum = Math.trunc(targetRev)
+      if (!Number.isFinite(revNum) || revNum < 1) {
+        return { ok: false, activeScene: this.modelId, stage: 'store', error: `invalid rev "${targetRev}"` }
+      }
+      const existing = await store.readRev(revNum)
+      if (existing === null) {
+        return { ok: false, activeScene: this.modelId, stage: 'store', error: `revision ${revNum} not found` }
+      }
+      const nextRev = await store.restoreRev(revNum)
+      const result = await this.runBuild(store, nextRev)
+      return { ok: result.ok, activeScene: this.modelId, restoredFrom: revNum, rev: nextRev, result }
     })
   }
 
@@ -1287,6 +1344,65 @@ export class SprueService {
       return { ok: true, format, paths: views.views ?? [] }
     }
     return { ok: false, error: `unknown format "${format}" (glb | stl | obj | png)` }
+  }
+
+  /**
+   * M3 clean HTTP export: compile/render into an ephemeral temp dir and return
+   * raw bytes so browser `Export…` clicks never pollute `<cwd>/sprue-exports/`.
+   */
+  async exportMeshBytes(
+    format: string,
+    name = 'model',
+  ): Promise<
+    | { ok: true; format: string; filename: string; contentType: string; data: Uint8Array }
+    | { ok: false; stage?: string; error: string }
+  > {
+    const store = await this.ensure()
+    const safe = name.replace(/[^A-Za-z0-9._-]/g, '_') || 'model'
+    if (format === 'urdf') {
+      return { ok: false, error: 'URDF export is not available in v0.1 (Dust contract uses joints=false)' }
+    }
+    const hasGlb = await store.hasBuildFile('asset.glb')
+    const hasStl = await store.hasBuildFile('asset.stl')
+    if (!hasGlb && !hasStl) return { ok: false, stage: 'store', error: 'no build yet — build a model first' }
+
+    if (format === 'glb') {
+      const data = await store.readBuildFile('asset.glb')
+      if (!data) return { ok: false, stage: 'store', error: 'no GLB build yet' }
+      return { ok: true, format, filename: `${safe}.glb`, contentType: 'model/gltf-binary', data }
+    }
+
+    const inputName = hasGlb ? 'asset.glb' : 'asset.stl'
+    const inputPath = join(store.buildDir, inputName)
+    const tmpDir = await mkdtemp(join(tmpdir(), 'sprue-http-export-'))
+    try {
+      if (format === 'stl' || format === 'obj') {
+        const out = join(tmpDir, `${safe}.${format}`)
+        const receipt = await this.compiler.exportMesh(inputPath, out, format)
+        if (!receipt.ok) return { ok: false, stage: receipt.stage, error: receipt.error ?? 'export failed' }
+        const data = new Uint8Array(await readFile(out))
+        return {
+          ok: true,
+          format,
+          filename: `${safe}.${format}`,
+          contentType: format === 'stl' ? 'model/stl' : 'text/plain; charset=utf-8',
+          data,
+        }
+      }
+      if (format === 'png') {
+        const views = await this.compiler.renderViews(inputPath, tmpDir, {
+          timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 120_000),
+        })
+        if (!views.ok || !views.views?.[0]) {
+          return { ok: false, stage: views.stage ?? 'render', error: views.error ?? 'render failed' }
+        }
+        const data = new Uint8Array(await readFile(views.views[0]))
+        return { ok: true, format, filename: `${safe}-view-A.png`, contentType: 'image/png', data }
+      }
+      return { ok: false, error: `unknown format "${format}" (glb | stl | obj | png)` }
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined)
+    }
   }
 
   /** GLB bytes of the current build (client viewer); null when no glb build. */
