@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-const { WrightStore, checkStoreShield, renderCompass } = await import(new URL('../lib/core.mjs', import.meta.url).href)
+const { WrightStore, checkPostureLock, checkStoreShield, renderCompass } = await import(new URL('../lib/core.mjs', import.meta.url).href)
 const hostMod = await import(new URL('../lib/index.js', import.meta.url).href)
 
 const dirs = []
@@ -31,6 +31,15 @@ test('WrightStore persists SceneBrief, enforces human lock, and keeps compass <=
 
   await store.update({ mode: 'review', lockedBy: 'human' }, 'human')
   await assert.rejects(() => store.update({ mode: 'build' }, 'auto'), /pinned to "review"/)
+
+  // Regisseur-pattern posture lock blocks mutating Studio tools while allowing inspect/read
+  const lockedBrief = await store.read()
+  assert.ok(checkPostureLock(lockedBrief, 'sprue_patch_part', {}))
+  assert.ok(checkPostureLock(lockedBrief, 'plinth_compose', {}))
+  assert.ok(checkPostureLock(lockedBrief, 'sprue_scene', { action: 'clear' }))
+  assert.equal(checkPostureLock(lockedBrief, 'sprue_scene', { action: 'list' }), null)
+  assert.equal(checkPostureLock(lockedBrief, 'sprue_inspect', {}), null)
+  assert.ok(renderCompass(lockedBrief, 'cat_sit').includes('Scene: cat_sit'))
 })
 
 test('dsh-wright host registers tools, routes, DSH-compliant store shield guard, and systemPrompt context', async () => {

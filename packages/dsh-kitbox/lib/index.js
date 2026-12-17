@@ -112,6 +112,50 @@ var KitboxStore = class {
       return null;
     }
   }
+  async fork(input) {
+    return this.withLock(async () => {
+      const fromSlug = normalizeSlug(input.fromSlug);
+      const toSlug = normalizeSlug(input.toSlug);
+      const idx = await this.readIndex();
+      const baseMeta = idx.assets[fromSlug];
+      if (!baseMeta) {
+        throw new Error(`kitbox: source asset "${fromSlug}" not found`);
+      }
+      let source = await readFile(this.assetPath(fromSlug), "utf8");
+      let replacementsApplied = 0;
+      for (const rep of input.replacements ?? []) {
+        if (!rep.find) continue;
+        if (!source.includes(rep.find)) {
+          throw new Error(`kitbox: fork replacement target ${JSON.stringify(rep.find)} not found in "${fromSlug}"`);
+        }
+        source = source.replaceAll(rep.find, rep.replace);
+        replacementsApplied += 1;
+      }
+      source = source.trimEnd() + "\n";
+      const defs = extractTopLevelDefs(source);
+      if (defs.length === 0) {
+        throw new Error(`kitbox: forked asset "${toSlug}" contains no top-level def blocks`);
+      }
+      await mkdir(join(this.rootDir, "assets"), { recursive: true });
+      await atomicWrite(this.assetPath(toSlug), source);
+      const nextTags = input.tags !== void 0 ? input.tags.map((t) => t.trim().toLowerCase()).filter(Boolean) : [...baseMeta.tags];
+      const nextNotes = input.notes !== void 0 ? input.notes.trim() : baseMeta.notes;
+      const nextBbox = input.bboxMm !== void 0 ? input.bboxMm : baseMeta.bboxMm;
+      const meta = {
+        slug: toSlug,
+        entryDef: defs[0],
+        defs,
+        tags: nextTags,
+        ...nextNotes ? { notes: nextNotes } : {},
+        ...nextBbox !== void 0 ? { bboxMm: nextBbox } : {},
+        chars: source.length,
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      idx.assets[toSlug] = meta;
+      await this.writeIndex(idx);
+      return { meta, source, replacementsApplied };
+    });
+  }
   async remove(slugRaw) {
     return this.withLock(async () => {
       const slug = normalizeSlug(slugRaw);
@@ -141,6 +185,30 @@ function sendJson(res, status, value) {
   res.setHeader("content-type", "application/json; charset=utf-8");
   res.setHeader("content-length", Buffer.byteLength(body));
   res.end(body);
+}
+function readJsonBody(req, limit = 64 * 1024) {
+  return new Promise((resolveBody, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new Error(`body exceeds ${limit} bytes`));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (chunks.length === 0) return resolveBody({});
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        resolveBody(parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {});
+      } catch {
+        reject(new Error("invalid JSON body"));
+      }
+    });
+    req.on("error", reject);
+  });
 }
 var KITBOX_PARTS_CAP = 60;
 function compactBuild(out) {
@@ -345,6 +413,81 @@ function apply(ctx, rawConfig) {
       })
     },
     {
+      name: "kitbox_fork",
+      description: "[kitbox \xB7 vault] Fork an existing Kitbox Musterst\xFCck asset under a new slug with optional literal parameter/color/pose replacements (eliminates rewriting large programs from memory for variants, poses, or cast members). Optionally load & compile on dsh-sprue.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          fromSlug: { type: "string", description: "Existing source asset slug to clone." },
+          toSlug: { type: "string", description: 'New variant asset slug (e.g. "cat_sit", "person_02").' },
+          replacements: {
+            type: "array",
+            description: "Optional literal string replacements applied in order to the cloned Sand3D source.",
+            items: {
+              type: "object",
+              additionalProperties: false,
+              properties: {
+                find: { type: "string" },
+                replace: { type: "string" }
+              },
+              required: ["find", "replace"]
+            }
+          },
+          tags: { type: "array", items: { type: "string" }, description: "Optional replacement tags (inherits source tags if omitted)." },
+          notes: { type: "string", description: "Optional note for the forked variant." },
+          loadOnStage: {
+            type: "boolean",
+            description: "When true, immediately load and compile the forked variant on dsh-sprue (default false)."
+          }
+        },
+        required: ["fromSlug", "toSlug"]
+      },
+      output: { schema: { type: "object" }, render: renderJson },
+      execute: (args) => guard("kitbox_fork", async () => {
+        const replacements = Array.isArray(args.replacements) ? args.replacements.filter((r) => Boolean(r && typeof r.find === "string" && typeof r.replace === "string")).map((r) => ({ find: r.find, replace: r.replace })) : void 0;
+        const forked = await store.fork({
+          fromSlug: String(args.fromSlug ?? ""),
+          toSlug: String(args.toSlug ?? ""),
+          ...replacements ? { replacements } : {},
+          ...Array.isArray(args.tags) ? { tags: args.tags.map(String) } : {},
+          ...typeof args.notes === "string" ? { notes: args.notes } : {}
+        });
+        if (args.loadOnStage === true) {
+          if (!spruePeer || typeof spruePeer.patch !== "function") {
+            return { ok: true, asset: forked.meta, replacementsApplied: forked.replacementsApplied, stageLoaded: false };
+          }
+          const buildRes = await spruePeer.patch({
+            source: forked.source,
+            note: `kitbox: forked ${String(args.fromSlug ?? "")} -> ${forked.meta.slug}`
+          });
+          if (buildRes?.ok && buildRes.totalBboxMm !== void 0) {
+            await store.save({
+              slug: forked.meta.slug,
+              source: forked.source,
+              tags: forked.meta.tags,
+              notes: forked.meta.notes,
+              bboxMm: buildRes.totalBboxMm
+            });
+          }
+          return compactBuild({
+            ...buildRes,
+            forkedFrom: String(args.fromSlug ?? ""),
+            asset: forked.meta,
+            replacementsApplied: forked.replacementsApplied,
+            stageLoaded: true
+          });
+        }
+        return {
+          ok: true,
+          forkedFrom: String(args.fromSlug ?? ""),
+          asset: forked.meta,
+          replacementsApplied: forked.replacementsApplied,
+          stageLoaded: false
+        };
+      })
+    },
+    {
       name: "kitbox_remove",
       description: "[kitbox \xB7 vault] Remove an asset from the Kitbox vault by slug.",
       parameters: {
@@ -404,6 +547,41 @@ function apply(ctx, rawConfig) {
         }
       });
       routeCtx.effect(() => disposeList, `${name}: route /api/kitbox/assets`);
+      const disposeLoad = webServer.register({
+        kind: "exact",
+        path: "/api/kitbox/load",
+        handler: async (req, res) => {
+          if (req.method !== "POST") {
+            sendJson(res, 405, { ok: false, error: "POST required" });
+            return;
+          }
+          try {
+            const body = await readJsonBody(req);
+            const slug = typeof body.slug === "string" ? body.slug.trim() : "";
+            if (!slug) {
+              sendJson(res, 400, { ok: false, error: "slug is required" });
+              return;
+            }
+            if (!spruePeer || typeof spruePeer.patch !== "function") {
+              sendJson(res, 503, { ok: false, error: "dsh-sprue peer service unavailable" });
+              return;
+            }
+            const found = await store.get(slug);
+            if (!found) {
+              sendJson(res, 404, { ok: false, error: `kitbox asset "${slug}" not found` });
+              return;
+            }
+            const buildRes = await spruePeer.patch({
+              source: found.source,
+              note: `kitbox: loaded ${found.meta.slug}`
+            });
+            sendJson(res, buildRes?.ok === false ? 422 : 200, compactBuild({ ...buildRes, loadedSlug: found.meta.slug }));
+          } catch (err) {
+            sendJson(res, 400, { ok: false, error: msg(err) });
+          }
+        }
+      });
+      routeCtx.effect(() => disposeLoad, `${name}: route /api/kitbox/load`);
     }
   );
 }

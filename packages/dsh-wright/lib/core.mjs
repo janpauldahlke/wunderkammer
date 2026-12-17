@@ -3,6 +3,19 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join, normalize } from "node:path";
 var PROTECTED_RE = /(?:^|[/\\])\.dsh(?:[/\\](?:sprue|kitbox|plinth|wright)(?:[/\\]|$)|$)/i;
 var MUTATING_FS_TOOLS = /* @__PURE__ */ new Set(["write", "edit", "apply_patch"]);
+var MUTATING_STUDIO_TOOLS = /* @__PURE__ */ new Set([
+  "sprue_patch_part",
+  "sprue_generate",
+  "sprue_import",
+  "sprue_remove",
+  "plinth_compose",
+  "kitbox_save",
+  "kitbox_stash_current",
+  "kitbox_fork",
+  "kitbox_load",
+  "kitbox_remove"
+]);
+var MUTATING_SCENE_ACTIONS = /* @__PURE__ */ new Set(["new", "clear", "save_as"]);
 var tmpSeq = 0;
 async function atomicWrite(path, content) {
   const tmp = `${path}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
@@ -27,6 +40,15 @@ function checkStoreShield(toolName, args) {
   }
   return null;
 }
+function checkPostureLock(brief, toolName, args) {
+  if (!brief || brief.lockedBy !== "human") return null;
+  if (brief.mode !== "plan" && brief.mode !== "review") return null;
+  const isMutatingScene = toolName === "sprue_scene" && typeof args?.action === "string" && MUTATING_SCENE_ACTIONS.has(args.action);
+  if (MUTATING_STUDIO_TOOLS.has(toolName) || isMutatingScene) {
+    return `dsh-wright posture lock: Studio is pinned to "${brief.mode}" by human \u2014 mutating tool "${toolName}" is blocked until unlocked or switched to "build"`;
+  }
+  return null;
+}
 function createDefaultBrief() {
   return {
     rev: 0,
@@ -41,9 +63,10 @@ function createDefaultBrief() {
     updatedAt: (/* @__PURE__ */ new Date()).toISOString()
   };
 }
-function renderCompass(brief) {
+function renderCompass(brief, activeScene) {
   const parts = [
     `[WUNDERKAMMER \xB7 ${brief.mode.toUpperCase()}${brief.lockedBy === "human" ? " (PINNED)" : ""}]`,
+    activeScene ? `Scene: ${activeScene}` : null,
     brief.goal ? `Goal: ${brief.goal}` : null,
     brief.scale ? `Scale: ${brief.scale}` : null,
     brief.zones.length > 0 ? `Zones: ${brief.zones.join(", ")}` : null,
@@ -110,6 +133,7 @@ var WrightStore = class {
 };
 export {
   WrightStore,
+  checkPostureLock,
   checkStoreShield,
   createDefaultBrief,
   isProtectedStorePath,

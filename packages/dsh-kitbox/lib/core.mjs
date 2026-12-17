@@ -108,6 +108,50 @@ var KitboxStore = class {
       return null;
     }
   }
+  async fork(input) {
+    return this.withLock(async () => {
+      const fromSlug = normalizeSlug(input.fromSlug);
+      const toSlug = normalizeSlug(input.toSlug);
+      const idx = await this.readIndex();
+      const baseMeta = idx.assets[fromSlug];
+      if (!baseMeta) {
+        throw new Error(`kitbox: source asset "${fromSlug}" not found`);
+      }
+      let source = await readFile(this.assetPath(fromSlug), "utf8");
+      let replacementsApplied = 0;
+      for (const rep of input.replacements ?? []) {
+        if (!rep.find) continue;
+        if (!source.includes(rep.find)) {
+          throw new Error(`kitbox: fork replacement target ${JSON.stringify(rep.find)} not found in "${fromSlug}"`);
+        }
+        source = source.replaceAll(rep.find, rep.replace);
+        replacementsApplied += 1;
+      }
+      source = source.trimEnd() + "\n";
+      const defs = extractTopLevelDefs(source);
+      if (defs.length === 0) {
+        throw new Error(`kitbox: forked asset "${toSlug}" contains no top-level def blocks`);
+      }
+      await mkdir(join(this.rootDir, "assets"), { recursive: true });
+      await atomicWrite(this.assetPath(toSlug), source);
+      const nextTags = input.tags !== void 0 ? input.tags.map((t) => t.trim().toLowerCase()).filter(Boolean) : [...baseMeta.tags];
+      const nextNotes = input.notes !== void 0 ? input.notes.trim() : baseMeta.notes;
+      const nextBbox = input.bboxMm !== void 0 ? input.bboxMm : baseMeta.bboxMm;
+      const meta = {
+        slug: toSlug,
+        entryDef: defs[0],
+        defs,
+        tags: nextTags,
+        ...nextNotes ? { notes: nextNotes } : {},
+        ...nextBbox !== void 0 ? { bboxMm: nextBbox } : {},
+        chars: source.length,
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      idx.assets[toSlug] = meta;
+      await this.writeIndex(idx);
+      return { meta, source, replacementsApplied };
+    });
+  }
   async remove(slugRaw) {
     return this.withLock(async () => {
       const slug = normalizeSlug(slugRaw);

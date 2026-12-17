@@ -1,14 +1,31 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createHttpCompilerBackend, createLocalPythonBackend } from '../lib/core.mjs'
 import { resolveSprueConfig, SprueService } from '../lib/index.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
+const REPO_ROOT = resolve(HERE, '..', '..', '..')
+const COMPILER_SERVER = join(REPO_ROOT, 'services', 'sand3d-compiler', 'server.py')
 const SIMPLE_GLB = readFileSync(join(HERE, 'fixtures', 'simple.glb'))
+
+function getFreePort() {
+  return new Promise((resolvePort, reject) => {
+    const srv = createServer()
+    srv.unref()
+    srv.on('error', reject)
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address()
+      const port = typeof addr === 'object' && addr ? addr.port : 0
+      srv.close(() => resolvePort(port))
+    })
+  })
+}
 
 function makeTempDir(prefix = 'sprue-compiler-') {
   return mkdtempSync(join(tmpdir(), prefix))
@@ -192,4 +209,51 @@ test('resolveSprueConfig resolves compilerProvider and SPRUE_COMPILER_URL; Sprue
   const h = await svc.health()
   assert.equal(h.compiler.kind, 'http')
   assert.equal(h.compiler.available, true)
+})
+
+test('live sand3d-compiler HTTP daemon integrates with HttpCompilerBackend (health, auth, guard)', async (t) => {
+  if (!existsSync(COMPILER_SERVER)) {
+    t.skip('services/sand3d-compiler/server.py not present')
+    return
+  }
+  const port = await getFreePort()
+  const baseUrl = `http://127.0.0.1:${port}`
+  const apiKey = 'wave3-integration-key'
+  const proc = spawn('python3', [COMPILER_SERVER], {
+    env: {
+      ...process.env,
+      HOST: '127.0.0.1',
+      PORT: String(port),
+      COMPILER_API_KEY: apiKey,
+      COMPILER_QUIET: '1',
+      COMPILER_SANDBOX: 'subprocess',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  try {
+    const backend = createHttpCompilerBackend({ baseUrl, apiKey, timeoutMs: 10_000 })
+    // Wait until /health responds
+    let health = null
+    for (let i = 0; i < 40; i++) {
+      health = await backend.health({ probe: true })
+      if (health.available) break
+      await new Promise((r) => setTimeout(r, 50))
+    }
+    assert.equal(health.available, true, `compiler daemon failed to start: ${health.error ?? ''}`)
+    assert.ok(health.versions?.python)
+
+    // Unauthenticated probe must be rejected (401)
+    const unauth = createHttpCompilerBackend({ baseUrl, timeoutMs: 5_000 })
+    const unauthHealth = await unauth.health({ probe: true })
+    assert.equal(unauthHealth.available, false)
+
+    // Real runner.py AST guard via HTTP /compile
+    const guarded = await backend.compile('import os\ndef bad(): return os.getcwd()\n', { seed: 0 })
+    assert.equal(guarded.receipt.ok, false)
+    assert.equal(guarded.receipt.stage, 'guard')
+    assert.match(guarded.receipt.error, /os/)
+  } finally {
+    proc.kill('SIGTERM')
+    await new Promise((r) => proc.once('exit', r))
+  }
 })

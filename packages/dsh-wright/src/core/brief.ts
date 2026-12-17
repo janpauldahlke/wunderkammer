@@ -22,6 +22,19 @@ export interface SceneBrief {
 
 const PROTECTED_RE = /(?:^|[/\\])\.dsh(?:[/\\](?:sprue|kitbox|plinth|wright)(?:[/\\]|$)|$)/i
 const MUTATING_FS_TOOLS = new Set(['write', 'edit', 'apply_patch'])
+const MUTATING_STUDIO_TOOLS = new Set([
+  'sprue_patch_part',
+  'sprue_generate',
+  'sprue_import',
+  'sprue_remove',
+  'plinth_compose',
+  'kitbox_save',
+  'kitbox_stash_current',
+  'kitbox_fork',
+  'kitbox_load',
+  'kitbox_remove',
+])
+const MUTATING_SCENE_ACTIONS = new Set(['new', 'clear', 'save_as'])
 
 let tmpSeq = 0
 
@@ -51,6 +64,28 @@ export function checkStoreShield(toolName: string, args: Record<string, unknown>
   return null
 }
 
+/**
+ * Regisseur-pattern human posture lock: when the human pins Plan or Review
+ * (`lockedBy === 'human'`), deterministically block mutating 3D Studio tools
+ * until the human switches back to Build or unlocks.
+ */
+export function checkPostureLock(
+  brief: SceneBrief | null | undefined,
+  toolName: string,
+  args: Record<string, unknown> | null | undefined,
+): string | null {
+  if (!brief || brief.lockedBy !== 'human') return null
+  if (brief.mode !== 'plan' && brief.mode !== 'review') return null
+  const isMutatingScene =
+    toolName === 'sprue_scene' &&
+    typeof args?.action === 'string' &&
+    MUTATING_SCENE_ACTIONS.has(args.action)
+  if (MUTATING_STUDIO_TOOLS.has(toolName) || isMutatingScene) {
+    return `dsh-wright posture lock: Studio is pinned to "${brief.mode}" by human — mutating tool "${toolName}" is blocked until unlocked or switched to "build"`
+  }
+  return null
+}
+
 export function createDefaultBrief(): SceneBrief {
   return {
     rev: 0,
@@ -67,9 +102,10 @@ export function createDefaultBrief(): SceneBrief {
 }
 
 /** Render compact <= 560-char KV-cache-safe SceneBrief compass. */
-export function renderCompass(brief: SceneBrief): string {
+export function renderCompass(brief: SceneBrief, activeScene?: string | null): string {
   const parts = [
     `[WUNDERKAMMER · ${brief.mode.toUpperCase()}${brief.lockedBy === 'human' ? ' (PINNED)' : ''}]`,
+    activeScene ? `Scene: ${activeScene}` : null,
     brief.goal ? `Goal: ${brief.goal}` : null,
     brief.scale ? `Scale: ${brief.scale}` : null,
     brief.zones.length > 0 ? `Zones: ${brief.zones.join(', ')}` : null,

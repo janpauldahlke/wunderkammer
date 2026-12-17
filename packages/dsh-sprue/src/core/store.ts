@@ -159,6 +159,14 @@ export class ProgramStore {
     }
   }
 
+  async readRev(rev: number): Promise<string | null> {
+    try {
+      return await readFile(this.revPath(rev), 'utf8')
+    } catch {
+      return null
+    }
+  }
+
   /** Restore an old revision's content as a NEW revision (append-only). */
   async restoreRev(rev: number): Promise<number> {
     const source = await readFile(this.revPath(rev), 'utf8')

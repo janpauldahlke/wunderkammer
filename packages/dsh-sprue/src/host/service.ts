@@ -13,7 +13,8 @@
  * - Storage: only under cfg.storeDir (sprue's own namespace).
  */
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
-import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   buildContextEditPrompt,
@@ -87,8 +88,9 @@ export interface SprueServiceDeps {
 
 export interface BuildOutput {
   ok: boolean
+  activeScene?: string
   error?: string
-  /** Failure stage: guard | parse | exec | build | export | glb | timeout | spawn | draft | store | patch | upload */
+  /** Failure stage: guard | parse | exec | build | export | glb | timeout | spawn | draft | store | patch | upload | config | scene_mismatch */
   stage?: string
   /** 1-based line in program.py when a Python parse/exec/build error occurs (M7). */
   line?: number
@@ -176,9 +178,13 @@ async function probeOpenAiEndpoint(
   return { reachable: healthStatus !== null && healthStatus >= 200 && healthStatus < 500, healthStatus, models }
 }
 
+/** Valid sand3d.material() preset names (surfaced to prevent retry loops). */
+export const SAND3D_MATERIAL_PRESETS =
+  'oak, walnut, pine, birch, steel, brushed_steel, chrome, aluminium, brass, copper, painted_metal, plastic, glossy_plastic, rubber, glass, ceramic, fabric, velvet, leather, marble, concrete, bark, leaf, moss, grass, rock, soil, sand, water, snow, foam, smoke, fog, light'
+
 /** Self-contained agent hint surfaced by sprue_inspect so any LLM drives sprue_* without reading workspace code. */
 export const SPRUE_WORKFLOW_HINT =
-  'Use sprue_* tools only (never read workspace source or .dsh/sprue files). Loop: sprue_generate → sprue_preview (ephemeral internal stills; NEVER sprue_export to check work) → sprue_inspect → sprue_read_part + sprue_patch_part or sprue_generate(contextPart). Axis law: z-up mm. Naming law: GLB node names come from verb name args.'
+  `Use studio tools only (never read workspace source or .dsh/sprue files). Primary loop: sprue_patch_part (omit part for full program, or target one def) → verify numeric world bboxes (z-up mm) → sprue_preview (ephemeral internal stills; NEVER sprue_export to check work) → kitbox_stash_current / kitbox_fork → plinth_compose. Scene safety: sprue_scene(save_as) snapshots and stays on the active scene by default; pass expectedScene on patches to guard against concurrent switches. Imports allowed: sand3d, numpy, math, random. Material presets: ${SAND3D_MATERIAL_PRESETS}.`
 
 function msg(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
@@ -294,7 +300,9 @@ export class SprueService {
     let providerProbe: Record<string, unknown> | undefined
     let pilotProbe: Record<string, unknown> | undefined
     if (opts?.probeProviders) {
-      providerProbe = await probeOpenAiEndpoint(this.cfg.provider.baseUrl, fetchImpl)
+      if (this.cfg.provider?.baseUrl) {
+        providerProbe = await probeOpenAiEndpoint(this.cfg.provider.baseUrl, fetchImpl)
+      }
       if (this.cfg.pilot?.baseUrl) {
         pilotProbe = await probeOpenAiEndpoint(this.cfg.pilot.baseUrl, fetchImpl)
       }
@@ -304,6 +312,7 @@ export class SprueService {
       ok: true,
       plugin: PLUGIN_NAME,
       version: PLUGIN_VERSION,
+      activeScene: this.modelId,
       store: storeInfo,
       compiler: compilerHealth,
       sidecar: {
@@ -311,11 +320,13 @@ export class SprueService {
         available: this.compiler.kind === 'http' ? compilerHealth.available : existsSync(this.cfg.pythonBin),
         runner: this.compiler.kind === 'http' ? true : existsSync(this.cfg.runnerPath),
       },
-      provider: {
-        baseUrl: this.cfg.provider.baseUrl,
-        model: this.cfg.provider.model ?? '(server default)',
-        ...(providerProbe !== undefined ? { live: providerProbe } : {}),
-      },
+      provider: this.cfg.provider
+        ? {
+            baseUrl: this.cfg.provider.baseUrl,
+            model: this.cfg.provider.model ?? '(server default)',
+            ...(providerProbe !== undefined ? { live: providerProbe } : {}),
+          }
+        : null,
       pilot: this.cfg.pilot
         ? {
             baseUrl: this.cfg.pilot.baseUrl,
@@ -410,10 +421,12 @@ export class SprueService {
       partsDefined,
       partHints,
       workflow: SPRUE_WORKFLOW_HINT,
-      provider: {
-        baseUrl: this.cfg.provider.baseUrl,
-        model: this.cfg.provider.model ?? '(server default)',
-      },
+      provider: this.cfg.provider
+        ? {
+            baseUrl: this.cfg.provider.baseUrl,
+            model: this.cfg.provider.model ?? '(server default)',
+          }
+        : null,
     }
   }
 
@@ -449,6 +462,7 @@ export class SprueService {
     }
     return {
       ok: true,
+      activeScene: this.modelId,
       rev: meta.rev,
       buildKind,
       parts,
@@ -588,6 +602,15 @@ export class SprueService {
   }
 
   private async generateLocked(input: GenerateInput): Promise<BuildOutput> {
+    if (!this.cfg.provider?.baseUrl) {
+      return {
+        ok: false,
+        activeScene: this.modelId,
+        stage: 'config',
+        error:
+          'draftProvider is disabled by default — author Sand3D directly with sprue_patch_part (omit part for a full program), or configure draftProvider.baseUrl / SPRUE_DRAFT_BASE_URL to opt in to an external draft model',
+      }
+    }
     const store = await this.ensure()
     let currentSource: string | null = null
     let contextDefName: string | null = null
@@ -863,7 +886,7 @@ export class SprueService {
     }
     await store.writeBuildFile('asset.glb', glb)
     await store.removeBuildFile('asset.stl') // a glb build supersedes an imported stl
-    return { ok: true, rev, parts, totalBboxMm, buildMs }
+    return { ok: true, activeScene: this.modelId, rev, parts, totalBboxMm, buildMs }
   }
 
   // ----------------------------------------------------------- read / patch
@@ -871,11 +894,12 @@ export class SprueService {
   async readPart(part?: string): Promise<Record<string, unknown>> {
     const store = await this.ensure()
     const current = await store.loadProgram()
-    if (!current) return { ok: false, error: 'no program yet — call sprue_generate first' }
+    if (!current) return { ok: false, activeScene: this.modelId, error: 'no program yet — call sprue_patch_part (whole program) or sprue_generate first' }
     const defined = listParts(current.source)
     if (!part) {
       return {
         ok: true,
+        activeScene: this.modelId,
         rev: current.rev,
         source: current.source,
         parts: defined,
@@ -886,12 +910,14 @@ export class SprueService {
     if (ctx === null) {
       return {
         ok: false,
+        activeScene: this.modelId,
         rev: current.rev,
         error: `part "${part}" not found; defined: ${defined.join(', ') || '(none)'}`,
       }
     }
     return {
       ok: true,
+      activeScene: this.modelId,
       rev: current.rev,
       part: ctx.partName,
       resolvedName: ctx.resolvedName,
@@ -908,12 +934,32 @@ export class SprueService {
     }
   }
 
-  async patch(input: { part?: string; source: string; note?: string }): Promise<BuildOutput> {
+  private checkExpectedScene(expectedScene?: string): BuildOutput | null {
+    const exp = expectedScene?.trim()
+    if (exp && exp !== this.modelId) {
+      return {
+        ok: false,
+        activeScene: this.modelId,
+        stage: 'scene_mismatch',
+        error: `active scene is "${this.modelId}" (expected "${exp}") — re-inspect or call sprue_scene(action="switch", scene="${exp}") before mutating`,
+      }
+    }
+    return null
+  }
+
+  async patch(input: { part?: string; source: string; note?: string; expectedScene?: string }): Promise<BuildOutput> {
     return this.withWriteLock(async () => {
       const store = await this.ensure()
+      const mismatch = this.checkExpectedScene(input.expectedScene)
+      if (mismatch) return mismatch
       const current = await store.loadProgram()
       if (!current && input.part) {
-        return { ok: false, stage: 'store', error: 'no program yet — call sprue_generate first' }
+        return {
+          ok: false,
+          activeScene: this.modelId,
+          stage: 'store',
+          error: 'no program yet — call sprue_patch_part with part omitted (whole program) first',
+        }
       }
       let next: string
       try {
@@ -921,7 +967,7 @@ export class SprueService {
           ? patchPartSource(current!.source, input.part, input.source, { create: true })
           : input.source
       } catch (err) {
-        return { ok: false, rev: current?.rev ?? 0, stage: 'patch', error: msg(err) }
+        return { ok: false, activeScene: this.modelId, rev: current?.rev ?? 0, stage: 'patch', error: msg(err) }
       }
       const rev = await store.saveProgram(next, input.note ?? (input.part ? `patch:${input.part}` : 'patch:full'))
       return this.runBuild(store, rev)
@@ -936,7 +982,63 @@ export class SprueService {
       const restored = await store.undo()
       if (restored === null) return { ok: false, error: 'nothing to undo (at revision 1)' }
       const result = await this.runBuild(store, restored)
-      return { ok: true, rev: restored, result }
+      return { ok: true, activeScene: this.modelId, rev: restored, result }
+    })
+  }
+
+  /** List revision history with per-rev defined defs and added/removed def diffs (F8 / 5c). */
+  async listRevs(): Promise<Record<string, unknown>> {
+    const store = await this.ensure()
+    const meta = await store.meta()
+    const revs: Array<{
+      rev: number
+      at: string | null
+      note?: string
+      defs: string[]
+      addedDefs: string[]
+      removedDefs: string[]
+    }> = []
+    let prevDefs = new Set<string>()
+    for (const h of meta.history) {
+      const src = await store.readRev(h.rev)
+      const defs = src ? listParts(src) : []
+      const curSet = new Set(defs)
+      const addedDefs = defs.filter((d) => !prevDefs.has(d))
+      const removedDefs = [...prevDefs].filter((d) => !curSet.has(d))
+      revs.push({
+        rev: h.rev,
+        at: h.at ?? null,
+        ...(h.note ? { note: h.note } : {}),
+        defs,
+        addedDefs,
+        removedDefs,
+      })
+      prevDefs = curSet
+    }
+    return {
+      ok: true,
+      activeScene: this.modelId,
+      currentRev: meta.rev,
+      count: revs.length,
+      revs,
+    }
+  }
+
+  /** Restore a specific revision as a new monotonic rev and rebuild it (5c stepper backend). */
+  async restoreRev(targetRev: number): Promise<Record<string, unknown>> {
+    return this.withWriteLock(async () => {
+      const store = await this.ensure()
+      const revNum = Math.trunc(targetRev)
+      if (!Number.isFinite(revNum) || revNum < 1) {
+        return { ok: false, activeScene: this.modelId, stage: 'store', error: `invalid rev "${targetRev}"` }
+      }
+      const existing = await store.readRev(revNum)
+      if (existing === null) {
+        return { ok: false, activeScene: this.modelId, stage: 'store', error: `revision ${revNum} not found` }
+      }
+      const nextRev = await store.restoreRev(revNum)
+      const result = await this.runBuild(store, nextRev)
+      return { ok: result.ok, activeScene: this.modelId, restoredFrom: revNum, rev: nextRev, result }
     })
   }
 
@@ -1084,40 +1186,64 @@ export class SprueService {
     })
   }
 
-  /** Snapshot the current scene under a target scene name and switch to it. */
-  async saveSceneAs(sceneId: string, note?: string): Promise<Record<string, unknown>> {
+  /**
+   * Snapshot the current scene under a target scene name.
+   * Defaults to snapshot-and-stay (`switchTo: false`) so subsequent patches
+   * never silently overwrite the snapshot. Pass `{ switchTo: true }` to adopt
+   * the snapshot as the active scene.
+   */
+  async saveSceneAs(
+    sceneId: string,
+    note?: string,
+    opts?: { switchTo?: boolean; expectedScene?: string },
+  ): Promise<Record<string, unknown>> {
     return this.withWriteLock(async () => {
+      const curStore = await this.ensure()
+      const mismatch = this.checkExpectedScene(opts?.expectedScene)
+      if (mismatch) return mismatch as unknown as Record<string, unknown>
       const fromScene = this.modelId
       const id = sceneId.trim()
-      const curStore = await this.ensure()
       const current = await curStore.loadProgram()
       if (!current) {
-        return { ok: false, stage: 'store', error: 'no active program to save — draft or load a scene first' }
+        return { ok: false, activeScene: this.modelId, stage: 'store', error: 'no active program to save — craft or load a scene first' }
       }
       let target: ProgramStore
       try {
         target = new ProgramStore(this.cfg.storeDir, id)
       } catch (err) {
-        return { ok: false, stage: 'store', error: msg(err) }
+        return { ok: false, activeScene: this.modelId, stage: 'store', error: msg(err) }
       }
       const rev = await target.saveProgram(current.source, note ?? `saved from ${fromScene}`)
       const glb = await curStore.readBuildFile('asset.glb')
       if (glb) await target.writeBuildFile('asset.glb', glb)
       const stl = !glb ? await curStore.readBuildFile('asset.stl') : null
       if (stl) await target.writeBuildFile('asset.stl', stl)
-      this.modelId = id
-      this.activeLoaded = true
-      this.resetActiveCaches()
-      this.store = target
-      await this.persistActiveScene(id)
-      return { ok: true, fromScene, activeScene: id, rev, hasBuild: Boolean(glb || stl) }
+      const switched = opts?.switchTo === true
+      if (switched) {
+        this.modelId = id
+        this.activeLoaded = true
+        this.resetActiveCaches()
+        this.store = target
+        await this.persistActiveScene(id)
+      }
+      return {
+        ok: true,
+        fromScene,
+        savedScene: id,
+        activeScene: this.modelId,
+        switched,
+        rev,
+        hasBuild: Boolean(glb || stl),
+      }
     })
   }
 
   /** Clear the active scene stage (removes program/build/stills and resets rev to 0 while keeping scene active). */
-  async clearScene(): Promise<Record<string, unknown>> {
+  async clearScene(opts?: { expectedScene?: string }): Promise<Record<string, unknown>> {
     return this.withWriteLock(async () => {
       const store = await this.ensure()
+      const mismatch = this.checkExpectedScene(opts?.expectedScene)
+      if (mismatch) return mismatch as unknown as Record<string, unknown>
       await rm(store.dir, { recursive: true, force: true })
       this.resetActiveCaches()
       const fresh = new ProgramStore(this.cfg.storeDir, this.modelId)
@@ -1218,6 +1344,65 @@ export class SprueService {
       return { ok: true, format, paths: views.views ?? [] }
     }
     return { ok: false, error: `unknown format "${format}" (glb | stl | obj | png)` }
+  }
+
+  /**
+   * M3 clean HTTP export: compile/render into an ephemeral temp dir and return
+   * raw bytes so browser `Export…` clicks never pollute `<cwd>/sprue-exports/`.
+   */
+  async exportMeshBytes(
+    format: string,
+    name = 'model',
+  ): Promise<
+    | { ok: true; format: string; filename: string; contentType: string; data: Uint8Array }
+    | { ok: false; stage?: string; error: string }
+  > {
+    const store = await this.ensure()
+    const safe = name.replace(/[^A-Za-z0-9._-]/g, '_') || 'model'
+    if (format === 'urdf') {
+      return { ok: false, error: 'URDF export is not available in v0.1 (Dust contract uses joints=false)' }
+    }
+    const hasGlb = await store.hasBuildFile('asset.glb')
+    const hasStl = await store.hasBuildFile('asset.stl')
+    if (!hasGlb && !hasStl) return { ok: false, stage: 'store', error: 'no build yet — build a model first' }
+
+    if (format === 'glb') {
+      const data = await store.readBuildFile('asset.glb')
+      if (!data) return { ok: false, stage: 'store', error: 'no GLB build yet' }
+      return { ok: true, format, filename: `${safe}.glb`, contentType: 'model/gltf-binary', data }
+    }
+
+    const inputName = hasGlb ? 'asset.glb' : 'asset.stl'
+    const inputPath = join(store.buildDir, inputName)
+    const tmpDir = await mkdtemp(join(tmpdir(), 'sprue-http-export-'))
+    try {
+      if (format === 'stl' || format === 'obj') {
+        const out = join(tmpDir, `${safe}.${format}`)
+        const receipt = await this.compiler.exportMesh(inputPath, out, format)
+        if (!receipt.ok) return { ok: false, stage: receipt.stage, error: receipt.error ?? 'export failed' }
+        const data = new Uint8Array(await readFile(out))
+        return {
+          ok: true,
+          format,
+          filename: `${safe}.${format}`,
+          contentType: format === 'stl' ? 'model/stl' : 'text/plain; charset=utf-8',
+          data,
+        }
+      }
+      if (format === 'png') {
+        const views = await this.compiler.renderViews(inputPath, tmpDir, {
+          timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 120_000),
+        })
+        if (!views.ok || !views.views?.[0]) {
+          return { ok: false, stage: views.stage ?? 'render', error: views.error ?? 'render failed' }
+        }
+        const data = new Uint8Array(await readFile(views.views[0]))
+        return { ok: true, format, filename: `${safe}-view-A.png`, contentType: 'image/png', data }
+      }
+      return { ok: false, error: `unknown format "${format}" (glb | stl | obj | png)` }
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined)
+    }
   }
 
   /** GLB bytes of the current build (client viewer); null when no glb build. */

@@ -890,6 +890,13 @@ var ProgramStore = class {
       return [];
     }
   }
+  async readRev(rev) {
+    try {
+      return await readFile3(this.revPath(rev), "utf8");
+    } catch {
+      return null;
+    }
+  }
   /** Restore an old revision's content as a NEW revision (append-only). */
   async restoreRev(rev) {
     const source = await readFile3(this.revPath(rev), "utf8");

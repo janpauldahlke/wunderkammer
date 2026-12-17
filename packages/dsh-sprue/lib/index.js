@@ -119,9 +119,21 @@ function resolveSprueConfig(raw, env = process.env) {
       ...compilerApiKey !== void 0 ? { apiKey: compilerApiKey } : {}
     };
   }
-  const baseUrl = str(rawProvider.baseUrl) ?? str(env.SPRUE_DRAFT_BASE_URL) ?? "http://127.0.0.1:8080/v1";
-  if (!/^https?:\/\//i.test(baseUrl)) {
-    throw new Error(`sprue config: draftProvider.baseUrl must be an http(s) URL, got "${baseUrl}"`);
+  let provider = null;
+  const baseUrl = str(rawProvider.baseUrl) ?? str(env.SPRUE_DRAFT_BASE_URL);
+  if (baseUrl !== void 0) {
+    if (!/^https?:\/\//i.test(baseUrl)) {
+      throw new Error(`sprue config: draftProvider.baseUrl must be an http(s) URL, got "${baseUrl}"`);
+    }
+    const model = str(rawProvider.model) ?? str(env.SPRUE_DRAFT_MODEL);
+    const apiKey = str(rawProvider.apiKey) ?? str(env.SPRUE_DRAFT_API_KEY);
+    const systemMessage = str(rawProvider.systemMessage);
+    provider = {
+      baseUrl,
+      ...model !== void 0 ? { model } : {},
+      ...apiKey !== void 0 ? { apiKey } : {},
+      ...systemMessage !== void 0 ? { systemMessage } : {}
+    };
   }
   const dshHome = str(env.DSH_HOME) ?? join(homedir(), ".dsh");
   const storeDirRaw = str(src.storeDir) ?? str(env.SPRUE_STORE_DIR) ?? join(dshHome, "sprue");
@@ -129,16 +141,8 @@ function resolveSprueConfig(raw, env = process.env) {
   if (!isAbsolute(storeDir)) throw new Error("sprue config: storeDir must resolve to an absolute path");
   const exportDir = resolve(str(src.exportDir) ?? str(env.SPRUE_EXPORT_DIR) ?? join(process.cwd(), "sprue-exports"));
   const root = pluginRoot();
-  const model = str(rawProvider.model) ?? str(env.SPRUE_DRAFT_MODEL);
-  const apiKey = str(rawProvider.apiKey) ?? str(env.SPRUE_DRAFT_API_KEY);
-  const systemMessage = str(rawProvider.systemMessage);
   return {
-    provider: {
-      baseUrl,
-      ...model !== void 0 ? { model } : {},
-      ...apiKey !== void 0 ? { apiKey } : {},
-      ...systemMessage !== void 0 ? { systemMessage } : {}
-    },
+    provider,
     pilot,
     compiler,
     storeDir,
@@ -167,7 +171,8 @@ function resolveSprueConfig(raw, env = process.env) {
 
 // src/host/service.ts
 import { existsSync as existsSync3, mkdirSync, writeFileSync } from "node:fs";
-import { mkdir as mkdir3, readFile as readFile4, readdir as readdir2, rm as rm3, stat as stat2, writeFile as writeFile4 } from "node:fs/promises";
+import { mkdir as mkdir3, mkdtemp as mkdtemp2, readFile as readFile4, readdir as readdir2, rm as rm3, stat as stat2, writeFile as writeFile4 } from "node:fs/promises";
+import { tmpdir as tmpdir2 } from "node:os";
 import { join as join5 } from "node:path";
 
 // src/core/header.ts
@@ -1047,6 +1052,13 @@ var ProgramStore = class {
       return [];
     }
   }
+  async readRev(rev) {
+    try {
+      return await readFile3(this.revPath(rev), "utf8");
+    } catch {
+      return null;
+    }
+  }
   /** Restore an old revision's content as a NEW revision (append-only). */
   async restoreRev(rev) {
     const source = await readFile3(this.revPath(rev), "utf8");
@@ -1847,7 +1859,8 @@ async function probeOpenAiEndpoint(baseUrl, fetchImpl) {
   }
   return { reachable: healthStatus !== null && healthStatus >= 200 && healthStatus < 500, healthStatus, models };
 }
-var SPRUE_WORKFLOW_HINT = "Use sprue_* tools only (never read workspace source or .dsh/sprue files). Loop: sprue_generate \u2192 sprue_preview (ephemeral internal stills; NEVER sprue_export to check work) \u2192 sprue_inspect \u2192 sprue_read_part + sprue_patch_part or sprue_generate(contextPart). Axis law: z-up mm. Naming law: GLB node names come from verb name args.";
+var SAND3D_MATERIAL_PRESETS = "oak, walnut, pine, birch, steel, brushed_steel, chrome, aluminium, brass, copper, painted_metal, plastic, glossy_plastic, rubber, glass, ceramic, fabric, velvet, leather, marble, concrete, bark, leaf, moss, grass, rock, soil, sand, water, snow, foam, smoke, fog, light";
+var SPRUE_WORKFLOW_HINT = `Use studio tools only (never read workspace source or .dsh/sprue files). Primary loop: sprue_patch_part (omit part for full program, or target one def) \u2192 verify numeric world bboxes (z-up mm) \u2192 sprue_preview (ephemeral internal stills; NEVER sprue_export to check work) \u2192 kitbox_stash_current / kitbox_fork \u2192 plinth_compose. Scene safety: sprue_scene(save_as) snapshots and stays on the active scene by default; pass expectedScene on patches to guard against concurrent switches. Imports allowed: sand3d, numpy, math, random. Material presets: ${SAND3D_MATERIAL_PRESETS}.`;
 function msg(err) {
   return err instanceof Error ? err.message : String(err);
 }
@@ -1945,7 +1958,9 @@ var SprueService = class {
     let providerProbe;
     let pilotProbe;
     if (opts?.probeProviders) {
-      providerProbe = await probeOpenAiEndpoint(this.cfg.provider.baseUrl, fetchImpl);
+      if (this.cfg.provider?.baseUrl) {
+        providerProbe = await probeOpenAiEndpoint(this.cfg.provider.baseUrl, fetchImpl);
+      }
       if (this.cfg.pilot?.baseUrl) {
         pilotProbe = await probeOpenAiEndpoint(this.cfg.pilot.baseUrl, fetchImpl);
       }
@@ -1955,6 +1970,7 @@ var SprueService = class {
       ok: true,
       plugin: PLUGIN_NAME,
       version: PLUGIN_VERSION,
+      activeScene: this.modelId,
       store: storeInfo,
       compiler: compilerHealth,
       sidecar: {
@@ -1962,11 +1978,11 @@ var SprueService = class {
         available: this.compiler.kind === "http" ? compilerHealth.available : existsSync3(this.cfg.pythonBin),
         runner: this.compiler.kind === "http" ? true : existsSync3(this.cfg.runnerPath)
       },
-      provider: {
+      provider: this.cfg.provider ? {
         baseUrl: this.cfg.provider.baseUrl,
         model: this.cfg.provider.model ?? "(server default)",
         ...providerProbe !== void 0 ? { live: providerProbe } : {}
-      },
+      } : null,
       pilot: this.cfg.pilot ? {
         baseUrl: this.cfg.pilot.baseUrl,
         model: this.cfg.pilot.model ?? "(server default)",
@@ -2048,10 +2064,10 @@ var SprueService = class {
       partsDefined,
       partHints,
       workflow: SPRUE_WORKFLOW_HINT,
-      provider: {
+      provider: this.cfg.provider ? {
         baseUrl: this.cfg.provider.baseUrl,
         model: this.cfg.provider.model ?? "(server default)"
-      }
+      } : null
     };
   }
   // --------------------------------------------------------------- preview
@@ -2085,6 +2101,7 @@ var SprueService = class {
     }
     return {
       ok: true,
+      activeScene: this.modelId,
       rev: meta.rev,
       buildKind,
       parts,
@@ -2205,6 +2222,14 @@ var SprueService = class {
     return this.withWriteLock(() => this.generateLocked(input));
   }
   async generateLocked(input) {
+    if (!this.cfg.provider?.baseUrl) {
+      return {
+        ok: false,
+        activeScene: this.modelId,
+        stage: "config",
+        error: "draftProvider is disabled by default \u2014 author Sand3D directly with sprue_patch_part (omit part for a full program), or configure draftProvider.baseUrl / SPRUE_DRAFT_BASE_URL to opt in to an external draft model"
+      };
+    }
     const store = await this.ensure();
     let currentSource = null;
     let contextDefName = null;
@@ -2448,17 +2473,18 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
     }
     await store.writeBuildFile("asset.glb", glb);
     await store.removeBuildFile("asset.stl");
-    return { ok: true, rev, parts, totalBboxMm, buildMs };
+    return { ok: true, activeScene: this.modelId, rev, parts, totalBboxMm, buildMs };
   }
   // ----------------------------------------------------------- read / patch
   async readPart(part) {
     const store = await this.ensure();
     const current = await store.loadProgram();
-    if (!current) return { ok: false, error: "no program yet \u2014 call sprue_generate first" };
+    if (!current) return { ok: false, activeScene: this.modelId, error: "no program yet \u2014 call sprue_patch_part (whole program) or sprue_generate first" };
     const defined = listParts(current.source);
     if (!part) {
       return {
         ok: true,
+        activeScene: this.modelId,
         rev: current.rev,
         source: current.source,
         parts: defined,
@@ -2469,12 +2495,14 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
     if (ctx === null) {
       return {
         ok: false,
+        activeScene: this.modelId,
         rev: current.rev,
         error: `part "${part}" not found; defined: ${defined.join(", ") || "(none)"}`
       };
     }
     return {
       ok: true,
+      activeScene: this.modelId,
       rev: current.rev,
       part: ctx.partName,
       resolvedName: ctx.resolvedName,
@@ -2490,18 +2518,37 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
       parts: defined
     };
   }
+  checkExpectedScene(expectedScene) {
+    const exp = expectedScene?.trim();
+    if (exp && exp !== this.modelId) {
+      return {
+        ok: false,
+        activeScene: this.modelId,
+        stage: "scene_mismatch",
+        error: `active scene is "${this.modelId}" (expected "${exp}") \u2014 re-inspect or call sprue_scene(action="switch", scene="${exp}") before mutating`
+      };
+    }
+    return null;
+  }
   async patch(input) {
     return this.withWriteLock(async () => {
       const store = await this.ensure();
+      const mismatch = this.checkExpectedScene(input.expectedScene);
+      if (mismatch) return mismatch;
       const current = await store.loadProgram();
       if (!current && input.part) {
-        return { ok: false, stage: "store", error: "no program yet \u2014 call sprue_generate first" };
+        return {
+          ok: false,
+          activeScene: this.modelId,
+          stage: "store",
+          error: "no program yet \u2014 call sprue_patch_part with part omitted (whole program) first"
+        };
       }
       let next;
       try {
         next = input.part ? patchPartSource(current.source, input.part, input.source, { create: true }) : input.source;
       } catch (err) {
-        return { ok: false, rev: current?.rev ?? 0, stage: "patch", error: msg(err) };
+        return { ok: false, activeScene: this.modelId, rev: current?.rev ?? 0, stage: "patch", error: msg(err) };
       }
       const rev = await store.saveProgram(next, input.note ?? (input.part ? `patch:${input.part}` : "patch:full"));
       return this.runBuild(store, rev);
@@ -2514,7 +2561,54 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
       const restored = await store.undo();
       if (restored === null) return { ok: false, error: "nothing to undo (at revision 1)" };
       const result = await this.runBuild(store, restored);
-      return { ok: true, rev: restored, result };
+      return { ok: true, activeScene: this.modelId, rev: restored, result };
+    });
+  }
+  /** List revision history with per-rev defined defs and added/removed def diffs (F8 / 5c). */
+  async listRevs() {
+    const store = await this.ensure();
+    const meta = await store.meta();
+    const revs = [];
+    let prevDefs = /* @__PURE__ */ new Set();
+    for (const h of meta.history) {
+      const src = await store.readRev(h.rev);
+      const defs = src ? listParts(src) : [];
+      const curSet = new Set(defs);
+      const addedDefs = defs.filter((d) => !prevDefs.has(d));
+      const removedDefs = [...prevDefs].filter((d) => !curSet.has(d));
+      revs.push({
+        rev: h.rev,
+        at: h.at ?? null,
+        ...h.note ? { note: h.note } : {},
+        defs,
+        addedDefs,
+        removedDefs
+      });
+      prevDefs = curSet;
+    }
+    return {
+      ok: true,
+      activeScene: this.modelId,
+      currentRev: meta.rev,
+      count: revs.length,
+      revs
+    };
+  }
+  /** Restore a specific revision as a new monotonic rev and rebuild it (5c stepper backend). */
+  async restoreRev(targetRev) {
+    return this.withWriteLock(async () => {
+      const store = await this.ensure();
+      const revNum = Math.trunc(targetRev);
+      if (!Number.isFinite(revNum) || revNum < 1) {
+        return { ok: false, activeScene: this.modelId, stage: "store", error: `invalid rev "${targetRev}"` };
+      }
+      const existing = await store.readRev(revNum);
+      if (existing === null) {
+        return { ok: false, activeScene: this.modelId, stage: "store", error: `revision ${revNum} not found` };
+      }
+      const nextRev = await store.restoreRev(revNum);
+      const result = await this.runBuild(store, nextRev);
+      return { ok: result.ok, activeScene: this.modelId, restoredFrom: revNum, rev: nextRev, result };
     });
   }
   async save(note) {
@@ -2652,39 +2746,59 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
       return { ok: true, activeScene: id, rev: 0, hasBuild: false };
     });
   }
-  /** Snapshot the current scene under a target scene name and switch to it. */
-  async saveSceneAs(sceneId, note) {
+  /**
+   * Snapshot the current scene under a target scene name.
+   * Defaults to snapshot-and-stay (`switchTo: false`) so subsequent patches
+   * never silently overwrite the snapshot. Pass `{ switchTo: true }` to adopt
+   * the snapshot as the active scene.
+   */
+  async saveSceneAs(sceneId, note, opts) {
     return this.withWriteLock(async () => {
+      const curStore = await this.ensure();
+      const mismatch = this.checkExpectedScene(opts?.expectedScene);
+      if (mismatch) return mismatch;
       const fromScene = this.modelId;
       const id = sceneId.trim();
-      const curStore = await this.ensure();
       const current = await curStore.loadProgram();
       if (!current) {
-        return { ok: false, stage: "store", error: "no active program to save \u2014 draft or load a scene first" };
+        return { ok: false, activeScene: this.modelId, stage: "store", error: "no active program to save \u2014 craft or load a scene first" };
       }
       let target;
       try {
         target = new ProgramStore(this.cfg.storeDir, id);
       } catch (err) {
-        return { ok: false, stage: "store", error: msg(err) };
+        return { ok: false, activeScene: this.modelId, stage: "store", error: msg(err) };
       }
       const rev = await target.saveProgram(current.source, note ?? `saved from ${fromScene}`);
       const glb = await curStore.readBuildFile("asset.glb");
       if (glb) await target.writeBuildFile("asset.glb", glb);
       const stl = !glb ? await curStore.readBuildFile("asset.stl") : null;
       if (stl) await target.writeBuildFile("asset.stl", stl);
-      this.modelId = id;
-      this.activeLoaded = true;
-      this.resetActiveCaches();
-      this.store = target;
-      await this.persistActiveScene(id);
-      return { ok: true, fromScene, activeScene: id, rev, hasBuild: Boolean(glb || stl) };
+      const switched = opts?.switchTo === true;
+      if (switched) {
+        this.modelId = id;
+        this.activeLoaded = true;
+        this.resetActiveCaches();
+        this.store = target;
+        await this.persistActiveScene(id);
+      }
+      return {
+        ok: true,
+        fromScene,
+        savedScene: id,
+        activeScene: this.modelId,
+        switched,
+        rev,
+        hasBuild: Boolean(glb || stl)
+      };
     });
   }
   /** Clear the active scene stage (removes program/build/stills and resets rev to 0 while keeping scene active). */
-  async clearScene() {
+  async clearScene(opts) {
     return this.withWriteLock(async () => {
       const store = await this.ensure();
+      const mismatch = this.checkExpectedScene(opts?.expectedScene);
+      if (mismatch) return mismatch;
       await rm3(store.dir, { recursive: true, force: true });
       this.resetActiveCaches();
       const fresh = new ProgramStore(this.cfg.storeDir, this.modelId);
@@ -2775,6 +2889,56 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
     }
     return { ok: false, error: `unknown format "${format}" (glb | stl | obj | png)` };
   }
+  /**
+   * M3 clean HTTP export: compile/render into an ephemeral temp dir and return
+   * raw bytes so browser `Export…` clicks never pollute `<cwd>/sprue-exports/`.
+   */
+  async exportMeshBytes(format, name2 = "model") {
+    const store = await this.ensure();
+    const safe = name2.replace(/[^A-Za-z0-9._-]/g, "_") || "model";
+    if (format === "urdf") {
+      return { ok: false, error: "URDF export is not available in v0.1 (Dust contract uses joints=false)" };
+    }
+    const hasGlb = await store.hasBuildFile("asset.glb");
+    const hasStl = await store.hasBuildFile("asset.stl");
+    if (!hasGlb && !hasStl) return { ok: false, stage: "store", error: "no build yet \u2014 build a model first" };
+    if (format === "glb") {
+      const data = await store.readBuildFile("asset.glb");
+      if (!data) return { ok: false, stage: "store", error: "no GLB build yet" };
+      return { ok: true, format, filename: `${safe}.glb`, contentType: "model/gltf-binary", data };
+    }
+    const inputName = hasGlb ? "asset.glb" : "asset.stl";
+    const inputPath = join5(store.buildDir, inputName);
+    const tmpDir = await mkdtemp2(join5(tmpdir2(), "sprue-http-export-"));
+    try {
+      if (format === "stl" || format === "obj") {
+        const out = join5(tmpDir, `${safe}.${format}`);
+        const receipt = await this.compiler.exportMesh(inputPath, out, format);
+        if (!receipt.ok) return { ok: false, stage: receipt.stage, error: receipt.error ?? "export failed" };
+        const data = new Uint8Array(await readFile4(out));
+        return {
+          ok: true,
+          format,
+          filename: `${safe}.${format}`,
+          contentType: format === "stl" ? "model/stl" : "text/plain; charset=utf-8",
+          data
+        };
+      }
+      if (format === "png") {
+        const views = await this.compiler.renderViews(inputPath, tmpDir, {
+          timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 12e4)
+        });
+        if (!views.ok || !views.views?.[0]) {
+          return { ok: false, stage: views.stage ?? "render", error: views.error ?? "render failed" };
+        }
+        const data = new Uint8Array(await readFile4(views.views[0]));
+        return { ok: true, format, filename: `${safe}-view-A.png`, contentType: "image/png", data };
+      }
+      return { ok: false, error: `unknown format "${format}" (glb | stl | obj | png)` };
+    } finally {
+      await rm3(tmpDir, { recursive: true, force: true }).catch(() => void 0);
+    }
+  }
   /** GLB bytes of the current build (client viewer); null when no glb build. */
   async glbBytes() {
     const store = await this.ensure();
@@ -2843,21 +3007,6 @@ async function readJsonBody(req, limit = 1024 * 1024) {
     throw err;
   }
   return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-}
-var CONTENT_TYPES = {
-  ".glb": "model/gltf-binary",
-  ".stl": "model/stl",
-  ".obj": "text/plain; charset=utf-8",
-  ".png": "image/png"
-};
-async function sendFile(res, filePath) {
-  const data = await readFile5(filePath);
-  const ext = filePath.slice(filePath.lastIndexOf(".")).toLowerCase();
-  res.statusCode = 200;
-  res.setHeader("content-type", CONTENT_TYPES[ext] ?? "application/octet-stream");
-  res.setHeader("content-disposition", `attachment; filename="${basename2(filePath)}"`);
-  res.setHeader("content-length", data.byteLength);
-  res.end(data);
 }
 var SPRUE_TOOL_CATALOGS = {
   draft: ["sprue_generate", "sprue_build", "sprue_inspect", "sprue_read_part", "sprue_patch_part"],
@@ -2977,7 +3126,7 @@ function buildToolDefs(service, observer) {
     },
     {
       name: "sprue_patch_part",
-      description: "[sprue \xB7 draft] Surgically patch one part\u2019s enclosing `def` block (addressed by def name or GLB node name from @part:...) or replace/seed the whole program when `part` is omitted, then auto-rebuild. New code may import only sand3d, numpy, math, and random.",
+      description: "[sprue \xB7 draft] Primary Sand3D authoring & surgical edit tool: replace/seed the whole program (omit `part`) or patch one part\u2019s enclosing `def` block (addressed by def name or GLB node name from @part:...), then auto-rebuild and return world bboxes in mm (z-up). Allowed imports: sand3d, numpy, math, random. Pass expectedScene to guard against concurrent scene switches.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -2987,7 +3136,11 @@ function buildToolDefs(service, observer) {
             description: "Def name or GLB node name to replace (resolves to its enclosing def); omit to replace the whole program."
           },
           source: { type: "string", description: "Replacement source (a full `def <name>():` block, or whole program)." },
-          note: { type: "string", description: "Optional revision note." }
+          note: { type: "string", description: "Optional revision note." },
+          expectedScene: {
+            type: "string",
+            description: "Optional active-scene guard; refuses the patch if the active scene differs."
+          }
         },
         required: ["source"]
       },
@@ -2998,7 +3151,8 @@ function buildToolDefs(service, observer) {
           await service.patch({
             part: strOpt(args.part),
             source: String(args.source ?? ""),
-            note: strOpt(args.note)
+            note: strOpt(args.note),
+            expectedScene: strOpt(args.expectedScene)
           })
         )
       )
@@ -3006,7 +3160,7 @@ function buildToolDefs(service, observer) {
     // ── Catalog 2: [sprue · store] — Store & IO (scene lifecycle, persistence & disk exchange) ──
     {
       name: "sprue_scene",
-      description: "[sprue \xB7 store] Manage named workbench scenes: list all scenes, create a fresh empty scene (new), switch to another scene (switch), snapshot the current scene under a new name (save_as), or clear the active stage (clear). Shared with the human UI scene switcher.",
+      description: "[sprue \xB7 store] Manage named workbench scenes: list all scenes, create a fresh empty scene (new), switch to another scene (switch), snapshot the current scene under a new name (save_as \u2014 snapshots and STAYS on the active scene by default; set switchTo=true to switch), or clear the active stage (clear). Shared with the human UI scene switcher.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -3023,6 +3177,14 @@ function buildToolDefs(service, observer) {
           note: {
             type: "string",
             description: "Optional note when saving a scene snapshot (save_as)."
+          },
+          switchTo: {
+            type: "boolean",
+            description: "For save_as: whether to switch active scene to the saved snapshot (default false \u2014 snapshot and stay)."
+          },
+          expectedScene: {
+            type: "string",
+            description: "Optional active-scene guard for clear/save_as; refuses if active scene changed."
           }
         },
         required: ["action"]
@@ -3031,12 +3193,18 @@ function buildToolDefs(service, observer) {
       execute: (args) => guard("sprue_scene", async () => {
         const action = String(args.action ?? "");
         const scene = strOpt(args.scene);
+        const expectedScene = strOpt(args.expectedScene);
         if (action === "list") return service.listScenes();
-        if (action === "clear") return service.clearScene();
+        if (action === "clear") return service.clearScene({ expectedScene });
         if (!scene) return { ok: false, stage: "store", error: `scene slug is required for action "${action}"` };
         if (action === "new") return service.newScene(scene);
         if (action === "switch") return service.switchScene(scene);
-        if (action === "save_as") return service.saveSceneAs(scene, strOpt(args.note));
+        if (action === "save_as") {
+          return service.saveSceneAs(scene, strOpt(args.note), {
+            switchTo: args.switchTo === true,
+            expectedScene
+          });
+        }
         return { ok: false, stage: "store", error: `unknown scene action "${action}"` };
       })
     },
@@ -3152,8 +3320,10 @@ function buildToolDefs(service, observer) {
 }
 function registerSprueTools(ctx, tools, service, observer) {
   const studioMode = service.cfg.studioMode === true;
+  const draftEnabled = service.cfg.provider !== null;
   for (const def of buildToolDefs(service, observer)) {
     if (studioMode && STUDIO_MODE_HIDDEN_TOOLS.has(def.name)) continue;
+    if (studioMode && !draftEnabled && def.name === "sprue_generate") continue;
     try {
       const dispose = tools.register(def);
       ctx.effect(() => dispose, `${PLUGIN_NAME}: tool ${def.name}`);
@@ -3273,17 +3443,38 @@ function buildRouteDefs(service, cfg, observer) {
         const url = new URL(req.url ?? "/", "http://localhost");
         const format = strOpt(url.searchParams.get("format")) ?? "glb";
         const name2 = strOpt(url.searchParams.get("name")) ?? "model";
-        const out = await service.exportMesh(format, name2);
+        const out = await service.exportMeshBytes(format, name2);
         if (!out.ok) {
           sendJson(res, 422, out);
           return;
         }
-        const filePath = out.path ?? out.paths?.[0];
-        if (!filePath) {
-          sendJson(res, 422, out);
+        res.statusCode = 200;
+        res.setHeader("cache-control", "no-store");
+        res.setHeader("content-type", out.contentType);
+        res.setHeader("content-disposition", `attachment; filename="${out.filename}"`);
+        res.setHeader("content-length", out.data.byteLength);
+        res.end(Buffer.from(out.data));
+      }
+    },
+    {
+      path: "/api/sprue/revs",
+      run: async (req, res) => {
+        requireMethod(req, "GET");
+        sendJson(res, 200, await service.listRevs());
+      }
+    },
+    {
+      path: "/api/sprue/restore",
+      run: async (req, res) => {
+        requireMethod(req, "POST");
+        const body = await readJsonBody(req);
+        const rev = intOpt(body.rev);
+        if (rev === void 0) {
+          sendJson(res, 400, { ok: false, stage: "store", error: "integer rev is required" });
           return;
         }
-        await sendFile(res, filePath);
+        const out = await service.restoreRev(rev);
+        sendJson(res, out.ok ? 200 : 422, out);
       }
     },
     {
@@ -3301,9 +3492,11 @@ function buildRouteDefs(service, cfg, observer) {
         const action = strOpt(body.action);
         const scene = strOpt(body.scene);
         const note = strOpt(body.note);
+        const expectedScene = strOpt(body.expectedScene);
+        const switchTo = body.switchTo === true;
         let out;
         if (action === "clear") {
-          out = await service.clearScene();
+          out = await service.clearScene({ expectedScene });
         } else if (!scene) {
           out = { ok: false, stage: "store", error: "scene slug is required" };
         } else if (action === "new") {
@@ -3311,7 +3504,7 @@ function buildRouteDefs(service, cfg, observer) {
         } else if (action === "switch") {
           out = await service.switchScene(scene);
         } else if (action === "save_as") {
-          out = await service.saveSceneAs(scene, note);
+          out = await service.saveSceneAs(scene, note, { switchTo, expectedScene });
         } else {
           out = { ok: false, stage: "store", error: `unknown scene action "${action ?? ""}"` };
         }

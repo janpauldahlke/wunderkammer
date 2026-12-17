@@ -35336,12 +35336,16 @@ var SprueViewer = class {
 // src/client/SpruePane.tsx
 var import_jsx_runtime = require("react/jsx-runtime");
 var C = {
-  text: "var(--text-primary, #e8eaed)",
-  textSecondary: "var(--text-secondary, #9aa4b2)",
-  border: "1px solid rgba(128,128,128,0.28)",
-  chipBg: "rgba(77,163,255,0.14)",
-  chipBorder: "1px solid rgba(77,163,255,0.45)",
-  error: "#f28b82"
+  text: "var(--dsw-alias-label-primary, inherit)",
+  textSecondary: "var(--dsw-alias-label-secondary, inherit)",
+  border: "1px solid var(--dsw-alias-border-l3, rgba(128,128,128,0.4))",
+  borderStrong: "1px solid var(--dsw-alias-border-selected, var(--dsw-alias-border-l3, currentColor))",
+  controlBg: "var(--dsw-alias-bg-layer-1, transparent)",
+  activeBg: "var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.16))",
+  chipBg: "var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.14))",
+  chipBorder: "1px solid var(--dsw-alias-border-l3, rgba(128,128,128,0.45))",
+  added: "var(--dsw-alias-state-success-primary, #1f7a3e)",
+  error: "var(--dsw-alias-state-error-primary, #c62828)"
 };
 var btnStyle = {
   border: C.border,
@@ -35350,15 +35354,15 @@ var btnStyle = {
   fontSize: 11,
   cursor: "pointer",
   lineHeight: 1.4,
-  background: "transparent",
-  color: "inherit",
+  background: C.controlBg,
+  color: C.text,
   whiteSpace: "nowrap"
 };
 var inputStyle = {
-  background: "rgba(128,128,128,0.12)",
+  background: C.controlBg,
   border: C.border,
   borderRadius: 4,
-  color: "inherit",
+  color: C.text,
   fontSize: 12,
   padding: "3px 6px",
   minWidth: 0,
@@ -35402,6 +35406,13 @@ function SpruePane() {
   const pollInFlightRef = (0, import_react.useRef)(false);
   const [state, setState] = (0, import_react.useState)(null);
   const [scenes, setScenes] = (0, import_react.useState)([]);
+  const [revs, setRevs] = (0, import_react.useState)([]);
+  const [revCursor, setRevCursor] = (0, import_react.useState)(null);
+  const lastSteppedRevRef = (0, import_react.useRef)(null);
+  const [kitboxAssets, setKitboxAssets] = (0, import_react.useState)(null);
+  const [kitboxFilter, setKitboxFilter] = (0, import_react.useState)("");
+  const [wright, setWright] = (0, import_react.useState)(null);
+  const [infoTab, setInfoTab] = (0, import_react.useState)("parts");
   const [busy, setBusy] = (0, import_react.useState)(null);
   const [status, setStatus] = (0, import_react.useState)("");
   const [error2, setError] = (0, import_react.useState)(null);
@@ -35634,16 +35645,136 @@ function SpruePane() {
   );
   const fetchScenes = (0, import_react.useCallback)(async () => {
     try {
-      const res = await fetch("/api/sprue/scenes");
+      const res = await fetch("/api/sprue/scenes", { cache: "no-store" });
       if (!res.ok) return;
       const data = await res.json();
       if (Array.isArray(data.scenes)) setScenes(data.scenes);
     } catch {
     }
   }, []);
+  const fetchRevs = (0, import_react.useCallback)(async () => {
+    try {
+      const res = await fetch("/api/sprue/revs", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data.ok && Array.isArray(data.revs)) {
+        setRevs(data.revs);
+        const cur = typeof data.currentRev === "number" ? data.currentRev : null;
+        if (cur !== null && cur !== lastSteppedRevRef.current) {
+          setRevCursor(cur);
+        }
+      }
+    } catch {
+    }
+  }, []);
+  const fetchKitbox = (0, import_react.useCallback)(async () => {
+    try {
+      const res = await fetch("/api/kitbox/assets", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data.ok && Array.isArray(data.assets)) {
+        setKitboxAssets((prev) => prev !== null && JSON.stringify(prev) === JSON.stringify(data.assets) ? prev : data.assets);
+      }
+    } catch {
+    }
+  }, []);
+  const fetchWright = (0, import_react.useCallback)(async () => {
+    try {
+      const res = await fetch("/api/wright/state", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data.ok && data.brief) {
+        const next = { brief: data.brief, activeScene: data.activeScene ?? null, compass: data.compass };
+        setWright((prev) => prev !== null && JSON.stringify(prev) === JSON.stringify(next) ? prev : next);
+      }
+    } catch {
+    }
+  }, []);
   (0, import_react.useEffect)(() => {
     void fetchScenes();
-  }, [fetchScenes, state?.activeScene, state?.rev]);
+    void fetchRevs();
+    void fetchKitbox();
+    void fetchWright();
+  }, [fetchScenes, fetchRevs, fetchKitbox, fetchWright, state?.activeScene, state?.rev]);
+  (0, import_react.useEffect)(() => {
+    const id = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void fetchWright();
+    }, 6e3);
+    return () => clearInterval(id);
+  }, [fetchWright]);
+  (0, import_react.useEffect)(() => {
+    if (infoTab === "kitbox") void fetchKitbox();
+    if (infoTab === "history") void fetchRevs();
+  }, [infoTab, fetchKitbox, fetchRevs]);
+  const doRestoreRev = (0, import_react.useCallback)(
+    async (targetRev) => {
+      await runAction(
+        "restore",
+        async () => {
+          const res = await fetch("/api/sprue/restore", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ rev: targetRev })
+          });
+          const body = await res.json();
+          if (body.ok !== false && typeof body.rev === "number") {
+            lastSteppedRevRef.current = body.rev;
+            setRevCursor(targetRev);
+          }
+          return body;
+        },
+        (r) => `restored r${targetRev} \u2192 r${r.rev ?? "?"}`
+      );
+      await fetchRevs();
+    },
+    [runAction, fetchRevs]
+  );
+  const doLoadKitbox = (0, import_react.useCallback)(
+    async (slug) => {
+      await runAction(
+        "kitbox",
+        async () => {
+          const res = await fetch("/api/kitbox/load", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ slug })
+          });
+          return await res.json();
+        },
+        (r) => `loaded kitbox "${slug}" \u2192 r${r.rev ?? "?"}`
+      );
+      setSelected(null);
+      etagRef.current = "";
+      await fetchRevs();
+    },
+    [runAction, fetchRevs]
+  );
+  const doSetWrightMode = (0, import_react.useCallback)(
+    async (mode, lockedBy) => {
+      setBusy("wright");
+      setError(null);
+      try {
+        const res = await fetch("/api/wright/mode", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ mode, lockedBy })
+        });
+        const data = await res.json();
+        if (data.ok === false) {
+          setError(data.error ?? "failed to update posture");
+        } else if (data.brief) {
+          setWright({ brief: data.brief, activeScene: data.activeScene ?? null, compass: data.compass });
+          setStatus(`posture: ${data.brief.mode}${data.brief.lockedBy === "human" ? " (pinned)" : " (auto)"}`);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusy(null);
+      }
+    },
+    []
+  );
   const doSceneAction = (0, import_react.useCallback)(
     async (action, scene) => {
       await runAction(
@@ -35682,6 +35813,23 @@ function SpruePane() {
   const readout = bboxReadout(state?.totalBboxMm ?? null);
   const statusLine = error2 ?? status;
   const statusColor = error2 ? C.error : C.textSecondary;
+  const activeRevNum = revCursor ?? state?.rev ?? 0;
+  const revIdx = revs.findIndex((r) => r.rev === activeRevNum);
+  const prevRev = revIdx > 0 ? revs[revIdx - 1] : null;
+  const nextRev = revIdx >= 0 && revIdx < revs.length - 1 ? revs[revIdx + 1] : null;
+  const filteredKitbox = (kitboxAssets ?? []).filter((a) => {
+    const q = kitboxFilter.trim().toLowerCase();
+    if (!q) return true;
+    return a.slug.toLowerCase().includes(q) || (a.tags ?? []).some((t) => t.toLowerCase().includes(q)) || (a.notes ?? "").toLowerCase().includes(q);
+  });
+  const openInfoTab = (tab) => {
+    if (infoTab === tab && showInfo) {
+      setInfoTab("parts");
+      return;
+    }
+    setInfoTab(tab);
+    if (!showInfo) setLayoutIdx(0);
+  };
   return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
     "div",
     {
@@ -35700,7 +35848,7 @@ function SpruePane() {
             style: {
               display: "flex",
               gap: 6,
-              padding: "6px 8px 0",
+              padding: "6px 8px 4px",
               alignItems: "center",
               flexWrap: "wrap"
             },
@@ -35709,7 +35857,7 @@ function SpruePane() {
               /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
                 "select",
                 {
-                  style: { ...btnStyle, maxWidth: 180, background: "rgba(128,128,128,0.12)" },
+                  style: { ...btnStyle, maxWidth: 168 },
                   value: state?.activeScene ?? "current",
                   disabled: busy !== null,
                   onChange: (e) => {
@@ -35749,7 +35897,7 @@ function SpruePane() {
                     const name2 = globalThis.prompt?.("Save current scene as (slug):", `${state?.activeScene ?? "scene"}_copy`);
                     if (name2 && name2.trim()) void doSceneAction("save_as", name2.trim());
                   },
-                  title: "Save a named snapshot of the current scene",
+                  title: "Save a named snapshot of the current scene (stays on active scene)",
                   children: "Save As"
                 }
               ),
@@ -35766,11 +35914,79 @@ function SpruePane() {
                   title: "Clear the active scene stage",
                   children: "Clear"
                 }
+              ),
+              wright && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+                "div",
+                {
+                  style: {
+                    marginLeft: "auto",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 3
+                  },
+                  title: wright.compass || wright.brief.goal || "Wright Studio posture",
+                  children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                      "div",
+                      {
+                        style: {
+                          display: "inline-flex",
+                          border: C.border,
+                          borderRadius: 4,
+                          overflow: "hidden"
+                        },
+                        children: ["plan", "build", "review"].map((m) => {
+                          const active = wright.brief.mode === m;
+                          return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                            "button",
+                            {
+                              style: {
+                                border: "none",
+                                padding: "2px 6px",
+                                fontSize: 10,
+                                cursor: "pointer",
+                                textTransform: "capitalize",
+                                background: active ? C.activeBg : "transparent",
+                                color: active ? C.text : C.textSecondary,
+                                fontWeight: active ? 600 : 400
+                              },
+                              disabled: busy !== null,
+                              onClick: () => void doSetWrightMode(m, "human"),
+                              title: `Pin studio posture to ${m}`,
+                              children: m
+                            },
+                            m
+                          );
+                        })
+                      }
+                    ),
+                    /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                      "button",
+                      {
+                        style: {
+                          ...btnStyle,
+                          padding: "2px 6px",
+                          fontSize: 10,
+                          border: wright.brief.lockedBy === "human" ? C.borderStrong : C.border,
+                          background: wright.brief.lockedBy === "human" ? C.activeBg : "transparent",
+                          color: wright.brief.lockedBy === "human" ? C.text : C.textSecondary
+                        },
+                        disabled: busy !== null,
+                        onClick: () => void doSetWrightMode(
+                          wright.brief.mode,
+                          wright.brief.lockedBy === "human" ? "auto" : "human"
+                        ),
+                        title: wright.brief.lockedBy === "human" ? "Human-pinned: agent cannot override posture (click to release to Auto)" : "Auto posture: agent may shift posture (click to pin)",
+                        children: wright.brief.lockedBy === "human" ? "\u{1F512} Pinned" : "Auto"
+                      }
+                    )
+                  ]
+                }
               )
             ]
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: { display: "flex", gap: 6, padding: "8px 8px 4px" }, children: [
+        state?.provider && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: { display: "flex", gap: 6, padding: "4px 8px 4px" }, children: [
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
             "input",
             {
@@ -35814,9 +36030,52 @@ function SpruePane() {
             }
           )
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: { display: "flex", gap: 6, padding: "0 8px 6px", flexWrap: "wrap", alignItems: "center" }, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: { display: "flex", gap: 6, padding: "4px 8px 6px", flexWrap: "wrap", alignItems: "center" }, children: [
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { style: btnStyle, disabled: busy !== null, onClick: doBuild, children: busy === "build" ? "Building\u2026" : "Build" }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { style: btnStyle, disabled: busy !== null, onClick: doUndo, children: busy === "undo" ? "Undoing\u2026" : "Undo" }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: { display: "inline-flex", alignItems: "center", gap: 2 }, children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              "button",
+              {
+                style: { ...btnStyle, padding: "2px 6px", opacity: prevRev ? 1 : 0.4 },
+                disabled: busy !== null || !prevRev,
+                onClick: () => prevRev && void doRestoreRev(prevRev.rev),
+                title: prevRev ? `Step back to r${prevRev.rev}${prevRev.note ? ` (${prevRev.note})` : ""}` : "At earliest revision",
+                children: "\u25C0"
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+              "button",
+              {
+                style: {
+                  ...btnStyle,
+                  padding: "2px 6px",
+                  fontFamily: "monospace",
+                  background: infoTab === "history" && showInfo ? C.activeBg : "transparent",
+                  border: infoTab === "history" && showInfo ? C.borderStrong : C.border
+                },
+                disabled: busy !== null,
+                onClick: () => openInfoTab("history"),
+                title: "Toggle revision history & def diffs",
+                children: [
+                  "r",
+                  activeRevNum,
+                  "/",
+                  revs.length || state?.rev || 0
+                ]
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              "button",
+              {
+                style: { ...btnStyle, padding: "2px 6px", opacity: nextRev ? 1 : 0.4 },
+                disabled: busy !== null || !nextRev,
+                onClick: () => nextRev && void doRestoreRev(nextRev.rev),
+                title: nextRev ? `Step forward to r${nextRev.rev}${nextRev.note ? ` (${nextRev.note})` : ""}` : "At latest revision",
+                children: "\u25B6"
+              }
+            )
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { style: btnStyle, disabled: busy !== null, onClick: doUndo, title: "Undo last change", children: busy === "undo" ? "Undoing\u2026" : "Undo" }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { style: { ...btnStyle, background: wireframe ? "rgba(128,128,128,0.25)" : "transparent" }, onClick: toggleWireframe, children: "Wireframe" }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
             "button",
@@ -35834,6 +36093,23 @@ function SpruePane() {
               onClick: () => setLayoutIdx((i) => (i + 1) % LAYOUT_RATIOS.length),
               title: "Viewer layout: 70/30 \xB7 50/50 \xB7 Full",
               children: LAYOUT_LABELS[layoutIdx]
+            }
+          ),
+          kitboxAssets !== null && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+            "button",
+            {
+              style: {
+                ...btnStyle,
+                background: infoTab === "kitbox" && showInfo ? C.activeBg : "transparent",
+                border: infoTab === "kitbox" && showInfo ? C.borderStrong : C.border
+              },
+              onClick: () => openInfoTab("kitbox"),
+              title: "Toggle Kitbox Musterst\xFCcke shelf",
+              children: [
+                "Kitbox (",
+                kitboxAssets.length,
+                ")"
+              ]
             }
           ),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { style: btnStyle, disabled: busy !== null, onClick: () => fileRef.current?.click(), children: busy === "upload" ? "Importing\u2026" : "Upload" }),
@@ -35858,7 +36134,7 @@ function SpruePane() {
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
             "button",
             {
-              style: { ...btnStyle, color: "#f28b82", borderColor: "rgba(242, 139, 130, 0.45)" },
+              style: { ...btnStyle, color: C.error, borderColor: C.error },
               disabled: busy !== null,
               onClick: doRemove,
               title: "Delete the current model \u2014 program, revisions, build and stills (irreversible)",
@@ -36019,7 +36295,7 @@ function SpruePane() {
             {
               style: {
                 flex: `${1 - ratio} 1 0%`,
-                minHeight: 64,
+                minHeight: 72,
                 marginTop: 6,
                 overflowY: "auto",
                 border: C.border,
@@ -36028,18 +36304,59 @@ function SpruePane() {
                 fontSize: 11
               },
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: { color: C.textSecondary, marginBottom: 4 }, children: [
-                  "rev ",
-                  state?.rev ?? 0,
-                  " \xB7 ",
-                  state?.buildKind ?? "no build",
-                  " \xB7 ",
-                  state?.partsDefined.length ?? 0,
-                  " defs \xB7",
-                  " ",
-                  state?.provider.model ?? "server default"
-                ] }),
-                (state?.parts.length ?? 0) === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { style: { color: C.textSecondary }, children: state?.buildKind === "stl" ? "imported mesh (no named parts)" : "no parts yet" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("table", { style: { borderCollapse: "collapse", width: "100%" }, children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("tbody", { children: (state?.parts ?? []).map((p) => {
+                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+                  "div",
+                  {
+                    style: {
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 6,
+                      marginBottom: 6,
+                      paddingBottom: 4,
+                      borderBottom: C.border,
+                      flexWrap: "wrap"
+                    },
+                    children: [
+                      [
+                        { id: "parts", label: `Parts (${state?.parts.length ?? 0})` },
+                        { id: "history", label: `History (${revs.length})` },
+                        ...kitboxAssets !== null ? [{ id: "kitbox", label: `Kitbox (${kitboxAssets.length})` }] : []
+                      ].map((tab) => {
+                        const active = infoTab === tab.id;
+                        return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                          "button",
+                          {
+                            style: {
+                              border: active ? C.borderStrong : "1px solid transparent",
+                              borderRadius: 4,
+                              padding: "1px 6px",
+                              fontSize: 10,
+                              cursor: "pointer",
+                              background: active ? C.activeBg : "transparent",
+                              color: active ? C.text : C.textSecondary,
+                              fontWeight: active ? 600 : 400
+                            },
+                            onClick: () => setInfoTab(tab.id),
+                            children: tab.label
+                          },
+                          tab.id
+                        );
+                      }),
+                      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { style: { marginLeft: "auto", fontSize: 10, color: C.textSecondary }, children: [
+                        "r",
+                        state?.rev ?? 0,
+                        " \xB7 ",
+                        state?.buildKind ?? "empty",
+                        " \xB7 ",
+                        state?.partsDefined.length ?? 0,
+                        " defs \xB7",
+                        " ",
+                        state?.provider?.model ?? "direct Sand3D"
+                      ] })
+                    ]
+                  }
+                ),
+                infoTab === "parts" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_jsx_runtime.Fragment, { children: (state?.parts.length ?? 0) === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { style: { color: C.textSecondary }, children: state?.buildKind === "stl" ? "imported mesh (no named parts)" : "no parts yet" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("table", { style: { borderCollapse: "collapse", width: "100%" }, children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("tbody", { children: (state?.parts ?? []).map((p) => {
                   const b = p.bboxMm;
                   const w = b.max[0] - b.min[0];
                   const d = b.max[1] - b.min[1];
@@ -36071,7 +36388,156 @@ function SpruePane() {
                     },
                     p.name
                   );
-                }) }) })
+                }) }) }) }),
+                infoTab === "history" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { style: { display: "flex", flexDirection: "column", gap: 4 }, children: revs.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { style: { color: C.textSecondary }, children: "no revisions yet" }) : [...revs].reverse().map((r) => {
+                  const isActive = r.rev === activeRevNum;
+                  return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+                    "div",
+                    {
+                      style: {
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 6,
+                        padding: "3px 5px",
+                        borderRadius: 4,
+                        background: isActive ? C.activeBg : "transparent",
+                        border: isActive ? C.borderStrong : "1px solid transparent"
+                      },
+                      children: [
+                        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { style: { fontFamily: "monospace", fontWeight: 600, minWidth: 28 }, children: [
+                          "r",
+                          r.rev
+                        ] }),
+                        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                          "span",
+                          {
+                            style: {
+                              flex: 1,
+                              minWidth: 0,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                              color: r.note ? C.text : C.textSecondary
+                            },
+                            title: r.note || `${r.defs.length} defs`,
+                            children: r.note ?? `${r.defs.length} defs`
+                          }
+                        ),
+                        r.addedDefs.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { style: { fontFamily: "monospace", fontSize: 10, color: C.added }, title: `Added: ${r.addedDefs.join(", ")}`, children: [
+                          "+",
+                          r.addedDefs.join(",")
+                        ] }),
+                        r.removedDefs.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { style: { fontFamily: "monospace", fontSize: 10, color: C.error }, title: `Removed: ${r.removedDefs.join(", ")}`, children: [
+                          "-",
+                          r.removedDefs.join(",")
+                        ] }),
+                        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                          "button",
+                          {
+                            style: { ...btnStyle, padding: "1px 6px", fontSize: 10 },
+                            disabled: busy !== null,
+                            onClick: () => void doRestoreRev(r.rev),
+                            title: `Restore revision ${r.rev} onto the stage`,
+                            children: "Restore"
+                          }
+                        )
+                      ]
+                    },
+                    r.rev
+                  );
+                }) }),
+                infoTab === "kitbox" && kitboxAssets !== null && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: { display: "flex", flexDirection: "column", gap: 5 }, children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: { display: "flex", gap: 4, alignItems: "center" }, children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                      "input",
+                      {
+                        style: { ...inputStyle, fontSize: 11, padding: "2px 6px" },
+                        value: kitboxFilter,
+                        placeholder: "Filter Musterst\xFCcke by slug or tag\u2026",
+                        onChange: (e) => setKitboxFilter(e.target.value)
+                      }
+                    ),
+                    /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                      "button",
+                      {
+                        style: { ...btnStyle, padding: "2px 6px", fontSize: 10 },
+                        onClick: () => void fetchKitbox(),
+                        title: "Refresh Kitbox shelf",
+                        children: "\u21BB"
+                      }
+                    )
+                  ] }),
+                  filteredKitbox.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { style: { color: C.textSecondary }, children: kitboxAssets.length === 0 ? "no saved Kitbox assets yet" : "no matching assets" }) : filteredKitbox.map((a) => {
+                    const dim = bboxReadout(a.bboxMm ?? null);
+                    return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+                      "div",
+                      {
+                        style: {
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                          padding: "3px 5px",
+                          borderRadius: 4,
+                          border: C.border
+                        },
+                        children: [
+                          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: { flex: 1, minWidth: 0 }, children: [
+                            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: { display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }, children: [
+                              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { style: { fontFamily: "monospace", fontWeight: 600 }, children: a.slug }),
+                              dim && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { style: { fontFamily: "monospace", fontSize: 10, color: C.textSecondary }, children: dim }),
+                              (a.tags ?? []).map((t) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                                "span",
+                                {
+                                  style: {
+                                    fontSize: 9,
+                                    padding: "0 4px",
+                                    borderRadius: 3,
+                                    background: "rgba(128,128,128,0.18)",
+                                    color: C.textSecondary
+                                  },
+                                  children: t
+                                },
+                                t
+                              ))
+                            ] }),
+                            a.notes && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                              "div",
+                              {
+                                style: {
+                                  fontSize: 10,
+                                  color: C.textSecondary,
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap"
+                                },
+                                title: a.notes,
+                                children: a.notes
+                              }
+                            )
+                          ] }),
+                          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                            "button",
+                            {
+                              style: {
+                                ...btnStyle,
+                                padding: "2px 7px",
+                                fontSize: 10,
+                                border: C.borderStrong,
+                                background: C.activeBg,
+                                color: C.text
+                              },
+                              disabled: busy !== null,
+                              onClick: () => void doLoadKitbox(a.slug),
+                              title: `Load "${a.slug}" onto the active stage`,
+                              children: "Load"
+                            }
+                          )
+                        ]
+                      },
+                      a.slug
+                    );
+                  })
+                ] })
               ]
             }
           )
