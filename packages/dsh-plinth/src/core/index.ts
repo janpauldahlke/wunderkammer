@@ -7,6 +7,7 @@ export {
 export {
   composeSceneProgram,
   namespaceAssetSource,
+  normalizeAssetFacets,
   type ComposableAsset,
   type ComposeSceneInput,
   type GroundSpec,

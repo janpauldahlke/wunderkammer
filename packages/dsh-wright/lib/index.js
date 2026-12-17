@@ -7,6 +7,19 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join, normalize } from "node:path";
 var PROTECTED_RE = /(?:^|[/\\])\.dsh(?:[/\\](?:sprue|kitbox|plinth|wright)(?:[/\\]|$)|$)/i;
 var MUTATING_FS_TOOLS = /* @__PURE__ */ new Set(["write", "edit", "apply_patch"]);
+var MUTATING_STUDIO_TOOLS = /* @__PURE__ */ new Set([
+  "sprue_patch_part",
+  "sprue_generate",
+  "sprue_import",
+  "sprue_remove",
+  "plinth_compose",
+  "kitbox_save",
+  "kitbox_stash_current",
+  "kitbox_fork",
+  "kitbox_load",
+  "kitbox_remove"
+]);
+var MUTATING_SCENE_ACTIONS = /* @__PURE__ */ new Set(["new", "clear", "save_as"]);
 var tmpSeq = 0;
 async function atomicWrite(path, content) {
   const tmp = `${path}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
@@ -31,6 +44,15 @@ function checkStoreShield(toolName, args) {
   }
   return null;
 }
+function checkPostureLock(brief, toolName, args) {
+  if (!brief || brief.lockedBy !== "human") return null;
+  if (brief.mode !== "plan" && brief.mode !== "review") return null;
+  const isMutatingScene = toolName === "sprue_scene" && typeof args?.action === "string" && MUTATING_SCENE_ACTIONS.has(args.action);
+  if (MUTATING_STUDIO_TOOLS.has(toolName) || isMutatingScene) {
+    return `dsh-wright posture lock: Studio is pinned to "${brief.mode}" by human \u2014 mutating tool "${toolName}" is blocked until unlocked or switched to "build"`;
+  }
+  return null;
+}
 function createDefaultBrief() {
   return {
     rev: 0,
@@ -45,9 +67,10 @@ function createDefaultBrief() {
     updatedAt: (/* @__PURE__ */ new Date()).toISOString()
   };
 }
-function renderCompass(brief) {
+function renderCompass(brief, activeScene) {
   const parts = [
     `[WUNDERKAMMER \xB7 ${brief.mode.toUpperCase()}${brief.lockedBy === "human" ? " (PINNED)" : ""}]`,
+    activeScene ? `Scene: ${activeScene}` : null,
     brief.goal ? `Goal: ${brief.goal}` : null,
     brief.scale ? `Scale: ${brief.scale}` : null,
     brief.zones.length > 0 ? `Zones: ${brief.zones.join(", ")}` : null,
@@ -130,6 +153,30 @@ function sendJson(res, status, value) {
   res.setHeader("content-length", Buffer.byteLength(body));
   res.end(body);
 }
+function readJsonBody(req, limit = 64 * 1024) {
+  return new Promise((resolve2, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new Error(`body exceeds ${limit} bytes`));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (chunks.length === 0) return resolve2({});
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        resolve2(parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {});
+      } catch {
+        reject(new Error("invalid JSON body"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
 function withOptionalService(ctx, key, isValid, fn) {
   const read = (c) => {
     try {
@@ -155,7 +202,9 @@ function apply(ctx, rawConfig) {
     typeof rawConfig?.storeDir === "string" && rawConfig.storeDir.trim() ? rawConfig.storeDir.trim() : process.env.WRIGHT_STORE_DIR?.trim() || join2(dshHome, "wright")
   );
   const store = new WrightStore(storeDir);
+  let spruePeer = null;
   let shieldDenials = 0;
+  let postureDenials = 0;
   const errors = [];
   const recordErr = (where, err) => {
     errors.push({ at: (/* @__PURE__ */ new Date()).toISOString(), where, message: msg(err) });
@@ -168,6 +217,14 @@ function apply(ctx, rawConfig) {
       recordErr("provide:wright", err);
     }
   }
+  withOptionalService(
+    ctx,
+    "sprue",
+    (v) => Boolean(v && typeof v === "object"),
+    (_c, svc) => {
+      spruePeer = svc;
+    }
+  );
   const guard = async (where, run) => {
     try {
       return await run();
@@ -237,15 +294,21 @@ function apply(ctx, rawConfig) {
           (exec) => {
             const rawArgs = exec?.arguments !== void 0 ? exec.arguments : exec?.args;
             const argsObj = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : void 0;
-            const denied = checkStoreShield(String(exec?.name ?? ""), argsObj);
+            const toolName = String(exec?.name ?? "");
+            const denied = checkStoreShield(toolName, argsObj);
             if (denied) {
               shieldDenials += 1;
               return { reason: denied };
             }
+            const locked = checkPostureLock(store.getCached(), toolName, argsObj);
+            if (locked) {
+              postureDenials += 1;
+              return { reason: locked };
+            }
             return void 0;
           }
         );
-        toolCtx.effect(() => disposeShield, `${name}: store shield`);
+        toolCtx.effect(() => disposeShield, `${name}: store shield & posture lock`);
       }
     }
   );
@@ -263,8 +326,9 @@ function apply(ctx, rawConfig) {
         text: () => {
           const brief = store.getCached();
           if (!brief) return "";
-          const hasContent = brief.goal.length > 0 || brief.zones.length > 0 || brief.palette.length > 0 || brief.constraints.length > 0 || brief.pinnedAssets.length > 0 || brief.lockedBy === "human";
-          return hasContent ? renderCompass(brief) : "";
+          const activeScene = typeof spruePeer?.modelId === "string" ? spruePeer.modelId : null;
+          const hasContent = Boolean(activeScene) || brief.goal.length > 0 || brief.zones.length > 0 || brief.palette.length > 0 || brief.constraints.length > 0 || brief.pinnedAssets.length > 0 || brief.lockedBy === "human";
+          return hasContent ? renderCompass(brief, activeScene) : "";
         }
       });
       promptCtx.effect(() => disposeContext, `${name}: systemPrompt scene-brief context`);
@@ -288,6 +352,7 @@ function apply(ctx, rawConfig) {
             lockedBy: brief.lockedBy,
             briefRev: brief.rev,
             shieldDenials,
+            postureDenials,
             observerErrors: errors.length
           });
         }
@@ -298,16 +363,43 @@ function apply(ctx, rawConfig) {
         path: "/api/wright/state",
         handler: async (_req, res) => {
           const brief = await store.read();
-          sendJson(res, 200, { ok: true, brief, compass: renderCompass(brief) });
+          const activeScene = typeof spruePeer?.modelId === "string" ? spruePeer.modelId : null;
+          sendJson(res, 200, { ok: true, brief, activeScene, compass: renderCompass(brief, activeScene) });
         }
       });
       routeCtx.effect(() => d2, `${name}: route /api/wright/state`);
+      const d3 = webServer.register({
+        kind: "exact",
+        path: "/api/wright/mode",
+        handler: async (req, res) => {
+          if (req.method !== "POST") {
+            sendJson(res, 405, { ok: false, error: "POST required" });
+            return;
+          }
+          try {
+            const body = await readJsonBody(req);
+            const mode = typeof body.mode === "string" ? body.mode : "";
+            if (mode !== "plan" && mode !== "build" && mode !== "review") {
+              sendJson(res, 400, { ok: false, error: "mode must be plan | build | review" });
+              return;
+            }
+            const lockedBy = body.lockedBy === "auto" ? "auto" : "human";
+            const brief = await store.update({ mode, lockedBy }, "human");
+            const activeScene = typeof spruePeer?.modelId === "string" ? spruePeer.modelId : null;
+            sendJson(res, 200, { ok: true, brief, activeScene, compass: renderCompass(brief, activeScene) });
+          } catch (err) {
+            sendJson(res, 400, { ok: false, error: msg(err) });
+          }
+        }
+      });
+      routeCtx.effect(() => d3, `${name}: route /api/wright/mode`);
     }
   );
 }
 export {
   WrightStore,
   apply,
+  checkPostureLock,
   checkStoreShield,
   inject,
   name,

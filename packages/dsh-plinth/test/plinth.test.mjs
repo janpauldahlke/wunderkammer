@@ -52,9 +52,38 @@ test('composeSceneProgram namespaces colliding defs cleanly (replaces splice_mer
   assert.equal(composed.assetCount, 2)
   assert.equal(composed.placementCount, 2)
   assert.ok(composed.source.includes('def scene():'))
+  assert.ok(composed.source.includes('import math'))
+  assert.ok(composed.source.includes('import random'))
+  assert.ok(composed.source.includes('"concrete"'), 'default ground material uses valid concrete preset')
+  assert.ok(composed.source.includes('s3d.group("gate_wreath_0"'))
   assert.ok(composed.source.includes('kb_gate_wreath__wreath()'))
   assert.ok(composed.source.includes('kb_door_wreath__wreath()'))
   assert.ok(!composed.source.includes('def wreath('), 'no colliding bare def wreath left')
+})
+
+test('composeSceneProgram hoists safe extra imports and normalizes conflicting facets(smooth=...)', () => {
+  const assetA = {
+    slug: 'beacon',
+    entryDef: 'beacon',
+    source: 'import sand3d as s3d\nimport math\nfrom math import sin, cos\n\ndef beacon():\n    s3d.facets(16, smooth=True)\n    return s3d.cylinder("b", int(100 + sin(1)), 500)\n',
+  }
+  const assetB = {
+    slug: 'bollard',
+    entryDef: 'bollard',
+    source: 'import sand3d as s3d\n\ndef bollard():\n    s3d.facets(smooth=False)\n    return s3d.cylinder("p", 80, 400)\n',
+  }
+  const composed = composeSceneProgram({
+    assets: [assetA, assetB],
+    placements: [
+      { asset: 'beacon', x: 0, y: 0 },
+      { asset: 'bollard', x: 1000, y: 0 },
+    ],
+  })
+  assert.ok(composed.source.includes('import math'))
+  assert.ok(composed.source.includes('from math import sin, cos'))
+  assert.ok(composed.source.includes('s3d.facets(16)'))
+  assert.ok(!composed.source.includes('smooth=True'))
+  assert.ok(!composed.source.includes('smooth=False'))
 })
 
 test('dsh-plinth host wires kitbox -> compose -> sprue.patch', async () => {

@@ -87,8 +87,9 @@ export interface SprueServiceDeps {
 
 export interface BuildOutput {
   ok: boolean
+  activeScene?: string
   error?: string
-  /** Failure stage: guard | parse | exec | build | export | glb | timeout | spawn | draft | store | patch | upload */
+  /** Failure stage: guard | parse | exec | build | export | glb | timeout | spawn | draft | store | patch | upload | config | scene_mismatch */
   stage?: string
   /** 1-based line in program.py when a Python parse/exec/build error occurs (M7). */
   line?: number
@@ -176,9 +177,13 @@ async function probeOpenAiEndpoint(
   return { reachable: healthStatus !== null && healthStatus >= 200 && healthStatus < 500, healthStatus, models }
 }
 
+/** Valid sand3d.material() preset names (surfaced to prevent retry loops). */
+export const SAND3D_MATERIAL_PRESETS =
+  'oak, walnut, pine, birch, steel, brushed_steel, chrome, aluminium, brass, copper, painted_metal, plastic, glossy_plastic, rubber, glass, ceramic, fabric, velvet, leather, marble, concrete, bark, leaf, moss, grass, rock, soil, sand, water, snow, foam, smoke, fog, light'
+
 /** Self-contained agent hint surfaced by sprue_inspect so any LLM drives sprue_* without reading workspace code. */
 export const SPRUE_WORKFLOW_HINT =
-  'Use sprue_* tools only (never read workspace source or .dsh/sprue files). Loop: sprue_generate → sprue_preview (ephemeral internal stills; NEVER sprue_export to check work) → sprue_inspect → sprue_read_part + sprue_patch_part or sprue_generate(contextPart). Axis law: z-up mm. Naming law: GLB node names come from verb name args.'
+  `Use studio tools only (never read workspace source or .dsh/sprue files). Primary loop: sprue_patch_part (omit part for full program, or target one def) → verify numeric world bboxes (z-up mm) → sprue_preview (ephemeral internal stills; NEVER sprue_export to check work) → kitbox_stash_current / kitbox_fork → plinth_compose. Scene safety: sprue_scene(save_as) snapshots and stays on the active scene by default; pass expectedScene on patches to guard against concurrent switches. Imports allowed: sand3d, numpy, math, random. Material presets: ${SAND3D_MATERIAL_PRESETS}.`
 
 function msg(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
@@ -294,7 +299,9 @@ export class SprueService {
     let providerProbe: Record<string, unknown> | undefined
     let pilotProbe: Record<string, unknown> | undefined
     if (opts?.probeProviders) {
-      providerProbe = await probeOpenAiEndpoint(this.cfg.provider.baseUrl, fetchImpl)
+      if (this.cfg.provider?.baseUrl) {
+        providerProbe = await probeOpenAiEndpoint(this.cfg.provider.baseUrl, fetchImpl)
+      }
       if (this.cfg.pilot?.baseUrl) {
         pilotProbe = await probeOpenAiEndpoint(this.cfg.pilot.baseUrl, fetchImpl)
       }
@@ -304,6 +311,7 @@ export class SprueService {
       ok: true,
       plugin: PLUGIN_NAME,
       version: PLUGIN_VERSION,
+      activeScene: this.modelId,
       store: storeInfo,
       compiler: compilerHealth,
       sidecar: {
@@ -311,11 +319,13 @@ export class SprueService {
         available: this.compiler.kind === 'http' ? compilerHealth.available : existsSync(this.cfg.pythonBin),
         runner: this.compiler.kind === 'http' ? true : existsSync(this.cfg.runnerPath),
       },
-      provider: {
-        baseUrl: this.cfg.provider.baseUrl,
-        model: this.cfg.provider.model ?? '(server default)',
-        ...(providerProbe !== undefined ? { live: providerProbe } : {}),
-      },
+      provider: this.cfg.provider
+        ? {
+            baseUrl: this.cfg.provider.baseUrl,
+            model: this.cfg.provider.model ?? '(server default)',
+            ...(providerProbe !== undefined ? { live: providerProbe } : {}),
+          }
+        : null,
       pilot: this.cfg.pilot
         ? {
             baseUrl: this.cfg.pilot.baseUrl,
@@ -410,10 +420,12 @@ export class SprueService {
       partsDefined,
       partHints,
       workflow: SPRUE_WORKFLOW_HINT,
-      provider: {
-        baseUrl: this.cfg.provider.baseUrl,
-        model: this.cfg.provider.model ?? '(server default)',
-      },
+      provider: this.cfg.provider
+        ? {
+            baseUrl: this.cfg.provider.baseUrl,
+            model: this.cfg.provider.model ?? '(server default)',
+          }
+        : null,
     }
   }
 
@@ -449,6 +461,7 @@ export class SprueService {
     }
     return {
       ok: true,
+      activeScene: this.modelId,
       rev: meta.rev,
       buildKind,
       parts,
@@ -588,6 +601,15 @@ export class SprueService {
   }
 
   private async generateLocked(input: GenerateInput): Promise<BuildOutput> {
+    if (!this.cfg.provider?.baseUrl) {
+      return {
+        ok: false,
+        activeScene: this.modelId,
+        stage: 'config',
+        error:
+          'draftProvider is disabled by default — author Sand3D directly with sprue_patch_part (omit part for a full program), or configure draftProvider.baseUrl / SPRUE_DRAFT_BASE_URL to opt in to an external draft model',
+      }
+    }
     const store = await this.ensure()
     let currentSource: string | null = null
     let contextDefName: string | null = null
@@ -863,7 +885,7 @@ export class SprueService {
     }
     await store.writeBuildFile('asset.glb', glb)
     await store.removeBuildFile('asset.stl') // a glb build supersedes an imported stl
-    return { ok: true, rev, parts, totalBboxMm, buildMs }
+    return { ok: true, activeScene: this.modelId, rev, parts, totalBboxMm, buildMs }
   }
 
   // ----------------------------------------------------------- read / patch
@@ -871,11 +893,12 @@ export class SprueService {
   async readPart(part?: string): Promise<Record<string, unknown>> {
     const store = await this.ensure()
     const current = await store.loadProgram()
-    if (!current) return { ok: false, error: 'no program yet — call sprue_generate first' }
+    if (!current) return { ok: false, activeScene: this.modelId, error: 'no program yet — call sprue_patch_part (whole program) or sprue_generate first' }
     const defined = listParts(current.source)
     if (!part) {
       return {
         ok: true,
+        activeScene: this.modelId,
         rev: current.rev,
         source: current.source,
         parts: defined,
@@ -886,12 +909,14 @@ export class SprueService {
     if (ctx === null) {
       return {
         ok: false,
+        activeScene: this.modelId,
         rev: current.rev,
         error: `part "${part}" not found; defined: ${defined.join(', ') || '(none)'}`,
       }
     }
     return {
       ok: true,
+      activeScene: this.modelId,
       rev: current.rev,
       part: ctx.partName,
       resolvedName: ctx.resolvedName,
@@ -908,12 +933,32 @@ export class SprueService {
     }
   }
 
-  async patch(input: { part?: string; source: string; note?: string }): Promise<BuildOutput> {
+  private checkExpectedScene(expectedScene?: string): BuildOutput | null {
+    const exp = expectedScene?.trim()
+    if (exp && exp !== this.modelId) {
+      return {
+        ok: false,
+        activeScene: this.modelId,
+        stage: 'scene_mismatch',
+        error: `active scene is "${this.modelId}" (expected "${exp}") — re-inspect or call sprue_scene(action="switch", scene="${exp}") before mutating`,
+      }
+    }
+    return null
+  }
+
+  async patch(input: { part?: string; source: string; note?: string; expectedScene?: string }): Promise<BuildOutput> {
     return this.withWriteLock(async () => {
       const store = await this.ensure()
+      const mismatch = this.checkExpectedScene(input.expectedScene)
+      if (mismatch) return mismatch
       const current = await store.loadProgram()
       if (!current && input.part) {
-        return { ok: false, stage: 'store', error: 'no program yet — call sprue_generate first' }
+        return {
+          ok: false,
+          activeScene: this.modelId,
+          stage: 'store',
+          error: 'no program yet — call sprue_patch_part with part omitted (whole program) first',
+        }
       }
       let next: string
       try {
@@ -921,7 +966,7 @@ export class SprueService {
           ? patchPartSource(current!.source, input.part, input.source, { create: true })
           : input.source
       } catch (err) {
-        return { ok: false, rev: current?.rev ?? 0, stage: 'patch', error: msg(err) }
+        return { ok: false, activeScene: this.modelId, rev: current?.rev ?? 0, stage: 'patch', error: msg(err) }
       }
       const rev = await store.saveProgram(next, input.note ?? (input.part ? `patch:${input.part}` : 'patch:full'))
       return this.runBuild(store, rev)
@@ -1084,40 +1129,64 @@ export class SprueService {
     })
   }
 
-  /** Snapshot the current scene under a target scene name and switch to it. */
-  async saveSceneAs(sceneId: string, note?: string): Promise<Record<string, unknown>> {
+  /**
+   * Snapshot the current scene under a target scene name.
+   * Defaults to snapshot-and-stay (`switchTo: false`) so subsequent patches
+   * never silently overwrite the snapshot. Pass `{ switchTo: true }` to adopt
+   * the snapshot as the active scene.
+   */
+  async saveSceneAs(
+    sceneId: string,
+    note?: string,
+    opts?: { switchTo?: boolean; expectedScene?: string },
+  ): Promise<Record<string, unknown>> {
     return this.withWriteLock(async () => {
+      const curStore = await this.ensure()
+      const mismatch = this.checkExpectedScene(opts?.expectedScene)
+      if (mismatch) return mismatch as unknown as Record<string, unknown>
       const fromScene = this.modelId
       const id = sceneId.trim()
-      const curStore = await this.ensure()
       const current = await curStore.loadProgram()
       if (!current) {
-        return { ok: false, stage: 'store', error: 'no active program to save — draft or load a scene first' }
+        return { ok: false, activeScene: this.modelId, stage: 'store', error: 'no active program to save — craft or load a scene first' }
       }
       let target: ProgramStore
       try {
         target = new ProgramStore(this.cfg.storeDir, id)
       } catch (err) {
-        return { ok: false, stage: 'store', error: msg(err) }
+        return { ok: false, activeScene: this.modelId, stage: 'store', error: msg(err) }
       }
       const rev = await target.saveProgram(current.source, note ?? `saved from ${fromScene}`)
       const glb = await curStore.readBuildFile('asset.glb')
       if (glb) await target.writeBuildFile('asset.glb', glb)
       const stl = !glb ? await curStore.readBuildFile('asset.stl') : null
       if (stl) await target.writeBuildFile('asset.stl', stl)
-      this.modelId = id
-      this.activeLoaded = true
-      this.resetActiveCaches()
-      this.store = target
-      await this.persistActiveScene(id)
-      return { ok: true, fromScene, activeScene: id, rev, hasBuild: Boolean(glb || stl) }
+      const switched = opts?.switchTo === true
+      if (switched) {
+        this.modelId = id
+        this.activeLoaded = true
+        this.resetActiveCaches()
+        this.store = target
+        await this.persistActiveScene(id)
+      }
+      return {
+        ok: true,
+        fromScene,
+        savedScene: id,
+        activeScene: this.modelId,
+        switched,
+        rev,
+        hasBuild: Boolean(glb || stl),
+      }
     })
   }
 
   /** Clear the active scene stage (removes program/build/stills and resets rev to 0 while keeping scene active). */
-  async clearScene(): Promise<Record<string, unknown>> {
+  async clearScene(opts?: { expectedScene?: string }): Promise<Record<string, unknown>> {
     return this.withWriteLock(async () => {
       const store = await this.ensure()
+      const mismatch = this.checkExpectedScene(opts?.expectedScene)
+      if (mismatch) return mismatch as unknown as Record<string, unknown>
       await rm(store.dir, { recursive: true, force: true })
       this.resetActiveCaches()
       const fresh = new ProgramStore(this.cfg.storeDir, this.modelId)

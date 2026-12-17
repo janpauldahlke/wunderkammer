@@ -9,11 +9,9 @@ const { resolveSprueConfig } = await import(hostPath.href)
 
 const EMPTY_ENV = {}
 
-test('defaults: Dust-first provider, DSH_HOME store, cwd exports', () => {
+test('defaults: Dust draft provider disabled (null) by default, DSH_HOME store, cwd exports', () => {
   const cfg = resolveSprueConfig({}, { DSH_HOME: '/x/.dsh' })
-  assert.equal(cfg.provider.baseUrl, 'http://127.0.0.1:8080/v1')
-  assert.equal(cfg.provider.model, undefined)
-  assert.equal(cfg.provider.apiKey, undefined)
+  assert.equal(cfg.provider, null)
   assert.equal(cfg.storeDir, '/x/.dsh/sprue')
   assert.ok(cfg.exportDir.endsWith(join('sprue-exports')))
   assert.ok(cfg.pythonBin.endsWith(join('sidecar', 'venv', 'bin', 'python')))

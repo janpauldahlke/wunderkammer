@@ -36037,7 +36037,7 @@ function SpruePane() {
                   state?.partsDefined.length ?? 0,
                   " defs \xB7",
                   " ",
-                  state?.provider.model ?? "server default"
+                  state?.provider?.model ?? "direct Sand3D"
                 ] }),
                 (state?.parts.length ?? 0) === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { style: { color: C.textSecondary }, children: state?.buildKind === "stl" ? "imported mesh (no named parts)" : "no parts yet" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("table", { style: { borderCollapse: "collapse", width: "100%" }, children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("tbody", { children: (state?.parts ?? []).map((p) => {
                   const b = p.bboxMm;

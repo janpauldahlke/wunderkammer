@@ -48,21 +48,51 @@ export interface ComposeSceneInput {
 
 const DEF_RE = /^def\s+([A-Za-z_]\w*)\s*\(/gm
 const IMPORT_LINE_RE = /^(?:import\s+\S.*|from\s+\S+\s+import\s+.*)$/gm
+const SAFE_EXTRA_IMPORT_RE =
+  /^(?:from\s+(?:sand3d|numpy|math|random)(?:\.\w+)*\s+import\s+\S.*|import\s+(?:sand3d|numpy|math|random)(?:\.\w+)*(?:\s+as\s+[A-Za-z_]\w*)?)$/
+const STANDARD_IMPORTS = new Set([
+  'import sand3d as s3d',
+  'import numpy as np',
+  'import math',
+  'import random',
+])
 
 function sanitizePrefix(slug: string): string {
   return `kb_${slug.replace(/[^A-Za-z0-9_]/g, '_')}`
 }
 
 /**
- * Strip import lines and rewrite all top-level `def <name>` definitions and
- * bare identifier calls to `<prefix>__<name>`, avoiding string/comment corruption.
+ * Normalize per-asset `s3d.facets(..., smooth=True|False)` calls so combining
+ * assets with different smooth defaults never triggers Sand3D's global facets
+ * conflict (`ValueError: facets: this program shades fixed counts with ...`).
+ */
+export function normalizeAssetFacets(source: string): string {
+  return source
+    .replace(/\bs3d\.facets\(\s*smooth\s*=\s*(?:True|False)\s*\)/g, 'pass')
+    .replace(/(\bs3d\.facets\([^)]*?),\s*smooth\s*=\s*(?:True|False)\b/g, '$1')
+    .replace(/(\bs3d\.facets\()\s*smooth\s*=\s*(?:True|False)\s*,\s*/g, '$1')
+}
+
+/**
+ * Extract safe whitelisted extra imports (`from math import ...`, aliases),
+ * strip import lines, normalize conflicting `s3d.facets(smooth=...)` calls,
+ * and rewrite all top-level `def <name>` definitions and bare identifier calls
+ * to `<prefix>__<name>`, avoiding string/comment corruption.
  */
 export function namespaceAssetSource(
   slug: string,
   source: string,
-): { prefix: string; entryFn: string; defs: string[]; body: string } {
+): { prefix: string; entryFn: string; defs: string[]; imports: string[]; body: string } {
   const prefix = sanitizePrefix(slug)
-  const stripped = source.replace(IMPORT_LINE_RE, '').trim()
+  const imports: string[] = []
+  const strippedRaw = source.replace(IMPORT_LINE_RE, (line) => {
+    const trimmed = line.trim()
+    if (!STANDARD_IMPORTS.has(trimmed) && SAFE_EXTRA_IMPORT_RE.test(trimmed) && !imports.includes(trimmed)) {
+      imports.push(trimmed)
+    }
+    return ''
+  })
+  const stripped = normalizeAssetFacets(strippedRaw).trim()
   const defs: string[] = []
   DEF_RE.lastIndex = 0
   let m: RegExpExecArray | null
@@ -124,6 +154,7 @@ export function namespaceAssetSource(
     prefix,
     entryFn: `${prefix}__${defs[0]!}`,
     defs,
+    imports,
     body: out.trim(),
   }
 }
@@ -138,8 +169,12 @@ export function composeSceneProgram(input: ComposeSceneInput): {
   }
 
   const assetMap = new Map<string, { entryFn: string; body: string }>()
+  const extraImports: string[] = []
   for (const a of input.assets) {
     const ns = namespaceAssetSource(a.slug, a.source)
+    for (const imp of ns.imports) {
+      if (!extraImports.includes(imp)) extraImports.push(imp)
+    }
     const entryFn = `${ns.prefix}__${a.entryDef || ns.defs[0]!}`
     assetMap.set(a.slug, { entryFn, body: ns.body })
   }
@@ -147,6 +182,9 @@ export function composeSceneProgram(input: ComposeSceneInput): {
   const lines: string[] = [
     'import sand3d as s3d',
     'import numpy as np',
+    'import math',
+    'import random',
+    ...extraImports,
     '',
     'def scene():',
     '    items = []',
@@ -157,7 +195,7 @@ export function composeSceneProgram(input: ComposeSceneInput): {
     const d = Math.max(100, Math.round(input.ground.depthMm))
     const t = Math.max(10, Math.round(input.ground.thicknessMm ?? 200))
     const color = input.ground.color ?? '#d8dde2'
-    const mat = input.ground.material ?? 'matte'
+    const mat = input.ground.material ?? 'concrete'
     lines.push(`    ground = s3d.at(s3d.box("plinth_ground", ${w}, ${d}, ${t}), z=${-t})`)
     lines.push(`    s3d.material(ground, ${JSON.stringify(mat)}, color=${JSON.stringify(color)})`)
     lines.push('    items.append(ground)')
@@ -185,7 +223,8 @@ export function composeSceneProgram(input: ComposeSceneInput): {
     const args: string[] = [`x=${p.x}`, `y=${p.y}`, `z=${p.z ?? 0}`]
     if (p.rz !== undefined && p.rz !== 0) args.push(`rz=${p.rz}`)
     if (p.scale !== undefined && p.scale !== 1) args.push(`scale=${p.scale}`)
-    lines.push(`    items.append(s3d.at(${entry.entryFn}(), ${args.join(', ')}))`)
+    const groupName = JSON.stringify(`${p.asset}_${i}`)
+    lines.push(`    items.append(s3d.group(${groupName}, s3d.at(${entry.entryFn}(), ${args.join(', ')})))`)
   }
 
   lines.push('    return s3d.group("wunderkammer_scene", *items)')

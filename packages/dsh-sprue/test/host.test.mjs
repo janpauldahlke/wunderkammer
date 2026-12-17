@@ -474,12 +474,30 @@ test('P2+P3: studioMode trims redundant store tools and sprue_scene + /api/sprue
   assert.equal(rNew.ok, true)
   assert.equal(rNew.activeScene, 'garden_set')
 
-  // Seed a program in garden_set, then save_as -> garden_backup
+  // Seed a program in garden_set, then save_as -> garden_backup (defaults to snapshot-and-stay!)
   writeFileSync(join(storeDir, 'garden_set', 'program.py'), 'import sand3d as s3d\ndef pot():\n    return s3d.box("p", 10, 10, 10)\n')
   const rSaveAs = await sceneTool.execute({ action: 'save_as', scene: 'garden_backup', note: 'v1' })
   assert.equal(rSaveAs.ok, true)
-  assert.equal(rSaveAs.activeScene, 'garden_backup')
+  assert.equal(rSaveAs.savedScene, 'garden_backup')
+  assert.equal(rSaveAs.activeScene, 'garden_set', 'save_as snapshots and stays on active scene by default')
+  assert.equal(rSaveAs.switched, false)
   assert.equal(rSaveAs.fromScene, 'garden_set')
+
+  // Explicit switchTo: true switches active scene to the snapshot
+  const rSaveAsSwitch = await sceneTool.execute({ action: 'save_as', scene: 'garden_backup_2', note: 'v2', switchTo: true })
+  assert.equal(rSaveAsSwitch.ok, true)
+  assert.equal(rSaveAsSwitch.activeScene, 'garden_backup_2')
+  assert.equal(rSaveAsSwitch.switched, true)
+
+  // Target-scoped mutation guard: expectedScene mismatch refuses cleanly without mutating
+  const patchTool = tools.find((t) => t.name === 'sprue_patch_part')
+  const rMismatch = await patchTool.execute({
+    source: 'import sand3d as s3d\ndef x():\n    return s3d.box("x", 10, 10, 10)\n',
+    expectedScene: 'garden_set',
+  })
+  assert.equal(rMismatch.ok, false)
+  assert.equal(rMismatch.stage, 'scene_mismatch')
+  assert.equal(rMismatch.activeScene, 'garden_backup_2')
 
   // List scenes via HTTP GET /api/sprue/scenes
   const listRoute = routes.find((r) => r.path === '/api/sprue/scenes')
@@ -487,7 +505,7 @@ test('P2+P3: studioMode trims redundant store tools and sprue_scene + /api/sprue
   await listRoute.handler(mockReq({ method: 'GET', url: '/api/sprue/scenes' }), resList)
   const listed = JSON.parse(resList.body)
   assert.equal(listed.ok, true)
-  assert.equal(listed.activeScene, 'garden_backup')
+  assert.equal(listed.activeScene, 'garden_backup_2')
   assert.ok(listed.scenes.some((s) => s.id === 'garden_set'))
   assert.ok(listed.scenes.some((s) => s.id === 'garden_backup'))
 
@@ -510,7 +528,6 @@ test('P2+P3: studioMode trims redundant store tools and sprue_scene + /api/sprue
 
   // W1-01: on an empty/cleared stage, part-level patch rejects with stage=store,
   // while full-program patch (used by kitbox_load & plinth_compose) seeds rev 1.
-  const patchTool = tools.find((t) => t.name === 'sprue_patch_part')
   const partRes = await patchTool.execute({
     part: 'rim',
     source: 'def rim():\n    return s3d.box("r", 10, 10, 10)\n',
@@ -527,4 +544,28 @@ test('P2+P3: studioMode trims redundant store tools and sprue_scene + /api/sprue
   assert.notEqual(fullRes.stage, 'store')
   assert.equal(fullRes.rev, 1)
   assert.equal(existsSync(join(storeDir, 'garden_set', 'program.py')), true)
+})
+
+test('Sprint A: Dust draftProvider is disabled by default in studioMode (opt-in endpoint preserved)', async () => {
+  const storeDir = makeTempDir('sprue-no-dust-')
+  const { ctx, tools, routes } = makeCtx()
+  mod.apply(ctx, {
+    storeDir,
+    exportDir: join(storeDir, 'exports'),
+    studioMode: true,
+  })
+  const names = new Set(tools.map((t) => t.name))
+  assert.equal(names.has('sprue_generate'), false, 'sprue_generate hidden in studioMode when draftProvider is unset')
+  assert.equal(names.has('sprue_patch_part'), true)
+
+  const genRoute = routes.find((r) => r.path === '/api/sprue/generate')
+  const res = mockRes()
+  await genRoute.handler(
+    mockReq({ method: 'POST', url: '/api/sprue/generate', body: JSON.stringify({ prompt: 'a cube' }) }),
+    res,
+  )
+  const body = JSON.parse(res.body)
+  assert.equal(body.ok, false)
+  assert.equal(body.stage, 'config')
+  assert.match(body.error, /disabled by default/i)
 })

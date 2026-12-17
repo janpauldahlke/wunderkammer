@@ -1,5 +1,6 @@
 export {
   WrightStore,
+  checkPostureLock,
   checkStoreShield,
   createDefaultBrief,
   isProtectedStorePath,

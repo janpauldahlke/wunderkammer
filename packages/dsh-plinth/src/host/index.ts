@@ -59,7 +59,7 @@ interface KitboxPeer {
 }
 
 interface SpruePeer {
-  patch(input: { part?: string; source: string; note?: string }): Promise<Record<string, unknown>>
+  patch(input: { part?: string; source: string; note?: string; expectedScene?: string }): Promise<Record<string, unknown>>
 }
 
 function withOptionalService<T>(
@@ -231,6 +231,10 @@ export function apply(ctx: any): void {
             },
           },
           note: { type: 'string', description: 'Revision note for the composed scene.' },
+          expectedScene: {
+            type: 'string',
+            description: 'Optional active-scene guard; refuses to overwrite if the active scene changed.',
+          },
         },
         required: ['placements'],
       },
@@ -253,9 +257,11 @@ export function apply(ctx: any): void {
             ...(args.ground && typeof args.ground === 'object' ? { ground: args.ground as any } : {}),
             ...(args.sun && typeof args.sun === 'object' ? { sun: args.sun as any } : {}),
           })
+          const expectedScene = typeof args.expectedScene === 'string' && args.expectedScene.trim() ? args.expectedScene.trim() : undefined
           const buildRes = await spruePeer.patch({
             source: composed.source,
             note: typeof args.note === 'string' && args.note.trim() ? args.note.trim() : `plinth: ${composed.assetCount} assets, ${composed.placementCount} placements`,
+            ...(expectedScene ? { expectedScene } : {}),
           })
           return compactBuild({
             ...buildRes,

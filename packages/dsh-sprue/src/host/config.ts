@@ -44,7 +44,8 @@ export interface SprueCompilerConfig {
 }
 
 export interface SprueConfig {
-  provider: SprueProviderConfig
+  /** Optional external draft LLM provider (e.g. Dust); null when disabled by default. */
+  provider: SprueProviderConfig | null
   /** Pilot (visual QA VLM); null when unconfigured. Distinct model from provider. */
   pilot?: SpruePilotConfig | null
   /** Optional external HTTP compiler backend (ADR-001); null uses local Python sidecar. */
@@ -193,10 +194,24 @@ export function resolveSprueConfig(
     }
   }
 
-  const baseUrl =
-    str(rawProvider.baseUrl) ?? str(env.SPRUE_DRAFT_BASE_URL) ?? 'http://127.0.0.1:8080/v1'
-  if (!/^https?:\/\//i.test(baseUrl)) {
-    throw new Error(`sprue config: draftProvider.baseUrl must be an http(s) URL, got "${baseUrl}"`)
+  // Draft provider (e.g. Dust) — disabled by default (opt-in via
+  // draftProvider.baseUrl or SPRUE_DRAFT_BASE_URL). Main Studio models author
+  // Sand3D directly via sprue_patch_part with >90% first-shot compile success.
+  let provider: SprueProviderConfig | null = null
+  const baseUrl = str(rawProvider.baseUrl) ?? str(env.SPRUE_DRAFT_BASE_URL)
+  if (baseUrl !== undefined) {
+    if (!/^https?:\/\//i.test(baseUrl)) {
+      throw new Error(`sprue config: draftProvider.baseUrl must be an http(s) URL, got "${baseUrl}"`)
+    }
+    const model = str(rawProvider.model) ?? str(env.SPRUE_DRAFT_MODEL)
+    const apiKey = str(rawProvider.apiKey) ?? str(env.SPRUE_DRAFT_API_KEY)
+    const systemMessage = str(rawProvider.systemMessage)
+    provider = {
+      baseUrl,
+      ...(model !== undefined ? { model } : {}),
+      ...(apiKey !== undefined ? { apiKey } : {}),
+      ...(systemMessage !== undefined ? { systemMessage } : {}),
+    }
   }
 
   const dshHome = str(env.DSH_HOME) ?? join(homedir(), '.dsh')
@@ -206,17 +221,9 @@ export function resolveSprueConfig(
 
   const exportDir = resolve(str(src.exportDir) ?? str(env.SPRUE_EXPORT_DIR) ?? join(process.cwd(), 'sprue-exports'))
   const root = pluginRoot()
-  const model = str(rawProvider.model) ?? str(env.SPRUE_DRAFT_MODEL)
-  const apiKey = str(rawProvider.apiKey) ?? str(env.SPRUE_DRAFT_API_KEY)
-  const systemMessage = str(rawProvider.systemMessage)
 
   return {
-    provider: {
-      baseUrl,
-      ...(model !== undefined ? { model } : {}),
-      ...(apiKey !== undefined ? { apiKey } : {}),
-      ...(systemMessage !== undefined ? { systemMessage } : {}),
-    },
+    provider,
     pilot,
     compiler,
     storeDir,

@@ -246,7 +246,7 @@ function buildToolDefs(service: SprueService, observer: ObserverTracker): ToolDe
     {
       name: 'sprue_patch_part',
       description:
-        '[sprue · draft] Surgically patch one part’s enclosing `def` block (addressed by def name or GLB node name from @part:...) or replace/seed the whole program when `part` is omitted, then auto-rebuild. New code may import only sand3d, numpy, math, and random.',
+        '[sprue · draft] Primary Sand3D authoring & surgical edit tool: replace/seed the whole program (omit `part`) or patch one part’s enclosing `def` block (addressed by def name or GLB node name from @part:...), then auto-rebuild and return world bboxes in mm (z-up). Allowed imports: sand3d, numpy, math, random. Pass expectedScene to guard against concurrent scene switches.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -257,6 +257,10 @@ function buildToolDefs(service: SprueService, observer: ObserverTracker): ToolDe
           },
           source: { type: 'string', description: 'Replacement source (a full `def <name>():` block, or whole program).' },
           note: { type: 'string', description: 'Optional revision note.' },
+          expectedScene: {
+            type: 'string',
+            description: 'Optional active-scene guard; refuses the patch if the active scene differs.',
+          },
         },
         required: ['source'],
       },
@@ -268,6 +272,7 @@ function buildToolDefs(service: SprueService, observer: ObserverTracker): ToolDe
               part: strOpt(args.part),
               source: String(args.source ?? ''),
               note: strOpt(args.note),
+              expectedScene: strOpt(args.expectedScene),
             })) as unknown as Record<string, unknown>,
           ),
         ),
@@ -277,7 +282,7 @@ function buildToolDefs(service: SprueService, observer: ObserverTracker): ToolDe
     {
       name: 'sprue_scene',
       description:
-        '[sprue · store] Manage named workbench scenes: list all scenes, create a fresh empty scene (new), switch to another scene (switch), snapshot the current scene under a new name (save_as), or clear the active stage (clear). Shared with the human UI scene switcher.',
+        '[sprue · store] Manage named workbench scenes: list all scenes, create a fresh empty scene (new), switch to another scene (switch), snapshot the current scene under a new name (save_as — snapshots and STAYS on the active scene by default; set switchTo=true to switch), or clear the active stage (clear). Shared with the human UI scene switcher.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -295,6 +300,14 @@ function buildToolDefs(service: SprueService, observer: ObserverTracker): ToolDe
             type: 'string',
             description: 'Optional note when saving a scene snapshot (save_as).',
           },
+          switchTo: {
+            type: 'boolean',
+            description: 'For save_as: whether to switch active scene to the saved snapshot (default false — snapshot and stay).',
+          },
+          expectedScene: {
+            type: 'string',
+            description: 'Optional active-scene guard for clear/save_as; refuses if active scene changed.',
+          },
         },
         required: ['action'],
       },
@@ -303,12 +316,18 @@ function buildToolDefs(service: SprueService, observer: ObserverTracker): ToolDe
         guard('sprue_scene', async () => {
           const action = String(args.action ?? '')
           const scene = strOpt(args.scene)
+          const expectedScene = strOpt(args.expectedScene)
           if (action === 'list') return service.listScenes()
-          if (action === 'clear') return service.clearScene()
+          if (action === 'clear') return service.clearScene({ expectedScene })
           if (!scene) return { ok: false, stage: 'store', error: `scene slug is required for action "${action}"` }
           if (action === 'new') return service.newScene(scene)
           if (action === 'switch') return service.switchScene(scene)
-          if (action === 'save_as') return service.saveSceneAs(scene, strOpt(args.note))
+          if (action === 'save_as') {
+            return service.saveSceneAs(scene, strOpt(args.note), {
+              switchTo: args.switchTo === true,
+              expectedScene,
+            })
+          }
           return { ok: false, stage: 'store', error: `unknown scene action "${action}"` }
         }),
     },
@@ -441,8 +460,10 @@ function registerSprueTools(
   observer: ObserverTracker,
 ): void {
   const studioMode = service.cfg.studioMode === true
+  const draftEnabled = service.cfg.provider !== null
   for (const def of buildToolDefs(service, observer)) {
     if (studioMode && STUDIO_MODE_HIDDEN_TOOLS.has(def.name)) continue
+    if (studioMode && !draftEnabled && def.name === 'sprue_generate') continue
     try {
       const dispose = tools.register(def)
       ctx.effect(() => dispose, `${PLUGIN_NAME}: tool ${def.name}`)
@@ -602,9 +623,11 @@ function buildRouteDefs(service: SprueService, cfg: SprueConfig, observer: Obser
         const action = strOpt(body.action)
         const scene = strOpt(body.scene)
         const note = strOpt(body.note)
+        const expectedScene = strOpt(body.expectedScene)
+        const switchTo = body.switchTo === true
         let out: Record<string, unknown>
         if (action === 'clear') {
-          out = await service.clearScene()
+          out = await service.clearScene({ expectedScene })
         } else if (!scene) {
           out = { ok: false, stage: 'store', error: 'scene slug is required' }
         } else if (action === 'new') {
@@ -612,7 +635,7 @@ function buildRouteDefs(service: SprueService, cfg: SprueConfig, observer: Obser
         } else if (action === 'switch') {
           out = await service.switchScene(scene)
         } else if (action === 'save_as') {
-          out = await service.saveSceneAs(scene, note)
+          out = await service.saveSceneAs(scene, note, { switchTo, expectedScene })
         } else {
           out = { ok: false, stage: 'store', error: `unknown scene action "${action ?? ''}"` }
         }

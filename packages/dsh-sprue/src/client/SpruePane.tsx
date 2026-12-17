@@ -47,7 +47,7 @@ interface SprueState {
   totalBboxMm: Bbox | null
   programChars: number
   partsDefined: string[]
-  provider: { baseUrl: string; model: string }
+  provider: { baseUrl: string; model: string } | null
 }
 
 type Busy = null | 'generate' | 'build' | 'undo' | 'upload' | 'export' | 'remove' | 'scene'
@@ -786,7 +786,7 @@ export function SpruePane(): React.JSX.Element {
           >
             <div style={{ color: C.textSecondary, marginBottom: 4 }}>
               rev {state?.rev ?? 0} · {state?.buildKind ?? 'no build'} · {state?.partsDefined.length ?? 0} defs ·{' '}
-              {state?.provider.model ?? 'server default'}
+              {state?.provider?.model ?? 'direct Sand3D'}
             </div>
             {(state?.parts.length ?? 0) === 0 ? (
               <div style={{ color: C.textSecondary }}>

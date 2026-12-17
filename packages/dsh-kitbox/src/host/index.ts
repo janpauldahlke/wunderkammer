@@ -262,6 +262,87 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
         }),
     },
     {
+      name: 'kitbox_fork',
+      description:
+        '[kitbox · vault] Fork an existing Kitbox Musterstück asset under a new slug with optional literal parameter/color/pose replacements (eliminates rewriting large programs from memory for variants, poses, or cast members). Optionally load & compile on dsh-sprue.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          fromSlug: { type: 'string', description: 'Existing source asset slug to clone.' },
+          toSlug: { type: 'string', description: 'New variant asset slug (e.g. "cat_sit", "person_02").' },
+          replacements: {
+            type: 'array',
+            description: 'Optional literal string replacements applied in order to the cloned Sand3D source.',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                find: { type: 'string' },
+                replace: { type: 'string' },
+              },
+              required: ['find', 'replace'],
+            },
+          },
+          tags: { type: 'array', items: { type: 'string' }, description: 'Optional replacement tags (inherits source tags if omitted).' },
+          notes: { type: 'string', description: 'Optional note for the forked variant.' },
+          loadOnStage: {
+            type: 'boolean',
+            description: 'When true, immediately load and compile the forked variant on dsh-sprue (default false).',
+          },
+        },
+        required: ['fromSlug', 'toSlug'],
+      },
+      output: { schema: { type: 'object' }, render: renderJson },
+      execute: (args: Json) =>
+        guard('kitbox_fork', async () => {
+          const replacements = Array.isArray(args.replacements)
+            ? args.replacements
+                .filter((r): r is { find: string; replace: string } => Boolean(r && typeof (r as any).find === 'string' && typeof (r as any).replace === 'string'))
+                .map((r) => ({ find: r.find, replace: r.replace }))
+            : undefined
+          const forked = await store.fork({
+            fromSlug: String(args.fromSlug ?? ''),
+            toSlug: String(args.toSlug ?? ''),
+            ...(replacements ? { replacements } : {}),
+            ...(Array.isArray(args.tags) ? { tags: args.tags.map(String) } : {}),
+            ...(typeof args.notes === 'string' ? { notes: args.notes } : {}),
+          })
+          if (args.loadOnStage === true) {
+            if (!spruePeer || typeof spruePeer.patch !== 'function') {
+              return { ok: true, asset: forked.meta, replacementsApplied: forked.replacementsApplied, stageLoaded: false }
+            }
+            const buildRes = await spruePeer.patch({
+              source: forked.source,
+              note: `kitbox: forked ${String(args.fromSlug ?? '')} -> ${forked.meta.slug}`,
+            })
+            if (buildRes?.ok && buildRes.totalBboxMm !== undefined) {
+              await store.save({
+                slug: forked.meta.slug,
+                source: forked.source,
+                tags: forked.meta.tags,
+                notes: forked.meta.notes,
+                bboxMm: buildRes.totalBboxMm as KitboxBboxMm | null,
+              })
+            }
+            return compactBuild({
+              ...buildRes,
+              forkedFrom: String(args.fromSlug ?? ''),
+              asset: forked.meta,
+              replacementsApplied: forked.replacementsApplied,
+              stageLoaded: true,
+            })
+          }
+          return {
+            ok: true,
+            forkedFrom: String(args.fromSlug ?? ''),
+            asset: forked.meta,
+            replacementsApplied: forked.replacementsApplied,
+            stageLoaded: false,
+          }
+        }),
+    },
+    {
       name: 'kitbox_remove',
       description: '[kitbox · vault] Remove an asset from the Kitbox vault by slug.',
       parameters: {

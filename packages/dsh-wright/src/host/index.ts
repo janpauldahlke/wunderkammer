@@ -6,9 +6,16 @@
  */
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { checkStoreShield, renderCompass, WrightStore, type StudioMode } from '../core/index.ts'
+import {
+  checkPostureLock,
+  checkStoreShield,
+  renderCompass,
+  WrightStore,
+  type LockAuthority,
+  type StudioMode,
+} from '../core/index.ts'
 
-export { WrightStore, checkStoreShield, renderCompass } from '../core/index.ts'
+export { WrightStore, checkPostureLock, checkStoreShield, renderCompass } from '../core/index.ts'
 
 export const name = 'dsh-wright'
 export const inject: string[] = []
@@ -32,9 +39,34 @@ function sendJson(res: any, status: number, value: unknown): void {
   res.end(body)
 }
 
+function readJsonBody(req: any, limit = 64 * 1024): Promise<Json> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let size = 0
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length
+      if (size > limit) {
+        reject(new Error(`body exceeds ${limit} bytes`))
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      if (chunks.length === 0) return resolve({})
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        resolve(parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Json) : {})
+      } catch {
+        reject(new Error('invalid JSON body'))
+      }
+    })
+    req.on('error', reject)
+  })
+}
+
 function withOptionalService<T>(
   ctx: any,
-  key: 'tools' | 'webServer' | 'systemPrompt',
+  key: 'tools' | 'webServer' | 'systemPrompt' | 'sprue',
   isValid: (v: unknown) => v is T,
   fn: (innerCtx: any, svc: T) => void,
 ): void {
@@ -65,7 +97,9 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
       : process.env.WRIGHT_STORE_DIR?.trim() || join(dshHome, 'wright'),
   )
   const store = new WrightStore(storeDir)
+  let spruePeer: { modelId?: string } | null = null
   let shieldDenials = 0
+  let postureDenials = 0
   const errors: Array<{ at: string; where: string; message: string }> = []
   const recordErr = (where: string, err: unknown) => {
     errors.push({ at: new Date().toISOString(), where, message: msg(err) })
@@ -79,6 +113,15 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
       recordErr('provide:wright', err)
     }
   }
+
+  withOptionalService<{ modelId?: string }>(
+    ctx,
+    'sprue',
+    (v): v is { modelId?: string } => Boolean(v && typeof v === 'object'),
+    (_c, svc) => {
+      spruePeer = svc
+    },
+  )
 
   const guard = async (where: string, run: () => Promise<unknown>): Promise<unknown> => {
     try {
@@ -161,15 +204,21 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
               rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
                 ? (rawArgs as Record<string, unknown>)
                 : undefined
-            const denied = checkStoreShield(String(exec?.name ?? ''), argsObj)
+            const toolName = String(exec?.name ?? '')
+            const denied = checkStoreShield(toolName, argsObj)
             if (denied) {
               shieldDenials += 1
               return { reason: denied }
             }
+            const locked = checkPostureLock(store.getCached(), toolName, argsObj)
+            if (locked) {
+              postureDenials += 1
+              return { reason: locked }
+            }
             return undefined
           },
         )
-        toolCtx.effect(() => disposeShield, `${name}: store shield`)
+        toolCtx.effect(() => disposeShield, `${name}: store shield & posture lock`)
       }
     },
   )
@@ -190,14 +239,16 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
         text: () => {
           const brief = store.getCached()
           if (!brief) return ''
+          const activeScene = typeof spruePeer?.modelId === 'string' ? spruePeer.modelId : null
           const hasContent =
+            Boolean(activeScene) ||
             brief.goal.length > 0 ||
             brief.zones.length > 0 ||
             brief.palette.length > 0 ||
             brief.constraints.length > 0 ||
             brief.pinnedAssets.length > 0 ||
             brief.lockedBy === 'human'
-          return hasContent ? renderCompass(brief) : ''
+          return hasContent ? renderCompass(brief, activeScene) : ''
         },
       })
       promptCtx.effect(() => disposeContext, `${name}: systemPrompt scene-brief context`)
@@ -222,6 +273,7 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
             lockedBy: brief.lockedBy,
             briefRev: brief.rev,
             shieldDenials,
+            postureDenials,
             observerErrors: errors.length,
           })
         },
@@ -233,10 +285,37 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
         path: '/api/wright/state',
         handler: async (_req: any, res: any) => {
           const brief = await store.read()
-          sendJson(res, 200, { ok: true, brief, compass: renderCompass(brief) })
+          const activeScene = typeof spruePeer?.modelId === 'string' ? spruePeer.modelId : null
+          sendJson(res, 200, { ok: true, brief, activeScene, compass: renderCompass(brief, activeScene) })
         },
       })
       routeCtx.effect(() => d2, `${name}: route /api/wright/state`)
+
+      const d3 = webServer.register({
+        kind: 'exact',
+        path: '/api/wright/mode',
+        handler: async (req: any, res: any) => {
+          if (req.method !== 'POST') {
+            sendJson(res, 405, { ok: false, error: 'POST required' })
+            return
+          }
+          try {
+            const body = await readJsonBody(req)
+            const mode = typeof body.mode === 'string' ? body.mode : ''
+            if (mode !== 'plan' && mode !== 'build' && mode !== 'review') {
+              sendJson(res, 400, { ok: false, error: 'mode must be plan | build | review' })
+              return
+            }
+            const lockedBy: LockAuthority = body.lockedBy === 'auto' ? 'auto' : 'human'
+            const brief = await store.update({ mode: mode as StudioMode, lockedBy }, 'human')
+            const activeScene = typeof spruePeer?.modelId === 'string' ? spruePeer.modelId : null
+            sendJson(res, 200, { ok: true, brief, activeScene, compass: renderCompass(brief, activeScene) })
+          } catch (err) {
+            sendJson(res, 400, { ok: false, error: msg(err) })
+          }
+        },
+      })
+      routeCtx.effect(() => d3, `${name}: route /api/wright/mode`)
     },
   )
 }

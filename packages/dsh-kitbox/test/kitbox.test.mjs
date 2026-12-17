@@ -35,7 +35,7 @@ test('KitboxStore save/list/get/remove lifecycle and slug validation', async () 
   assert.throws(() => normalizeSlug('123bad'), /invalid asset slug/)
 })
 
-test('dsh-kitbox host registers 6 tools + 2 routes, stashes from sprue peer, and loads back onto sprue', async () => {
+test('dsh-kitbox host registers 7 tools + 2 routes, stashes from sprue peer, forks variants, and loads back onto sprue', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'kitbox-host-'))
   dirs.push(dir)
   const tools = []
@@ -52,13 +52,13 @@ test('dsh-kitbox host registers 6 tools + 2 routes, stashes from sprue peer, and
       state: async () => ({ totalBboxMm: { min: [-750, -225, 0], max: [750, 225, 450] } }),
       patch: async (input) => {
         patched = input
-        return { ok: true, rev: 8, parts: [{ name: 'seat' }] }
+        return { ok: true, rev: 8, parts: [{ name: 'seat' }], totalBboxMm: { min: [-900, -225, 0], max: [900, 225, 450] } }
       },
     },
   }
   hostMod.apply(ctx, { storeDir: dir })
   assert.ok(provided.kitbox)
-  assert.equal(tools.length, 6)
+  assert.equal(tools.length, 7)
   assert.equal(routes.length, 2)
 
   const stash = tools.find((t) => t.name === 'kitbox_stash_current')
@@ -72,6 +72,21 @@ test('dsh-kitbox host registers 6 tools + 2 routes, stashes from sprue peer, and
   const res2 = await save.execute({ slug: 'snow_bench_copy' })
   assert.equal(res2.ok, true)
   assert.equal(res2.fromRev, 7)
+
+  // kitbox_fork clones with literal replacements and optionally loads onto sprue
+  const fork = tools.find((t) => t.name === 'kitbox_fork')
+  const resFork = await fork.execute({
+    fromSlug: 'snow_bench',
+    toSlug: 'long_bench',
+    replacements: [{ find: '1500', replace: '1800' }],
+    notes: 'wider variant',
+    loadOnStage: true,
+  })
+  assert.equal(resFork.ok, true)
+  assert.equal(resFork.forkedFrom, 'snow_bench')
+  assert.equal(resFork.replacementsApplied, 1)
+  assert.equal(resFork.stageLoaded, true)
+  assert.ok(patched && patched.source.includes('1800'))
 
   // kitbox_load restores saved asset onto sprue workbench
   const load = tools.find((t) => t.name === 'kitbox_load')
