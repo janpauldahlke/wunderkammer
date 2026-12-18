@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Render the four canonical Dust views (A/B/C/D) of a .glb/.stl for
-Four-Views reverse-engineering mode. Stdlib + bpy only; stdout JSON receipt.
+"""Render four above-ground canonical studio views (A/B/C/D) of a .glb/.stl.
+Stdlib + bpy only; stdout JSON receipt.
 
-Canonical angles (dust-sand3d-research.md):
-    A: az  45° el +35.26°   B: az 225° el +35.26°
-    C: az 135° el -35.26°   D: az 315° el -35.26°
+Canonical angles (all above-ground so ground/diorama scenes never waste views below floor):
+    A: az  45° el +30°  (front-right 3/4)    B: az 225° el +30°  (back-left 3/4)
+    C: az 135° el +15°  (front-left low)     D: az 315° el +60°  (high overview)
 
 Usage:
     python render-views.py <input.glb|input.stl> --out-dir DIR [--size 512]
@@ -15,7 +15,7 @@ import math
 import pathlib
 import sys
 
-CANON = [("A", 45.0, 35.26), ("B", 225.0, 35.26), ("C", 135.0, -35.26), ("D", 315.0, -35.26)]
+CANON = [("A", 45.0, 30.0), ("B", 225.0, 30.0), ("C", 135.0, 15.0), ("D", 315.0, 60.0)]
 
 
 def main(argv):

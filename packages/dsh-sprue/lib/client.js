@@ -34790,7 +34790,7 @@ var STL_COLOR = 10135480;
 var HIGHLIGHT_EMISSIVE = 3108787;
 var HOVER_EMISSIVE = 1456220;
 var HOVER_FACE_COLOR = 3718648;
-var SprueViewer = class {
+var SprueViewer = class _SprueViewer {
   container;
   renderer;
   scene;
@@ -34814,9 +34814,15 @@ var SprueViewer = class {
   resizeObserver = null;
   disposed = false;
   onClick;
+  onDblClick;
   onPointerDown;
   onPointerMove;
   onPointerLeave;
+  onKeyDown;
+  onKeyUp;
+  onWindowBlur;
+  pressedKeys = /* @__PURE__ */ new Set();
+  lastLoopTime = 0;
   downPos = null;
   onPick;
   // Normalized wheel dolly (Slice B): OrbitControls' own wheel path scales by
@@ -34848,11 +34854,13 @@ var SprueViewer = class {
   constructor(container, onPick) {
     this.container = container;
     this.onPick = onPick ?? null;
-    this.renderer = new WebGLRenderer({ antialias: true, alpha: false });
+    this.renderer = new WebGLRenderer({ antialias: true, alpha: false, powerPreference: "high-performance" });
     this.renderer.setPixelRatio(Math.min(globalThis.devicePixelRatio ?? 1, 2));
     this.renderer.domElement.style.display = "block";
     this.renderer.domElement.style.width = "100%";
     this.renderer.domElement.style.height = "100%";
+    this.renderer.domElement.style.outline = "none";
+    this.renderer.domElement.tabIndex = 0;
     container.appendChild(this.renderer.domElement);
     this.scene = new Scene();
     this.scene.background = new Color(STAGE_BG);
@@ -34860,8 +34868,10 @@ var SprueViewer = class {
     this.camera.position.set(120, 90, 120);
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
-    this.controls.dampingFactor = 0.18;
+    this.controls.dampingFactor = 0.16;
     this.controls.rotateSpeed = 1.15;
+    this.controls.panSpeed = 1.15;
+    this.controls.screenSpacePanning = true;
     this.controls.enableZoom = false;
     this.controls.addEventListener("start", this.onControlsStart);
     this.controls.addEventListener("end", this.onControlsEnd);
@@ -34887,14 +34897,23 @@ var SprueViewer = class {
     });
     this.onClick = (ev) => this.handlePick(ev);
     this.renderer.domElement.addEventListener("click", this.onClick);
+    this.onDblClick = (ev) => this.handleFocusPick(ev);
+    this.renderer.domElement.addEventListener("dblclick", this.onDblClick);
     this.onPointerDown = (ev) => {
       this.downPos = { x: ev.clientX, y: ev.clientY };
+      this.renderer.domElement.focus({ preventScroll: true });
     };
     this.renderer.domElement.addEventListener("pointerdown", this.onPointerDown);
     this.onPointerMove = (ev) => this.scheduleHover(ev);
     this.renderer.domElement.addEventListener("pointermove", this.onPointerMove);
     this.onPointerLeave = () => this.clearHover();
     this.renderer.domElement.addEventListener("pointerleave", this.onPointerLeave);
+    this.onKeyDown = (ev) => this.handleKeyDown(ev);
+    this.onKeyUp = (ev) => this.handleKeyUp(ev);
+    this.onWindowBlur = () => this.pressedKeys.clear();
+    globalThis.addEventListener?.("keydown", this.onKeyDown);
+    globalThis.addEventListener?.("keyup", this.onKeyUp);
+    globalThis.addEventListener?.("blur", this.onWindowBlur);
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(container);
     this.resize();
@@ -34904,23 +34923,24 @@ var SprueViewer = class {
     if (this.disposed || this.loopActive) return;
     this.loopActive = true;
     this.idleFrames = 0;
+    this.lastLoopTime = performance.now();
     this.rafId = requestAnimationFrame(this.loop);
   }
   /**
-   * Render-on-demand loop (M6.3): runs only while the user is interacting or
-   * the damping tail is still settling. `controls.update()` returns true when
-   * the camera actually moved; once movement stops and no pointer is down the
-   * chain sleeps and the next paint comes from requestRender(). While a
-   * pointer is down the chain stays warm even if the camera momentarily stops:
-   * OrbitControls accumulates drag deltas without calling update(), so nothing
-   * else could wake the loop — 'end' always fires on pointerup/pointercancel.
+   * Render-on-demand loop (M6.3 + WASD fly): runs only while the user is
+   * interacting (mouse orbit/pan or WASD/QE keys held) or the damping tail is
+   * still settling; otherwise sleeps at zero idle CPU.
    */
   loop = () => {
     if (this.disposed) {
       this.loopActive = false;
       return;
     }
-    const moved = this.controls.update();
+    const now = performance.now();
+    const dt = Math.min((now - (this.lastLoopTime || now)) / 1e3, 0.1);
+    this.lastLoopTime = now;
+    const keyMoved = this.applyKeyboardMove(dt);
+    const moved = this.controls.update() || keyMoved;
     this.renderer.render(this.scene, this.camera);
     if (moved) {
       this.idleFrames = 0;
@@ -34928,12 +34948,97 @@ var SprueViewer = class {
       return;
     }
     this.idleFrames += 1;
-    if (!this.interacting && this.idleFrames > 4) {
+    if (!this.interacting && this.pressedKeys.size === 0 && this.idleFrames > 4) {
       this.loopActive = false;
       return;
     }
     this.rafId = requestAnimationFrame(this.loop);
   };
+  static isEditableTarget(target) {
+    const el = target;
+    if (!el || typeof el.tagName !== "string") return false;
+    const tag = el.tagName.toUpperCase();
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+    return el.isContentEditable === true;
+  }
+  handleKeyDown(ev) {
+    if (this.disposed || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    if (_SprueViewer.isEditableTarget(ev.target)) return;
+    const k = ev.key.toLowerCase();
+    if (k === "r") {
+      ev.preventDefault();
+      this.resetView();
+      return;
+    }
+    if (k === "f") {
+      ev.preventDefault();
+      this.frameSelection();
+      return;
+    }
+    if (k === "w" || k === "a" || k === "s" || k === "d" || k === "q" || k === "e" || k === "c" || k === "shift" || k === " " || k === "arrowup" || k === "arrowdown" || k === "arrowleft" || k === "arrowright") {
+      if ((k === " " || k.startsWith("arrow")) && document.activeElement !== this.renderer.domElement) return;
+      ev.preventDefault();
+      this.pressedKeys.add(k);
+      this.clearHover();
+      this.ensureLoop();
+    }
+  }
+  handleKeyUp(ev) {
+    this.pressedKeys.delete(ev.key.toLowerCase());
+  }
+  /** Camera-relative WASD/QE movement scaled to current orbit distance. */
+  applyKeyboardMove(dt) {
+    if (this.pressedKeys.size === 0 || dt <= 0) return false;
+    const forward = new Vector3();
+    this.camera.getWorldDirection(forward);
+    const right = new Vector3().crossVectors(forward, this.camera.up).normalize();
+    const up = new Vector3(0, 1, 0);
+    const delta = new Vector3();
+    if (this.pressedKeys.has("w") || this.pressedKeys.has("arrowup")) delta.add(forward);
+    if (this.pressedKeys.has("s") || this.pressedKeys.has("arrowdown")) delta.sub(forward);
+    if (this.pressedKeys.has("d") || this.pressedKeys.has("arrowright")) delta.add(right);
+    if (this.pressedKeys.has("a") || this.pressedKeys.has("arrowleft")) delta.sub(right);
+    if (this.pressedKeys.has("e") || this.pressedKeys.has(" ")) delta.add(up);
+    if (this.pressedKeys.has("q") || this.pressedKeys.has("c")) delta.sub(up);
+    if (delta.lengthSq() === 0) return false;
+    delta.normalize();
+    const dist = this.camera.position.distanceTo(this.controls.target);
+    const boost = this.pressedKeys.has("shift") ? 3 : 1;
+    const step = Math.max(dist * 0.9, 20) * boost * dt;
+    delta.multiplyScalar(step);
+    this.camera.position.add(delta);
+    this.controls.target.add(delta);
+    return true;
+  }
+  /** Frame the currently selected mesh (F key), or full model if none selected. */
+  frameSelection() {
+    if (this.disposed) return;
+    const targetObj = this.selectedMesh ?? this.modelRoot;
+    const bbox = new Box3().setFromObject(targetObj);
+    if (bbox.isEmpty()) return;
+    this.frameCamera(bbox);
+    this.hasFramed = true;
+    this.requestRender();
+  }
+  /** Double-click any surface to re-center OrbitControls target on that point. */
+  handleFocusPick(ev) {
+    if (this.disposed || this.modelRoot.children.length === 0) return;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const ndc = new Vector2(
+      (ev.clientX - rect.left) / rect.width * 2 - 1,
+      -((ev.clientY - rect.top) / rect.height) * 2 + 1
+    );
+    this.raycaster.setFromCamera(ndc, this.camera);
+    const hits = this.raycaster.intersectObject(this.modelRoot, true);
+    const hit = hits.find((h) => h.object.isMesh);
+    if (!hit) return;
+    const shift = hit.point.clone().sub(this.controls.target);
+    this.controls.target.copy(hit.point);
+    this.camera.position.add(shift.multiplyScalar(0.5));
+    this.controls.update();
+    this.ensureLoop();
+  }
   /** Batch a single paint for changes that do not move the camera. */
   requestRender() {
     if (this.disposed || this.renderRafId !== 0) return;
@@ -35096,7 +35201,8 @@ var SprueViewer = class {
     const px = ev.deltaMode === 1 ? ev.deltaY * 16 : ev.deltaMode === 2 ? ev.deltaY * 100 : ev.deltaY;
     const notches = Math.max(-4, Math.min(4, px / 100));
     if (notches === 0) return;
-    const factor = Math.pow(1.08, notches);
+    const stepBase = ev.shiftKey ? 1.03 : 1.12;
+    const factor = Math.pow(stepBase, notches);
     const offset = this.camera.position.clone().sub(this.controls.target);
     const before = offset.length();
     const after = Math.max(this.controls.minDistance, Math.min(this.controls.maxDistance, before * factor));
@@ -35173,7 +35279,7 @@ var SprueViewer = class {
   }
   // ------------------------------------------------------- M8a hover overlay
   scheduleHover(ev) {
-    if (this.disposed || this.interacting || this.modelRoot.children.length === 0) return;
+    if (this.disposed || this.interacting || this.pressedKeys.size > 0 || this.modelRoot.children.length === 0) return;
     this.pendingHoverEv = ev;
     if (this.hoverRafId) return;
     this.hoverRafId = requestAnimationFrame(() => {
@@ -35321,11 +35427,16 @@ var SprueViewer = class {
     cancelAnimationFrame(this.renderRafId);
     cancelAnimationFrame(this.hoverRafId);
     this.loopActive = false;
+    this.pressedKeys.clear();
     this.renderer.domElement.removeEventListener("click", this.onClick);
+    this.renderer.domElement.removeEventListener("dblclick", this.onDblClick);
     this.renderer.domElement.removeEventListener("pointerdown", this.onPointerDown);
     this.renderer.domElement.removeEventListener("pointermove", this.onPointerMove);
     this.renderer.domElement.removeEventListener("pointerleave", this.onPointerLeave);
     this.renderer.domElement.removeEventListener("wheel", this.onWheel);
+    globalThis.removeEventListener?.("keydown", this.onKeyDown);
+    globalThis.removeEventListener?.("keyup", this.onKeyUp);
+    globalThis.removeEventListener?.("blur", this.onWindowBlur);
     this.controls.removeEventListener("start", this.onControlsStart);
     this.controls.removeEventListener("end", this.onControlsEnd);
     this.controls.removeEventListener("change", this.onControlsChange);

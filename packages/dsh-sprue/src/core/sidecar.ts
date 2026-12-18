@@ -309,7 +309,7 @@ export interface ViewReceipt extends RawReceipt {
 /**
  * Render the four canonical Dust views (A/B/C/D) of an uploaded .glb/.stl
  * via sidecar/render-views.py. Canonical angles (research doc):
- * A: az 45° el +35.26° · B: az 225° el +35.26° · C: az 135° el −35.26° · D: az 315° el −35.26°
+ * A: az 45° el +30° · B: az 225° el +30° · C: az 135° el +15° · D: az 315° el +60°
  */
 export async function renderGlbViews(
   inputPath: string,
