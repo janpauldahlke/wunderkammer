@@ -9,12 +9,14 @@
  * - Collapsible Cues & Shots drawer (mute / delete) + 1-click 10 ms Check linter.
  */
 import * as React from 'react'
-import type {
-  CameraMode,
-  ReelCheckReport,
-  ReelSpec,
-  ReelStatePayload,
+import {
+  round1,
+  type CameraMode,
+  type ReelCheckReport,
+  type ReelSpec,
+  type ReelStatePayload,
 } from '../shared/types.ts'
+import { resolveShotWindow } from '../core/camera.ts'
 import { ReelStage } from './stage.ts'
 
 const SPEEDS = [0.5, 1, 2] as const
@@ -171,12 +173,15 @@ export function ReelPane(): React.JSX.Element {
   const stageRef = React.useRef<ReelStage | null>(null)
   const loadedStampRef = React.useRef<string>('')
   const loadedReelKeyRef = React.useRef<string>('')
+  const loadedStepKeyRef = React.useRef<string>('')
+  const fetchSeqRef = React.useRef<number>(0)
 
   const [state, setState] = React.useState<ReelStatePayload | null>(null)
   const [playing, setPlaying] = React.useState(true)
   const [loop, setLoop] = React.useState(true)
   const [speedIdx, setSpeedIdx] = React.useState(1)
   const [tickModeIdx, setTickModeIdx] = React.useState(0)
+  const [tickOverride, setTickOverride] = React.useState<number | null | undefined>(undefined)
   const [cameraMode, setCameraMode] = React.useState<CameraMode>('free')
   const [timeS, setTimeS] = React.useState(0)
   const [activeShotId, setActiveShotId] = React.useState<string | null>(null)
@@ -204,11 +209,12 @@ export function ReelPane(): React.JSX.Element {
   }, [])
 
   const fetchState = React.useCallback(async () => {
+    const seq = ++fetchSeqRef.current
     try {
       const res = await fetch('/api/reel/state', { cache: 'no-store' })
-      if (!res.ok) return
+      if (!res.ok || seq !== fetchSeqRef.current) return
       const payload = (await res.json()) as ReelStatePayload
-      if (!payload.ok) return
+      if (!payload.ok || seq !== fetchSeqRef.current) return
       setState(payload)
 
       const stage = stageRef.current
@@ -221,21 +227,29 @@ export function ReelPane(): React.JSX.Element {
           `/api/reel/glb?scene=${encodeURIComponent(payload.scene)}&v=${encodeURIComponent(payload.buildStamp ?? '')}`,
           { cache: 'no-store' },
         )
-        if (glbRes.ok) {
+        if (glbRes.ok && seq === fetchSeqRef.current) {
           const buf = await glbRes.arrayBuffer()
+          if (seq !== fetchSeqRef.current) return
           await stage.loadGlb(buf)
           loadedStampRef.current = stampKey
         }
       }
 
+      if (seq !== fetchSeqRef.current) return
+
       // Recompile AnimationClip only when reel changed
-      const reelKey = `${payload.scene}:${payload.reel.name}:${payload.reel.updatedAt}:${payload.reel.cues.length}:${payload.reel.shots.length}:${payload.reel.stepFps ?? ''}:${payload.reel.bpm ?? ''}`
+      const r = payload.reel
+      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ''}:${r.bpm ?? ''}:${r.jitterMm ?? ''}:${r.jitterDeg ?? ''}`
       if (reelKey !== loadedReelKeyRef.current) {
-        stage.setReel(payload.reel)
-        setLoop(payload.reel.loop)
-        if (payload.reel.stepFps) {
-          const hit = TICK_MODES.findIndex((m) => m.fps === payload.reel.stepFps)
-          if (hit >= 0) setTickModeIdx(hit)
+        stage.setReel(r)
+        setLoop(r.loop)
+        const stepKey = `${r.name}:${r.stepFps ?? ''}`
+        if (stepKey !== loadedStepKeyRef.current) {
+          loadedStepKeyRef.current = stepKey
+          setTickOverride(undefined)
+          const specFps = typeof r.stepFps === 'number' && r.stepFps > 0 ? r.stepFps : null
+          const hit = TICK_MODES.findIndex((m) => m.fps === specFps)
+          setTickModeIdx(hit >= 0 ? hit : 0)
         }
         loadedReelKeyRef.current = reelKey
       }
@@ -323,6 +337,12 @@ export function ReelPane(): React.JSX.Element {
 
   const reel = state?.reel
   const durationS = reel?.durationS ?? 12
+  const effectiveStepFps =
+    tickOverride !== undefined
+      ? tickOverride
+      : typeof reel?.stepFps === 'number' && reel.stepFps > 0
+        ? reel.stepFps
+        : null
   const reelNames = React.useMemo(() => {
     const set = new Set<string>(['idle'])
     for (const r of state?.reels ?? []) set.add(r.name)
@@ -381,7 +401,7 @@ export function ReelPane(): React.JSX.Element {
         <div ref={stageContainerRef} style={{ width: '100%', height: '100%' }} />
         <div style={s.hudPill}>
           {cameraMode === 'director' ? `🎬 ${activeShotId ?? 'Director Cut'}` : '🌐 Free Orbit'}
-          {TICK_MODES[tickModeIdx]?.fps ? ` · 🎞 ${TICK_MODES[tickModeIdx]!.label}` : reel?.stepFps ? ` · 🎞 ${reel.stepFps} fps` : ''}
+          {effectiveStepFps ? ` · 🎞 ${effectiveStepFps} fps` : ''}
           {reel?.bpm ? ` · ♩ ${reel.bpm} bpm` : ''}
           {reel ? ` · ${reel.cues.length} cues · ${reel.shots.length} shots` : ''}
         </div>
@@ -443,15 +463,17 @@ export function ReelPane(): React.JSX.Element {
           </button>
           <button
             type="button"
-            style={TICK_MODES[tickModeIdx]?.fps ? s.btnActive : s.btn}
+            style={effectiveStepFps ? s.btnActive : s.btn}
             onClick={() => {
               const nextIdx = (tickModeIdx + 1) % TICK_MODES.length
+              const nextFps = TICK_MODES[nextIdx]!.fps
               setTickModeIdx(nextIdx)
-              stageRef.current?.setStepFps(TICK_MODES[nextIdx]!.fps)
+              setTickOverride(nextFps)
+              stageRef.current?.setStepFps(nextFps)
             }}
             title="Toggle Stop-Motion master tick (Smooth 60 FPS / 12 fps on twos / 8 fps / 6 fps)"
           >
-            🎞 {TICK_MODES[tickModeIdx]!.label}
+            🎞 {effectiveStepFps ? `${effectiveStepFps} fps` : 'Smooth'}
           </button>
           <button type="button" style={s.btn} onClick={() => stageRef.current?.resetView()}>
             Reset
@@ -470,20 +492,24 @@ export function ReelPane(): React.JSX.Element {
 
         {reel && reel.shots.length > 0 && (
           <div style={s.shotStrip}>
-            {reel.shots.map((sh) => (
-              <button
-                key={sh.id}
-                type="button"
-                style={activeShotId === sh.id ? s.btnActive : s.btn}
-                onClick={() => {
-                  stageRef.current?.seek(sh.t[0])
-                  stageRef.current?.setCameraMode('director')
-                }}
-                title={`${sh.move} on ${Array.isArray(sh.subject) ? 'point' : sh.subject} (${sh.t[0]}–${sh.t[1]}s)`}
-              >
-                {sh.id}
-              </button>
-            ))}
+            {reel.shots.map((sh) => {
+              const [t0, t1] = resolveShotWindow(sh, reel)
+              const beatSuffix = Array.isArray(sh.beats) && sh.beats.length >= 2 ? `, beats ${sh.beats[0]}–${sh.beats[1]}` : ''
+              return (
+                <button
+                  key={sh.id}
+                  type="button"
+                  style={activeShotId === sh.id ? s.btnActive : s.btn}
+                  onClick={() => {
+                    stageRef.current?.seek(t0)
+                    stageRef.current?.setCameraMode('director')
+                  }}
+                  title={`${sh.move} on ${Array.isArray(sh.subject) ? 'point' : sh.subject} (${round1(t0)}–${round1(t1)}s${beatSuffix})`}
+                >
+                  {sh.id}
+                </button>
+              )
+            })}
           </div>
         )}
       </div>
@@ -520,7 +546,12 @@ export function ReelPane(): React.JSX.Element {
           {reel.cues.map((c) => (
             <div key={c.id} style={{ ...s.rowItem, opacity: c.muted ? 0.45 : 1 }}>
               <span>
-                <strong>{c.id}</strong> · {c.verb} → <code>{c.target}</code>
+                <strong>{c.id}</strong> · {c.verb} →{' '}
+                <code>
+                  {c.verb === 'hand_lock'
+                    ? `${typeof c.from === 'string' ? c.from : (c.target ?? '')} ↔ ${Array.isArray(c.to) ? `[${c.to.join(',')}]` : (c.to ?? '')}`
+                    : (c.target ?? c.actor ?? '')}
+                </code>
               </span>
               <span style={{ display: 'flex', gap: 4 }}>
                 <button
@@ -551,39 +582,43 @@ export function ReelPane(): React.JSX.Element {
             </div>
           ))}
 
-          {reel.shots.map((sh) => (
-            <div key={sh.id} style={{ ...s.rowItem, opacity: sh.muted ? 0.45 : 1 }}>
-              <span>
-                🎬 <strong>{sh.id}</strong> · {sh.move} [{sh.t[0]}–{sh.t[1]}s]
-              </span>
-              <span style={{ display: 'flex', gap: 4 }}>
-                <button
-                  type="button"
-                  style={s.btn}
-                  onClick={() =>
-                    void persistSpec({
-                      ...reel,
-                      shots: reel.shots.map((x) => (x.id === sh.id ? { ...x, muted: !x.muted } : x)),
-                    })
-                  }
-                >
-                  {sh.muted ? 'Unmute' : 'Mute'}
-                </button>
-                <button
-                  type="button"
-                  style={s.btn}
-                  onClick={() =>
-                    void persistSpec({
-                      ...reel,
-                      shots: reel.shots.filter((x) => x.id !== sh.id),
-                    })
-                  }
-                >
-                  ✕
-                </button>
-              </span>
-            </div>
-          ))}
+          {reel.shots.map((sh) => {
+            const [t0, t1] = resolveShotWindow(sh, reel)
+            const beatSuffix = Array.isArray(sh.beats) && sh.beats.length >= 2 ? ` · b${sh.beats[0]}–${sh.beats[1]}` : ''
+            return (
+              <div key={sh.id} style={{ ...s.rowItem, opacity: sh.muted ? 0.45 : 1 }}>
+                <span>
+                  🎬 <strong>{sh.id}</strong> · {sh.move} [{round1(t0)}–{round1(t1)}s{beatSuffix}]
+                </span>
+                <span style={{ display: 'flex', gap: 4 }}>
+                  <button
+                    type="button"
+                    style={s.btn}
+                    onClick={() =>
+                      void persistSpec({
+                        ...reel,
+                        shots: reel.shots.map((x) => (x.id === sh.id ? { ...x, muted: !x.muted } : x)),
+                      })
+                    }
+                  >
+                    {sh.muted ? 'Unmute' : 'Mute'}
+                  </button>
+                  <button
+                    type="button"
+                    style={s.btn}
+                    onClick={() =>
+                      void persistSpec({
+                        ...reel,
+                        shots: reel.shots.filter((x) => x.id !== sh.id),
+                      })
+                    }
+                  >
+                    ✕
+                  </button>
+                </span>
+              </div>
+            )
+          })}
         </div>
       )}
     </div>

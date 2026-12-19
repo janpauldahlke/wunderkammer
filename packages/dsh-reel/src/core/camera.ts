@@ -121,7 +121,7 @@ function applyAutoClearance(
   target: Vec3,
   frame: ReelFrame,
   groundZ: number,
-  subjectPath: string | null,
+  subjectRootPath: string | null,
 ): { eye: Vec3; nudged: boolean } {
   let out: Vec3 = [...eye]
   let nudged = false
@@ -131,7 +131,8 @@ function applyAutoClearance(
     nudged = true
   }
   for (const [path, pose] of frame.actors) {
-    if (path === subjectPath) continue
+    if (!pose.visible) continue
+    if (subjectRootPath && (path === subjectRootPath || pose.rootPath === subjectRootPath)) continue
     const b = pose.worldBboxMm
     const margin = Math.min(200, Math.max(20, bboxRadius(b) * 0.08))
     if (pointInsideExpandedBox(out, b, margin)) {
@@ -152,10 +153,27 @@ function applyAutoClearance(
 }
 
 export function resolveShotWindow(shot: ReelShot, spec: Pick<ReelSpec, 'durationS' | 'bpm'>): [number, number] {
-  if (Array.isArray(shot.t) && shot.t.length >= 2) {
+  if (
+    Array.isArray(shot.t) &&
+    shot.t.length >= 2 &&
+    typeof shot.t[0] === 'number' &&
+    Number.isFinite(shot.t[0]) &&
+    typeof shot.t[1] === 'number' &&
+    Number.isFinite(shot.t[1])
+  ) {
     return [shot.t[0], Math.max(shot.t[0] + 1e-4, shot.t[1])]
   }
-  if (Array.isArray(shot.beats) && shot.beats.length >= 2 && typeof spec.bpm === 'number' && spec.bpm > 0) {
+  if (
+    Array.isArray(shot.beats) &&
+    shot.beats.length >= 2 &&
+    typeof shot.beats[0] === 'number' &&
+    Number.isFinite(shot.beats[0]) &&
+    typeof shot.beats[1] === 'number' &&
+    Number.isFinite(shot.beats[1]) &&
+    typeof spec.bpm === 'number' &&
+    Number.isFinite(spec.bpm) &&
+    spec.bpm > 0
+  ) {
     const t0 = beatToSeconds(shot.beats[0], spec.bpm)
     const t1 = beatToSeconds(shot.beats[1], spec.bpm)
     return [t0, Math.max(t0 + 1e-4, t1)]
@@ -286,7 +304,9 @@ export function evaluateCameraAt(
       eye = sphericalEye(target, baseDist, baseAz, baseEl)
   }
 
-  const cleared = applyAutoClearance(eye, target, frame, groundZ, startSub.actorPath)
+  const subjectRootPath =
+    startSub.actorPath ? (hierarchy.byName.get(startSub.actorPath)?.rootPath ?? startSub.actorPath) : null
+  const cleared = applyAutoClearance(eye, target, frame, groundZ, subjectRootPath)
   return {
     shotId: shot.id,
     eyeMm: cleared.eye,

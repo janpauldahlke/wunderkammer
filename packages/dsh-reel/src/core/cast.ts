@@ -10,6 +10,7 @@ import {
   round1,
   type BboxMm,
   type CastActor,
+  type CastAnchor,
   type CastJoint,
   type CastLight,
   type CastSheet,
@@ -30,6 +31,7 @@ interface GltfMesh {
 
 interface GltfJointExtra {
   name?: string
+  role?: string
   kind?: string
   type?: string
   axis?: number[] | string
@@ -37,6 +39,12 @@ interface GltfJointExtra {
   limits?: number[]
   follows?: string
   ratio?: number
+}
+
+interface GltfAnchorExtra {
+  name?: string
+  role?: string
+  normal?: number[] | string
 }
 
 interface GltfNode {
@@ -48,7 +56,11 @@ interface GltfNode {
   rotation?: number[]
   scale?: number[]
   extensions?: { KHR_lights_punctual?: { light?: number } }
-  extras?: { s3d_joint?: GltfJointExtra | GltfJointExtra[] }
+  extras?: {
+    s3d_joint?: GltfJointExtra | GltfJointExtra[]
+    s3d_anchor?: GltfAnchorExtra | GltfAnchorExtra[]
+    role?: string
+  }
 }
 
 interface GltfLightDef {
@@ -90,26 +102,66 @@ export interface ParsedActorNode {
   children: ParsedActorNode[]
   /** Unioned rest world bbox in Sand3D mm (self + all descendants). */
   bboxMm: BboxMm
-  /** Rest world bbox of THIS node's own mesh (null for pure group nodes). */
+  /** Rest world bbox of THIS node's own mesh (null for pure group/anchor nodes). */
   directMeshBboxMm: BboxMm | null
   centerMm: Vec3
   sizeMm: Vec3
   originMm: Vec3
   joints: string[]
+  /** Optional semantic IK/contact role (from s3d_anchor.role, extras.role, or inferred). */
+  role?: string | null
+  /** True for explicit IK/contact anchor nodes (e.g. grip_l/r, sole_l/r, s3d_anchor). */
+  isAnchor?: boolean
+  /** Optional rest contact/palm normal in Sand3D z-up coordinates (from s3d_anchor.normal). */
+  anchorNormal?: Vec3 | null
 }
 
 export interface ParsedGlbHierarchy {
   totalBboxMm: BboxMm | null
   totalMeshCount: number
   topActors: ParsedActorNode[]
-  /** Lookup by full path AND by unique leaf nodeName. */
+  /** Lookup by full path AND by unique leaf nodeName / anchor name. */
   byName: Map<string, ParsedActorNode>
   /** Lookup joint metadata by joint name. */
   jointByName: Map<string, CastJoint>
   /** Lookup actor node owning a given s3d_joint name. */
   nodeByJointName: Map<string, ParsedActorNode>
+  /** Explicit IK/contact anchor metadata (e.g. grip_l/r, sole_l/r, s3d_anchor). */
+  anchors: CastAnchor[]
   lights: CastLight[]
   joints: CastJoint[]
+}
+
+const ANCHOR_NODE_NAME_RE = /(?:^|[_/-])(grip|sole|anchor|socket|palm_anchor)(?:$|[_/-]|[lr0-9])/i
+const EXPLICIT_RIG_ANCHOR_RE = /(?:^|[_/-])(grip|sole)_[lr]$/i
+
+function parseNormalVec3(raw: number[] | string | undefined): Vec3 | null {
+  if (Array.isArray(raw) && raw.length >= 3) {
+    const x = Number(raw[0])
+    const y = Number(raw[1])
+    const z = Number(raw[2])
+    const len = Math.hypot(x, y, z)
+    if (Number.isFinite(len) && len > 1e-6) {
+      return [nz(x / len), nz(y / len), nz(z / len)]
+    }
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toUpperCase()
+    const sign = clean.startsWith('-') ? -1 : 1
+    const ch = clean.replace(/^[+-]/, '')
+    if (ch === 'X') return [sign, 0, 0]
+    if (ch === 'Y') return [0, sign, 0]
+    if (ch === 'Z') return [0, 0, sign]
+  }
+  return null
+}
+
+function inferAnchorRoleFromName(nodeName: string): string | null {
+  const mGrip = nodeName.match(/(?:^|[_/-])grip_([lr])$/i)
+  if (mGrip) return `hand_${mGrip[1]!.toLowerCase()}.grip`
+  const mSole = nodeName.match(/(?:^|[_/-])sole_([lr])$/i)
+  if (mSole) return `foot_${mSole[1]!.toLowerCase()}.sole`
+  return null
 }
 
 const MAX_CAST_ACTORS = 40
@@ -326,6 +378,11 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
     directMeshBboxMm: BboxMm | null
     joints: string[]
     ownJoints: CastJoint[]
+    role: string | null
+    isAnchor: boolean
+    anchorName: string | null
+    anchorNormal: Vec3 | null
+    hasStructuralDescendant: boolean
     children: BuiltNode[]
   }
 
@@ -378,10 +435,12 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
         : typeof j.axis === 'string'
           ? j.axis
           : null
+      const role = typeof j.role === 'string' && j.role.trim() ? j.role.trim() : null
       nodeJointNames.push(jName)
       const cj: CastJoint = {
         name: jName,
         node: nodeName,
+        ...(role ? { role } : {}),
         kind: j.kind ?? j.type ?? null,
         axis,
         range,
@@ -392,6 +451,17 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
       ownJoints.push(cj)
       joints.push(cj)
     }
+
+    // Anchors & roles (s3d.anchor(..., role="hand_l.grip") or explicit grip_l/sole_l nodes)
+    const rawAnchor = node.extras?.s3d_anchor
+    const firstAnchor = Array.isArray(rawAnchor) ? rawAnchor[0] : rawAnchor
+    const extraRole =
+      (typeof firstAnchor?.role === 'string' && firstAnchor.role.trim()) ||
+      (typeof node.extras?.role === 'string' && node.extras.role.trim()) ||
+      null
+    const anchorName =
+      typeof firstAnchor?.name === 'string' && firstAnchor.name.trim() ? firstAnchor.name.trim() : null
+    const anchorNormal = parseNormalVec3(firstAnchor?.normal)
 
     let bboxMm: BboxMm | null = null
     let directMeshBboxMm: BboxMm | null = null
@@ -409,17 +479,34 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
     }
 
     const builtChildren: BuiltNode[] = []
+    let hasStructuralDescendant = false
     for (const childIdx of node.children ?? []) {
       const built = buildSubtree(childIdx, world)
       if (built) {
         builtChildren.push(built)
         meshCount += built.meshCount
         if (built.bboxMm) bboxMm = bboxMm ? unionBbox(bboxMm, built.bboxMm) : built.bboxMm
+        if (built.isAnchor || built.ownJoints.length > 0 || built.hasStructuralDescendant) {
+          hasStructuralDescendant = true
+        }
         for (const jn of built.joints) {
           if (!nodeJointNames.includes(jn)) nodeJointNames.push(jn)
         }
       }
     }
+
+    const isTinyHelperMesh =
+      directMeshBboxMm !== null &&
+      Math.max(
+        directMeshBboxMm.max[0] - directMeshBboxMm.min[0],
+        directMeshBboxMm.max[1] - directMeshBboxMm.min[1],
+        directMeshBboxMm.max[2] - directMeshBboxMm.min[2],
+      ) <= 18
+    const isAnchor =
+      Boolean(firstAnchor) ||
+      (bboxMm === null && (extraRole !== null || ANCHOR_NODE_NAME_RE.test(nodeName))) ||
+      (EXPLICIT_RIG_ANCHOR_RE.test(nodeName) && (bboxMm === null || isTinyHelperMesh))
+    const role = extraRole ?? (isAnchor ? inferAnchorRoleFromName(nodeName) : null)
 
     return {
       nodeIdx,
@@ -431,6 +518,11 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
       directMeshBboxMm,
       joints: nodeJointNames,
       ownJoints,
+      role,
+      isAnchor,
+      anchorName,
+      anchorNormal,
+      hasStructuralDescendant,
       children: builtChildren,
     }
   }
@@ -468,10 +560,13 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
   const byName = new Map<string, ParsedActorNode>()
   const jointByName = new Map<string, CastJoint>()
   const nodeByJointName = new Map<string, ParsedActorNode>()
+  const anchors: CastAnchor[] = []
   const leafCounts = new Map<string, number>()
 
   const countLeaves = (bn: BuiltNode) => {
-    if (bn.bboxMm) leafCounts.set(bn.nodeName, (leafCounts.get(bn.nodeName) ?? 0) + 1)
+    if (bn.bboxMm || bn.isAnchor || bn.ownJoints.length > 0 || bn.hasStructuralDescendant) {
+      leafCounts.set(bn.nodeName, (leafCounts.get(bn.nodeName) ?? 0) + 1)
+    }
     for (const c of bn.children) countLeaves(c)
   }
   for (const r of builtRoots) countLeaves(r)
@@ -482,7 +577,7 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
     rootPath: string | null,
     depth: number,
   ): ParsedActorNode | null => {
-    if (!bn.bboxMm) return null
+    if (!bn.bboxMm && !bn.isAnchor && bn.ownJoints.length === 0 && !bn.hasStructuralDescendant) return null
     const path = parentPath ? `${parentPath}/${bn.nodeName}` : bn.nodeName
     const topRoot = rootPath ?? path
     const childActors: ParsedActorNode[] = []
@@ -490,6 +585,7 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
       const fin = finalize(c, path, topRoot, depth + 1)
       if (fin) childActors.push(fin)
     }
+    const effectiveBbox: BboxMm = bn.bboxMm ?? { min: [...bn.originMm], max: [...bn.originMm] }
     const actor: ParsedActorNode = {
       path,
       rootPath: topRoot,
@@ -498,21 +594,37 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
       depth,
       meshCount: bn.meshCount,
       children: childActors,
-      bboxMm: bn.bboxMm,
-      directMeshBboxMm: bn.directMeshBboxMm,
-      centerMm: bboxCenter(bn.bboxMm),
-      sizeMm: bboxSize(bn.bboxMm),
+      bboxMm: effectiveBbox,
+      directMeshBboxMm: bn.isAnchor ? null : bn.directMeshBboxMm,
+      centerMm: bn.isAnchor ? [...bn.originMm] : bboxCenter(effectiveBbox),
+      sizeMm: bn.isAnchor ? [0, 0, 0] : bboxSize(effectiveBbox),
       originMm: bn.originMm,
       joints: bn.joints,
+      ...(bn.role ? { role: bn.role } : {}),
+      ...(bn.isAnchor ? { isAnchor: true } : {}),
+      ...(bn.anchorNormal ? { anchorNormal: bn.anchorNormal } : {}),
     }
     byName.set(path, actor)
     if (!byName.has(bn.nodeName)) {
       byName.set(bn.nodeName, actor)
     }
+    if (bn.anchorName && !byName.has(bn.anchorName)) {
+      byName.set(bn.anchorName, actor)
+    }
     for (const cj of bn.ownJoints) {
       cj.nodePath = path
       jointByName.set(cj.name, cj)
       nodeByJointName.set(cj.name, actor)
+    }
+    if (bn.isAnchor) {
+      anchors.push({
+        name: bn.anchorName ?? bn.nodeName,
+        nodePath: path,
+        rootPath: topRoot,
+        role: bn.role,
+        positionMm: bn.originMm,
+        ...(bn.anchorNormal ? { normal: bn.anchorNormal } : {}),
+      })
     }
     return actor
   }
@@ -521,7 +633,7 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
   let totalBboxMm: BboxMm | null = null
   for (const r of builtRoots) {
     const fin = finalize(r, null, null, 0)
-    if (fin) {
+    if (fin && fin.meshCount > 0) {
       topActors.push(fin)
       totalBboxMm = totalBboxMm ? unionBbox(totalBboxMm, fin.bboxMm) : fin.bboxMm
     }
@@ -534,6 +646,7 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
     byName,
     jointByName,
     nodeByJointName,
+    anchors,
     lights,
     joints,
   }
@@ -593,5 +706,6 @@ export function buildCastSheet(
     actors: capped.map(toCastActor),
     lights: hierarchy.lights,
     joints: hierarchy.joints,
+    ...(hierarchy.anchors.length > 0 ? { anchors: hierarchy.anchors } : {}),
   }
 }

@@ -23,8 +23,11 @@ import {
   type CastJoint,
   type EaseKind,
   type HandLinkSpec,
+  type HandLockMode,
+  type HandPresetName,
   type InterpKind,
   type MoveWaypoint,
+  type PoseFrameKeyframe,
   type PoseKey,
   type ReelCue,
   type ReelSpec,
@@ -33,6 +36,12 @@ import {
   type WaypointAnchor,
 } from '../shared/types.ts'
 import type { ParsedActorNode, ParsedGlbHierarchy } from './cast.ts'
+import {
+  discoverArmChain,
+  expandPoseFrameJoints,
+  solveHandLock,
+  type ArmIkPoseAccess,
+} from './ik.ts'
 
 export type Mat4 = number[]
 
@@ -87,6 +96,10 @@ export interface ActiveHandLink {
   fromPath: string
   toPath: string
   maxDriftMm: number
+  /** Exact evaluated grip world point (when available from hand_lock). */
+  fromPointMm?: Vec3
+  /** Exact evaluated target world point (including local offsetMm when available from hand_lock). */
+  targetPointMm?: Vec3
 }
 
 export interface ReelFrame {
@@ -340,26 +353,67 @@ function resolveAnchor(actor: ParsedActorNode, anchor: WaypointAnchor = 'bottom'
 
 export function resolveCueWindow(cue: ReelCue, spec: Pick<ReelSpec, 'durationS' | 'bpm'>): [number, number] {
   const durationS = Math.max(0.1, spec.durationS)
-  if (typeof cue.t === 'number') {
+  if (typeof cue.t === 'number' && Number.isFinite(cue.t)) {
     return [cue.t, cue.t + 1e-6]
   }
-  if (Array.isArray(cue.t)) {
-    const start = cue.t[0] ?? 0
-    const end = cue.t[1] ?? durationS
+  if (Array.isArray(cue.t) && cue.t.length >= 1) {
+    const start = typeof cue.t[0] === 'number' && Number.isFinite(cue.t[0]) ? cue.t[0] : 0
+    const end = typeof cue.t[1] === 'number' && Number.isFinite(cue.t[1]) ? cue.t[1] : durationS
     return [start, Math.max(start + 1e-6, end)]
   }
-  if (cue.beats !== undefined && typeof spec.bpm === 'number' && spec.bpm > 0) {
-    if (typeof cue.beats === 'number') {
+  if (cue.beats !== undefined && typeof spec.bpm === 'number' && Number.isFinite(spec.bpm) && spec.bpm > 0) {
+    if (typeof cue.beats === 'number' && Number.isFinite(cue.beats)) {
       const s = beatToSeconds(cue.beats, spec.bpm)
       return [s, s + 1e-6]
     }
-    if (Array.isArray(cue.beats)) {
-      const start = beatToSeconds(cue.beats[0] ?? 0, spec.bpm)
-      const end = beatToSeconds(cue.beats[1] ?? 0, spec.bpm)
+    if (Array.isArray(cue.beats) && cue.beats.length >= 1) {
+      const b0 = typeof cue.beats[0] === 'number' && Number.isFinite(cue.beats[0]) ? cue.beats[0] : 0
+      const b1 = typeof cue.beats[1] === 'number' && Number.isFinite(cue.beats[1]) ? cue.beats[1] : b0
+      const start = beatToSeconds(b0, spec.bpm)
+      const end = cue.beats.length >= 2 ? beatToSeconds(b1, spec.bpm) : durationS
       return [start, Math.max(start + 1e-6, end)]
     }
   }
   return [0, durationS]
+}
+
+function resolvePoseFrameTime(fr: PoseFrameKeyframe, spec: Pick<ReelSpec, 'bpm'>): number {
+  if (typeof fr.t === 'number' && Number.isFinite(fr.t)) return fr.t
+  if (
+    typeof fr.beats === 'number' &&
+    Number.isFinite(fr.beats) &&
+    typeof spec.bpm === 'number' &&
+    Number.isFinite(spec.bpm) &&
+    spec.bpm > 0
+  ) {
+    return beatToSeconds(fr.beats, spec.bpm)
+  }
+  return 0
+}
+
+function matTransformDir(m: Mat4, v: Vec3): Vec3 {
+  return [
+    nz(m[0]! * v[0] + m[4]! * v[1] + m[8]! * v[2]),
+    nz(m[1]! * v[0] + m[5]! * v[1] + m[9]! * v[2]),
+    nz(m[2]! * v[0] + m[6]! * v[1] + m[10]! * v[2]),
+  ]
+}
+
+interface PendingHandLock {
+  cueId: string
+  from: string
+  to: string | Vec3
+  t0: number
+  t1: number
+  mode?: HandLockMode
+  handPose?: HandPresetName
+  partnerHandPose?: HandPresetName
+  blendS?: number
+  offsetMm?: Vec3
+  pole?: Vec3
+  ease?: EaseKind
+  allowContact?: boolean
+  maxDriftMm?: number
 }
 
 function resolvePeriodS(cue: ReelCue, spec: Pick<ReelSpec, 'bpm'>, fallbackS: number): number {
@@ -731,6 +785,8 @@ export function evaluateReelAt(
 
   // Collect single-frame pose_frame cues (without `frames` array) to group by actor
   const groupedPoseFrames = new Map<string, { actorNode: ParsedActorNode; cues: ReelCue[] }>()
+  // Collect active hand_lock / active handLink Arm-IK constraints for Pass 3b
+  const pendingHandLocks: PendingHandLock[] = []
 
   const applyJointAngle = (
     node: ParsedActorNode,
@@ -796,9 +852,9 @@ export function evaluateReelAt(
           spec.bpm > 0
         ) {
           stepDurS = beatToSeconds(cue.stepBeats, spec.bpm)
-        } else if (typeof cue.fps === 'number' && cue.fps > 0) {
+        } else if (typeof cue.fps === 'number' && Number.isFinite(cue.fps) && cue.fps > 0) {
           stepDurS = 1 / cue.fps
-        } else if (typeof spec.stepFps === 'number' && spec.stepFps > 0) {
+        } else if (typeof spec.stepFps === 'number' && Number.isFinite(spec.stepFps) && spec.stepFps > 0) {
           stepDurS = 1 / spec.stepFps
         } else {
           stepDurS = 1 / 8
@@ -826,17 +882,30 @@ export function evaluateReelAt(
 
     if (cue.verb === 'light_cue') {
       if (tS < t0 || tS > t1) continue
+      const lightTarget = cue.target ?? ''
       const u = Math.max(0, Math.min(1, (tS - t0) / span))
       const eu = applyEase(u, cue.ease ?? 'linear')
-      const entry = lights.get(cue.target) ?? { name: cue.target, intensityScale: 1, colorHex: null }
+      const entry = lights.get(lightTarget) ?? { name: lightTarget, intensityScale: 1, colorHex: null }
       let scale = entry.intensityScale
       if (typeof cue.intensity === 'number') {
         scale = cue.intensity
       } else if (Array.isArray(cue.intensity) && cue.intensity.length >= 2) {
         scale = cue.intensity[0]! + (cue.intensity[1]! - cue.intensity[0]!) * eu
       }
-      if (cue.flicker && cue.flicker.periodS > 0) {
-        scale *= 1 + cue.flicker.amp * Math.sin((2 * Math.PI * (tS - t0)) / cue.flicker.periodS)
+      if (cue.flicker) {
+        const flickPeriod =
+          typeof cue.flicker.periodS === 'number' && Number.isFinite(cue.flicker.periodS) && cue.flicker.periodS > 0
+            ? cue.flicker.periodS
+            : typeof cue.flicker.periodBeats === 'number' &&
+                Number.isFinite(cue.flicker.periodBeats) &&
+                cue.flicker.periodBeats > 0 &&
+                typeof spec.bpm === 'number' &&
+                spec.bpm > 0
+              ? beatToSeconds(cue.flicker.periodBeats, spec.bpm)
+              : resolvePeriodS(cue, spec, 0)
+        if (flickPeriod > 0) {
+          scale *= 1 + cue.flicker.amp * Math.sin((2 * Math.PI * (tS - t0)) / flickPeriod)
+        }
       }
       entry.intensityScale = nz(Math.max(0, scale))
       if (typeof cue.color === 'string') {
@@ -844,15 +913,46 @@ export function evaluateReelAt(
       } else if (Array.isArray(cue.color) && cue.color.length >= 2) {
         entry.colorHex = lerpHex(cue.color[0]!, cue.color[1]!, eu)
       }
-      lights.set(cue.target, entry)
+      lights.set(lightTarget, entry)
+      continue
+    }
+
+    if (cue.verb === 'hand_lock') {
+      const fromName = typeof cue.from === 'string' && cue.from.trim() ? cue.from.trim() : (cue.target ?? '')
+      if (fromName && cue.to !== undefined && tS >= t0 && tS <= t1) {
+        const hlMode =
+          cue.mode === 'palm_to_palm' ||
+          cue.mode === 'palm_to_target' ||
+          cue.mode === 'midpoint' ||
+          cue.mode === 'follow' ||
+          cue.mode === 'position'
+            ? cue.mode
+            : undefined
+        pendingHandLocks.push({
+          cueId: cue.id,
+          from: fromName,
+          to: cue.to,
+          t0,
+          t1,
+          mode: hlMode,
+          handPose: cue.handPose,
+          partnerHandPose: cue.partnerHandPose,
+          blendS: cue.blendS,
+          offsetMm: cue.offsetMm,
+          pole: cue.pole,
+          ease: cue.ease,
+          allowContact: cue.allowContact,
+          maxDriftMm: cue.maxDriftMm,
+        })
+      }
       continue
     }
 
     if (cue.verb === 'look_at' || cue.verb === 'attach') continue
 
-    // ---- pose_frame (whole-body articulated keyframes)
+    // ---- pose_frame (whole-body articulated keyframes + handL/handR semantic presets)
     if (cue.verb === 'pose_frame') {
-      const actorName = cue.actor ?? cue.target
+      const actorName = cue.actor ?? cue.target ?? ''
       const actorRes = ensureActor(actorName)
       if (!actorRes) continue
       const { node: actorNode, pose: actorPose } = actorRes
@@ -860,21 +960,32 @@ export function evaluateReelAt(
       if (cue.footContact) actorPose.footContact = true
 
       if (Array.isArray(cue.frames) && cue.frames.length > 0) {
-        if (Array.isArray(cue.t) && tS < cue.t[0]) continue
-        const evalT = Array.isArray(cue.t) ? Math.min(tS, cue.t[1]) : tS
-        // Collect per-joint keyframe tracks across frames
+        const hasWindow = Array.isArray(cue.t) || Array.isArray(cue.beats)
+        if (hasWindow && tS < t0) continue
+        const evalT = hasWindow ? Math.min(tS, t1) : tS
+        // Collect per-joint keyframe tracks across frames (expanding handL/handR presets)
         const trackMap = new Map<string, { keys: PoseKey[]; ease?: EaseKind }>()
-        const sortedFrames = [...cue.frames].sort((a, b) => a.t - b.t)
+        const sortedFrames = [...cue.frames].sort(
+          (a, b) => resolvePoseFrameTime(a, spec) - resolvePoseFrameTime(b, spec),
+        )
         for (const fr of sortedFrames) {
-          if (!fr.joints || typeof fr.joints !== 'object') continue
-          for (const [jKey, degVal] of Object.entries(fr.joints)) {
+          const frT = resolvePoseFrameTime(fr, spec)
+          const expanded = expandPoseFrameJoints(
+            hierarchy,
+            actorNode,
+            fr.joints,
+            fr.handL,
+            fr.handR,
+            resolveScopedJoint,
+          )
+          for (const [jKey, degVal] of Object.entries(expanded)) {
             if (typeof degVal !== 'number' || !Number.isFinite(degVal)) continue
             let entry = trackMap.get(jKey)
             if (!entry) {
               entry = { keys: [], ease: fr.ease ?? cue.ease }
               trackMap.set(jKey, entry)
             }
-            entry.keys.push([fr.t, degVal])
+            entry.keys.push([frT, degVal])
           }
         }
         for (const [jKey, track] of trackMap) {
@@ -883,7 +994,7 @@ export function evaluateReelAt(
           const angle = evalPoseKeys(track.keys, evalT, track.ease ?? cue.ease, cue.interp)
           applyJointAngle(resolved.node, resolved.jointMeta, angle)
         }
-      } else if (cue.joints && typeof cue.joints === 'object') {
+      } else if ((cue.joints && typeof cue.joints === 'object') || cue.handL || cue.handR) {
         let g = groupedPoseFrames.get(actorNode.path)
         if (!g) {
           g = { actorNode, cues: [] }
@@ -1037,7 +1148,24 @@ export function evaluateReelAt(
         const hl: HandLinkSpec = cue.handLink
         const fromNode = hierarchy.byName.get(hl.from) ?? hierarchy.nodeByJointName.get(hl.from)
         const toNode = hierarchy.byName.get(hl.to) ?? hierarchy.nodeByJointName.get(hl.to)
-        if (fromNode && toNode) {
+        if (hl.active || hl.mode) {
+          pendingHandLocks.push({
+            cueId: cue.id,
+            from: hl.from,
+            to: hl.to,
+            t0,
+            t1,
+            mode: hl.mode ?? 'palm_to_palm',
+            handPose: hl.handPose,
+            partnerHandPose: hl.partnerHandPose,
+            blendS: hl.blendS ?? 0.3,
+            offsetMm: hl.offsetMm,
+            pole: hl.pole,
+            ease: cue.ease,
+            allowContact: cue.allowContact,
+            maxDriftMm: hl.maxDriftMm,
+          })
+        } else if (fromNode && toNode) {
           ensureSubtree(hierarchy.byName.get(fromNode.rootPath) ?? fromNode)
           ensureSubtree(hierarchy.byName.get(toNode.rootPath) ?? toNode)
           handLinks.push({
@@ -1053,11 +1181,12 @@ export function evaluateReelAt(
 
     // ---- pose (s3d_joint: single transition, keys[], or wave)
     if (cue.verb === 'pose') {
-      const resolvedPose = resolvePoseTarget(hierarchy, cue.target, cue.joint)
+      const resolvedPose = resolvePoseTarget(hierarchy, cue.target ?? '', cue.joint)
       if (!resolvedPose) continue
       const { node, jointMeta } = resolvedPose
 
-      if (Array.isArray(cue.t) && tS < t0) continue
+      const hasWindow = Array.isArray(cue.t) || Array.isArray(cue.beats)
+      if (hasWindow && tS < t0) continue
       const clampedT = Math.min(tS, t1)
       const elapsed = clampedT - t0
 
@@ -1084,11 +1213,13 @@ export function evaluateReelAt(
             cue.fadeOutS ?? 0,
           )
           applied = true
+        } else if (!applied) {
+          continue
         }
       }
 
       if (!applied) {
-        const fromDeg = cue.from ?? 0
+        const fromDeg = typeof cue.from === 'number' ? cue.from : 0
         const toDeg =
           cue.toDeg ??
           (typeof (cue as unknown as { to?: number }).to === 'number'
@@ -1108,7 +1239,8 @@ export function evaluateReelAt(
       continue
     }
 
-    const resolved = ensureActor(cue.target)
+    const cueTarget = cue.target ?? ''
+    const resolved = ensureActor(cueTarget)
     if (!resolved) continue
     const { node, pose } = resolved
 
@@ -1132,7 +1264,7 @@ export function evaluateReelAt(
       pose.rotationDeg[idx] = nz(pose.rotationDeg[idx]! + angleDeg)
       pose.moved = true
       pose.localMoved = true
-      spinDegByCueTarget.set(cue.target, angleDeg)
+      spinDegByCueTarget.set(cueTarget, angleDeg)
       spinDegByCueTarget.set(cue.id, angleDeg)
       continue
     }
@@ -1203,8 +1335,9 @@ export function evaluateReelAt(
     if (cue.verb === 'move') {
       if (Array.isArray(cue.waypoints) && cue.waypoints.length > 0) {
         // Absolute trajectory mode: waypoints [[t, x, y, z, rz?], ...]
-        if (Array.isArray(cue.t) && tS < t0) continue
-        const evalT = Array.isArray(cue.t) ? Math.min(tS, t1) : tS
+        const hasWindow = Array.isArray(cue.t) || Array.isArray(cue.beats)
+        if (hasWindow && tS < t0) continue
+        const evalT = hasWindow ? Math.min(tS, t1) : tS
         const wp = evalWaypoints(cue.waypoints, evalT, cue.interp)
         const refAnchor = resolveAnchor(node, cue.anchor ?? 'bottom')
         pose.pivotMm = [...refAnchor]
@@ -1260,27 +1393,36 @@ export function evaluateReelAt(
     }
   }
 
-  // Pass 1b: evaluate grouped single-frame pose_frame cues per actor
+  // Pass 1b: evaluate grouped single-frame pose_frame cues per actor (expanding handL/handR presets)
   for (const { actorNode, cues } of groupedPoseFrames.values()) {
-    const ordered = [...cues].sort((a, b) => {
-      const ta = typeof a.t === 'number' ? a.t : (a.t?.[0] ?? 0)
-      const tb = typeof b.t === 'number' ? b.t : (b.t?.[0] ?? 0)
-      return ta - tb
-    })
+    const ordered = [...cues].sort((a, b) => resolveCueWindow(a, spec)[0] - resolveCueWindow(b, spec)[0])
     const perJoint = new Map<string, { keys: PoseKey[]; ease?: EaseKind }>()
     for (const cue of ordered) {
-      if (!cue.joints) continue
-      for (const [jKey, degVal] of Object.entries(cue.joints)) {
+      const expanded = expandPoseFrameJoints(
+        hierarchy,
+        actorNode,
+        cue.joints,
+        cue.handL,
+        cue.handR,
+        resolveScopedJoint,
+      )
+      const entries = Object.entries(expanded)
+      if (entries.length === 0) continue
+      const [w0, w1] = resolveCueWindow(cue, spec)
+      const isScalarInstant =
+        typeof cue.t === 'number' || (cue.t === undefined && typeof cue.beats === 'number')
+      const isExplicitWindow =
+        Array.isArray(cue.t) || (cue.t === undefined && Array.isArray(cue.beats))
+      for (const [jKey, degVal] of entries) {
         if (typeof degVal !== 'number' || !Number.isFinite(degVal)) continue
         let tr = perJoint.get(jKey)
         if (!tr) {
           tr = { keys: [], ease: cue.ease }
           perJoint.set(jKey, tr)
         }
-        if (typeof cue.t === 'number') {
-          tr.keys.push([cue.t, degVal])
-        } else if (Array.isArray(cue.t)) {
-          const [w0, w1] = cue.t
+        if (isScalarInstant) {
+          tr.keys.push([w0, degVal])
+        } else if (isExplicitWindow) {
           const prevVal = tr.keys.length > 0 ? tr.keys[tr.keys.length - 1]![1] : 0
           if (tr.keys.length === 0 || tr.keys[tr.keys.length - 1]![0] < w0 - 1e-5) {
             tr.keys.push([w0, prevVal])
@@ -1304,7 +1446,7 @@ export function evaluateReelAt(
     if (cue.verb !== 'attach' || !cue.parent) continue
     const [t0, t1] = resolveCueWindow(cue, spec)
     if (tS < t0 || tS > t1) continue
-    const childRes = ensureActor(cue.target)
+    const childRes = ensureActor(cue.target ?? '')
     const parentRes = ensureActor(cue.parent)
     if (!childRes || !parentRes) continue
     const parentMat = makeLocalTransformMatrix(
@@ -1384,25 +1526,29 @@ export function evaluateReelAt(
       if (actors.has(child.path)) {
         const cb = propagateSubtree(child, worldMat, moved, visible)
         const childVisible = actors.get(child.path)!.visible
-        if (childVisible) {
+        if (childVisible && !child.isAnchor) {
           accBox = accBox ? unionBbox(accBox, cb) : cb
         }
-      } else {
+      } else if (!child.isAnchor) {
         const cb = matTransformBbox(child.bboxMm, worldMat)
         accBox = accBox ? unionBbox(accBox, cb) : cb
       }
     }
     if (!accBox) {
-      accBox = matTransformBbox(node.bboxMm, worldMat)
+      accBox = node.isAnchor
+        ? { min: [...pose.worldOriginMm], max: [...pose.worldOriginMm] }
+        : matTransformBbox(node.bboxMm, worldMat)
     } else {
       accBox = { min: [...accBox.min], max: [...accBox.max] }
     }
     pose.worldBboxMm = accBox
-    pose.worldCenterMm = [
-      nz((accBox.min[0] + accBox.max[0]) / 2),
-      nz((accBox.min[1] + accBox.max[1]) / 2),
-      nz((accBox.min[2] + accBox.max[2]) / 2),
-    ]
+    pose.worldCenterMm = node.isAnchor
+      ? [...pose.worldOriginMm]
+      : [
+          nz((accBox.min[0] + accBox.max[0]) / 2),
+          nz((accBox.min[1] + accBox.max[1]) / 2),
+          nz((accBox.min[2] + accBox.max[2]) / 2),
+        ]
     return accBox
   }
 
@@ -1427,8 +1573,9 @@ export function evaluateReelAt(
     let best: number | null = null
     const walk = (n: ParsedActorNode) => {
       const p = actors.get(n.path)
-      if (p && isFootNodeName(n.nodeName)) {
-        best = best === null ? p.worldBboxMm.min[2] : Math.min(best, p.worldBboxMm.min[2])
+      if (p && (isFootNodeName(n.nodeName) || n.role?.startsWith('foot_') || n.role?.endsWith('.sole'))) {
+        const zVal = n.isAnchor ? p.worldOriginMm[2] : p.worldBboxMm.min[2]
+        best = best === null ? zVal : Math.min(best, zVal)
       }
       for (const c of n.children) walk(c)
     }
@@ -1456,12 +1603,150 @@ export function evaluateReelAt(
     }
   }
 
+  // Pass 3b: Active 2-Bone Arm-IK + 3-DOF Wrist Orientation Lock (`hand_lock` & active `handLink`)
+  if (pendingHandLocks.length > 0) {
+    const ikAccess: ArmIkPoseAccess = {
+      getWorldMatrix: (nodePath: string | null): Mat4 => {
+        if (!nodePath) return matIdentity()
+        const p = actors.get(nodePath)
+        return p ? p.worldMatrix : matIdentity()
+      },
+      getAxisRotDeg: (nodePath: string, idx: 0 | 1 | 2): number => {
+        const p = actors.get(nodePath)
+        return p ? (p.rotationDeg[idx] ?? 0) : 0
+      },
+      setAxisRotDeg: (nodePath: string, pivotMm: Vec3, idx: 0 | 1 | 2, deg: number): void => {
+        const res = ensureActor(nodePath)
+        if (!res) return
+        res.pose.pivotMm = [...pivotMm]
+        res.pose.rotationDeg[idx] = nz(deg)
+        res.pose.moved = true
+        res.pose.localMoved = true
+      },
+      propagateActor: (rootActor: ParsedActorNode): void => {
+        ensureSubtree(rootActor)
+        propagateSubtree(rootActor, matIdentity(), false, true)
+      },
+    }
+
+    for (const hl of pendingHandLocks) {
+      const span = Math.max(1e-6, hl.t1 - hl.t0)
+      const rawBlend = typeof hl.blendS === 'number' && Number.isFinite(hl.blendS) && hl.blendS >= 0 ? hl.blendS : 0.3
+      const blendS = Math.min(rawBlend, span * 0.5)
+      let weight = 1
+      if (blendS > 1e-4) {
+        if (tS < hl.t0 + blendS) {
+          weight = applyEase((tS - hl.t0) / blendS, hl.ease ?? 'in_out')
+        } else if (tS > hl.t1 - blendS) {
+          weight = applyEase((hl.t1 - tS) / blendS, hl.ease ?? 'in_out')
+        }
+      }
+      if (weight <= 1e-5) continue
+
+      const fromChain = discoverArmChain(hierarchy, hl.from)
+      if (!fromChain) continue
+      ensureSubtree(fromChain.rootActor)
+      propagateSubtree(fromChain.rootActor, matIdentity(), false, true)
+
+      let toChain = null
+      let toNode: ParsedActorNode | null = null
+      let toWorldPointMm: Vec3
+      let toCenterMm: Vec3
+
+      if (Array.isArray(hl.to) && hl.to.length === 3) {
+        const off = hl.offsetMm ?? [0, 0, 0]
+        toWorldPointMm = [nz(hl.to[0] + off[0]), nz(hl.to[1] + off[1]), nz(hl.to[2] + off[2])]
+        toCenterMm = [nz(hl.to[0]), nz(hl.to[1]), nz(hl.to[2])]
+      } else if (typeof hl.to === 'string') {
+        toNode = hierarchy.byName.get(hl.to) ?? hierarchy.nodeByJointName.get(hl.to) ?? null
+        if (!toNode) continue
+        const toRoot = hierarchy.byName.get(toNode.rootPath) ?? toNode
+        ensureSubtree(toRoot)
+        propagateSubtree(toRoot, matIdentity(), false, true)
+        toChain = discoverArmChain(hierarchy, hl.to)
+        const toPose = actors.get((toChain ? toChain.endNode : toNode).path)!
+        const basePt: Vec3 = (toChain ? toChain.endNode : toNode).isAnchor
+          ? [...toPose.worldOriginMm]
+          : [...toPose.worldCenterMm]
+        if (Array.isArray(hl.offsetMm) && hl.offsetMm.length === 3) {
+          const rotOff = matTransformDir(toPose.worldMatrix, hl.offsetMm)
+          toWorldPointMm = add3(basePt, rotOff)
+        } else {
+          toWorldPointMm = basePt
+        }
+        toCenterMm = [...toPose.worldCenterMm]
+      } else {
+        continue
+      }
+
+      const effectiveMode: HandLockMode =
+        hl.mode ??
+        (toChain && toChain.rootActor.path !== fromChain.rootActor.path ? 'palm_to_palm' : 'palm_to_target')
+
+      solveHandLock(ikAccess, {
+        fromChain,
+        toChain,
+        toWorldPointMm,
+        toCenterMm,
+        midpointOffsetMm:
+          toChain && (effectiveMode === 'palm_to_palm' || effectiveMode === 'midpoint') ? hl.offsetMm : undefined,
+        mode: effectiveMode,
+        weight,
+        handPose: hl.handPose,
+        partnerHandPose: hl.partnerHandPose,
+        pole: hl.pole,
+      })
+
+      // Mark intentional partner/prop contact so reel_check skips false collision warnings
+      if (hl.allowContact !== false && weight > 0.05 && toNode && toNode.rootPath !== fromChain.rootActor.path) {
+        const fromRootPose = actors.get(fromChain.rootActor.path)
+        const toRootPose = actors.get(toNode.rootPath)
+        if (fromRootPose && !fromRootPose.coupledWith.includes(toNode.rootPath)) {
+          fromRootPose.coupledWith.push(toNode.rootPath)
+        }
+        if (toRootPose && !toRootPose.coupledWith.includes(fromChain.rootActor.path)) {
+          toRootPose.coupledWith.push(fromChain.rootActor.path)
+        }
+      }
+
+      // Record verification link during plateau so reel_check catches out-of-reach targets
+      if (weight >= 0.99) {
+        const fromPoseAfter = actors.get(fromChain.endNode.path)
+        const fromPt: Vec3 | undefined = fromPoseAfter
+          ? fromChain.endNode.isAnchor
+            ? [...fromPoseAfter.worldOriginMm]
+            : [...fromPoseAfter.worldCenterMm]
+          : undefined
+        const targetNode = toChain ? toChain.endNode : toNode
+        const targetPoseAfter = targetNode ? actors.get(targetNode.path) : null
+        let tgtPt: Vec3 | undefined
+        if (toChain && (effectiveMode === 'palm_to_palm' || effectiveMode === 'midpoint')) {
+          tgtPt = targetPoseAfter
+            ? toChain.endNode.isAnchor
+              ? [...targetPoseAfter.worldOriginMm]
+              : [...targetPoseAfter.worldCenterMm]
+            : undefined
+        } else {
+          tgtPt = [...toWorldPointMm]
+        }
+        handLinks.push({
+          cueId: hl.cueId,
+          fromPath: fromChain.endNode.path,
+          toPath: targetNode ? targetNode.path : '__world__',
+          maxDriftMm: typeof hl.maxDriftMm === 'number' && hl.maxDriftMm > 0 ? hl.maxDriftMm : 80,
+          fromPointMm: fromPt,
+          targetPointMm: tgtPt,
+        })
+      }
+    }
+  }
+
   // Pass 4: look_at cues (orient toward evaluated FK worldCenterMm of aimAt)
   for (const cue of activeCues) {
     if (cue.verb !== 'look_at' || cue.aimAt === undefined) continue
     const [t0, t1] = resolveCueWindow(cue, spec)
     if (tS < t0 || tS > t1) continue
-    const res = ensureActor(cue.target)
+    const res = ensureActor(cue.target ?? '')
     if (!res) continue
     let aimPoint: Vec3 | null = null
     if (Array.isArray(cue.aimAt) && cue.aimAt.length === 3) {

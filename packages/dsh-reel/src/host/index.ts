@@ -172,7 +172,7 @@ function buildToolDefs(service: ReelService) {
     {
       name: 'reel_cast',
       description:
-        'Return the compact Director\'s Cast Sheet (<600 tokens) for the active (or named) scene\'s immutable asset.glb: top-level actors, world bboxes (z-up mm), pivots, s3d_joint names/axes/ranges, and lights. Pass `expand` to inspect sub-dolls inside one hero actor.',
+        'Return the compact Director\'s Cast Sheet (<600 tokens) for the active (or named) scene\'s immutable asset.glb: top-level actors, world bboxes (z-up mm), pivots, s3d_joint names/roles/axes/ranges, IK/contact anchors (grip/sole), and lights. Pass `expand` to inspect sub-dolls inside one hero actor.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -197,7 +197,7 @@ function buildToolDefs(service: ReelService) {
     {
       name: 'reel_direct',
       description:
-        'Choreograph actors and lights on a named reel (default "idle"; e.g. "idle" for ambient loops, "trailer" for directed cuts) without rebuilding CAD. Call reel_api() for exact schemas. Supports: move (additive by/to OR absolute waypoints [[t,x,y,z,rz?],...] + footContact), spin, bob, orbit, pose (keys [[t,deg],...] & wave sine/cosine/triangle), pose_frame (whole-body keyframes), couple_orbit (coupled partner frame + handLink), look_at, light_cue, attach. Pass cloneFrom to copy cues from another reel first.',
+        'Choreograph actors and lights on a named reel (default "idle"; e.g. "idle" for ambient loops, "trailer" for directed cuts) without rebuilding CAD. Call reel_api() for exact schemas. Supports: move (additive by/to OR absolute waypoints [[t,x,y,z,rz?],...] + footContact), spin, bob, orbit, pose (keys [[t,deg],...] & wave sine/cosine/triangle), pose_frame (whole-body keyframes + handL/handR presets), hand_lock (2-bone Arm-IK + 3-DOF wrist lock), couple_orbit (coupled partner frame + active/passive handLink), swap, look_at, light_cue, attach. Pass cloneFrom to copy cues from another reel first.',
       parameters: {
         type: 'object',
         additionalProperties: false,

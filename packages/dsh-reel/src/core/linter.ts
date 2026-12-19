@@ -22,10 +22,13 @@ import {
   type Vec3,
 } from '../shared/types.ts'
 import type { ParsedGlbHierarchy } from './cast.ts'
-import { evaluateCameraAt } from './camera.ts'
+import { evaluateCameraAt, resolveShotWindow } from './camera.ts'
+import { discoverArmChain, HAND_PRESET_NAMES, isHandPresetName } from './ik.ts'
 import {
+  beatToSeconds,
   evaluateReelAt,
   isFootNodeName,
+  resolveCueWindow,
   resolvePoseTarget,
   resolveScopedJoint,
   resolveSwapVariant,
@@ -102,36 +105,40 @@ export function lintReel(
   const groundZ = hierarchy.totalBboxMm?.min[2] ?? 0
 
   // 1. Static target & timing checks
+  const hasBpm = typeof spec.bpm === 'number' && Number.isFinite(spec.bpm) && spec.bpm > 0
   for (const cue of spec.cues) {
     if (cue.muted) continue
-    const startT = typeof cue.t === 'number' ? cue.t : (cue.t?.[0] ?? 0)
+    const [winStart] = resolveCueWindow(cue, spec)
+    const startT = round1(winStart)
+
+    const cueTarget = cue.target ?? ''
 
     if (cue.verb === 'light_cue') {
-      if (!lightNames.includes(cue.target)) {
-        const hint = closestName(cue.target, lightNames)
+      if (!lightNames.includes(cueTarget)) {
+        const hint = closestName(cueTarget, lightNames)
         findings.push({
           severity: 'error',
           kind: 'missing_target',
           id: cue.id,
           tS: startT,
-          message: `light_cue "${cue.id}" targets unknown light "${cue.target}"`,
+          message: `light_cue "${cue.id}" targets unknown light "${cueTarget}"`,
           fix: hint ? `replace target with "${hint}" or call reel_cast() to list lights` : 'call reel_cast() — scene has no punctual lights',
         })
       }
     } else if (cue.verb === 'pose') {
-      if (!resolvePoseTarget(hierarchy, cue.target, cue.joint)) {
-        const hint = closestName(cue.joint ?? cue.target, [...jointNames, ...actorNames])
+      if (!resolvePoseTarget(hierarchy, cueTarget, cue.joint)) {
+        const hint = closestName(cue.joint ?? cueTarget, [...jointNames, ...actorNames])
         findings.push({
           severity: 'error',
           kind: 'missing_target',
           id: cue.id,
           tS: startT,
-          message: `pose cue "${cue.id}" targets unknown joint/actor "${cue.joint ?? cue.target}"`,
+          message: `pose cue "${cue.id}" targets unknown joint/actor "${cue.joint ?? cueTarget}"`,
           fix: hint ? `replace target/joint with "${hint}" or call reel_cast()` : 'call reel_cast() to list valid joints',
         })
       }
     } else if (cue.verb === 'pose_frame') {
-      const actorName = cue.actor ?? cue.target
+      const actorName = cue.actor ?? cueTarget
       const actorNode = hierarchy.byName.get(actorName)
       if (!actorNode) {
         const hint = closestName(actorName, actorNames)
@@ -144,11 +151,27 @@ export function lintReel(
           fix: hint ? `replace target with "${hint}" or call reel_cast()` : 'call reel_cast() to list valid actors',
         })
       } else {
+        const checkHandPreset = (field: 'handL' | 'handR', val: unknown) => {
+          if (val !== undefined && !isHandPresetName(val)) {
+            findings.push({
+              severity: 'error',
+              kind: 'missing_target',
+              id: cue.id,
+              tS: startT,
+              message: `pose_frame "${cue.id}" has unknown ${field} preset ${JSON.stringify(val)}`,
+              fix: `use one of: ${HAND_PRESET_NAMES.join(', ')}`,
+            })
+          }
+        }
+        checkHandPreset('handL', cue.handL)
+        checkHandPreset('handR', cue.handR)
         const checkedKeys = new Set<string>()
         const allJointMaps: Array<Record<string, number>> = []
         if (cue.joints) allJointMaps.push(cue.joints)
         if (Array.isArray(cue.frames)) {
           for (const fr of cue.frames) {
+            checkHandPreset('handL', fr.handL)
+            checkHandPreset('handR', fr.handR)
             if (fr.joints) allJointMaps.push(fr.joints)
           }
         }
@@ -170,8 +193,70 @@ export function lintReel(
           }
         }
       }
+    } else if (cue.verb === 'hand_lock') {
+      const fromName = typeof cue.from === 'string' && cue.from.trim() ? cue.from.trim() : cueTarget
+      if (!fromName || (!hierarchy.byName.has(fromName) && !hierarchy.nodeByJointName.has(fromName))) {
+        const hint = closestName(fromName, [...hierarchy.anchors.map((a) => a.name), ...actorNames])
+        findings.push({
+          severity: 'error',
+          kind: 'missing_target',
+          id: cue.id,
+          tS: startT,
+          message: `hand_lock "${cue.id}" references unknown source hand/grip "${fromName}"`,
+          fix: hint ? `replace from with "${hint}" or call reel_cast()` : 'call reel_cast() to inspect grip/hand nodes',
+        })
+      } else if (!discoverArmChain(hierarchy, fromName)) {
+        findings.push({
+          severity: 'warn',
+          kind: 'missing_target',
+          id: cue.id,
+          tS: startT,
+          message: `hand_lock "${cue.id}" could not discover a shoulder→elbow arm chain above "${fromName}"`,
+          fix: 'point from at a grip/hand/wrist node under a shoulder+elbow joint hierarchy (or tag joints with role="arm_l.shoulder" / "arm_l.elbow")',
+        })
+      }
+      if (cue.to === undefined) {
+        findings.push({
+          severity: 'error',
+          kind: 'missing_target',
+          id: cue.id,
+          tS: startT,
+          message: `hand_lock "${cue.id}" is missing target "to" (partner grip, body/prop node, or [x,y,z] mm)`,
+          fix: 'set to to a partner grip node (e.g. "lyra_grip_r"), body/prop node, or [x, y, z] mm point',
+        })
+      } else if (typeof cue.to === 'string' && !hierarchy.byName.has(cue.to) && !hierarchy.nodeByJointName.has(cue.to)) {
+        const hint = closestName(cue.to, [...hierarchy.anchors.map((a) => a.name), ...actorNames])
+        findings.push({
+          severity: 'error',
+          kind: 'missing_target',
+          id: cue.id,
+          tS: startT,
+          message: `hand_lock "${cue.id}" targets unknown node/anchor "${cue.to}"`,
+          fix: hint ? `replace to with "${hint}" or call reel_cast()` : 'call reel_cast() to list valid nodes/anchors',
+        })
+      }
+      if (cue.handPose !== undefined && !isHandPresetName(cue.handPose)) {
+        findings.push({
+          severity: 'error',
+          kind: 'missing_target',
+          id: cue.id,
+          tS: startT,
+          message: `hand_lock "${cue.id}" has unknown handPose ${JSON.stringify(cue.handPose)}`,
+          fix: `use one of: ${HAND_PRESET_NAMES.join(', ')}`,
+        })
+      }
+      if (cue.partnerHandPose !== undefined && !isHandPresetName(cue.partnerHandPose)) {
+        findings.push({
+          severity: 'error',
+          kind: 'missing_target',
+          id: cue.id,
+          tS: startT,
+          message: `hand_lock "${cue.id}" has unknown partnerHandPose ${JSON.stringify(cue.partnerHandPose)}`,
+          fix: `use one of: ${HAND_PRESET_NAMES.join(', ')}`,
+        })
+      }
     } else if (cue.verb === 'couple' || cue.verb === 'couple_orbit') {
-      const leader = cue.actors?.[0] ?? cue.target
+      const leader = cue.actors?.[0] ?? cueTarget
       const follower = cue.actors?.[1] ?? cue.partner
       if (!leader || !hierarchy.byName.has(leader)) {
         const hint = closestName(leader ?? '', actorNames)
@@ -198,7 +283,7 @@ export function lintReel(
       if (cue.handLink) {
         for (const endName of [cue.handLink.from, cue.handLink.to]) {
           if (!hierarchy.byName.has(endName) && !hierarchy.nodeByJointName.has(endName)) {
-            const hint = closestName(endName, [...jointNames, ...actorNames])
+            const hint = closestName(endName, [...hierarchy.anchors.map((a) => a.name), ...jointNames, ...actorNames])
             findings.push({
               severity: 'warn',
               kind: 'missing_target',
@@ -212,15 +297,15 @@ export function lintReel(
       }
     } else if (cue.verb === 'swap') {
       const parentActor =
-        cue.target && cue.target !== '__scene__' ? (hierarchy.byName.get(cue.target) ?? null) : null
-      if (cue.target && cue.target !== '__scene__' && !parentActor) {
-        const hint = closestName(cue.target, actorNames)
+        cueTarget && cueTarget !== '__scene__' ? (hierarchy.byName.get(cueTarget) ?? null) : null
+      if (cueTarget && cueTarget !== '__scene__' && !parentActor) {
+        const hint = closestName(cueTarget, actorNames)
         findings.push({
           severity: 'error',
           kind: 'missing_target',
           id: cue.id,
           tS: startT,
-          message: `swap "${cue.id}" targets unknown actor "${cue.target}"`,
+          message: `swap "${cue.id}" targets unknown actor "${cueTarget}"`,
           fix: hint ? `replace target with "${hint}" or "__scene__"` : 'use "__scene__" or call reel_cast()',
         })
       }
@@ -237,14 +322,14 @@ export function lintReel(
           })
         }
       }
-    } else if (!hierarchy.byName.has(cue.target) && !hierarchy.nodeByJointName.has(cue.target)) {
-      const hint = closestName(cue.target, actorNames)
+    } else if (!hierarchy.byName.has(cueTarget) && !hierarchy.nodeByJointName.has(cueTarget)) {
+      const hint = closestName(cueTarget, actorNames)
       findings.push({
         severity: 'error',
         kind: 'missing_target',
         id: cue.id,
         tS: startT,
-        message: `cue "${cue.id}" targets unknown actor "${cue.target}"`,
+        message: `cue "${cue.id}" targets unknown actor "${cueTarget}"`,
         fix: hint ? `replace target with "${hint}" or call reel_cast()` : 'call reel_cast() to see valid actor names',
       })
     }
@@ -269,31 +354,105 @@ export function lintReel(
         message: `cue "${cue.id}" window [${cue.t[0]}, ${cue.t[1]}] is outside [0, ${durationS}]`,
         fix: `set t within [0, ${durationS}] with end > start`,
       })
+    } else if (cue.t === undefined && cue.beats !== undefined) {
+      if (!hasBpm) {
+        findings.push({
+          severity: 'warn',
+          kind: 'timing',
+          id: cue.id,
+          tS: 0,
+          message: `cue "${cue.id}" uses beats without reel.bpm set`,
+          fix: 'set bpm (e.g. bpm: 120) on reel_direct or pass explicit t: [startS, endS]',
+        })
+      } else if (typeof cue.beats === 'number') {
+        const s = beatToSeconds(cue.beats, spec.bpm!)
+        if (s < 0 || s > durationS + 1e-3) {
+          findings.push({
+            severity: 'warn',
+            kind: 'timing',
+            id: cue.id,
+            tS: round1(s),
+            message: `cue "${cue.id}" beat ${cue.beats} (${round1(s)}s) is outside [0, ${durationS}]`,
+            fix: `keep beats within [0, ${round1((durationS * spec.bpm!) / 60)}] or increase durationS`,
+          })
+        }
+      } else if (Array.isArray(cue.beats) && cue.beats.length >= 2) {
+        const s0 = beatToSeconds(cue.beats[0], spec.bpm!)
+        const s1 = beatToSeconds(cue.beats[1], spec.bpm!)
+        if (s1 <= s0 || s0 < 0 || s1 > durationS + 1e-3) {
+          findings.push({
+            severity: 'warn',
+            kind: 'timing',
+            id: cue.id,
+            tS: round1(s0),
+            message: `cue "${cue.id}" beats [${cue.beats[0]}, ${cue.beats[1]}] (${round1(s0)}–${round1(s1)}s) is outside [0, ${durationS}]`,
+            fix: `keep beats within [0, ${round1((durationS * spec.bpm!) / 60)}] with end > start`,
+          })
+        }
+      }
     }
   }
 
   for (const shot of spec.shots) {
     if (shot.muted) continue
+    const [shotStart] = resolveShotWindow(shot, spec)
     if (typeof shot.subject === 'string' && shot.subject !== '__scene__' && !hierarchy.byName.has(shot.subject)) {
       const hint = closestName(shot.subject, actorNames)
       findings.push({
         severity: 'error',
         kind: 'missing_target',
         id: shot.id,
-        tS: shot.t?.[0] ?? 0,
+        tS: round1(shotStart),
         message: `shot "${shot.id}" targets unknown subject "${shot.subject}"`,
         fix: hint ? `replace subject with "${hint}" or "__scene__"` : 'use "__scene__" or call reel_cast()',
       })
     }
-    if (shot.t && (shot.t[1] <= shot.t[0] || shot.t[0] < 0 || shot.t[1] > durationS + 1e-3)) {
+    if (typeof shot.endSubject === 'string' && shot.endSubject !== '__scene__' && !hierarchy.byName.has(shot.endSubject)) {
+      const hint = closestName(shot.endSubject, actorNames)
       findings.push({
-        severity: 'warn',
-        kind: 'timing',
+        severity: 'error',
+        kind: 'missing_target',
         id: shot.id,
-        tS: shot.t[0],
-        message: `shot "${shot.id}" window [${shot.t[0]}, ${shot.t[1]}] is outside [0, ${durationS}]`,
-        fix: `set t within [0, ${durationS}] with end > start`,
+        tS: round1(shotStart),
+        message: `shot "${shot.id}" targets unknown endSubject "${shot.endSubject}"`,
+        fix: hint ? `replace endSubject with "${hint}" or "__scene__"` : 'use "__scene__" or call reel_cast()',
       })
+    }
+    if (Array.isArray(shot.t) && shot.t.length >= 2) {
+      if (shot.t[1] <= shot.t[0] || shot.t[0] < 0 || shot.t[1] > durationS + 1e-3) {
+        findings.push({
+          severity: 'warn',
+          kind: 'timing',
+          id: shot.id,
+          tS: shot.t[0],
+          message: `shot "${shot.id}" window [${shot.t[0]}, ${shot.t[1]}] is outside [0, ${durationS}]`,
+          fix: `set t within [0, ${durationS}] with end > start`,
+        })
+      }
+    } else if (Array.isArray(shot.beats) && shot.beats.length >= 2) {
+      if (!hasBpm) {
+        findings.push({
+          severity: 'warn',
+          kind: 'timing',
+          id: shot.id,
+          tS: 0,
+          message: `shot "${shot.id}" uses beats without reel.bpm set`,
+          fix: 'set bpm (e.g. bpm: 120) on reel_direct or pass explicit t: [startS, endS]',
+        })
+      } else {
+        const s0 = beatToSeconds(shot.beats[0], spec.bpm!)
+        const s1 = beatToSeconds(shot.beats[1], spec.bpm!)
+        if (s1 <= s0 || s0 < 0 || s1 > durationS + 1e-3) {
+          findings.push({
+            severity: 'warn',
+            kind: 'timing',
+            id: shot.id,
+            tS: round1(s0),
+            message: `shot "${shot.id}" beats [${shot.beats[0]}, ${shot.beats[1]}] (${round1(s0)}–${round1(s1)}s) is outside [0, ${durationS}]`,
+            fix: `keep beats within [0, ${round1((durationS * spec.bpm!) / 60)}] with end > start`,
+          })
+        }
+      }
     }
   }
 
@@ -323,13 +482,13 @@ export function lintReel(
     const poses = [...frame.actors.values()]
 
     // Build leaf/mesh collider set so articulated skeletons test true limb geometry
-    // (skipping hidden swap variants & giant outer-envelope parent groups when children are materialized).
+    // (skipping hidden swap variants, non-mesh IK anchors & giant outer-envelope parent groups when children are materialized).
     const colliders: ActorPose[] = []
     for (const p of poses) {
       if (!p.visible) continue
       const node = hierarchy.byName.get(p.name)
-      if (!node) continue
-      const hasMaterializedChild = node.children.some((c) => frame.actors.has(c.path))
+      if (!node || node.isAnchor) continue
+      const hasMaterializedChild = node.children.some((c) => !c.isAnchor && frame.actors.has(c.path))
       if (node.directMeshBboxMm !== null || !hasMaterializedChild) {
         colliders.push(p)
       }
@@ -350,9 +509,10 @@ export function lintReel(
       for (const p of descendants) {
         const node = hierarchy.byName.get(p.name)
         if (!node) continue
-        if (p.worldBboxMm.min[2] < lowestZ) lowestZ = p.worldBboxMm.min[2]
-        if (isFootNodeName(node.nodeName)) {
-          lowestFootZ = lowestFootZ === null ? p.worldBboxMm.min[2] : Math.min(lowestFootZ, p.worldBboxMm.min[2])
+        if (!node.isAnchor && p.worldBboxMm.min[2] < lowestZ) lowestZ = p.worldBboxMm.min[2]
+        if (isFootNodeName(node.nodeName) || node.role?.startsWith('foot_') || node.role?.endsWith('.sole')) {
+          const zVal = node.isAnchor ? p.worldOriginMm[2] : p.worldBboxMm.min[2]
+          lowestFootZ = lowestFootZ === null ? zVal : Math.min(lowestFootZ, zVal)
         }
       }
 
@@ -450,13 +610,22 @@ export function lintReel(
       }
     }
 
-    // Hand-link drift checks for couple / couple_orbit cues
+    // Hand-link drift checks for couple / couple_orbit & hand_lock cues
     for (const hl of frame.handLinks) {
       if (reportedHandDrift.has(hl.cueId)) continue
-      const pFrom = frame.actors.get(hl.fromPath)
-      const pTo = frame.actors.get(hl.toPath)
-      if (!pFrom || !pTo) continue
-      const gap = aabbDistance(pFrom.worldBboxMm, pTo.worldBboxMm)
+      let gap: number
+      if (hl.fromPointMm && hl.targetPointMm) {
+        gap = Math.hypot(
+          hl.fromPointMm[0] - hl.targetPointMm[0],
+          hl.fromPointMm[1] - hl.targetPointMm[1],
+          hl.fromPointMm[2] - hl.targetPointMm[2],
+        )
+      } else {
+        const pFrom = frame.actors.get(hl.fromPath)
+        const pTo = frame.actors.get(hl.toPath)
+        if (!pFrom || !pTo) continue
+        gap = aabbDistance(pFrom.worldBboxMm, pTo.worldBboxMm)
+      }
       if (gap > hl.maxDriftMm) {
         reportedHandDrift.add(hl.cueId)
         findings.push({

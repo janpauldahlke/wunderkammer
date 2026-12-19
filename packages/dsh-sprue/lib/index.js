@@ -534,6 +534,7 @@ function parseGlbSummary(input) {
   const lightDefs = json.extensions?.KHR_lights_punctual?.lights ?? json.lights ?? [];
   const lights = [];
   const joints = [];
+  const anchors = [];
   const meshLocal = meshes.map((mesh) => {
     let box = null;
     for (const prim of mesh.primitives ?? []) {
@@ -615,14 +616,31 @@ function parseGlbSummary(input) {
         const r = j.range ?? j.limits;
         const range = Array.isArray(r) && r.length >= 2 && Number.isFinite(r[0]) && Number.isFinite(r[1]) ? [nz(r[0]), nz(r[1])] : null;
         const axis = typeof j.axis === "string" ? j.axis : Array.isArray(j.axis) && j.axis.length >= 3 ? [nz(j.axis[0]), nz(j.axis[1]), nz(j.axis[2])] : null;
+        const role = typeof j.role === "string" && j.role.trim() ? j.role.trim() : null;
         joints.push({
           name: typeof j.name === "string" && j.name ? j.name : nodeName,
           node: nodeName,
+          ...role ? { role } : {},
           kind: j.kind ?? j.type ?? null,
           axis,
           range,
           follows: typeof j.follows === "string" ? j.follows : null,
           ratio: typeof j.ratio === "number" && Number.isFinite(j.ratio) ? nz(j.ratio) : null,
+          positionMm: posMm
+        });
+      }
+    }
+    if (node.extras?.s3d_anchor || node.mesh === void 0 && typeof node.extras?.role === "string") {
+      const rawAnchors = node.extras.s3d_anchor ? Array.isArray(node.extras.s3d_anchor) ? node.extras.s3d_anchor : [node.extras.s3d_anchor] : [{ name: node.name, role: node.extras.role }];
+      const p = transformPoint(world, [0, 0, 0]);
+      const posMm = [nz(p[0] * 1e3), nz(-p[2] * 1e3), nz(p[1] * 1e3)];
+      const nodeName = node.name || `node_${nodeIndex}`;
+      for (const a of rawAnchors) {
+        if (!a || typeof a !== "object") continue;
+        anchors.push({
+          name: typeof a.name === "string" && a.name.trim() ? a.name.trim() : nodeName,
+          node: nodeName,
+          role: typeof a.role === "string" && a.role.trim() ? a.role.trim() : null,
           positionMm: posMm
         });
       }
@@ -650,7 +668,7 @@ function parseGlbSummary(input) {
     }
     if (occluder) light.occludedBy = occluder;
   }
-  return { parts, lights, joints, totalBboxMm: total };
+  return { parts, lights, joints, ...anchors.length > 0 ? { anchors } : {}, totalBboxMm: total };
 }
 
 // src/core/sidecar.ts

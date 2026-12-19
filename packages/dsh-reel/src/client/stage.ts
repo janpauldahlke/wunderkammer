@@ -322,7 +322,7 @@ export class ReelStage {
     }
 
     if (this.spec) {
-      this.compileReel(this.spec)
+      this.compileReel(this.effectiveSpec()!)
     }
   }
 
@@ -391,6 +391,10 @@ export class ReelStage {
   }
 
   setReel(spec: ReelSpec): void {
+    const prev = this.spec
+    if (!prev || prev.name !== spec.name || (prev.stepFps ?? null) !== (spec.stepFps ?? null)) {
+      this.stepFpsOverride = undefined
+    }
     this.spec = spec
     this.loop = spec.loop
     if (this.hierarchy && this.modelRoot.children.length > 0) {
@@ -413,7 +417,10 @@ export class ReelStage {
   private compileReel(spec: ReelSpec): void {
     if (!this.hierarchy) return
     const durationS = Math.max(0.1, spec.durationS)
-    const stepFps = typeof spec.stepFps === 'number' && spec.stepFps > 0 ? spec.stepFps : null
+    const stepFps =
+      typeof spec.stepFps === 'number' && Number.isFinite(spec.stepFps) && spec.stepFps > 0
+        ? Math.max(1, Math.min(60, spec.stepFps))
+        : null
 
     // Reset any previously animated pivots & swap visibility back to rest pose
     for (const p of this.pivots.values()) {

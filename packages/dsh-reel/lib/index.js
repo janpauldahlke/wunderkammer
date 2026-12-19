@@ -20,6 +20,7 @@ var REEL_API_TOPICS = [
   "all",
   "verbs",
   "keyframes",
+  "hands",
   "couple",
   "stopmotion",
   "camera",
@@ -42,8 +43,9 @@ Clone shortcut: pass cloneFrom: "trailer" on reel_direct (or call reel_clone) to
 - orbit: { around?: actor|[x,y,z], radiusMm?, turns? (default 1), bankDeg?, faceMotion? (default true), heightOffsetMm?, phaseDeg?, ease? }
 - pose (s3d_joint): { joint?, from?, toDeg?, pingPong?, periodS?, keys?, wave?, ampDeg?, phaseDeg?, offsetDeg?, fadeInS?, fadeOutS?, axis?, ease? }
   - Supports single transitions, keyframe arrays (keys), AND rhythmic oscillation (wave). See topic "keyframes" & "joints".
-- pose_frame (whole-body): { target/actor, frames?: [{ t, joints: { shortOrFullJoint: deg }, ease? }], OR single-frame t + joints: { ... }, footContact?, groundClamp? }
-- couple_orbit (alias: couple): Shared moving/spinning virtual pivot for 2 coupled partners (waltz, twirl, dip, lift). See topic "couple".
+- pose_frame (whole-body): { target/actor, frames?: [{ t|beats, handL?, handR?, joints?: { shortOrFullJoint: deg }, ease? }], OR single-frame t|beats + handL?/handR? + joints?, footContact?, groundClamp? }
+- hand_lock (2-Bone Arm-IK + 3-DOF wrist lock): { from: "kai_grip_l", to: "lyra_grip_r"|"lyra_waist_sash"|[x,y,z], t|beats, mode?: "palm_to_palm"|"palm_to_target"|"midpoint"|"follow"|"position", handPose?, partnerHandPose?, blendS?, offsetMm?, pole? }. See topic "hands".
+- couple_orbit (alias: couple): Shared moving/spinning virtual pivot for 2 coupled partners (waltz, twirl, dip, lift; optional active handLink). See topic "couple".
 - swap (stop-motion replacement animation): { target, variants: ["v1","v2",...], mode?: "exclusive"|"cumulative", fps?, stepS?, stepBeats?, loop?, swapKeys?: [[tS, variantOrIdx], ...] }. See topic "stopmotion".
 - look_at: { aimAt: actor|[x,y,z] } \u2014 continuously aims target toward aimAt's live evaluated world center.
 - light_cue: { target: lightName, intensity?: number|[start,end], color?: '#rrggbb'|['#a','#b'], flicker?: { amp, periodS }, ease? }
@@ -98,7 +100,55 @@ Author an entire 45 s dance in ~10 compact cues instead of 240 single-segment cu
 }
 \`\`\`
 - Short joint keys (e.g. "waist_pitch") auto-resolve under target actor ("woman_waist_pitch" or "woman/.../waist_pitch"); full joint names also work.
-- You may also author separate scalar-t cues: { id: "dip", verb: "pose_frame", target: "woman", t: 38.0, joints: { ... } } \u2014 cues on the same actor auto-interpolate in time!`,
+- Semantic hand presets: add handL / handR ("open" | "relaxed" | "cup" | "hold" | "fist") on any frame or single-frame pose_frame \u2014 explicit entries in joints override individual finger/thumb curls.
+- You may also author separate scalar-t cues: { id: "dip", verb: "pose_frame", target: "woman", t: 38.0, handL: "hold", joints: { ... } } \u2014 cues on the same actor auto-interpolate in time!`,
+  hands: `## Semantic Hand Presets, 2-Bone Arm-IK & 3-DOF Wrist Lock (hand_lock)
+Effortless articulated hands & partner holds with zero manual trigonometry or per-finger keyframes (designed for doll_v1_2_human_rig & any role-tagged rig):
+
+1. Semantic Hand Presets on pose_frame (handL / handR):
+\`\`\`json
+{ "t": 7.5, "handL": "hold", "handR": "cup", "joints": { "waist_pitch": 6 } }
+\`\`\`
+Preset table (auto-maps to fingers_{l,r}_curl & thumb_{l,r}_curl; explicit joints override):
+- "open"    \u2192 fingers_curl: -12\xB0, thumb_curl: -8\xB0  (lyrical / ballet)
+- "relaxed" \u2192 fingers_curl:  22\xB0, thumb_curl: 15\xB0  (natural idle)
+- "cup"     \u2192 fingers_curl:  48\xB0, thumb_curl: 32\xB0  (partner waist / back hold)
+- "hold"    \u2192 fingers_curl:  65\xB0, thumb_curl: 48\xB0  (clasped partner hand)
+- "fist"    \u2192 fingers_curl:  98\xB0, thumb_curl: 72\xB0  (karate / tight prop grip)
+
+2. Active 2-Bone Arm-IK + 3-DOF Wrist Orientation Lock (hand_lock):
+- Partner-to-partner hand clasp (moves both grips to their shared mutually reachable midpoint & aligns both palms flat opposite each other via wri_yaw/wri/wri_roll):
+\`\`\`json
+{
+  "id": "waltz_hand_hold",
+  "verb": "hand_lock",
+  "from": "kai_grip_l",
+  "to": "lyra_grip_r",
+  "t": [7.5, 13.5],
+  "mode": "palm_to_palm",
+  "handPose": "hold",
+  "blendS": 0.4
+}
+\`\`\`
+- Hand-to-body / Hand-to-prop hold (e.g. ballroom waist support or teacup handle, with local offsetMm rotated in target's frame & smooth blendS ease-in/out release):
+\`\`\`json
+{
+  "id": "waist_support",
+  "verb": "hand_lock",
+  "from": "kai_grip_r",
+  "to": "lyra_waist_sash",
+  "offsetMm": [0, -60, 20],
+  "t": [7.5, 13.5],
+  "mode": "palm_to_target",
+  "handPose": "cup",
+  "blendS": 0.4
+}
+\`\`\`
+- Modes: "palm_to_palm" (dual-arm midpoint + opposing palm normals), "midpoint" (dual-arm position only), "follow" (locks from onto moving to), "palm_to_target" (single-arm + palm flat against target surface), "position" (single-arm position only).
+- Active handLink shortcut on couple_orbit: set handLink: { from, to, active: true, mode: "palm_to_palm", handPose: "hold", blendS: 0.4 }.
+
+3. Shared Sand3D role + anchor contract:
+- dsh-reel honors extras.s3d_joint.role ("arm_l.shoulder" | "arm_l.elbow" | "arm_l.wrist" | "hand_l.fingers_curl" | "hand_l.thumb_curl" | "leg_l.hip" | "leg_l.knee" | "leg_l.ankle") and extras.s3d_anchor / grip_{l,r} / sole_{l,r} anchors (surfaced in reel_cast().anchors), with automatic canonical-name fallback for doll_v0/doll_v1_2 rigs.`,
   couple: `## Coupled Partner Frame (couple_orbit / couple)
 Moves and spins two partners rigidly around a shared virtual center so hands stay locked in closed-hold waltz, twirls, lifts, and dips without trig or hand drift.
 
@@ -197,6 +247,35 @@ function getReelApiRef(topic) {
 }
 
 // src/core/cast.ts
+var ANCHOR_NODE_NAME_RE = /(?:^|[_/-])(grip|sole|anchor|socket|palm_anchor)(?:$|[_/-]|[lr0-9])/i;
+var EXPLICIT_RIG_ANCHOR_RE = /(?:^|[_/-])(grip|sole)_[lr]$/i;
+function parseNormalVec3(raw) {
+  if (Array.isArray(raw) && raw.length >= 3) {
+    const x = Number(raw[0]);
+    const y = Number(raw[1]);
+    const z = Number(raw[2]);
+    const len = Math.hypot(x, y, z);
+    if (Number.isFinite(len) && len > 1e-6) {
+      return [nz(x / len), nz(y / len), nz(z / len)];
+    }
+  }
+  if (typeof raw === "string") {
+    const clean = raw.trim().toUpperCase();
+    const sign = clean.startsWith("-") ? -1 : 1;
+    const ch = clean.replace(/^[+-]/, "");
+    if (ch === "X") return [sign, 0, 0];
+    if (ch === "Y") return [0, sign, 0];
+    if (ch === "Z") return [0, 0, sign];
+  }
+  return null;
+}
+function inferAnchorRoleFromName(nodeName) {
+  const mGrip = nodeName.match(/(?:^|[_/-])grip_([lr])$/i);
+  if (mGrip) return `hand_${mGrip[1].toLowerCase()}.grip`;
+  const mSole = nodeName.match(/(?:^|[_/-])sole_([lr])$/i);
+  if (mSole) return `foot_${mSole[1].toLowerCase()}.sole`;
+  return null;
+}
 var MAX_CAST_ACTORS = 40;
 function identity() {
   return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
@@ -409,10 +488,12 @@ function parseGlbHierarchy(input) {
       const rangeRaw = j.range ?? j.limits;
       const range = Array.isArray(rangeRaw) && rangeRaw.length >= 2 ? [nz(Number(rangeRaw[0])), nz(Number(rangeRaw[1]))] : null;
       const axis = Array.isArray(j.axis) && j.axis.length >= 3 ? [nz(Number(j.axis[0])), nz(Number(j.axis[1])), nz(Number(j.axis[2]))] : typeof j.axis === "string" ? j.axis : null;
+      const role2 = typeof j.role === "string" && j.role.trim() ? j.role.trim() : null;
       nodeJointNames.push(jName);
       const cj = {
         name: jName,
         node: nodeName,
+        ...role2 ? { role: role2 } : {},
         kind: j.kind ?? j.type ?? null,
         axis,
         range,
@@ -423,6 +504,11 @@ function parseGlbHierarchy(input) {
       ownJoints.push(cj);
       joints.push(cj);
     }
+    const rawAnchor = node.extras?.s3d_anchor;
+    const firstAnchor = Array.isArray(rawAnchor) ? rawAnchor[0] : rawAnchor;
+    const extraRole = typeof firstAnchor?.role === "string" && firstAnchor.role.trim() || typeof node.extras?.role === "string" && node.extras.role.trim() || null;
+    const anchorName = typeof firstAnchor?.name === "string" && firstAnchor.name.trim() ? firstAnchor.name.trim() : null;
+    const anchorNormal = parseNormalVec3(firstAnchor?.normal);
     let bboxMm = null;
     let directMeshBboxMm = null;
     let meshCount = 0;
@@ -438,17 +524,28 @@ function parseGlbHierarchy(input) {
       }
     }
     const builtChildren = [];
+    let hasStructuralDescendant = false;
     for (const childIdx of node.children ?? []) {
       const built = buildSubtree(childIdx, world);
       if (built) {
         builtChildren.push(built);
         meshCount += built.meshCount;
         if (built.bboxMm) bboxMm = bboxMm ? unionBbox(bboxMm, built.bboxMm) : built.bboxMm;
+        if (built.isAnchor || built.ownJoints.length > 0 || built.hasStructuralDescendant) {
+          hasStructuralDescendant = true;
+        }
         for (const jn of built.joints) {
           if (!nodeJointNames.includes(jn)) nodeJointNames.push(jn);
         }
       }
     }
+    const isTinyHelperMesh = directMeshBboxMm !== null && Math.max(
+      directMeshBboxMm.max[0] - directMeshBboxMm.min[0],
+      directMeshBboxMm.max[1] - directMeshBboxMm.min[1],
+      directMeshBboxMm.max[2] - directMeshBboxMm.min[2]
+    ) <= 18;
+    const isAnchor = Boolean(firstAnchor) || bboxMm === null && (extraRole !== null || ANCHOR_NODE_NAME_RE.test(nodeName)) || EXPLICIT_RIG_ANCHOR_RE.test(nodeName) && (bboxMm === null || isTinyHelperMesh);
+    const role = extraRole ?? (isAnchor ? inferAnchorRoleFromName(nodeName) : null);
     return {
       nodeIdx,
       nodeName,
@@ -459,6 +556,11 @@ function parseGlbHierarchy(input) {
       directMeshBboxMm,
       joints: nodeJointNames,
       ownJoints,
+      role,
+      isAnchor,
+      anchorName,
+      anchorNormal,
+      hasStructuralDescendant,
       children: builtChildren
     };
   };
@@ -490,14 +592,17 @@ function parseGlbHierarchy(input) {
   const byName = /* @__PURE__ */ new Map();
   const jointByName = /* @__PURE__ */ new Map();
   const nodeByJointName = /* @__PURE__ */ new Map();
+  const anchors = [];
   const leafCounts = /* @__PURE__ */ new Map();
   const countLeaves = (bn) => {
-    if (bn.bboxMm) leafCounts.set(bn.nodeName, (leafCounts.get(bn.nodeName) ?? 0) + 1);
+    if (bn.bboxMm || bn.isAnchor || bn.ownJoints.length > 0 || bn.hasStructuralDescendant) {
+      leafCounts.set(bn.nodeName, (leafCounts.get(bn.nodeName) ?? 0) + 1);
+    }
     for (const c of bn.children) countLeaves(c);
   };
   for (const r of builtRoots) countLeaves(r);
   const finalize = (bn, parentPath, rootPath, depth) => {
-    if (!bn.bboxMm) return null;
+    if (!bn.bboxMm && !bn.isAnchor && bn.ownJoints.length === 0 && !bn.hasStructuralDescendant) return null;
     const path = parentPath ? `${parentPath}/${bn.nodeName}` : bn.nodeName;
     const topRoot = rootPath ?? path;
     const childActors = [];
@@ -505,6 +610,7 @@ function parseGlbHierarchy(input) {
       const fin = finalize(c, path, topRoot, depth + 1);
       if (fin) childActors.push(fin);
     }
+    const effectiveBbox = bn.bboxMm ?? { min: [...bn.originMm], max: [...bn.originMm] };
     const actor = {
       path,
       rootPath: topRoot,
@@ -513,21 +619,37 @@ function parseGlbHierarchy(input) {
       depth,
       meshCount: bn.meshCount,
       children: childActors,
-      bboxMm: bn.bboxMm,
-      directMeshBboxMm: bn.directMeshBboxMm,
-      centerMm: bboxCenter(bn.bboxMm),
-      sizeMm: bboxSize(bn.bboxMm),
+      bboxMm: effectiveBbox,
+      directMeshBboxMm: bn.isAnchor ? null : bn.directMeshBboxMm,
+      centerMm: bn.isAnchor ? [...bn.originMm] : bboxCenter(effectiveBbox),
+      sizeMm: bn.isAnchor ? [0, 0, 0] : bboxSize(effectiveBbox),
       originMm: bn.originMm,
-      joints: bn.joints
+      joints: bn.joints,
+      ...bn.role ? { role: bn.role } : {},
+      ...bn.isAnchor ? { isAnchor: true } : {},
+      ...bn.anchorNormal ? { anchorNormal: bn.anchorNormal } : {}
     };
     byName.set(path, actor);
     if (!byName.has(bn.nodeName)) {
       byName.set(bn.nodeName, actor);
     }
+    if (bn.anchorName && !byName.has(bn.anchorName)) {
+      byName.set(bn.anchorName, actor);
+    }
     for (const cj of bn.ownJoints) {
       cj.nodePath = path;
       jointByName.set(cj.name, cj);
       nodeByJointName.set(cj.name, actor);
+    }
+    if (bn.isAnchor) {
+      anchors.push({
+        name: bn.anchorName ?? bn.nodeName,
+        nodePath: path,
+        rootPath: topRoot,
+        role: bn.role,
+        positionMm: bn.originMm,
+        ...bn.anchorNormal ? { normal: bn.anchorNormal } : {}
+      });
     }
     return actor;
   };
@@ -535,7 +657,7 @@ function parseGlbHierarchy(input) {
   let totalBboxMm = null;
   for (const r of builtRoots) {
     const fin = finalize(r, null, null, 0);
-    if (fin) {
+    if (fin && fin.meshCount > 0) {
       topActors.push(fin);
       totalBboxMm = totalBboxMm ? unionBbox(totalBboxMm, fin.bboxMm) : fin.bboxMm;
     }
@@ -547,6 +669,7 @@ function parseGlbHierarchy(input) {
     byName,
     jointByName,
     nodeByJointName,
+    anchors,
     lights,
     joints
   };
@@ -587,294 +710,777 @@ function buildCastSheet(scene, hierarchy, expand) {
     ...expanded ? { expanded } : {},
     actors: capped.map(toCastActor),
     lights: hierarchy.lights,
-    joints: hierarchy.joints
+    joints: hierarchy.joints,
+    ...hierarchy.anchors.length > 0 ? { anchors: hierarchy.anchors } : {}
   };
 }
 
 // src/core/store.ts
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-var REEL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-var tmpSeq = 0;
-async function atomicWriteFile(path, data) {
-  const tmp = `${path}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
-  try {
-    await writeFile(tmp, data, "utf8");
-    await rename(tmp, path);
-  } catch (err) {
-    await rm(tmp, { force: true }).catch(() => void 0);
-    throw err;
-  }
+
+// src/core/ik.ts
+var HAND_PRESETS = {
+  open: { fingersCurlDeg: -12, thumbCurlDeg: -8 },
+  relaxed: { fingersCurlDeg: 22, thumbCurlDeg: 15 },
+  cup: { fingersCurlDeg: 48, thumbCurlDeg: 32 },
+  hold: { fingersCurlDeg: 65, thumbCurlDeg: 48 },
+  fist: { fingersCurlDeg: 98, thumbCurlDeg: 72 }
+};
+var HAND_PRESET_NAMES = Object.keys(HAND_PRESETS);
+function isHandPresetName(v) {
+  return typeof v === "string" && Object.prototype.hasOwnProperty.call(HAND_PRESETS, v);
 }
-function assertValidReelName(name2) {
-  const trimmed = name2.trim();
-  if (!REEL_NAME_RE.test(trimmed)) {
-    throw new Error(
-      `dsh-reel: invalid reel name ${JSON.stringify(name2)} (allowed: [A-Za-z0-9._-], 1\u201364 chars, alphanumeric start)`
-    );
-  }
-  return trimmed;
-}
-function createEmptyReel(name2 = DEFAULT_REEL_NAME) {
+function resolveHandFingerJoints(hierarchy, actorNode, side) {
+  const rootPath = actorNode.rootPath;
+  const prefix = `${actorNode.path}/`;
+  const inSubtree = (j) => {
+    const n = (j.nodePath ? hierarchy.byName.get(j.nodePath) : null) ?? hierarchy.nodeByJointName.get(j.name);
+    if (!n) return false;
+    if (n.path === actorNode.path || n.path.startsWith(prefix)) return true;
+    return n.rootPath === rootPath;
+  };
+  const pickJoint = (roleMatches, nameRe) => {
+    for (const j of hierarchy.joints) {
+      if (!inSubtree(j)) continue;
+      const r = j.role?.toLowerCase();
+      if (r && roleMatches.includes(r)) {
+        const node = (j.nodePath ? hierarchy.byName.get(j.nodePath) : null) ?? hierarchy.nodeByJointName.get(j.name);
+        if (node) return { node, jointMeta: j };
+      }
+    }
+    for (const j of hierarchy.joints) {
+      if (!inSubtree(j)) continue;
+      if (nameRe.test(j.name) || nameRe.test(j.node)) {
+        const node = (j.nodePath ? hierarchy.byName.get(j.nodePath) : null) ?? hierarchy.nodeByJointName.get(j.name);
+        if (node) return { node, jointMeta: j };
+      }
+    }
+    return null;
+  };
+  const fingersRe = new RegExp(`(?:^|[_/-])fingers?_${side}(?:_curl)?$`, "i");
+  const thumbRe = new RegExp(`(?:^|[_/-])thumb_${side}(?:_curl)?$`, "i");
   return {
-    version: 1,
-    name: assertValidReelName(name2),
-    durationS: DEFAULT_DURATION_S,
-    loop: true,
-    cues: [],
-    shots: [],
-    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+    fingers: pickJoint([`hand_${side}.fingers_curl`, `hand_${side}.fingers`], fingersRe),
+    thumb: pickJoint([`hand_${side}.thumb_curl`, `hand_${side}.thumb`], thumbRe)
   };
 }
-var ReelStore = class {
-  reelsDir(sceneDir) {
-    return join(sceneDir, "reels");
+function expandPoseFrameJoints(hierarchy, actorNode, explicitJoints, handL, handR, resolveJointFn) {
+  const out = {};
+  const explicitCanon = /* @__PURE__ */ new Set();
+  if (explicitJoints && typeof explicitJoints === "object") {
+    for (const [k, v] of Object.entries(explicitJoints)) {
+      if (typeof v !== "number" || !Number.isFinite(v)) continue;
+      const res = resolveJointFn(hierarchy, actorNode, k);
+      const canon = res ? res.jointMeta?.name ?? res.node.path : k;
+      out[canon] = v;
+      explicitCanon.add(canon);
+    }
   }
-  reelPath(sceneDir, name2) {
-    return join(this.reelsDir(sceneDir), `${assertValidReelName(name2)}.json`);
+  const applySide = (side, preset) => {
+    if (!preset || !isHandPresetName(preset)) return;
+    const angles = HAND_PRESETS[preset];
+    const hj = resolveHandFingerJoints(hierarchy, actorNode, side);
+    if (hj.fingers) {
+      const canon = hj.fingers.jointMeta.name;
+      if (!explicitCanon.has(canon)) out[canon] = angles.fingersCurlDeg;
+    }
+    if (hj.thumb) {
+      const canon = hj.thumb.jointMeta.name;
+      if (!explicitCanon.has(canon)) out[canon] = angles.thumbCurlDeg;
+    }
+  };
+  applySide("l", handL);
+  applySide("r", handR);
+  return out;
+}
+var DEG2RAD = Math.PI / 180;
+var RAD2DEG = 180 / Math.PI;
+function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+function wrapRad(a) {
+  let x = a;
+  while (x > Math.PI) x -= 2 * Math.PI;
+  while (x < -Math.PI) x += 2 * Math.PI;
+  return x;
+}
+function vAdd(a, b) {
+  return [nz(a[0] + b[0]), nz(a[1] + b[1]), nz(a[2] + b[2])];
+}
+function vSub(a, b) {
+  return [nz(a[0] - b[0]), nz(a[1] - b[1]), nz(a[2] - b[2])];
+}
+function vScale(v, s) {
+  return [nz(v[0] * s), nz(v[1] * s), nz(v[2] * s)];
+}
+function vDot(a, b) {
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+function vCross(a, b) {
+  return [
+    nz(a[1] * b[2] - a[2] * b[1]),
+    nz(a[2] * b[0] - a[0] * b[2]),
+    nz(a[0] * b[1] - a[1] * b[0])
+  ];
+}
+function vLen(v) {
+  return Math.hypot(v[0], v[1], v[2]);
+}
+function vNorm(v, fallback = [0, 1, 0]) {
+  const l = vLen(v);
+  if (!Number.isFinite(l) || l < 1e-8) return [...fallback];
+  return [nz(v[0] / l), nz(v[1] / l), nz(v[2] / l)];
+}
+function anyOrthogonal(v) {
+  const ax = Math.abs(v[0]) < 0.85 ? [1, 0, 0] : [0, 1, 0];
+  return vNorm(vCross(v, ax), [0, 0, 1]);
+}
+function mat4ToMat3(m) {
+  return [
+    m[0],
+    m[4],
+    m[8],
+    m[1],
+    m[5],
+    m[9],
+    m[2],
+    m[6],
+    m[10]
+  ];
+}
+function mat3Transpose(m) {
+  return [
+    m[0],
+    m[3],
+    m[6],
+    m[1],
+    m[4],
+    m[7],
+    m[2],
+    m[5],
+    m[8]
+  ];
+}
+function mat3Mul(a, b) {
+  const out = new Array(9);
+  for (let r = 0; r < 3; r++) {
+    for (let c = 0; c < 3; c++) {
+      out[r * 3 + c] = a[r * 3 + 0] * b[0 * 3 + c] + a[r * 3 + 1] * b[1 * 3 + c] + a[r * 3 + 2] * b[2 * 3 + c];
+    }
   }
-  activeFile(sceneDir) {
-    return join(this.reelsDir(sceneDir), "active.json");
+  return out;
+}
+function mat3MulVec(m, v) {
+  return [
+    nz(m[0] * v[0] + m[1] * v[1] + m[2] * v[2]),
+    nz(m[3] * v[0] + m[4] * v[1] + m[5] * v[2]),
+    nz(m[6] * v[0] + m[7] * v[1] + m[8] * v[2])
+  ];
+}
+function mat3FromCols(c0, c1, c2) {
+  return [
+    c0[0],
+    c1[0],
+    c2[0],
+    c0[1],
+    c1[1],
+    c2[1],
+    c0[2],
+    c1[2],
+    c2[2]
+  ];
+}
+function rotAxisMat3(axisIdx, rad) {
+  const c = Math.cos(rad);
+  const s = Math.sin(rad);
+  if (axisIdx === 0) {
+    return [1, 0, 0, 0, c, -s, 0, s, c];
   }
-  async getActive(sceneDir) {
-    try {
-      const raw = await readFile(this.activeFile(sceneDir), "utf8");
-      const parsed = JSON.parse(raw);
-      if (typeof parsed.active === "string" && REEL_NAME_RE.test(parsed.active)) {
-        return parsed.active;
+  if (axisIdx === 1) {
+    return [c, 0, s, 0, 1, 0, -s, 0, c];
+  }
+  return [c, -s, 0, s, c, 0, 0, 0, 1];
+}
+function mat3FrobDistSq(a, b) {
+  let sum = 0;
+  for (let i = 0; i < 9; i++) {
+    const d = a[i] - b[i];
+    sum += d * d;
+  }
+  return sum;
+}
+function mat4TransformPoint(m, p) {
+  return [
+    nz(m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12]),
+    nz(m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13]),
+    nz(m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14])
+  ];
+}
+function makeBasis(primary, secondaryHint) {
+  const e0 = vNorm(primary, [0, 0, -1]);
+  const proj = vSub(secondaryHint, vScale(e0, vDot(secondaryHint, e0)));
+  const e1 = vLen(proj) > 1e-6 ? vNorm(proj) : anyOrthogonal(e0);
+  const e2 = vCross(e0, e1);
+  return mat3FromCols(e0, e1, e2);
+}
+function axisUnitVec(idx, sign) {
+  if (idx === 0) return [sign, 0, 0];
+  if (idx === 1) return [0, sign, 0];
+  return [0, 0, sign];
+}
+function clampJointDeg(thetaRad, dof) {
+  const rawJointDeg = thetaRad * RAD2DEG * dof.sign;
+  const r = dof.jointMeta.range;
+  const clamped = r ? clamp(rawJointDeg, r[0], r[1]) : rawJointDeg;
+  return nz(clamped * dof.sign);
+}
+function decomposeThreeAxisGimbal(R, dofs, fkAxisDegs) {
+  const i = dofs[0].idx;
+  const j = dofs[1].idx;
+  const k = dofs[2].idx;
+  const p = (j - i + 3) % 3 === 1 ? 1 : -1;
+  const sinB = clamp(p * R[i * 3 + k], -1, 1);
+  const b1 = Math.asin(sinB);
+  const cosB = Math.cos(b1);
+  const candidates = [];
+  if (Math.abs(cosB) > 1e-5) {
+    const a1 = Math.atan2(-p * R[j * 3 + k], R[k * 3 + k]);
+    const g1 = Math.atan2(-p * R[i * 3 + j], R[i * 3 + i]);
+    candidates.push([a1, b1, g1]);
+    const b2 = (b1 >= 0 ? Math.PI : -Math.PI) - b1;
+    candidates.push([wrapRad(a1 + Math.PI), b2, wrapRad(g1 + Math.PI)]);
+  } else {
+    const a0 = Math.atan2(p * R[k * 3 + j], R[j * 3 + j]);
+    candidates.push([a0, b1, 0]);
+  }
+  let bestDegs = [0, 0, 0];
+  let bestScore = Infinity;
+  for (const cand of candidates) {
+    const degs = [
+      clampJointDeg(cand[0], dofs[0]),
+      clampJointDeg(cand[1], dofs[1]),
+      clampJointDeg(cand[2], dofs[2])
+    ];
+    const rec = mat3Mul(
+      mat3Mul(rotAxisMat3(i, degs[0] * DEG2RAD), rotAxisMat3(j, degs[1] * DEG2RAD)),
+      rotAxisMat3(k, degs[2] * DEG2RAD)
+    );
+    const rotErr = mat3FrobDistSq(R, rec);
+    const fkDist = (Math.abs(degs[0] - fkAxisDegs[0]) + Math.abs(degs[1] - fkAxisDegs[1]) + Math.abs(degs[2] - fkAxisDegs[2])) * 1e-5;
+    const score = rotErr + fkDist;
+    if (score < bestScore) {
+      bestScore = score;
+      bestDegs = degs;
+    }
+  }
+  return bestDegs;
+}
+function solveTwoAxisAim(v0, vDes, dofs, fkAxisDegs, secondary0, secondaryDes) {
+  const a0 = dofs[0].idx;
+  const a1 = dofs[1].idx;
+  const m1 = (a1 + 1) % 3;
+  const n1 = (a1 + 2) % 3;
+  const m0 = (a0 + 1) % 3;
+  const n0 = (a0 + 2) % 3;
+  const A = a0 === m1 ? v0[m1] : v0[n1];
+  const B = a0 === m1 ? -v0[n1] : v0[m1];
+  const C = vDes[a0];
+  const R_ab = Math.hypot(A, B);
+  const t1Cands = [];
+  if (R_ab > 1e-7) {
+    const phi = Math.atan2(B, A);
+    const cosD = clamp(C / R_ab, -1, 1);
+    const delta = Math.acos(cosD);
+    t1Cands.push(wrapRad(phi + delta));
+    if (delta > 1e-5) t1Cands.push(wrapRad(phi - delta));
+  } else {
+    t1Cands.push(0);
+  }
+  let best = [0, 0];
+  let bestScore = Infinity;
+  for (const t1 of t1Cands) {
+    const vMid = mat3MulVec(rotAxisMat3(a1, t1), v0);
+    const t0 = Math.hypot(vMid[m0], vMid[n0]) > 1e-7 && Math.hypot(vDes[m0], vDes[n0]) > 1e-7 ? wrapRad(Math.atan2(vDes[n0], vDes[m0]) - Math.atan2(vMid[n0], vMid[m0])) : 0;
+    const deg0 = clampJointDeg(t0, dofs[0]);
+    const deg1 = clampJointDeg(t1, dofs[1]);
+    const R = mat3Mul(rotAxisMat3(a0, deg0 * DEG2RAD), rotAxisMat3(a1, deg1 * DEG2RAD));
+    const vRec = mat3MulVec(R, v0);
+    const primErr = 1 - vDot(vRec, vDes);
+    let secErr = 0;
+    if (secondary0 && secondaryDes) {
+      const sRec = mat3MulVec(R, secondary0);
+      secErr = (1 - vDot(sRec, secondaryDes)) * 0.08;
+    }
+    const fkDist = (Math.abs(deg0 - fkAxisDegs[0]) + Math.abs(deg1 - fkAxisDegs[1])) * 1e-5;
+    const score = primErr + secErr + fkDist;
+    if (score < bestScore) {
+      bestScore = score;
+      best = [deg0, deg1];
+    }
+  }
+  return best;
+}
+function solveOneAxisAim(v0, vDes, dof) {
+  const a0 = dof.idx;
+  const m0 = (a0 + 1) % 3;
+  const n0 = (a0 + 2) % 3;
+  if (Math.hypot(v0[m0], v0[n0]) < 1e-7 || Math.hypot(vDes[m0], vDes[n0]) < 1e-7) {
+    return 0;
+  }
+  const t0 = wrapRad(Math.atan2(vDes[n0], vDes[m0]) - Math.atan2(v0[n0], v0[m0]));
+  return clampJointDeg(t0, dof);
+}
+function solveGimbalForRotation(R, dofs, fkAxisDegs, primaryRest, primaryDes, secondaryRest, secondaryDes) {
+  if (dofs.length === 0) return [];
+  if (dofs.length >= 3) {
+    const distinct = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const d of dofs) {
+      if (!seen.has(d.idx)) {
+        seen.add(d.idx);
+        distinct.push(d);
       }
-    } catch {
+      if (distinct.length === 3) break;
     }
-    return DEFAULT_REEL_NAME;
-  }
-  async setActive(sceneDir, name2) {
-    const valid = assertValidReelName(name2);
-    await mkdir(this.reelsDir(sceneDir), { recursive: true });
-    await atomicWriteFile(this.activeFile(sceneDir), JSON.stringify({ active: valid }, null, 2));
-    return valid;
-  }
-  async list(sceneDir) {
-    const dir = this.reelsDir(sceneDir);
-    let files;
-    try {
-      files = await readdir(dir);
-    } catch {
-      return [];
-    }
-    const summaries = [];
-    for (const file of files) {
-      if (!file.endsWith(".json") || file === "active.json") continue;
-      const name2 = file.slice(0, -5);
-      if (!REEL_NAME_RE.test(name2)) continue;
-      try {
-        const raw = await readFile(join(dir, file), "utf8");
-        const parsed = JSON.parse(raw);
-        summaries.push({
-          name: name2,
-          durationS: typeof parsed.durationS === "number" && parsed.durationS > 0 ? parsed.durationS : DEFAULT_DURATION_S,
-          loop: typeof parsed.loop === "boolean" ? parsed.loop : true,
-          cueCount: Array.isArray(parsed.cues) ? parsed.cues.length : 0,
-          shotCount: Array.isArray(parsed.shots) ? parsed.shots.length : 0,
-          updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : ""
-        });
-      } catch {
-      }
-    }
-    summaries.sort((a, b) => a.name.localeCompare(b.name));
-    return summaries;
-  }
-  async load(sceneDir, name2) {
-    const reelName = assertValidReelName(name2 ?? await this.getActive(sceneDir));
-    try {
-      const raw = await readFile(this.reelPath(sceneDir, reelName), "utf8");
-      const parsed = JSON.parse(raw);
-      return {
-        version: 1,
-        name: reelName,
-        durationS: typeof parsed.durationS === "number" && parsed.durationS > 0 ? parsed.durationS : DEFAULT_DURATION_S,
-        loop: typeof parsed.loop === "boolean" ? parsed.loop : true,
-        ...typeof parsed.stepFps === "number" && parsed.stepFps > 0 ? { stepFps: parsed.stepFps } : {},
-        ...typeof parsed.bpm === "number" && parsed.bpm > 0 ? { bpm: parsed.bpm } : {},
-        ...typeof parsed.beatsPerBar === "number" && parsed.beatsPerBar > 0 ? { beatsPerBar: parsed.beatsPerBar } : {},
-        ...typeof parsed.jitterMm === "number" && parsed.jitterMm > 0 ? { jitterMm: parsed.jitterMm } : {},
-        ...typeof parsed.jitterDeg === "number" && parsed.jitterDeg > 0 ? { jitterDeg: parsed.jitterDeg } : {},
-        cues: Array.isArray(parsed.cues) ? parsed.cues : [],
-        shots: Array.isArray(parsed.shots) ? parsed.shots : [],
-        updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : (/* @__PURE__ */ new Date()).toISOString()
-      };
-    } catch {
-      return createEmptyReel(reelName);
+    if (distinct.length === 3) {
+      const fk3 = [
+        fkAxisDegs[dofs.indexOf(distinct[0])] ?? 0,
+        fkAxisDegs[dofs.indexOf(distinct[1])] ?? 0,
+        fkAxisDegs[dofs.indexOf(distinct[2])] ?? 0
+      ];
+      const sol3 = decomposeThreeAxisGimbal(R, [distinct[0], distinct[1], distinct[2]], fk3);
+      return dofs.map((d) => {
+        const k = distinct.indexOf(d);
+        return k >= 0 ? sol3[k] : 0;
+      });
     }
   }
-  async save(sceneDir, spec) {
-    const validName = assertValidReelName(spec.name);
-    const dir = this.reelsDir(sceneDir);
-    await mkdir(dir, { recursive: true });
-    const normalized = {
-      version: 1,
-      name: validName,
-      durationS: Number.isFinite(spec.durationS) && spec.durationS > 0 ? spec.durationS : DEFAULT_DURATION_S,
-      loop: typeof spec.loop === "boolean" ? spec.loop : true,
-      ...typeof spec.stepFps === "number" && Number.isFinite(spec.stepFps) && spec.stepFps > 0 ? { stepFps: Math.max(1, Math.min(60, spec.stepFps)) } : {},
-      ...typeof spec.bpm === "number" && Number.isFinite(spec.bpm) && spec.bpm > 0 ? { bpm: Math.max(20, Math.min(300, spec.bpm)) } : {},
-      ...typeof spec.beatsPerBar === "number" && Number.isFinite(spec.beatsPerBar) && spec.beatsPerBar > 0 ? { beatsPerBar: Math.max(1, Math.min(16, Math.trunc(spec.beatsPerBar))) } : {},
-      ...typeof spec.jitterMm === "number" && Number.isFinite(spec.jitterMm) && spec.jitterMm > 0 ? { jitterMm: Math.min(50, spec.jitterMm) } : {},
-      ...typeof spec.jitterDeg === "number" && Number.isFinite(spec.jitterDeg) && spec.jitterDeg > 0 ? { jitterDeg: Math.min(15, spec.jitterDeg) } : {},
-      cues: Array.isArray(spec.cues) ? spec.cues : [],
-      shots: Array.isArray(spec.shots) ? spec.shots : [],
-      updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-    };
-    await atomicWriteFile(this.reelPath(sceneDir, validName), JSON.stringify(normalized, null, 2));
-    return normalized;
+  if (dofs.length >= 2 && dofs[0].idx !== dofs[1].idx) {
+    const sol2 = solveTwoAxisAim(
+      primaryRest,
+      primaryDes,
+      [dofs[0], dofs[1]],
+      [fkAxisDegs[0] ?? 0, fkAxisDegs[1] ?? 0],
+      secondaryRest,
+      secondaryDes
+    );
+    return dofs.map((_, i) => i < 2 ? sol2[i] : 0);
   }
-  async patchDirect(sceneDir, input) {
-    const reelName = assertValidReelName(input.reel ?? await this.getActive(sceneDir));
-    let current = await this.load(sceneDir, reelName);
-    if (input.cloneFrom && input.cloneFrom.trim()) {
-      const srcName = assertValidReelName(input.cloneFrom);
-      const src = await this.load(sceneDir, srcName);
-      current = {
-        ...current,
-        durationS: src.durationS,
-        stepFps: src.stepFps,
-        bpm: src.bpm,
-        beatsPerBar: src.beatsPerBar,
-        jitterMm: src.jitterMm,
-        jitterDeg: src.jitterDeg,
-        cues: src.cues.map((c) => structuredClone(c))
-      };
+  const sol1 = solveOneAxisAim(primaryRest, primaryDes, dofs[0]);
+  return dofs.map((_, i) => i === 0 ? sol1 : 0);
+}
+var SHOULDER_RE = /(?:^|[_/-])(sh|shoulder)(?:$|[_/-]|[lr0-9])/i;
+var ELBOW_RE = /(?:^|[_/-])(elb|elbow)(?:$|[_/-]|[lr0-9])/i;
+var WRIST_RE = /(?:^|[_/-])(wri|wrist)(?:$|[_/-]|[lr0-9])/i;
+var GRIP_RE = /(?:^|[_/-])grip(?:$|[_/-]|[lr0-9])/i;
+function inferSideFromText(text) {
+  if (/(?:^|[_/-])(left|l)(?:$|[_/-]|\.)/i.test(text) || /_l_/i.test(text) || /_l$/i.test(text)) return "l";
+  if (/(?:^|[_/-])(right|r)(?:$|[_/-]|\.)/i.test(text) || /_r_/i.test(text) || /_r$/i.test(text)) return "r";
+  return null;
+}
+function resolveAxisFromMeta(jointMeta) {
+  const ax = jointMeta.axis;
+  if (typeof ax === "string") {
+    const clean = ax.trim().toUpperCase();
+    const sign = clean.startsWith("-") ? -1 : 1;
+    const ch = clean.replace(/^[+-]/, "");
+    if (ch === "X") return { idx: 0, sign };
+    if (ch === "Y") return { idx: 1, sign };
+    if (ch === "Z") return { idx: 2, sign };
+  } else if (Array.isArray(ax) && ax.length >= 3) {
+    const abs = [Math.abs(ax[0]), Math.abs(ax[1]), Math.abs(ax[2])];
+    let best = 2;
+    if (abs[0] >= abs[1] && abs[0] >= abs[2]) best = 0;
+    else if (abs[1] >= abs[0] && abs[1] >= abs[2]) best = 1;
+    else best = 2;
+    return { idx: best, sign: ax[best] < 0 ? -1 : 1 };
+  }
+  return { idx: 0, sign: 1 };
+}
+function findDescendantGrip(node) {
+  if (node.isAnchor && (node.role?.endsWith(".grip") || GRIP_RE.test(node.nodeName))) {
+    return node;
+  }
+  for (const c of node.children) {
+    const hit = findDescendantGrip(c);
+    if (hit) return hit;
+  }
+  return null;
+}
+function discoverArmChain(hierarchy, endName) {
+  const rawNode = hierarchy.byName.get(endName) ?? hierarchy.nodeByJointName.get(endName);
+  if (!rawNode) return null;
+  const endNode = rawNode.isAnchor ? rawNode : findDescendantGrip(rawNode) ?? rawNode;
+  const rootActor = hierarchy.byName.get(endNode.rootPath);
+  if (!rootActor) return null;
+  const ancestors = [];
+  let cur = endNode;
+  while (cur) {
+    ancestors.push(cur);
+    cur = cur.parentPath ? hierarchy.byName.get(cur.parentPath) : void 0;
+  }
+  ancestors.reverse();
+  const shoulderDofs = [];
+  const elbowDofs = [];
+  const wristDofs = [];
+  const classifyJoint = (j, node) => {
+    const role = j.role?.toLowerCase() ?? "";
+    if (role.includes(".shoulder")) return "shoulder";
+    if (role.includes(".elbow")) return "elbow";
+    if (role.includes(".wrist")) return "wrist";
+    if (SHOULDER_RE.test(j.name) || SHOULDER_RE.test(node.nodeName)) return "shoulder";
+    if (ELBOW_RE.test(j.name) || ELBOW_RE.test(node.nodeName)) return "elbow";
+    if (WRIST_RE.test(j.name) || WRIST_RE.test(node.nodeName)) return "wrist";
+    return null;
+  };
+  for (const anc of ancestors) {
+    const nodeJoints = hierarchy.joints.filter((j) => j.nodePath === anc.path);
+    const sorted = nodeJoints.map((j) => {
+      const ax = resolveAxisFromMeta(j);
+      return { node: anc, jointMeta: j, idx: ax.idx, sign: ax.sign };
+    }).sort((a, b) => b.idx - a.idx);
+    for (const dof of sorted) {
+      const cls = classifyJoint(dof.jointMeta, anc);
+      if (cls === "shoulder") shoulderDofs.push(dof);
+      else if (cls === "elbow") elbowDofs.push(dof);
+      else if (cls === "wrist") wristDofs.push(dof);
     }
-    if (typeof input.durationS === "number" && Number.isFinite(input.durationS) && input.durationS > 0) {
-      current.durationS = input.durationS;
-    }
-    if (typeof input.loop === "boolean") {
-      current.loop = input.loop;
-    }
-    if (input.stepFps === null || input.stepFps === 0) {
-      delete current.stepFps;
-    } else if (typeof input.stepFps === "number" && Number.isFinite(input.stepFps) && input.stepFps > 0) {
-      current.stepFps = input.stepFps;
-    }
-    if (input.bpm === null || input.bpm === 0) {
-      delete current.bpm;
-    } else if (typeof input.bpm === "number" && Number.isFinite(input.bpm) && input.bpm > 0) {
-      current.bpm = input.bpm;
-    }
-    if (input.beatsPerBar === null || input.beatsPerBar === 0) {
-      delete current.beatsPerBar;
-    } else if (typeof input.beatsPerBar === "number" && Number.isFinite(input.beatsPerBar) && input.beatsPerBar > 0) {
-      current.beatsPerBar = input.beatsPerBar;
-    }
-    if (typeof input.jitterMm === "number" && Number.isFinite(input.jitterMm)) {
-      if (input.jitterMm <= 0) delete current.jitterMm;
-      else current.jitterMm = input.jitterMm;
-    }
-    if (typeof input.jitterDeg === "number" && Number.isFinite(input.jitterDeg)) {
-      if (input.jitterDeg <= 0) delete current.jitterDeg;
-      else current.jitterDeg = input.jitterDeg;
-    }
-    const mode = input.mode ?? "merge";
-    if (mode === "replace") {
-      current.cues = Array.isArray(input.cues) ? [...input.cues] : [];
+  }
+  if (shoulderDofs.length === 0 || elbowDofs.length === 0) return null;
+  const elbowDof = elbowDofs[0];
+  const outermostShoulder = shoulderDofs[0];
+  const parentOfShoulderPath = outermostShoulder.node.parentPath;
+  const side = inferSideFromText(endNode.role ?? "") ?? inferSideFromText(endNode.nodeName) ?? inferSideFromText(outermostShoulder.jointMeta.role ?? "") ?? inferSideFromText(outermostShoulder.jointMeta.name);
+  const S0 = [...outermostShoulder.jointMeta.positionMm];
+  const E0 = [...elbowDof.jointMeta.positionMm];
+  const G0 = endNode.isAnchor ? [...endNode.originMm] : [...endNode.centerMm];
+  const W0 = wristDofs.length > 0 ? [...wristDofs[0].jointMeta.positionMm] : [...G0];
+  const u0 = vSub(E0, S0);
+  const f0 = vSub(W0, E0);
+  const L1 = vLen(u0);
+  const L2 = vLen(f0);
+  if (L1 < 5 || L2 < 5) return null;
+  const u0Hat = vNorm(u0, [0, 0, -1]);
+  const f0Hat = vNorm(f0, u0Hat);
+  const h0Vec = vSub(G0, W0);
+  const Lh = vLen(h0Vec);
+  const h0Hat = Lh > 2 ? vNorm(h0Vec, f0Hat) : [f0Hat[0], f0Hat[1], f0Hat[2]];
+  const handJoints = side ? resolveHandFingerJoints(hierarchy, rootActor, side) : { fingers: null, thumb: null };
+  let n0Hat;
+  if (endNode.anchorNormal) {
+    n0Hat = vNorm(endNode.anchorNormal, [0, 1, 0]);
+  } else if (handJoints.fingers) {
+    const fAx = resolveAxisFromMeta(handJoints.fingers.jointMeta);
+    const fAxisVec = axisUnitVec(fAx.idx, fAx.sign);
+    const curlDir = vCross(fAxisVec, h0Hat);
+    n0Hat = vLen(curlDir) > 1e-4 ? vNorm(curlDir) : [0, 1, 0];
+  } else {
+    const perpH = vSub(h0Vec, vScale(f0Hat, vDot(h0Vec, f0Hat)));
+    n0Hat = vLen(perpH) > 2 ? vNorm(perpH) : [0, 1, 0];
+  }
+  const eRawAxis = axisUnitVec(elbowDof.idx, elbowDof.sign);
+  const eRange = elbowDof.jointMeta.range;
+  const elbowBendSign = eRange && Math.abs(eRange[0]) > Math.abs(eRange[1]) ? -1 : 1;
+  const elbowBendAxis0 = vNorm(vScale(eRawAxis, elbowBendSign), [1, 0, 0]);
+  const restElbowBendRad = Math.atan2(vDot(vCross(u0Hat, f0Hat), elbowBendAxis0), vDot(u0Hat, f0Hat));
+  const backDir = vNorm(vScale(vCross(elbowBendAxis0, u0Hat), -1), [0, -1, 0]);
+  const outXY = [S0[0] - rootActor.centerMm[0], S0[1] - rootActor.centerMm[1], 0];
+  const outDir = vLen(outXY) > 10 ? vNorm(outXY) : [0, 0, 0];
+  const defaultPole0 = vNorm(vAdd(backDir, vScale(outDir, 0.35)), backDir);
+  return {
+    rootActor,
+    endNode,
+    side,
+    parentOfShoulderPath,
+    shoulderDofs,
+    elbowDof,
+    wristDofs,
+    fingersJoint: handJoints.fingers,
+    thumbJoint: handJoints.thumb,
+    S0,
+    E0,
+    W0,
+    G0,
+    L1,
+    L2,
+    Lh,
+    u0Hat,
+    f0Hat,
+    h0Vec,
+    h0Hat,
+    n0Hat,
+    elbowBendAxis0,
+    elbowBendSign,
+    restElbowBendRad,
+    defaultPole0
+  };
+}
+function solveArmGeometryPass(chain, parentMat, targetWristMm, poleWorld, fkShoulderDegs) {
+  const R_parent = mat4ToMat3(parentMat);
+  const R_parentT = mat3Transpose(R_parent);
+  const S = mat4TransformPoint(parentMat, chain.S0);
+  const D = vSub(targetWristMm, S);
+  const rawDist = vLen(D);
+  const minDist = Math.abs(chain.L1 - chain.L2) + 0.01;
+  const maxDist = (chain.L1 + chain.L2) * 0.9995;
+  const d = clamp(rawDist, minDist, maxDist);
+  const dir = rawDist > 1e-5 ? vScale(D, 1 / rawDist) : mat3MulVec(R_parent, chain.u0Hat);
+  const poleProj = vSub(poleWorld, vScale(dir, vDot(poleWorld, dir)));
+  const bendPerp = vLen(poleProj) > 1e-5 ? vNorm(poleProj) : anyOrthogonal(dir);
+  const cosAlpha = clamp((chain.L1 * chain.L1 + d * d - chain.L2 * chain.L2) / (2 * chain.L1 * d), -1, 1);
+  const sinAlpha = Math.sqrt(Math.max(0, 1 - cosAlpha * cosAlpha));
+  const cosBeta = clamp((chain.L1 * chain.L1 + chain.L2 * chain.L2 - d * d) / (2 * chain.L1 * chain.L2), -1, 1);
+  const elbowFlexRad = Math.PI - Math.acos(cosBeta);
+  const clampedTargetWrist = vAdd(S, vScale(dir, d));
+  const elbowWorld = vAdd(
+    S,
+    vAdd(vScale(dir, chain.L1 * cosAlpha), vScale(bendPerp, chain.L1 * sinAlpha))
+  );
+  const uDes = vNorm(vSub(elbowWorld, S), dir);
+  const fDes = vNorm(vSub(clampedTargetWrist, elbowWorld), dir);
+  const eDes = sinAlpha > 1e-4 ? vNorm(vCross(uDes, fDes), vCross(bendPerp, dir)) : vNorm(vCross(bendPerp, dir));
+  const uLoc = mat3MulVec(R_parentT, uDes);
+  const eLoc = mat3MulVec(R_parentT, eDes);
+  const B0 = makeBasis(chain.u0Hat, chain.elbowBendAxis0);
+  const Bdes = makeBasis(uLoc, eLoc);
+  const R_sh_local = mat3Mul(Bdes, mat3Transpose(B0));
+  const shoulderAxisDegs = solveGimbalForRotation(
+    R_sh_local,
+    chain.shoulderDofs,
+    fkShoulderDegs,
+    chain.u0Hat,
+    uLoc,
+    chain.elbowBendAxis0,
+    eLoc
+  );
+  const deltaElbowRad = elbowFlexRad - chain.restElbowBendRad;
+  const rawElbowJointDeg = deltaElbowRad * RAD2DEG * chain.elbowBendSign;
+  const eRange = chain.elbowDof.jointMeta.range;
+  const clampedJointDeg = eRange ? clamp(rawElbowJointDeg, eRange[0], eRange[1]) : rawElbowJointDeg;
+  const elbowAxisDeg = nz(clampedJointDeg * chain.elbowDof.sign);
+  return { shoulderAxisDegs, elbowAxisDeg, forearmDirWorld: fDes, elbowWorld };
+}
+function buildDesiredHandWorldRot(chain, desiredPalmNormalWorld, forearmDirWorld) {
+  const nDes = vNorm(desiredPalmNormalWorld, [0, 1, 0]);
+  const hProj = vSub(forearmDirWorld, vScale(nDes, vDot(forearmDirWorld, nDes)));
+  const hDes = vLen(hProj) > 1e-4 ? vNorm(hProj) : anyOrthogonal(nDes);
+  const B0 = makeBasis(chain.n0Hat, chain.h0Hat);
+  const Bdes = makeBasis(nDes, hDes);
+  return mat3Mul(Bdes, mat3Transpose(B0));
+}
+function solveSingleArmIK(access, input) {
+  const { chain, targetGripMm, desiredPalmNormalWorld, poleOverrideWorld, weight, handPose } = input;
+  const w = clamp(weight, 0, 1);
+  if (w <= 1e-5) return;
+  const fkShoulderDegs = chain.shoulderDofs.map((d) => access.getAxisRotDeg(d.node.path, d.idx));
+  const fkElbowDeg = access.getAxisRotDeg(chain.elbowDof.node.path, chain.elbowDof.idx);
+  const fkWristDegs = chain.wristDofs.map((d) => access.getAxisRotDeg(d.node.path, d.idx));
+  const parentMat = access.getWorldMatrix(chain.parentOfShoulderPath);
+  const R_parent = mat4ToMat3(parentMat);
+  const S = mat4TransformPoint(parentMat, chain.S0);
+  const poleWorld = poleOverrideWorld ? vNorm(poleOverrideWorld) : vNorm(mat3MulVec(R_parent, chain.defaultPole0));
+  let targetWristMm = [...targetGripMm];
+  let desiredHandWorldRot = null;
+  if (chain.Lh > 1e-3) {
+    if (desiredPalmNormalWorld) {
+      const fInit = vNorm(vSub(targetGripMm, S), mat3MulVec(R_parent, chain.f0Hat));
+      desiredHandWorldRot = buildDesiredHandWorldRot(chain, desiredPalmNormalWorld, fInit);
+      targetWristMm = vSub(targetGripMm, mat3MulVec(desiredHandWorldRot, chain.h0Vec));
+      const pass1 = solveArmGeometryPass(chain, parentMat, targetWristMm, poleWorld, fkShoulderDegs);
+      desiredHandWorldRot = buildDesiredHandWorldRot(chain, desiredPalmNormalWorld, pass1.forearmDirWorld);
+      targetWristMm = vSub(targetGripMm, mat3MulVec(desiredHandWorldRot, chain.h0Vec));
     } else {
-      const removeSet = new Set(input.removeIds ?? []);
-      const next = current.cues.filter((c) => !removeSet.has(c.id));
-      const byId = new Map(next.map((c, idx) => [c.id, idx]));
-      for (const cue of input.cues ?? []) {
-        const existingIdx = byId.get(cue.id);
-        if (existingIdx !== void 0) {
-          next[existingIdx] = cue;
-        } else {
-          byId.set(cue.id, next.length);
-          next.push(cue);
-        }
-      }
-      current.cues = next;
+      const fInit = vNorm(vSub(targetGripMm, S), mat3MulVec(R_parent, chain.f0Hat));
+      targetWristMm = vSub(targetGripMm, vScale(fInit, chain.Lh));
+      const pass1 = solveArmGeometryPass(chain, parentMat, targetWristMm, poleWorld, fkShoulderDegs);
+      targetWristMm = vSub(targetGripMm, vScale(pass1.forearmDirWorld, chain.Lh));
     }
-    const saved = await this.save(sceneDir, current);
-    await this.setActive(sceneDir, saved.name);
-    return saved;
+  } else if (desiredPalmNormalWorld) {
+    const fInit = vNorm(vSub(targetGripMm, S), mat3MulVec(R_parent, chain.f0Hat));
+    desiredHandWorldRot = buildDesiredHandWorldRot(chain, desiredPalmNormalWorld, fInit);
   }
-  async clone(sceneDir, input) {
-    const fromName = assertValidReelName(input.from);
-    const toName = assertValidReelName(input.to);
-    const existingList = await this.list(sceneDir);
-    if (!existingList.some((r) => r.name === fromName)) {
-      throw new Error(`dsh-reel: source reel ${JSON.stringify(fromName)} does not exist`);
+  const solved = solveArmGeometryPass(chain, parentMat, targetWristMm, poleWorld, fkShoulderDegs);
+  for (let i = 0; i < chain.shoulderDofs.length; i++) {
+    const dof = chain.shoulderDofs[i];
+    const fk = fkShoulderDegs[i];
+    const ik = solved.shoulderAxisDegs[i];
+    access.setAxisRotDeg(dof.node.path, dof.jointMeta.positionMm, dof.idx, nz(fk + (ik - fk) * w));
+  }
+  access.setAxisRotDeg(
+    chain.elbowDof.node.path,
+    chain.elbowDof.jointMeta.positionMm,
+    chain.elbowDof.idx,
+    nz(fkElbowDeg + (solved.elbowAxisDeg - fkElbowDeg) * w)
+  );
+  access.propagateActor(chain.rootActor);
+  if (chain.wristDofs.length > 0 && desiredPalmNormalWorld) {
+    const forearmNodePath = chain.wristDofs[0].node.parentPath;
+    const R_forearm = mat4ToMat3(access.getWorldMatrix(forearmNodePath));
+    const R_handDes = desiredHandWorldRot ?? buildDesiredHandWorldRot(chain, desiredPalmNormalWorld, solved.forearmDirWorld);
+    const R_wri_local = mat3Mul(mat3Transpose(R_forearm), R_handDes);
+    const nLoc = mat3MulVec(mat3Transpose(R_forearm), vNorm(desiredPalmNormalWorld));
+    const hLoc = mat3MulVec(R_wri_local, chain.h0Hat);
+    const ikWristDegs = solveGimbalForRotation(
+      R_wri_local,
+      chain.wristDofs,
+      fkWristDegs,
+      chain.n0Hat,
+      nLoc,
+      chain.h0Hat,
+      hLoc
+    );
+    for (let i = 0; i < chain.wristDofs.length; i++) {
+      const dof = chain.wristDofs[i];
+      const fk = fkWristDegs[i];
+      const ik = ikWristDegs[i];
+      access.setAxisRotDeg(dof.node.path, dof.jointMeta.positionMm, dof.idx, nz(fk + (ik - fk) * w));
     }
-    if (input.overwrite === false && existingList.some((r) => r.name === toName)) {
-      throw new Error(`dsh-reel: target reel ${JSON.stringify(toName)} already exists (pass overwrite: true to replace)`);
+    if (chain.Lh > 1e-3 && w > 0.5) {
+      access.propagateActor(chain.rootActor);
+      const R_handActual = mat4ToMat3(access.getWorldMatrix(chain.endNode.path));
+      const actualOff = mat3MulVec(R_handActual, chain.h0Vec);
+      const desOff = mat3MulVec(R_handDes, chain.h0Vec);
+      if (vLen(vSub(actualOff, desOff)) > 1) {
+        const compWristTarget = vSub(targetGripMm, actualOff);
+        const compSolved = solveArmGeometryPass(chain, parentMat, compWristTarget, poleWorld, fkShoulderDegs);
+        for (let i = 0; i < chain.shoulderDofs.length; i++) {
+          const dof = chain.shoulderDofs[i];
+          const fk = fkShoulderDegs[i];
+          const ik = compSolved.shoulderAxisDegs[i];
+          access.setAxisRotDeg(dof.node.path, dof.jointMeta.positionMm, dof.idx, nz(fk + (ik - fk) * w));
+        }
+        access.setAxisRotDeg(
+          chain.elbowDof.node.path,
+          chain.elbowDof.jointMeta.positionMm,
+          chain.elbowDof.idx,
+          nz(fkElbowDeg + (compSolved.elbowAxisDeg - fkElbowDeg) * w)
+        );
+      }
     }
-    const src = await this.load(sceneDir, fromName);
-    const dstExisting = await this.load(sceneDir, toName);
-    const includeCues = input.includeCues !== false;
-    const includeShots = input.includeShots !== false;
-    const next = {
-      version: 1,
-      name: toName,
-      durationS: typeof input.durationS === "number" && Number.isFinite(input.durationS) && input.durationS > 0 ? input.durationS : src.durationS,
-      loop: typeof input.loop === "boolean" ? input.loop : src.loop,
-      ...src.stepFps ? { stepFps: src.stepFps } : {},
-      ...src.bpm ? { bpm: src.bpm } : {},
-      ...src.beatsPerBar ? { beatsPerBar: src.beatsPerBar } : {},
-      ...src.jitterMm ? { jitterMm: src.jitterMm } : {},
-      ...src.jitterDeg ? { jitterDeg: src.jitterDeg } : {},
-      cues: includeCues ? src.cues.map((c) => structuredClone(c)) : dstExisting.cues,
-      shots: includeShots ? src.shots.map((s) => structuredClone(s)) : dstExisting.shots,
-      updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  }
+  if (handPose && isHandPresetName(handPose)) {
+    const preset = HAND_PRESETS[handPose];
+    const blendFinger = (entry, targetJointDeg) => {
+      if (!entry) return;
+      const ax = resolveAxisFromMeta(entry.jointMeta);
+      const range = entry.jointMeta.range;
+      const clampedJoint = range ? clamp(targetJointDeg, range[0], range[1]) : targetJointDeg;
+      const targetAxisDeg = clampedJoint * ax.sign;
+      const fkDeg = access.getAxisRotDeg(entry.node.path, ax.idx);
+      access.setAxisRotDeg(
+        entry.node.path,
+        entry.jointMeta.positionMm,
+        ax.idx,
+        nz(fkDeg + (targetAxisDeg - fkDeg) * w)
+      );
     };
-    const saved = await this.save(sceneDir, next);
-    await this.setActive(sceneDir, saved.name);
-    return saved;
+    blendFinger(chain.fingersJoint, preset.fingersCurlDeg);
+    blendFinger(chain.thumbJoint, preset.thumbCurlDeg);
   }
-  async patchCamera(sceneDir, input) {
-    const reelName = assertValidReelName(input.reel ?? await this.getActive(sceneDir));
-    const current = await this.load(sceneDir, reelName);
-    if (typeof input.durationS === "number" && Number.isFinite(input.durationS) && input.durationS > 0) {
-      current.durationS = input.durationS;
+  access.propagateActor(chain.rootActor);
+}
+function projectMutuallyReachable(T, S_A, maxR_A, S_B, maxR_B) {
+  let p = [...T];
+  const clampToBall = (pt, center, r) => {
+    const d = vSub(pt, center);
+    const dist = vLen(d);
+    if (dist <= r || dist < 1e-6) return pt;
+    return vAdd(center, vScale(d, r / dist));
+  };
+  for (let iter = 0; iter < 8; iter++) {
+    p = clampToBall(p, S_A, maxR_A);
+    p = clampToBall(p, S_B, maxR_B);
+  }
+  return p;
+}
+function solveHandLock(access, input) {
+  const {
+    fromChain,
+    toChain,
+    toWorldPointMm,
+    toCenterMm,
+    midpointOffsetMm,
+    mode,
+    weight,
+    handPose,
+    partnerHandPose,
+    pole
+  } = input;
+  const w = clamp(weight, 0, 1);
+  if (w <= 1e-5) return;
+  const isDualPartner = toChain !== null && (mode === "palm_to_palm" || mode === "midpoint") && toChain.rootActor.path !== fromChain.rootActor.path;
+  if (isDualPartner && toChain) {
+    const matA = access.getWorldMatrix(fromChain.endNode.path);
+    const matB = access.getWorldMatrix(toChain.endNode.path);
+    const G_fk_A = mat4TransformPoint(matA, fromChain.G0);
+    const G_fk_B = mat4TransformPoint(matB, toChain.G0);
+    const S_A = mat4TransformPoint(access.getWorldMatrix(fromChain.parentOfShoulderPath), fromChain.S0);
+    const S_B = mat4TransformPoint(access.getWorldMatrix(toChain.parentOfShoulderPath), toChain.S0);
+    const maxR_A = (fromChain.L1 + fromChain.L2) * 0.985 + fromChain.Lh * 0.85;
+    const maxR_B = (toChain.L1 + toChain.L2) * 0.985 + toChain.Lh * 0.85;
+    const off = midpointOffsetMm ?? [0, 0, 0];
+    const rawMid = [
+      nz((G_fk_A[0] + G_fk_B[0]) * 0.5 + off[0]),
+      nz((G_fk_A[1] + G_fk_B[1]) * 0.5 + off[1]),
+      nz((G_fk_A[2] + G_fk_B[2]) * 0.5 + off[2])
+    ];
+    const targetMid = projectMutuallyReachable(rawMid, S_A, maxR_A, S_B, maxR_B);
+    let nDesA = null;
+    let nDesB = null;
+    if (mode === "palm_to_palm") {
+      const nFkA = mat3MulVec(mat4ToMat3(matA), fromChain.n0Hat);
+      const nFkB = mat3MulVec(mat4ToMat3(matB), toChain.n0Hat);
+      const shoulderDir = vSub(S_B, S_A);
+      const naturalAxis = vAdd(vSub(nFkA, nFkB), vScale(vNorm(shoulderDir, [0, 1, 0]), 0.5));
+      nDesA = vLen(naturalAxis) > 1e-4 ? vNorm(naturalAxis) : vNorm(shoulderDir, [0, 1, 0]);
+      nDesB = vScale(nDesA, -1);
     }
-    const mode = input.mode ?? "merge";
-    if (mode === "replace") {
-      current.shots = Array.isArray(input.shots) ? [...input.shots] : [];
+    solveSingleArmIK(access, {
+      chain: fromChain,
+      targetGripMm: targetMid,
+      desiredPalmNormalWorld: nDesA,
+      poleOverrideWorld: pole ?? null,
+      weight: w,
+      handPose
+    });
+    solveSingleArmIK(access, {
+      chain: toChain,
+      targetGripMm: targetMid,
+      desiredPalmNormalWorld: nDesB,
+      poleOverrideWorld: null,
+      weight: w,
+      handPose: partnerHandPose ?? handPose
+    });
+    return;
+  }
+  let desiredPalmNormal = null;
+  if (mode === "palm_to_target") {
+    const towardCenter = vSub(toCenterMm, toWorldPointMm);
+    if (vLen(towardCenter) > 3) {
+      desiredPalmNormal = vNorm(towardCenter);
     } else {
-      const removeSet = new Set(input.removeIds ?? []);
-      const next = current.shots.filter((s) => !removeSet.has(s.id));
-      const byId = new Map(next.map((s, idx) => [s.id, idx]));
-      for (const shot of input.shots ?? []) {
-        const existingIdx = byId.get(shot.id);
-        if (existingIdx !== void 0) {
-          next[existingIdx] = shot;
-        } else {
-          byId.set(shot.id, next.length);
-          next.push(shot);
-        }
-      }
-      current.shots = next;
+      const parentMat = access.getWorldMatrix(fromChain.parentOfShoulderPath);
+      const S_A = mat4TransformPoint(parentMat, fromChain.S0);
+      const reachDir = vNorm(vSub(toWorldPointMm, S_A), [0, 1, 0]);
+      const naturalPalm = mat3MulVec(mat4ToMat3(parentMat), fromChain.n0Hat);
+      const perp = vSub(naturalPalm, vScale(reachDir, vDot(naturalPalm, reachDir)));
+      desiredPalmNormal = vLen(perp) > 1e-3 ? vNorm(perp) : anyOrthogonal(reachDir);
     }
-    current.shots.sort((a, b) => (a.t?.[0] ?? 0) - (b.t?.[0] ?? 0));
-    const saved = await this.save(sceneDir, current);
-    await this.setActive(sceneDir, saved.name);
-    return saved;
+  } else if (mode === "palm_to_palm" && toChain) {
+    const matB = access.getWorldMatrix(toChain.endNode.path);
+    const nB = mat3MulVec(mat4ToMat3(matB), toChain.n0Hat);
+    desiredPalmNormal = vScale(vNorm(nB, [0, -1, 0]), -1);
   }
-  async delete(sceneDir, name2) {
-    const valid = assertValidReelName(name2);
-    let deleted = false;
-    try {
-      await rm(this.reelPath(sceneDir, valid));
-      deleted = true;
-    } catch {
-      deleted = false;
-    }
-    const active = await this.getActive(sceneDir);
-    let nextActive = active;
-    if (active === valid) {
-      const remaining = await this.list(sceneDir);
-      nextActive = remaining[0]?.name ?? DEFAULT_REEL_NAME;
-      await this.setActive(sceneDir, nextActive);
-    }
-    return { deleted, activeReel: nextActive };
-  }
-};
+  solveSingleArmIK(access, {
+    chain: fromChain,
+    targetGripMm: toWorldPointMm,
+    desiredPalmNormalWorld: desiredPalmNormal,
+    poleOverrideWorld: pole ?? null,
+    weight: w,
+    handPose
+  });
+}
 
 // src/core/kinematics.ts
 function beatToSeconds(beat, bpm) {
@@ -1064,26 +1670,42 @@ function resolveAnchor(actor, anchor = "bottom") {
 }
 function resolveCueWindow(cue, spec) {
   const durationS = Math.max(0.1, spec.durationS);
-  if (typeof cue.t === "number") {
+  if (typeof cue.t === "number" && Number.isFinite(cue.t)) {
     return [cue.t, cue.t + 1e-6];
   }
-  if (Array.isArray(cue.t)) {
-    const start = cue.t[0] ?? 0;
-    const end = cue.t[1] ?? durationS;
+  if (Array.isArray(cue.t) && cue.t.length >= 1) {
+    const start = typeof cue.t[0] === "number" && Number.isFinite(cue.t[0]) ? cue.t[0] : 0;
+    const end = typeof cue.t[1] === "number" && Number.isFinite(cue.t[1]) ? cue.t[1] : durationS;
     return [start, Math.max(start + 1e-6, end)];
   }
-  if (cue.beats !== void 0 && typeof spec.bpm === "number" && spec.bpm > 0) {
-    if (typeof cue.beats === "number") {
+  if (cue.beats !== void 0 && typeof spec.bpm === "number" && Number.isFinite(spec.bpm) && spec.bpm > 0) {
+    if (typeof cue.beats === "number" && Number.isFinite(cue.beats)) {
       const s = beatToSeconds(cue.beats, spec.bpm);
       return [s, s + 1e-6];
     }
-    if (Array.isArray(cue.beats)) {
-      const start = beatToSeconds(cue.beats[0] ?? 0, spec.bpm);
-      const end = beatToSeconds(cue.beats[1] ?? 0, spec.bpm);
+    if (Array.isArray(cue.beats) && cue.beats.length >= 1) {
+      const b0 = typeof cue.beats[0] === "number" && Number.isFinite(cue.beats[0]) ? cue.beats[0] : 0;
+      const b1 = typeof cue.beats[1] === "number" && Number.isFinite(cue.beats[1]) ? cue.beats[1] : b0;
+      const start = beatToSeconds(b0, spec.bpm);
+      const end = cue.beats.length >= 2 ? beatToSeconds(b1, spec.bpm) : durationS;
       return [start, Math.max(start + 1e-6, end)];
     }
   }
   return [0, durationS];
+}
+function resolvePoseFrameTime(fr, spec) {
+  if (typeof fr.t === "number" && Number.isFinite(fr.t)) return fr.t;
+  if (typeof fr.beats === "number" && Number.isFinite(fr.beats) && typeof spec.bpm === "number" && Number.isFinite(spec.bpm) && spec.bpm > 0) {
+    return beatToSeconds(fr.beats, spec.bpm);
+  }
+  return 0;
+}
+function matTransformDir(m, v) {
+  return [
+    nz(m[0] * v[0] + m[4] * v[1] + m[8] * v[2]),
+    nz(m[1] * v[0] + m[5] * v[1] + m[9] * v[2]),
+    nz(m[2] * v[0] + m[6] * v[1] + m[10] * v[2])
+  ];
 }
 function resolvePeriodS(cue, spec, fallbackS) {
   if (typeof cue.periodS === "number" && Number.isFinite(cue.periodS) && cue.periodS > 0) {
@@ -1368,6 +1990,7 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
   const activeCues = spec.cues.filter((c) => !c.muted);
   const spinDegByCueTarget = /* @__PURE__ */ new Map();
   const groupedPoseFrames = /* @__PURE__ */ new Map();
+  const pendingHandLocks = [];
   const applyJointAngle = (node, jointMeta, rawAngleDeg, explicitAxis) => {
     const res = ensureActor(node.path);
     if (!res) return;
@@ -1414,9 +2037,9 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
           stepDurS = cue.stepS;
         } else if (typeof cue.stepBeats === "number" && cue.stepBeats > 0 && typeof spec.bpm === "number" && spec.bpm > 0) {
           stepDurS = beatToSeconds(cue.stepBeats, spec.bpm);
-        } else if (typeof cue.fps === "number" && cue.fps > 0) {
+        } else if (typeof cue.fps === "number" && Number.isFinite(cue.fps) && cue.fps > 0) {
           stepDurS = 1 / cue.fps;
-        } else if (typeof spec.stepFps === "number" && spec.stepFps > 0) {
+        } else if (typeof spec.stepFps === "number" && Number.isFinite(spec.stepFps) && spec.stepFps > 0) {
           stepDurS = 1 / spec.stepFps;
         } else {
           stepDurS = 1 / 8;
@@ -1440,17 +2063,21 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
     }
     if (cue.verb === "light_cue") {
       if (tS < t0 || tS > t1) continue;
+      const lightTarget = cue.target ?? "";
       const u = Math.max(0, Math.min(1, (tS - t0) / span));
       const eu = applyEase(u, cue.ease ?? "linear");
-      const entry = lights.get(cue.target) ?? { name: cue.target, intensityScale: 1, colorHex: null };
+      const entry = lights.get(lightTarget) ?? { name: lightTarget, intensityScale: 1, colorHex: null };
       let scale = entry.intensityScale;
       if (typeof cue.intensity === "number") {
         scale = cue.intensity;
       } else if (Array.isArray(cue.intensity) && cue.intensity.length >= 2) {
         scale = cue.intensity[0] + (cue.intensity[1] - cue.intensity[0]) * eu;
       }
-      if (cue.flicker && cue.flicker.periodS > 0) {
-        scale *= 1 + cue.flicker.amp * Math.sin(2 * Math.PI * (tS - t0) / cue.flicker.periodS);
+      if (cue.flicker) {
+        const flickPeriod = typeof cue.flicker.periodS === "number" && Number.isFinite(cue.flicker.periodS) && cue.flicker.periodS > 0 ? cue.flicker.periodS : typeof cue.flicker.periodBeats === "number" && Number.isFinite(cue.flicker.periodBeats) && cue.flicker.periodBeats > 0 && typeof spec.bpm === "number" && spec.bpm > 0 ? beatToSeconds(cue.flicker.periodBeats, spec.bpm) : resolvePeriodS(cue, spec, 0);
+        if (flickPeriod > 0) {
+          scale *= 1 + cue.flicker.amp * Math.sin(2 * Math.PI * (tS - t0) / flickPeriod);
+        }
       }
       entry.intensityScale = nz(Math.max(0, scale));
       if (typeof cue.color === "string") {
@@ -1458,32 +2085,66 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
       } else if (Array.isArray(cue.color) && cue.color.length >= 2) {
         entry.colorHex = lerpHex(cue.color[0], cue.color[1], eu);
       }
-      lights.set(cue.target, entry);
+      lights.set(lightTarget, entry);
+      continue;
+    }
+    if (cue.verb === "hand_lock") {
+      const fromName = typeof cue.from === "string" && cue.from.trim() ? cue.from.trim() : cue.target ?? "";
+      if (fromName && cue.to !== void 0 && tS >= t0 && tS <= t1) {
+        const hlMode = cue.mode === "palm_to_palm" || cue.mode === "palm_to_target" || cue.mode === "midpoint" || cue.mode === "follow" || cue.mode === "position" ? cue.mode : void 0;
+        pendingHandLocks.push({
+          cueId: cue.id,
+          from: fromName,
+          to: cue.to,
+          t0,
+          t1,
+          mode: hlMode,
+          handPose: cue.handPose,
+          partnerHandPose: cue.partnerHandPose,
+          blendS: cue.blendS,
+          offsetMm: cue.offsetMm,
+          pole: cue.pole,
+          ease: cue.ease,
+          allowContact: cue.allowContact,
+          maxDriftMm: cue.maxDriftMm
+        });
+      }
       continue;
     }
     if (cue.verb === "look_at" || cue.verb === "attach") continue;
     if (cue.verb === "pose_frame") {
-      const actorName = cue.actor ?? cue.target;
+      const actorName = cue.actor ?? cue.target ?? "";
       const actorRes = ensureActor(actorName);
       if (!actorRes) continue;
       const { node: actorNode, pose: actorPose } = actorRes;
       if (cue.groundClamp) actorPose.groundClamped = true;
       if (cue.footContact) actorPose.footContact = true;
       if (Array.isArray(cue.frames) && cue.frames.length > 0) {
-        if (Array.isArray(cue.t) && tS < cue.t[0]) continue;
-        const evalT = Array.isArray(cue.t) ? Math.min(tS, cue.t[1]) : tS;
+        const hasWindow = Array.isArray(cue.t) || Array.isArray(cue.beats);
+        if (hasWindow && tS < t0) continue;
+        const evalT = hasWindow ? Math.min(tS, t1) : tS;
         const trackMap = /* @__PURE__ */ new Map();
-        const sortedFrames = [...cue.frames].sort((a, b) => a.t - b.t);
+        const sortedFrames = [...cue.frames].sort(
+          (a, b) => resolvePoseFrameTime(a, spec) - resolvePoseFrameTime(b, spec)
+        );
         for (const fr of sortedFrames) {
-          if (!fr.joints || typeof fr.joints !== "object") continue;
-          for (const [jKey, degVal] of Object.entries(fr.joints)) {
+          const frT = resolvePoseFrameTime(fr, spec);
+          const expanded = expandPoseFrameJoints(
+            hierarchy,
+            actorNode,
+            fr.joints,
+            fr.handL,
+            fr.handR,
+            resolveScopedJoint
+          );
+          for (const [jKey, degVal] of Object.entries(expanded)) {
             if (typeof degVal !== "number" || !Number.isFinite(degVal)) continue;
             let entry = trackMap.get(jKey);
             if (!entry) {
               entry = { keys: [], ease: fr.ease ?? cue.ease };
               trackMap.set(jKey, entry);
             }
-            entry.keys.push([fr.t, degVal]);
+            entry.keys.push([frT, degVal]);
           }
         }
         for (const [jKey, track] of trackMap) {
@@ -1492,7 +2153,7 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
           const angle = evalPoseKeys(track.keys, evalT, track.ease ?? cue.ease, cue.interp);
           applyJointAngle(resolved2.node, resolved2.jointMeta, angle);
         }
-      } else if (cue.joints && typeof cue.joints === "object") {
+      } else if (cue.joints && typeof cue.joints === "object" || cue.handL || cue.handR) {
         let g = groupedPoseFrames.get(actorNode.path);
         if (!g) {
           g = { actorNode, cues: [] };
@@ -1619,7 +2280,24 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
         const hl = cue.handLink;
         const fromNode = hierarchy.byName.get(hl.from) ?? hierarchy.nodeByJointName.get(hl.from);
         const toNode = hierarchy.byName.get(hl.to) ?? hierarchy.nodeByJointName.get(hl.to);
-        if (fromNode && toNode) {
+        if (hl.active || hl.mode) {
+          pendingHandLocks.push({
+            cueId: cue.id,
+            from: hl.from,
+            to: hl.to,
+            t0,
+            t1,
+            mode: hl.mode ?? "palm_to_palm",
+            handPose: hl.handPose,
+            partnerHandPose: hl.partnerHandPose,
+            blendS: hl.blendS ?? 0.3,
+            offsetMm: hl.offsetMm,
+            pole: hl.pole,
+            ease: cue.ease,
+            allowContact: cue.allowContact,
+            maxDriftMm: hl.maxDriftMm
+          });
+        } else if (fromNode && toNode) {
           ensureSubtree(hierarchy.byName.get(fromNode.rootPath) ?? fromNode);
           ensureSubtree(hierarchy.byName.get(toNode.rootPath) ?? toNode);
           handLinks.push({
@@ -1633,10 +2311,11 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
       continue;
     }
     if (cue.verb === "pose") {
-      const resolvedPose = resolvePoseTarget(hierarchy, cue.target, cue.joint);
+      const resolvedPose = resolvePoseTarget(hierarchy, cue.target ?? "", cue.joint);
       if (!resolvedPose) continue;
       const { node: node2, jointMeta } = resolvedPose;
-      if (Array.isArray(cue.t) && tS < t0) continue;
+      const hasWindow = Array.isArray(cue.t) || Array.isArray(cue.beats);
+      if (hasWindow && tS < t0) continue;
       const clampedT = Math.min(tS, t1);
       const elapsed = clampedT - t0;
       let angle = 0;
@@ -1660,10 +2339,12 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
             cue.fadeOutS ?? 0
           );
           applied = true;
+        } else if (!applied) {
+          continue;
         }
       }
       if (!applied) {
-        const fromDeg = cue.from ?? 0;
+        const fromDeg = typeof cue.from === "number" ? cue.from : 0;
         const toDeg = cue.toDeg ?? (typeof cue.to === "number" ? cue.to : 0);
         let u;
         if (cue.pingPong) {
@@ -1677,7 +2358,8 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
       applyJointAngle(node2, jointMeta, angle, cue.axis);
       continue;
     }
-    const resolved = ensureActor(cue.target);
+    const cueTarget = cue.target ?? "";
+    const resolved = ensureActor(cueTarget);
     if (!resolved) continue;
     const { node, pose } = resolved;
     if (cue.verb === "spin") {
@@ -1700,7 +2382,7 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
       pose.rotationDeg[idx] = nz(pose.rotationDeg[idx] + angleDeg);
       pose.moved = true;
       pose.localMoved = true;
-      spinDegByCueTarget.set(cue.target, angleDeg);
+      spinDegByCueTarget.set(cueTarget, angleDeg);
       spinDegByCueTarget.set(cue.id, angleDeg);
       continue;
     }
@@ -1762,8 +2444,9 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
     }
     if (cue.verb === "move") {
       if (Array.isArray(cue.waypoints) && cue.waypoints.length > 0) {
-        if (Array.isArray(cue.t) && tS < t0) continue;
-        const evalT = Array.isArray(cue.t) ? Math.min(tS, t1) : tS;
+        const hasWindow = Array.isArray(cue.t) || Array.isArray(cue.beats);
+        if (hasWindow && tS < t0) continue;
+        const evalT = hasWindow ? Math.min(tS, t1) : tS;
         const wp = evalWaypoints(cue.waypoints, evalT, cue.interp);
         const refAnchor = resolveAnchor(node, cue.anchor ?? "bottom");
         pose.pivotMm = [...refAnchor];
@@ -1818,25 +2501,32 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
     }
   }
   for (const { actorNode, cues } of groupedPoseFrames.values()) {
-    const ordered = [...cues].sort((a, b) => {
-      const ta = typeof a.t === "number" ? a.t : a.t?.[0] ?? 0;
-      const tb = typeof b.t === "number" ? b.t : b.t?.[0] ?? 0;
-      return ta - tb;
-    });
+    const ordered = [...cues].sort((a, b) => resolveCueWindow(a, spec)[0] - resolveCueWindow(b, spec)[0]);
     const perJoint = /* @__PURE__ */ new Map();
     for (const cue of ordered) {
-      if (!cue.joints) continue;
-      for (const [jKey, degVal] of Object.entries(cue.joints)) {
+      const expanded = expandPoseFrameJoints(
+        hierarchy,
+        actorNode,
+        cue.joints,
+        cue.handL,
+        cue.handR,
+        resolveScopedJoint
+      );
+      const entries = Object.entries(expanded);
+      if (entries.length === 0) continue;
+      const [w0, w1] = resolveCueWindow(cue, spec);
+      const isScalarInstant = typeof cue.t === "number" || cue.t === void 0 && typeof cue.beats === "number";
+      const isExplicitWindow = Array.isArray(cue.t) || cue.t === void 0 && Array.isArray(cue.beats);
+      for (const [jKey, degVal] of entries) {
         if (typeof degVal !== "number" || !Number.isFinite(degVal)) continue;
         let tr = perJoint.get(jKey);
         if (!tr) {
           tr = { keys: [], ease: cue.ease };
           perJoint.set(jKey, tr);
         }
-        if (typeof cue.t === "number") {
-          tr.keys.push([cue.t, degVal]);
-        } else if (Array.isArray(cue.t)) {
-          const [w0, w1] = cue.t;
+        if (isScalarInstant) {
+          tr.keys.push([w0, degVal]);
+        } else if (isExplicitWindow) {
           const prevVal = tr.keys.length > 0 ? tr.keys[tr.keys.length - 1][1] : 0;
           if (tr.keys.length === 0 || tr.keys[tr.keys.length - 1][0] < w0 - 1e-5) {
             tr.keys.push([w0, prevVal]);
@@ -1858,7 +2548,7 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
     if (cue.verb !== "attach" || !cue.parent) continue;
     const [t0, t1] = resolveCueWindow(cue, spec);
     if (tS < t0 || tS > t1) continue;
-    const childRes = ensureActor(cue.target);
+    const childRes = ensureActor(cue.target ?? "");
     const parentRes = ensureActor(cue.parent);
     if (!childRes || !parentRes) continue;
     const parentMat = makeLocalTransformMatrix(
@@ -1921,21 +2611,21 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
       if (actors.has(child.path)) {
         const cb = propagateSubtree(child, worldMat, moved, visible);
         const childVisible = actors.get(child.path).visible;
-        if (childVisible) {
+        if (childVisible && !child.isAnchor) {
           accBox = accBox ? unionBbox2(accBox, cb) : cb;
         }
-      } else {
+      } else if (!child.isAnchor) {
         const cb = matTransformBbox(child.bboxMm, worldMat);
         accBox = accBox ? unionBbox2(accBox, cb) : cb;
       }
     }
     if (!accBox) {
-      accBox = matTransformBbox(node.bboxMm, worldMat);
+      accBox = node.isAnchor ? { min: [...pose.worldOriginMm], max: [...pose.worldOriginMm] } : matTransformBbox(node.bboxMm, worldMat);
     } else {
       accBox = { min: [...accBox.min], max: [...accBox.max] };
     }
     pose.worldBboxMm = accBox;
-    pose.worldCenterMm = [
+    pose.worldCenterMm = node.isAnchor ? [...pose.worldOriginMm] : [
       nz((accBox.min[0] + accBox.max[0]) / 2),
       nz((accBox.min[1] + accBox.max[1]) / 2),
       nz((accBox.min[2] + accBox.max[2]) / 2)
@@ -1962,8 +2652,9 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
     let best = null;
     const walk = (n) => {
       const p = actors.get(n.path);
-      if (p && isFootNodeName(n.nodeName)) {
-        best = best === null ? p.worldBboxMm.min[2] : Math.min(best, p.worldBboxMm.min[2]);
+      if (p && (isFootNodeName(n.nodeName) || n.role?.startsWith("foot_") || n.role?.endsWith(".sole"))) {
+        const zVal = n.isAnchor ? p.worldOriginMm[2] : p.worldBboxMm.min[2];
+        best = best === null ? zVal : Math.min(best, zVal);
       }
       for (const c of n.children) walk(c);
     };
@@ -1989,11 +2680,124 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
       }
     }
   }
+  if (pendingHandLocks.length > 0) {
+    const ikAccess = {
+      getWorldMatrix: (nodePath) => {
+        if (!nodePath) return matIdentity();
+        const p = actors.get(nodePath);
+        return p ? p.worldMatrix : matIdentity();
+      },
+      getAxisRotDeg: (nodePath, idx) => {
+        const p = actors.get(nodePath);
+        return p ? p.rotationDeg[idx] ?? 0 : 0;
+      },
+      setAxisRotDeg: (nodePath, pivotMm, idx, deg) => {
+        const res = ensureActor(nodePath);
+        if (!res) return;
+        res.pose.pivotMm = [...pivotMm];
+        res.pose.rotationDeg[idx] = nz(deg);
+        res.pose.moved = true;
+        res.pose.localMoved = true;
+      },
+      propagateActor: (rootActor) => {
+        ensureSubtree(rootActor);
+        propagateSubtree(rootActor, matIdentity(), false, true);
+      }
+    };
+    for (const hl of pendingHandLocks) {
+      const span = Math.max(1e-6, hl.t1 - hl.t0);
+      const rawBlend = typeof hl.blendS === "number" && Number.isFinite(hl.blendS) && hl.blendS >= 0 ? hl.blendS : 0.3;
+      const blendS = Math.min(rawBlend, span * 0.5);
+      let weight = 1;
+      if (blendS > 1e-4) {
+        if (tS < hl.t0 + blendS) {
+          weight = applyEase((tS - hl.t0) / blendS, hl.ease ?? "in_out");
+        } else if (tS > hl.t1 - blendS) {
+          weight = applyEase((hl.t1 - tS) / blendS, hl.ease ?? "in_out");
+        }
+      }
+      if (weight <= 1e-5) continue;
+      const fromChain = discoverArmChain(hierarchy, hl.from);
+      if (!fromChain) continue;
+      ensureSubtree(fromChain.rootActor);
+      propagateSubtree(fromChain.rootActor, matIdentity(), false, true);
+      let toChain = null;
+      let toNode = null;
+      let toWorldPointMm;
+      let toCenterMm;
+      if (Array.isArray(hl.to) && hl.to.length === 3) {
+        const off = hl.offsetMm ?? [0, 0, 0];
+        toWorldPointMm = [nz(hl.to[0] + off[0]), nz(hl.to[1] + off[1]), nz(hl.to[2] + off[2])];
+        toCenterMm = [nz(hl.to[0]), nz(hl.to[1]), nz(hl.to[2])];
+      } else if (typeof hl.to === "string") {
+        toNode = hierarchy.byName.get(hl.to) ?? hierarchy.nodeByJointName.get(hl.to) ?? null;
+        if (!toNode) continue;
+        const toRoot = hierarchy.byName.get(toNode.rootPath) ?? toNode;
+        ensureSubtree(toRoot);
+        propagateSubtree(toRoot, matIdentity(), false, true);
+        toChain = discoverArmChain(hierarchy, hl.to);
+        const toPose = actors.get((toChain ? toChain.endNode : toNode).path);
+        const basePt = (toChain ? toChain.endNode : toNode).isAnchor ? [...toPose.worldOriginMm] : [...toPose.worldCenterMm];
+        if (Array.isArray(hl.offsetMm) && hl.offsetMm.length === 3) {
+          const rotOff = matTransformDir(toPose.worldMatrix, hl.offsetMm);
+          toWorldPointMm = add3(basePt, rotOff);
+        } else {
+          toWorldPointMm = basePt;
+        }
+        toCenterMm = [...toPose.worldCenterMm];
+      } else {
+        continue;
+      }
+      const effectiveMode = hl.mode ?? (toChain && toChain.rootActor.path !== fromChain.rootActor.path ? "palm_to_palm" : "palm_to_target");
+      solveHandLock(ikAccess, {
+        fromChain,
+        toChain,
+        toWorldPointMm,
+        toCenterMm,
+        midpointOffsetMm: toChain && (effectiveMode === "palm_to_palm" || effectiveMode === "midpoint") ? hl.offsetMm : void 0,
+        mode: effectiveMode,
+        weight,
+        handPose: hl.handPose,
+        partnerHandPose: hl.partnerHandPose,
+        pole: hl.pole
+      });
+      if (hl.allowContact !== false && weight > 0.05 && toNode && toNode.rootPath !== fromChain.rootActor.path) {
+        const fromRootPose = actors.get(fromChain.rootActor.path);
+        const toRootPose = actors.get(toNode.rootPath);
+        if (fromRootPose && !fromRootPose.coupledWith.includes(toNode.rootPath)) {
+          fromRootPose.coupledWith.push(toNode.rootPath);
+        }
+        if (toRootPose && !toRootPose.coupledWith.includes(fromChain.rootActor.path)) {
+          toRootPose.coupledWith.push(fromChain.rootActor.path);
+        }
+      }
+      if (weight >= 0.99) {
+        const fromPoseAfter = actors.get(fromChain.endNode.path);
+        const fromPt = fromPoseAfter ? fromChain.endNode.isAnchor ? [...fromPoseAfter.worldOriginMm] : [...fromPoseAfter.worldCenterMm] : void 0;
+        const targetNode = toChain ? toChain.endNode : toNode;
+        const targetPoseAfter = targetNode ? actors.get(targetNode.path) : null;
+        let tgtPt;
+        if (toChain && (effectiveMode === "palm_to_palm" || effectiveMode === "midpoint")) {
+          tgtPt = targetPoseAfter ? toChain.endNode.isAnchor ? [...targetPoseAfter.worldOriginMm] : [...targetPoseAfter.worldCenterMm] : void 0;
+        } else {
+          tgtPt = [...toWorldPointMm];
+        }
+        handLinks.push({
+          cueId: hl.cueId,
+          fromPath: fromChain.endNode.path,
+          toPath: targetNode ? targetNode.path : "__world__",
+          maxDriftMm: typeof hl.maxDriftMm === "number" && hl.maxDriftMm > 0 ? hl.maxDriftMm : 80,
+          fromPointMm: fromPt,
+          targetPointMm: tgtPt
+        });
+      }
+    }
+  }
   for (const cue of activeCues) {
     if (cue.verb !== "look_at" || cue.aimAt === void 0) continue;
     const [t0, t1] = resolveCueWindow(cue, spec);
     if (tS < t0 || tS > t1) continue;
-    const res = ensureActor(cue.target);
+    const res = ensureActor(cue.target ?? "");
     if (!res) continue;
     let aimPoint = null;
     if (Array.isArray(cue.aimAt) && cue.aimAt.length === 3) {
@@ -2092,7 +2896,7 @@ function sphericalEye(target, dist, azimuthDeg, elevationDeg) {
 function pointInsideExpandedBox(p, b, margin) {
   return p[0] >= b.min[0] - margin && p[0] <= b.max[0] + margin && p[1] >= b.min[1] - margin && p[1] <= b.max[1] + margin && p[2] >= b.min[2] - margin && p[2] <= b.max[2] + margin;
 }
-function applyAutoClearance(eye, target, frame, groundZ, subjectPath) {
+function applyAutoClearance(eye, target, frame, groundZ, subjectRootPath) {
   let out = [...eye];
   let nudged = false;
   const minClearZ = groundZ + 25;
@@ -2101,7 +2905,8 @@ function applyAutoClearance(eye, target, frame, groundZ, subjectPath) {
     nudged = true;
   }
   for (const [path, pose] of frame.actors) {
-    if (path === subjectPath) continue;
+    if (!pose.visible) continue;
+    if (subjectRootPath && (path === subjectRootPath || pose.rootPath === subjectRootPath)) continue;
     const b = pose.worldBboxMm;
     const margin = Math.min(200, Math.max(20, bboxRadius(b) * 0.08));
     if (pointInsideExpandedBox(out, b, margin)) {
@@ -2121,10 +2926,10 @@ function applyAutoClearance(eye, target, frame, groundZ, subjectPath) {
   return { eye: out, nudged };
 }
 function resolveShotWindow(shot, spec) {
-  if (Array.isArray(shot.t) && shot.t.length >= 2) {
+  if (Array.isArray(shot.t) && shot.t.length >= 2 && typeof shot.t[0] === "number" && Number.isFinite(shot.t[0]) && typeof shot.t[1] === "number" && Number.isFinite(shot.t[1])) {
     return [shot.t[0], Math.max(shot.t[0] + 1e-4, shot.t[1])];
   }
-  if (Array.isArray(shot.beats) && shot.beats.length >= 2 && typeof spec.bpm === "number" && spec.bpm > 0) {
+  if (Array.isArray(shot.beats) && shot.beats.length >= 2 && typeof shot.beats[0] === "number" && Number.isFinite(shot.beats[0]) && typeof shot.beats[1] === "number" && Number.isFinite(shot.beats[1]) && typeof spec.bpm === "number" && Number.isFinite(spec.bpm) && spec.bpm > 0) {
     const t0 = beatToSeconds(shot.beats[0], spec.bpm);
     const t1 = beatToSeconds(shot.beats[1], spec.bpm);
     return [t0, Math.max(t0 + 1e-4, t1)];
@@ -2235,7 +3040,8 @@ function evaluateCameraAt(spec, hierarchy, frame, rawTS) {
     default:
       eye = sphericalEye(target, baseDist, baseAz, baseEl);
   }
-  const cleared = applyAutoClearance(eye, target, frame, groundZ, startSub.actorPath);
+  const subjectRootPath = startSub.actorPath ? hierarchy.byName.get(startSub.actorPath)?.rootPath ?? startSub.actorPath : null;
+  const cleared = applyAutoClearance(eye, target, frame, groundZ, subjectRootPath);
   return {
     shotId: shot.id,
     eyeMm: cleared.eye,
@@ -2246,6 +3052,323 @@ function evaluateCameraAt(spec, hierarchy, frame, rawTS) {
     nudged: cleared.nudged
   };
 }
+
+// src/core/store.ts
+var REEL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+var tmpSeq = 0;
+async function atomicWriteFile(path, data) {
+  const tmp = `${path}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
+  try {
+    await writeFile(tmp, data, "utf8");
+    await rename(tmp, path);
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => void 0);
+    throw err;
+  }
+}
+function assertValidReelName(name2) {
+  const trimmed = name2.trim();
+  if (!REEL_NAME_RE.test(trimmed)) {
+    throw new Error(
+      `dsh-reel: invalid reel name ${JSON.stringify(name2)} (allowed: [A-Za-z0-9._-], 1\u201364 chars, alphanumeric start)`
+    );
+  }
+  return trimmed;
+}
+function createEmptyReel(name2 = DEFAULT_REEL_NAME) {
+  return {
+    version: 1,
+    name: assertValidReelName(name2),
+    durationS: DEFAULT_DURATION_S,
+    loop: true,
+    cues: [],
+    shots: [],
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+var ReelStore = class {
+  /** Per-scene FIFO mutex preventing read-modify-write races during parallel tool bursts. */
+  sceneLocks = /* @__PURE__ */ new Map();
+  async withSceneLock(sceneDir, fn) {
+    const prev = this.sceneLocks.get(sceneDir) ?? Promise.resolve();
+    let release;
+    const gate = new Promise((resolve3) => {
+      release = resolve3;
+    });
+    const tail = prev.then(() => gate, () => gate);
+    this.sceneLocks.set(sceneDir, tail);
+    await prev.catch(() => void 0);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.sceneLocks.get(sceneDir) === tail) {
+        this.sceneLocks.delete(sceneDir);
+      }
+    }
+  }
+  reelsDir(sceneDir) {
+    return join(sceneDir, "reels");
+  }
+  reelPath(sceneDir, name2) {
+    return join(this.reelsDir(sceneDir), `${assertValidReelName(name2)}.json`);
+  }
+  activeFile(sceneDir) {
+    return join(this.reelsDir(sceneDir), "active.json");
+  }
+  async getActive(sceneDir) {
+    try {
+      const raw = await readFile(this.activeFile(sceneDir), "utf8");
+      const parsed = JSON.parse(raw);
+      if (typeof parsed.active === "string" && REEL_NAME_RE.test(parsed.active)) {
+        return parsed.active;
+      }
+    } catch {
+    }
+    return DEFAULT_REEL_NAME;
+  }
+  async setActiveUnlocked(sceneDir, name2) {
+    const valid = assertValidReelName(name2);
+    await mkdir(this.reelsDir(sceneDir), { recursive: true });
+    await atomicWriteFile(this.activeFile(sceneDir), JSON.stringify({ active: valid }, null, 2));
+    return valid;
+  }
+  async setActive(sceneDir, name2) {
+    return this.withSceneLock(sceneDir, () => this.setActiveUnlocked(sceneDir, name2));
+  }
+  async list(sceneDir) {
+    const dir = this.reelsDir(sceneDir);
+    let files;
+    try {
+      files = await readdir(dir);
+    } catch {
+      return [];
+    }
+    const summaries = [];
+    for (const file of files) {
+      if (!file.endsWith(".json") || file === "active.json") continue;
+      const name2 = file.slice(0, -5);
+      if (!REEL_NAME_RE.test(name2)) continue;
+      try {
+        const raw = await readFile(join(dir, file), "utf8");
+        const parsed = JSON.parse(raw);
+        summaries.push({
+          name: name2,
+          durationS: typeof parsed.durationS === "number" && parsed.durationS > 0 ? parsed.durationS : DEFAULT_DURATION_S,
+          loop: typeof parsed.loop === "boolean" ? parsed.loop : true,
+          cueCount: Array.isArray(parsed.cues) ? parsed.cues.length : 0,
+          shotCount: Array.isArray(parsed.shots) ? parsed.shots.length : 0,
+          updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : ""
+        });
+      } catch {
+      }
+    }
+    summaries.sort((a, b) => a.name.localeCompare(b.name));
+    return summaries;
+  }
+  async load(sceneDir, name2) {
+    const reelName = assertValidReelName(name2 ?? await this.getActive(sceneDir));
+    try {
+      const raw = await readFile(this.reelPath(sceneDir, reelName), "utf8");
+      const parsed = JSON.parse(raw);
+      return {
+        version: 1,
+        name: reelName,
+        durationS: typeof parsed.durationS === "number" && parsed.durationS > 0 ? parsed.durationS : DEFAULT_DURATION_S,
+        loop: typeof parsed.loop === "boolean" ? parsed.loop : true,
+        ...typeof parsed.stepFps === "number" && parsed.stepFps > 0 ? { stepFps: parsed.stepFps } : {},
+        ...typeof parsed.bpm === "number" && parsed.bpm > 0 ? { bpm: parsed.bpm } : {},
+        ...typeof parsed.beatsPerBar === "number" && parsed.beatsPerBar > 0 ? { beatsPerBar: parsed.beatsPerBar } : {},
+        ...typeof parsed.jitterMm === "number" && parsed.jitterMm > 0 ? { jitterMm: parsed.jitterMm } : {},
+        ...typeof parsed.jitterDeg === "number" && parsed.jitterDeg > 0 ? { jitterDeg: parsed.jitterDeg } : {},
+        cues: Array.isArray(parsed.cues) ? parsed.cues : [],
+        shots: Array.isArray(parsed.shots) ? parsed.shots : [],
+        updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : (/* @__PURE__ */ new Date()).toISOString()
+      };
+    } catch {
+      return createEmptyReel(reelName);
+    }
+  }
+  async saveUnlocked(sceneDir, spec) {
+    const validName = assertValidReelName(spec.name);
+    const dir = this.reelsDir(sceneDir);
+    await mkdir(dir, { recursive: true });
+    const normalized = {
+      version: 1,
+      name: validName,
+      durationS: Number.isFinite(spec.durationS) && spec.durationS > 0 ? spec.durationS : DEFAULT_DURATION_S,
+      loop: typeof spec.loop === "boolean" ? spec.loop : true,
+      ...typeof spec.stepFps === "number" && Number.isFinite(spec.stepFps) && spec.stepFps > 0 ? { stepFps: Math.max(1, Math.min(60, spec.stepFps)) } : {},
+      ...typeof spec.bpm === "number" && Number.isFinite(spec.bpm) && spec.bpm > 0 ? { bpm: Math.max(20, Math.min(300, spec.bpm)) } : {},
+      ...typeof spec.beatsPerBar === "number" && Number.isFinite(spec.beatsPerBar) && spec.beatsPerBar > 0 ? { beatsPerBar: Math.max(1, Math.min(16, Math.trunc(spec.beatsPerBar))) } : {},
+      ...typeof spec.jitterMm === "number" && Number.isFinite(spec.jitterMm) && spec.jitterMm > 0 ? { jitterMm: Math.min(50, spec.jitterMm) } : {},
+      ...typeof spec.jitterDeg === "number" && Number.isFinite(spec.jitterDeg) && spec.jitterDeg > 0 ? { jitterDeg: Math.min(15, spec.jitterDeg) } : {},
+      cues: Array.isArray(spec.cues) ? spec.cues : [],
+      shots: Array.isArray(spec.shots) ? spec.shots : [],
+      updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    await atomicWriteFile(this.reelPath(sceneDir, validName), JSON.stringify(normalized, null, 2));
+    return normalized;
+  }
+  async save(sceneDir, spec) {
+    return this.withSceneLock(sceneDir, () => this.saveUnlocked(sceneDir, spec));
+  }
+  async patchDirect(sceneDir, input) {
+    return this.withSceneLock(sceneDir, async () => {
+      const reelName = assertValidReelName(input.reel ?? await this.getActive(sceneDir));
+      let current = await this.load(sceneDir, reelName);
+      if (input.cloneFrom && input.cloneFrom.trim()) {
+        const srcName = assertValidReelName(input.cloneFrom);
+        const src = await this.load(sceneDir, srcName);
+        current = {
+          ...current,
+          durationS: src.durationS,
+          stepFps: src.stepFps,
+          bpm: src.bpm,
+          beatsPerBar: src.beatsPerBar,
+          jitterMm: src.jitterMm,
+          jitterDeg: src.jitterDeg,
+          cues: src.cues.map((c) => structuredClone(c))
+        };
+      }
+      if (typeof input.durationS === "number" && Number.isFinite(input.durationS) && input.durationS > 0) {
+        current.durationS = input.durationS;
+      }
+      if (typeof input.loop === "boolean") {
+        current.loop = input.loop;
+      }
+      if (input.stepFps === null || input.stepFps === 0) {
+        delete current.stepFps;
+      } else if (typeof input.stepFps === "number" && Number.isFinite(input.stepFps) && input.stepFps > 0) {
+        current.stepFps = input.stepFps;
+      }
+      if (input.bpm === null || input.bpm === 0) {
+        delete current.bpm;
+      } else if (typeof input.bpm === "number" && Number.isFinite(input.bpm) && input.bpm > 0) {
+        current.bpm = input.bpm;
+      }
+      if (input.beatsPerBar === null || input.beatsPerBar === 0) {
+        delete current.beatsPerBar;
+      } else if (typeof input.beatsPerBar === "number" && Number.isFinite(input.beatsPerBar) && input.beatsPerBar > 0) {
+        current.beatsPerBar = input.beatsPerBar;
+      }
+      if (typeof input.jitterMm === "number" && Number.isFinite(input.jitterMm)) {
+        if (input.jitterMm <= 0) delete current.jitterMm;
+        else current.jitterMm = input.jitterMm;
+      }
+      if (typeof input.jitterDeg === "number" && Number.isFinite(input.jitterDeg)) {
+        if (input.jitterDeg <= 0) delete current.jitterDeg;
+        else current.jitterDeg = input.jitterDeg;
+      }
+      const mode = input.mode ?? "merge";
+      if (mode === "replace") {
+        current.cues = Array.isArray(input.cues) ? [...input.cues] : [];
+      } else {
+        const removeSet = new Set(input.removeIds ?? []);
+        const next = current.cues.filter((c) => !removeSet.has(c.id));
+        const byId = new Map(next.map((c, idx) => [c.id, idx]));
+        for (const cue of input.cues ?? []) {
+          const existingIdx = byId.get(cue.id);
+          if (existingIdx !== void 0) {
+            next[existingIdx] = cue;
+          } else {
+            byId.set(cue.id, next.length);
+            next.push(cue);
+          }
+        }
+        current.cues = next;
+      }
+      const saved = await this.saveUnlocked(sceneDir, current);
+      await this.setActiveUnlocked(sceneDir, saved.name);
+      return saved;
+    });
+  }
+  async clone(sceneDir, input) {
+    return this.withSceneLock(sceneDir, async () => {
+      const fromName = assertValidReelName(input.from);
+      const toName = assertValidReelName(input.to);
+      const existingList = await this.list(sceneDir);
+      if (!existingList.some((r) => r.name === fromName)) {
+        throw new Error(`dsh-reel: source reel ${JSON.stringify(fromName)} does not exist`);
+      }
+      if (input.overwrite === false && existingList.some((r) => r.name === toName)) {
+        throw new Error(`dsh-reel: target reel ${JSON.stringify(toName)} already exists (pass overwrite: true to replace)`);
+      }
+      const src = await this.load(sceneDir, fromName);
+      const dstExisting = await this.load(sceneDir, toName);
+      const includeCues = input.includeCues !== false;
+      const includeShots = input.includeShots !== false;
+      const next = {
+        version: 1,
+        name: toName,
+        durationS: typeof input.durationS === "number" && Number.isFinite(input.durationS) && input.durationS > 0 ? input.durationS : src.durationS,
+        loop: typeof input.loop === "boolean" ? input.loop : src.loop,
+        ...src.stepFps ? { stepFps: src.stepFps } : {},
+        ...src.bpm ? { bpm: src.bpm } : {},
+        ...src.beatsPerBar ? { beatsPerBar: src.beatsPerBar } : {},
+        ...src.jitterMm ? { jitterMm: src.jitterMm } : {},
+        ...src.jitterDeg ? { jitterDeg: src.jitterDeg } : {},
+        cues: includeCues ? src.cues.map((c) => structuredClone(c)) : dstExisting.cues,
+        shots: includeShots ? src.shots.map((s) => structuredClone(s)) : dstExisting.shots,
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      const saved = await this.saveUnlocked(sceneDir, next);
+      await this.setActiveUnlocked(sceneDir, saved.name);
+      return saved;
+    });
+  }
+  async patchCamera(sceneDir, input) {
+    return this.withSceneLock(sceneDir, async () => {
+      const reelName = assertValidReelName(input.reel ?? await this.getActive(sceneDir));
+      const current = await this.load(sceneDir, reelName);
+      if (typeof input.durationS === "number" && Number.isFinite(input.durationS) && input.durationS > 0) {
+        current.durationS = input.durationS;
+      }
+      const mode = input.mode ?? "merge";
+      if (mode === "replace") {
+        current.shots = Array.isArray(input.shots) ? [...input.shots] : [];
+      } else {
+        const removeSet = new Set(input.removeIds ?? []);
+        const next = current.shots.filter((s) => !removeSet.has(s.id));
+        const byId = new Map(next.map((s, idx) => [s.id, idx]));
+        for (const shot of input.shots ?? []) {
+          const existingIdx = byId.get(shot.id);
+          if (existingIdx !== void 0) {
+            next[existingIdx] = shot;
+          } else {
+            byId.set(shot.id, next.length);
+            next.push(shot);
+          }
+        }
+        current.shots = next;
+      }
+      current.shots.sort((a, b) => resolveShotWindow(a, current)[0] - resolveShotWindow(b, current)[0]);
+      const saved = await this.saveUnlocked(sceneDir, current);
+      await this.setActiveUnlocked(sceneDir, saved.name);
+      return saved;
+    });
+  }
+  async delete(sceneDir, name2) {
+    return this.withSceneLock(sceneDir, async () => {
+      const valid = assertValidReelName(name2);
+      let deleted = false;
+      try {
+        await rm(this.reelPath(sceneDir, valid));
+        deleted = true;
+      } catch {
+        deleted = false;
+      }
+      const active = await this.getActive(sceneDir);
+      let nextActive = active;
+      if (active === valid) {
+        const remaining = await this.list(sceneDir);
+        nextActive = remaining[0]?.name ?? DEFAULT_REEL_NAME;
+        await this.setActiveUnlocked(sceneDir, nextActive);
+      }
+      return { deleted, activeReel: nextActive };
+    });
+  }
+};
 
 // src/core/linter.ts
 function aabbOverlap(a, b, eps = 1) {
@@ -2297,35 +3420,38 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10) {
   const jointNames = hierarchy.joints.map((j) => j.name);
   const lightNames = hierarchy.lights.map((l) => l.name);
   const groundZ = hierarchy.totalBboxMm?.min[2] ?? 0;
+  const hasBpm = typeof spec.bpm === "number" && Number.isFinite(spec.bpm) && spec.bpm > 0;
   for (const cue of spec.cues) {
     if (cue.muted) continue;
-    const startT = typeof cue.t === "number" ? cue.t : cue.t?.[0] ?? 0;
+    const [winStart] = resolveCueWindow(cue, spec);
+    const startT = round1(winStart);
+    const cueTarget = cue.target ?? "";
     if (cue.verb === "light_cue") {
-      if (!lightNames.includes(cue.target)) {
-        const hint = closestName(cue.target, lightNames);
+      if (!lightNames.includes(cueTarget)) {
+        const hint = closestName(cueTarget, lightNames);
         findings.push({
           severity: "error",
           kind: "missing_target",
           id: cue.id,
           tS: startT,
-          message: `light_cue "${cue.id}" targets unknown light "${cue.target}"`,
+          message: `light_cue "${cue.id}" targets unknown light "${cueTarget}"`,
           fix: hint ? `replace target with "${hint}" or call reel_cast() to list lights` : "call reel_cast() \u2014 scene has no punctual lights"
         });
       }
     } else if (cue.verb === "pose") {
-      if (!resolvePoseTarget(hierarchy, cue.target, cue.joint)) {
-        const hint = closestName(cue.joint ?? cue.target, [...jointNames, ...actorNames]);
+      if (!resolvePoseTarget(hierarchy, cueTarget, cue.joint)) {
+        const hint = closestName(cue.joint ?? cueTarget, [...jointNames, ...actorNames]);
         findings.push({
           severity: "error",
           kind: "missing_target",
           id: cue.id,
           tS: startT,
-          message: `pose cue "${cue.id}" targets unknown joint/actor "${cue.joint ?? cue.target}"`,
+          message: `pose cue "${cue.id}" targets unknown joint/actor "${cue.joint ?? cueTarget}"`,
           fix: hint ? `replace target/joint with "${hint}" or call reel_cast()` : "call reel_cast() to list valid joints"
         });
       }
     } else if (cue.verb === "pose_frame") {
-      const actorName = cue.actor ?? cue.target;
+      const actorName = cue.actor ?? cueTarget;
       const actorNode = hierarchy.byName.get(actorName);
       if (!actorNode) {
         const hint = closestName(actorName, actorNames);
@@ -2338,11 +3464,27 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10) {
           fix: hint ? `replace target with "${hint}" or call reel_cast()` : "call reel_cast() to list valid actors"
         });
       } else {
+        const checkHandPreset = (field, val) => {
+          if (val !== void 0 && !isHandPresetName(val)) {
+            findings.push({
+              severity: "error",
+              kind: "missing_target",
+              id: cue.id,
+              tS: startT,
+              message: `pose_frame "${cue.id}" has unknown ${field} preset ${JSON.stringify(val)}`,
+              fix: `use one of: ${HAND_PRESET_NAMES.join(", ")}`
+            });
+          }
+        };
+        checkHandPreset("handL", cue.handL);
+        checkHandPreset("handR", cue.handR);
         const checkedKeys = /* @__PURE__ */ new Set();
         const allJointMaps = [];
         if (cue.joints) allJointMaps.push(cue.joints);
         if (Array.isArray(cue.frames)) {
           for (const fr of cue.frames) {
+            checkHandPreset("handL", fr.handL);
+            checkHandPreset("handR", fr.handR);
             if (fr.joints) allJointMaps.push(fr.joints);
           }
         }
@@ -2364,8 +3506,70 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10) {
           }
         }
       }
+    } else if (cue.verb === "hand_lock") {
+      const fromName = typeof cue.from === "string" && cue.from.trim() ? cue.from.trim() : cueTarget;
+      if (!fromName || !hierarchy.byName.has(fromName) && !hierarchy.nodeByJointName.has(fromName)) {
+        const hint = closestName(fromName, [...hierarchy.anchors.map((a) => a.name), ...actorNames]);
+        findings.push({
+          severity: "error",
+          kind: "missing_target",
+          id: cue.id,
+          tS: startT,
+          message: `hand_lock "${cue.id}" references unknown source hand/grip "${fromName}"`,
+          fix: hint ? `replace from with "${hint}" or call reel_cast()` : "call reel_cast() to inspect grip/hand nodes"
+        });
+      } else if (!discoverArmChain(hierarchy, fromName)) {
+        findings.push({
+          severity: "warn",
+          kind: "missing_target",
+          id: cue.id,
+          tS: startT,
+          message: `hand_lock "${cue.id}" could not discover a shoulder\u2192elbow arm chain above "${fromName}"`,
+          fix: 'point from at a grip/hand/wrist node under a shoulder+elbow joint hierarchy (or tag joints with role="arm_l.shoulder" / "arm_l.elbow")'
+        });
+      }
+      if (cue.to === void 0) {
+        findings.push({
+          severity: "error",
+          kind: "missing_target",
+          id: cue.id,
+          tS: startT,
+          message: `hand_lock "${cue.id}" is missing target "to" (partner grip, body/prop node, or [x,y,z] mm)`,
+          fix: 'set to to a partner grip node (e.g. "lyra_grip_r"), body/prop node, or [x, y, z] mm point'
+        });
+      } else if (typeof cue.to === "string" && !hierarchy.byName.has(cue.to) && !hierarchy.nodeByJointName.has(cue.to)) {
+        const hint = closestName(cue.to, [...hierarchy.anchors.map((a) => a.name), ...actorNames]);
+        findings.push({
+          severity: "error",
+          kind: "missing_target",
+          id: cue.id,
+          tS: startT,
+          message: `hand_lock "${cue.id}" targets unknown node/anchor "${cue.to}"`,
+          fix: hint ? `replace to with "${hint}" or call reel_cast()` : "call reel_cast() to list valid nodes/anchors"
+        });
+      }
+      if (cue.handPose !== void 0 && !isHandPresetName(cue.handPose)) {
+        findings.push({
+          severity: "error",
+          kind: "missing_target",
+          id: cue.id,
+          tS: startT,
+          message: `hand_lock "${cue.id}" has unknown handPose ${JSON.stringify(cue.handPose)}`,
+          fix: `use one of: ${HAND_PRESET_NAMES.join(", ")}`
+        });
+      }
+      if (cue.partnerHandPose !== void 0 && !isHandPresetName(cue.partnerHandPose)) {
+        findings.push({
+          severity: "error",
+          kind: "missing_target",
+          id: cue.id,
+          tS: startT,
+          message: `hand_lock "${cue.id}" has unknown partnerHandPose ${JSON.stringify(cue.partnerHandPose)}`,
+          fix: `use one of: ${HAND_PRESET_NAMES.join(", ")}`
+        });
+      }
     } else if (cue.verb === "couple" || cue.verb === "couple_orbit") {
-      const leader = cue.actors?.[0] ?? cue.target;
+      const leader = cue.actors?.[0] ?? cueTarget;
       const follower = cue.actors?.[1] ?? cue.partner;
       if (!leader || !hierarchy.byName.has(leader)) {
         const hint = closestName(leader ?? "", actorNames);
@@ -2392,7 +3596,7 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10) {
       if (cue.handLink) {
         for (const endName of [cue.handLink.from, cue.handLink.to]) {
           if (!hierarchy.byName.has(endName) && !hierarchy.nodeByJointName.has(endName)) {
-            const hint = closestName(endName, [...jointNames, ...actorNames]);
+            const hint = closestName(endName, [...hierarchy.anchors.map((a) => a.name), ...jointNames, ...actorNames]);
             findings.push({
               severity: "warn",
               kind: "missing_target",
@@ -2405,15 +3609,15 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10) {
         }
       }
     } else if (cue.verb === "swap") {
-      const parentActor = cue.target && cue.target !== "__scene__" ? hierarchy.byName.get(cue.target) ?? null : null;
-      if (cue.target && cue.target !== "__scene__" && !parentActor) {
-        const hint = closestName(cue.target, actorNames);
+      const parentActor = cueTarget && cueTarget !== "__scene__" ? hierarchy.byName.get(cueTarget) ?? null : null;
+      if (cueTarget && cueTarget !== "__scene__" && !parentActor) {
+        const hint = closestName(cueTarget, actorNames);
         findings.push({
           severity: "error",
           kind: "missing_target",
           id: cue.id,
           tS: startT,
-          message: `swap "${cue.id}" targets unknown actor "${cue.target}"`,
+          message: `swap "${cue.id}" targets unknown actor "${cueTarget}"`,
           fix: hint ? `replace target with "${hint}" or "__scene__"` : 'use "__scene__" or call reel_cast()'
         });
       }
@@ -2430,14 +3634,14 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10) {
           });
         }
       }
-    } else if (!hierarchy.byName.has(cue.target) && !hierarchy.nodeByJointName.has(cue.target)) {
-      const hint = closestName(cue.target, actorNames);
+    } else if (!hierarchy.byName.has(cueTarget) && !hierarchy.nodeByJointName.has(cueTarget)) {
+      const hint = closestName(cueTarget, actorNames);
       findings.push({
         severity: "error",
         kind: "missing_target",
         id: cue.id,
         tS: startT,
-        message: `cue "${cue.id}" targets unknown actor "${cue.target}"`,
+        message: `cue "${cue.id}" targets unknown actor "${cueTarget}"`,
         fix: hint ? `replace target with "${hint}" or call reel_cast()` : "call reel_cast() to see valid actor names"
       });
     }
@@ -2461,30 +3665,104 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10) {
         message: `cue "${cue.id}" window [${cue.t[0]}, ${cue.t[1]}] is outside [0, ${durationS}]`,
         fix: `set t within [0, ${durationS}] with end > start`
       });
+    } else if (cue.t === void 0 && cue.beats !== void 0) {
+      if (!hasBpm) {
+        findings.push({
+          severity: "warn",
+          kind: "timing",
+          id: cue.id,
+          tS: 0,
+          message: `cue "${cue.id}" uses beats without reel.bpm set`,
+          fix: "set bpm (e.g. bpm: 120) on reel_direct or pass explicit t: [startS, endS]"
+        });
+      } else if (typeof cue.beats === "number") {
+        const s = beatToSeconds(cue.beats, spec.bpm);
+        if (s < 0 || s > durationS + 1e-3) {
+          findings.push({
+            severity: "warn",
+            kind: "timing",
+            id: cue.id,
+            tS: round1(s),
+            message: `cue "${cue.id}" beat ${cue.beats} (${round1(s)}s) is outside [0, ${durationS}]`,
+            fix: `keep beats within [0, ${round1(durationS * spec.bpm / 60)}] or increase durationS`
+          });
+        }
+      } else if (Array.isArray(cue.beats) && cue.beats.length >= 2) {
+        const s0 = beatToSeconds(cue.beats[0], spec.bpm);
+        const s1 = beatToSeconds(cue.beats[1], spec.bpm);
+        if (s1 <= s0 || s0 < 0 || s1 > durationS + 1e-3) {
+          findings.push({
+            severity: "warn",
+            kind: "timing",
+            id: cue.id,
+            tS: round1(s0),
+            message: `cue "${cue.id}" beats [${cue.beats[0]}, ${cue.beats[1]}] (${round1(s0)}\u2013${round1(s1)}s) is outside [0, ${durationS}]`,
+            fix: `keep beats within [0, ${round1(durationS * spec.bpm / 60)}] with end > start`
+          });
+        }
+      }
     }
   }
   for (const shot of spec.shots) {
     if (shot.muted) continue;
+    const [shotStart] = resolveShotWindow(shot, spec);
     if (typeof shot.subject === "string" && shot.subject !== "__scene__" && !hierarchy.byName.has(shot.subject)) {
       const hint = closestName(shot.subject, actorNames);
       findings.push({
         severity: "error",
         kind: "missing_target",
         id: shot.id,
-        tS: shot.t?.[0] ?? 0,
+        tS: round1(shotStart),
         message: `shot "${shot.id}" targets unknown subject "${shot.subject}"`,
         fix: hint ? `replace subject with "${hint}" or "__scene__"` : 'use "__scene__" or call reel_cast()'
       });
     }
-    if (shot.t && (shot.t[1] <= shot.t[0] || shot.t[0] < 0 || shot.t[1] > durationS + 1e-3)) {
+    if (typeof shot.endSubject === "string" && shot.endSubject !== "__scene__" && !hierarchy.byName.has(shot.endSubject)) {
+      const hint = closestName(shot.endSubject, actorNames);
       findings.push({
-        severity: "warn",
-        kind: "timing",
+        severity: "error",
+        kind: "missing_target",
         id: shot.id,
-        tS: shot.t[0],
-        message: `shot "${shot.id}" window [${shot.t[0]}, ${shot.t[1]}] is outside [0, ${durationS}]`,
-        fix: `set t within [0, ${durationS}] with end > start`
+        tS: round1(shotStart),
+        message: `shot "${shot.id}" targets unknown endSubject "${shot.endSubject}"`,
+        fix: hint ? `replace endSubject with "${hint}" or "__scene__"` : 'use "__scene__" or call reel_cast()'
       });
+    }
+    if (Array.isArray(shot.t) && shot.t.length >= 2) {
+      if (shot.t[1] <= shot.t[0] || shot.t[0] < 0 || shot.t[1] > durationS + 1e-3) {
+        findings.push({
+          severity: "warn",
+          kind: "timing",
+          id: shot.id,
+          tS: shot.t[0],
+          message: `shot "${shot.id}" window [${shot.t[0]}, ${shot.t[1]}] is outside [0, ${durationS}]`,
+          fix: `set t within [0, ${durationS}] with end > start`
+        });
+      }
+    } else if (Array.isArray(shot.beats) && shot.beats.length >= 2) {
+      if (!hasBpm) {
+        findings.push({
+          severity: "warn",
+          kind: "timing",
+          id: shot.id,
+          tS: 0,
+          message: `shot "${shot.id}" uses beats without reel.bpm set`,
+          fix: "set bpm (e.g. bpm: 120) on reel_direct or pass explicit t: [startS, endS]"
+        });
+      } else {
+        const s0 = beatToSeconds(shot.beats[0], spec.bpm);
+        const s1 = beatToSeconds(shot.beats[1], spec.bpm);
+        if (s1 <= s0 || s0 < 0 || s1 > durationS + 1e-3) {
+          findings.push({
+            severity: "warn",
+            kind: "timing",
+            id: shot.id,
+            tS: round1(s0),
+            message: `shot "${shot.id}" beats [${shot.beats[0]}, ${shot.beats[1]}] (${round1(s0)}\u2013${round1(s1)}s) is outside [0, ${durationS}]`,
+            fix: `keep beats within [0, ${round1(durationS * spec.bpm / 60)}] with end > start`
+          });
+        }
+      }
     }
   }
   const pairKey = (a, b) => a < b ? `${a}|${b}` : `${b}|${a}`;
@@ -2509,8 +3787,8 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10) {
     for (const p of poses) {
       if (!p.visible) continue;
       const node = hierarchy.byName.get(p.name);
-      if (!node) continue;
-      const hasMaterializedChild = node.children.some((c) => frame.actors.has(c.path));
+      if (!node || node.isAnchor) continue;
+      const hasMaterializedChild = node.children.some((c) => !c.isAnchor && frame.actors.has(c.path));
       if (node.directMeshBboxMm !== null || !hasMaterializedChild) {
         colliders.push(p);
       }
@@ -2526,9 +3804,10 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10) {
       for (const p of descendants) {
         const node = hierarchy.byName.get(p.name);
         if (!node) continue;
-        if (p.worldBboxMm.min[2] < lowestZ) lowestZ = p.worldBboxMm.min[2];
-        if (isFootNodeName(node.nodeName)) {
-          lowestFootZ = lowestFootZ === null ? p.worldBboxMm.min[2] : Math.min(lowestFootZ, p.worldBboxMm.min[2]);
+        if (!node.isAnchor && p.worldBboxMm.min[2] < lowestZ) lowestZ = p.worldBboxMm.min[2];
+        if (isFootNodeName(node.nodeName) || node.role?.startsWith("foot_") || node.role?.endsWith(".sole")) {
+          const zVal = node.isAnchor ? p.worldOriginMm[2] : p.worldBboxMm.min[2];
+          lowestFootZ = lowestFootZ === null ? zVal : Math.min(lowestFootZ, zVal);
         }
       }
       if (!rootPose.groundClamped && !rootPose.footContact && lowestZ < groundZ - 2 && !reportedGround.has(top.path)) {
@@ -2599,10 +3878,19 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10) {
     }
     for (const hl of frame.handLinks) {
       if (reportedHandDrift.has(hl.cueId)) continue;
-      const pFrom = frame.actors.get(hl.fromPath);
-      const pTo = frame.actors.get(hl.toPath);
-      if (!pFrom || !pTo) continue;
-      const gap = aabbDistance(pFrom.worldBboxMm, pTo.worldBboxMm);
+      let gap;
+      if (hl.fromPointMm && hl.targetPointMm) {
+        gap = Math.hypot(
+          hl.fromPointMm[0] - hl.targetPointMm[0],
+          hl.fromPointMm[1] - hl.targetPointMm[1],
+          hl.fromPointMm[2] - hl.targetPointMm[2]
+        );
+      } else {
+        const pFrom = frame.actors.get(hl.fromPath);
+        const pTo = frame.actors.get(hl.toPath);
+        if (!pFrom || !pTo) continue;
+        gap = aabbDistance(pFrom.worldBboxMm, pTo.worldBboxMm);
+      }
       if (gap > hl.maxDriftMm) {
         reportedHandDrift.add(hl.cueId);
         findings.push({
@@ -3475,7 +4763,7 @@ function buildToolDefs(service) {
     },
     {
       name: "reel_cast",
-      description: "Return the compact Director's Cast Sheet (<600 tokens) for the active (or named) scene's immutable asset.glb: top-level actors, world bboxes (z-up mm), pivots, s3d_joint names/axes/ranges, and lights. Pass `expand` to inspect sub-dolls inside one hero actor.",
+      description: "Return the compact Director's Cast Sheet (<600 tokens) for the active (or named) scene's immutable asset.glb: top-level actors, world bboxes (z-up mm), pivots, s3d_joint names/roles/axes/ranges, IK/contact anchors (grip/sole), and lights. Pass `expand` to inspect sub-dolls inside one hero actor.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -3498,7 +4786,7 @@ function buildToolDefs(service) {
     },
     {
       name: "reel_direct",
-      description: 'Choreograph actors and lights on a named reel (default "idle"; e.g. "idle" for ambient loops, "trailer" for directed cuts) without rebuilding CAD. Call reel_api() for exact schemas. Supports: move (additive by/to OR absolute waypoints [[t,x,y,z,rz?],...] + footContact), spin, bob, orbit, pose (keys [[t,deg],...] & wave sine/cosine/triangle), pose_frame (whole-body keyframes), couple_orbit (coupled partner frame + handLink), look_at, light_cue, attach. Pass cloneFrom to copy cues from another reel first.',
+      description: 'Choreograph actors and lights on a named reel (default "idle"; e.g. "idle" for ambient loops, "trailer" for directed cuts) without rebuilding CAD. Call reel_api() for exact schemas. Supports: move (additive by/to OR absolute waypoints [[t,x,y,z,rz?],...] + footContact), spin, bob, orbit, pose (keys [[t,deg],...] & wave sine/cosine/triangle), pose_frame (whole-body keyframes + handL/handR presets), hand_lock (2-bone Arm-IK + 3-DOF wrist lock), couple_orbit (coupled partner frame + active/passive handLink), swap, look_at, light_cue, attach. Pass cloneFrom to copy cues from another reel first.',
       parameters: {
         type: "object",
         additionalProperties: false,

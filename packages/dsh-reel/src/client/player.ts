@@ -60,6 +60,9 @@ function mountStandalonePlayer(): void {
   let mode: CameraMode = 'free'
   let loadedStamp = ''
   let loadedReelKey = ''
+  let loadedStepKey = ''
+  let loadedReelNamesKey = ''
+  let pollSeq = 0
 
   const paintMode = (m: CameraMode) => {
     mode = m
@@ -96,17 +99,17 @@ function mountStandalonePlayer(): void {
     { label: '6 fps', fps: 6 },
   ]
   let tickIdx = 0
-  const paintTick = () => {
-    const m = tickModes[tickIdx]!
-    tickBtn.textContent = `🎞 ${m.label}`
-    tickBtn.style.cssText = m.fps
+  const paintTick = (fps: number | null = tickModes[tickIdx]!.fps) => {
+    tickBtn.textContent = `🎞 ${fps ? `${fps} fps` : 'Smooth'}`
+    tickBtn.style.cssText = fps
       ? 'padding:3px 8px;border-radius:4px;border:1px solid #d4a14c;background:rgba(212,161,76,0.2);color:#d4a14c;cursor:pointer;'
       : 'padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;'
   }
   tickBtn.onclick = () => {
     tickIdx = (tickIdx + 1) % tickModes.length
-    paintTick()
-    stage.setStepFps(tickModes[tickIdx]!.fps)
+    const nextFps = tickModes[tickIdx]!.fps
+    paintTick(nextFps)
+    stage.setStepFps(nextFps)
   }
   resetBtn.onclick = () => stage.resetView()
   freeBtn.onclick = () => stage.setCameraMode('free')
@@ -122,21 +125,24 @@ function mountStandalonePlayer(): void {
   }
 
   const poll = async () => {
+    const seq = ++pollSeq
     try {
       const q = new URLSearchParams()
       if (pinnedScene) q.set('scene', pinnedScene)
       if (pinnedReel) q.set('reel', pinnedReel)
       const res = await fetch(`/api/reel/state?${q.toString()}`, { cache: 'no-store' })
-      if (!res.ok) return
+      if (!res.ok || seq !== pollSeq) return
       const payload = (await res.json()) as ReelStatePayload
-      if (!payload.ok) return
+      if (!payload.ok || seq !== pollSeq) return
 
       sceneEl.textContent = payload.scene
       document.title = `The Reel — ${payload.scene} (${payload.reel.name})`
 
       const names = [...new Set(['idle', ...payload.reels.map((r) => r.name), payload.reel.name])]
-      if (reelSel.options.length !== names.length) {
+      const namesKey = names.join('\0')
+      if (namesKey !== loadedReelNamesKey) {
         reelSel.innerHTML = names.map((n) => `<option value="${n}">${n}</option>`).join('')
+        loadedReelNamesKey = namesKey
       }
       reelSel.value = payload.reel.name
 
@@ -146,23 +152,29 @@ function mountStandalonePlayer(): void {
           `/api/reel/glb?scene=${encodeURIComponent(payload.scene)}&v=${encodeURIComponent(payload.buildStamp ?? '')}`,
           { cache: 'no-store' },
         )
-        if (glbRes.ok) {
-          await stage.loadGlb(await glbRes.arrayBuffer())
+        if (glbRes.ok && seq === pollSeq) {
+          const buf = await glbRes.arrayBuffer()
+          if (seq !== pollSeq) return
+          await stage.loadGlb(buf)
           loadedStamp = stampKey
         }
       }
 
-      const reelKey = `${payload.scene}:${payload.reel.name}:${payload.reel.updatedAt}:${payload.reel.cues.length}:${payload.reel.shots.length}:${payload.reel.stepFps ?? ''}:${payload.reel.bpm ?? ''}`
+      if (seq !== pollSeq) return
+
+      const r = payload.reel
+      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ''}:${r.bpm ?? ''}:${r.jitterMm ?? ''}:${r.jitterDeg ?? ''}`
       if (reelKey !== loadedReelKey) {
-        durationS = payload.reel.durationS
+        durationS = r.durationS
         scrubEl.max = String(durationS)
-        stage.setReel(payload.reel)
-        if (payload.reel.stepFps) {
-          const hit = tickModes.findIndex((m) => m.fps === payload.reel.stepFps)
-          if (hit >= 0) {
-            tickIdx = hit
-            paintTick()
-          }
+        stage.setReel(r)
+        const stepKey = `${r.name}:${r.stepFps ?? ''}`
+        if (stepKey !== loadedStepKey) {
+          loadedStepKey = stepKey
+          const specFps = typeof r.stepFps === 'number' && r.stepFps > 0 ? r.stepFps : null
+          const hit = tickModes.findIndex((m) => m.fps === specFps)
+          tickIdx = hit >= 0 ? hit : 0
+          paintTick(specFps)
         }
         loadedReelKey = reelKey
       }

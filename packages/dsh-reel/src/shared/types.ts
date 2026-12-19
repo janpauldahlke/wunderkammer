@@ -39,19 +39,41 @@ export type SwapKey = [number, string | number]
 
 export type SwapMode = 'exclusive' | 'cumulative'
 
+export type HandPresetName = 'open' | 'relaxed' | 'cup' | 'hold' | 'fist'
+
+export type HandLockMode =
+  | 'palm_to_palm'
+  | 'palm_to_target'
+  | 'midpoint'
+  | 'follow'
+  | 'position'
+
 /** Whole-body keyframe for pose_frame verb. */
 export interface PoseFrameKeyframe {
-  t: number
-  joints: Record<string, number>
+  t?: number
+  beats?: number
+  joints?: Record<string, number>
+  /** Semantic left-hand curl preset ('open'|'relaxed'|'cup'|'hold'|'fist'). */
+  handL?: HandPresetName
+  /** Semantic right-hand curl preset ('open'|'relaxed'|'cup'|'hold'|'fist'). */
+  handR?: HandPresetName
   ease?: EaseKind
 }
 
-/** Optional partner hand-contact verification link on couple / couple_orbit cues. */
+/** Optional partner hand-contact verification / active Arm-IK link on couple / couple_orbit cues. */
 export interface HandLinkSpec {
   from: string
   to: string
   /** Max allowed world-space separation in mm before reel_check warns (default 140). */
   maxDriftMm?: number
+  /** When true (or when `mode` is set), runs active 2-bone Arm-IK + 3-DOF wrist orientation lock. */
+  active?: boolean
+  mode?: HandLockMode
+  handPose?: HandPresetName
+  partnerHandPose?: HandPresetName
+  blendS?: number
+  offsetMm?: Vec3
+  pole?: Vec3
 }
 
 export type ReelCueVerb =
@@ -63,6 +85,7 @@ export type ReelCueVerb =
   | 'pose_frame'
   | 'couple'
   | 'couple_orbit'
+  | 'hand_lock'
   | 'swap'
   | 'look_at'
   | 'light_cue'
@@ -70,12 +93,14 @@ export type ReelCueVerb =
 
 export interface LightFlickerSpec {
   amp: number
-  periodS: number
+  periodS?: number
+  periodBeats?: number
 }
 
 export interface ReelCue {
   id: string
-  target: string
+  /** Primary target actor/joint/light name (optional on hand_lock when `from` is set). */
+  target?: string
   verb: ReelCueVerb
   /** Time window [startS, endS] (defaults to [0, durationS]), or scalar tS for single-instant pose_frame keyframes. */
   t?: [number, number] | number
@@ -112,9 +137,10 @@ export interface ReelCue {
   heightOffsetMm?: number
   phaseDeg?: number
 
-  // move
+  // move / hand_lock shared target
   by?: Vec3
-  to?: Vec3
+  /** Target world point [x,y,z] mm (move / hand_lock) OR target node/anchor name (hand_lock). */
+  to?: Vec3 | string
   toward?: string
   stopDistanceMm?: number
   arcMm?: number
@@ -128,9 +154,10 @@ export interface ReelCue {
   /** Spline interpolation for waypoints/keys (default 'catmull' for ≥3 waypoints, 'smoothstep' otherwise). */
   interp?: InterpKind
 
-  // pose (s3d_joint)
+  // pose (s3d_joint) & hand_lock
   joint?: string
-  from?: number
+  /** Start angle in deg (pose) OR source hand/grip node name (hand_lock, e.g. 'kai_grip_l'). */
+  from?: number | string
   toDeg?: number
   pingPong?: boolean
   /** Piecewise keyframe array [[tS, deg], ...] — one cue drives a joint for the entire reel. */
@@ -147,6 +174,10 @@ export interface ReelCue {
   actor?: string
   /** Map of jointName (full or actor-scoped short name) -> angleDeg. */
   joints?: Record<string, number>
+  /** Semantic left-hand curl preset on single-frame pose_frame ('open'|'relaxed'|'cup'|'hold'|'fist'). */
+  handL?: HandPresetName
+  /** Semantic right-hand curl preset on single-frame pose_frame ('open'|'relaxed'|'cup'|'hold'|'fist'). */
+  handR?: HandPresetName
   /** Multi-timestamp whole-body keyframe sequence inside a single pose_frame cue. */
   frames?: PoseFrameKeyframe[]
 
@@ -176,14 +207,28 @@ export interface ReelCue {
   faceEachOther?: boolean
   /** Allow intentional hand/body contact between coupled partners in reel_check (default true). */
   allowContact?: boolean
-  /** Optional hand-link nodes verified by reel_check for drift. */
+  /** Optional hand-link nodes verified (or actively Arm-IK locked) by dsh-reel. */
   handLink?: HandLinkSpec
+
+  // hand_lock (active 2-bone Arm-IK + 3-DOF wrist orientation lock)
+  /** Semantic hand preset applied smoothly during hand_lock ('open'|'relaxed'|'cup'|'hold'|'fist'). */
+  handPose?: HandPresetName
+  /** Optional separate hand preset for partner hand in partner-to-partner hand_lock (defaults to handPose). */
+  partnerHandPose?: HandPresetName
+  /** Smooth ease-in / ease-out blend duration at window edges in seconds (default 0.3). */
+  blendS?: number
+  /** Optional local offset [x, y, z] mm relative to `to` node/anchor on hand_lock. */
+  offsetMm?: Vec3
+  /** Optional world-space elbow pole direction hint [x, y, z] for Arm-IK. */
+  pole?: Vec3
+  /** Max allowed world-space grip separation in mm before reel_check warns on hand_lock (default 80). */
+  maxDriftMm?: number
 
   // swap (Laika/stop-motion replacement animation — visibility toggle across sibling sub-dolls)
   /** Ordered list of sibling actor/sub-doll names to cycle or switch between. */
   variants?: string[]
-  /** 'exclusive' (default: show only active variant) or 'cumulative' (show 0..active for kit-assembly timelapses). */
-  mode?: SwapMode
+  /** swap: 'exclusive'|'cumulative'; hand_lock: 'palm_to_palm'|'palm_to_target'|'midpoint'|'follow'|'position'. */
+  mode?: SwapMode | HandLockMode
   /** Flipbook rate in swaps/sec (defaults to reel.stepFps ?? 8 when swapKeys omitted). */
   fps?: number
   /** Seconds per variant step (alternative to fps). */
@@ -228,7 +273,8 @@ export type ShotAngleKind = 'eye_level' | 'low_hero' | 'high_34' | 'top_down' | 
 
 export interface ReelShot {
   id: string
-  t: [number, number]
+  /** Time window [startS, endS] in seconds (optional when `beats` is provided with `reel.bpm`). */
+  t?: [number, number]
   /** Optional musical beat window [startBeat, endBeat] (converted to seconds when reel.bpm > 0). */
   beats?: [number, number]
   move: ShotMoveKind
@@ -272,12 +318,25 @@ export interface CastJoint {
   node: string
   /** Full hierarchical path of the joint's GLB node (e.g. 'woman/torso/sh_l'). */
   nodePath?: string
+  /** Optional semantic IK role from s3d.joint(..., role="arm_l.shoulder" | "leg_l.knee" | ...). */
+  role?: string | null
   kind: string | null
   axis: Vec3 | string | null
   range: [number, number] | null
   follows: string | null
   ratio: number | null
   positionMm: Vec3
+}
+
+export interface CastAnchor {
+  name: string
+  nodePath: string
+  rootPath: string
+  /** Optional semantic anchor role from s3d.anchor(..., role="hand_l.grip" | "foot_l.sole" | ...). */
+  role: string | null
+  positionMm: Vec3
+  /** Optional rest palm/contact normal in Sand3D z-up coordinates. */
+  normal?: Vec3 | null
 }
 
 export interface CastLight {
@@ -314,6 +373,8 @@ export interface CastSheet {
   actors: CastActor[]
   lights: CastLight[]
   joints: CastJoint[]
+  /** Explicit IK/contact anchors (e.g. grip_l/r, sole_l/r, s3d_anchor extras) when present. */
+  anchors?: CastAnchor[]
 }
 
 export type LintSeverity = 'error' | 'warn'

@@ -11,6 +11,7 @@ import {
   type ReelShot,
   type ReelSpec,
 } from '../shared/types.ts'
+import { resolveShotWindow } from './camera.ts'
 
 const REEL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 let tmpSeq = 0
@@ -97,6 +98,28 @@ export interface CameraPatchInput {
 }
 
 export class ReelStore {
+  /** Per-scene FIFO mutex preventing read-modify-write races during parallel tool bursts. */
+  private readonly sceneLocks = new Map<string, Promise<void>>()
+
+  private async withSceneLock<T>(sceneDir: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.sceneLocks.get(sceneDir) ?? Promise.resolve()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const tail = prev.then(() => gate, () => gate)
+    this.sceneLocks.set(sceneDir, tail)
+    await prev.catch(() => undefined)
+    try {
+      return await fn()
+    } finally {
+      release()
+      if (this.sceneLocks.get(sceneDir) === tail) {
+        this.sceneLocks.delete(sceneDir)
+      }
+    }
+  }
+
   private reelsDir(sceneDir: string): string {
     return join(sceneDir, 'reels')
   }
@@ -122,11 +145,15 @@ export class ReelStore {
     return DEFAULT_REEL_NAME
   }
 
-  async setActive(sceneDir: string, name: string): Promise<string> {
+  private async setActiveUnlocked(sceneDir: string, name: string): Promise<string> {
     const valid = assertValidReelName(name)
     await mkdir(this.reelsDir(sceneDir), { recursive: true })
     await atomicWriteFile(this.activeFile(sceneDir), JSON.stringify({ active: valid }, null, 2))
     return valid
+  }
+
+  async setActive(sceneDir: string, name: string): Promise<string> {
+    return this.withSceneLock(sceneDir, () => this.setActiveUnlocked(sceneDir, name))
   }
 
   async list(sceneDir: string): Promise<ReelSummary[]> {
@@ -185,7 +212,7 @@ export class ReelStore {
     }
   }
 
-  async save(sceneDir: string, spec: ReelSpec): Promise<ReelSpec> {
+  private async saveUnlocked(sceneDir: string, spec: ReelSpec): Promise<ReelSpec> {
     const validName = assertValidReelName(spec.name)
     const dir = this.reelsDir(sceneDir)
     await mkdir(dir, { recursive: true })
@@ -217,158 +244,170 @@ export class ReelStore {
     return normalized
   }
 
+  async save(sceneDir: string, spec: ReelSpec): Promise<ReelSpec> {
+    return this.withSceneLock(sceneDir, () => this.saveUnlocked(sceneDir, spec))
+  }
+
   async patchDirect(sceneDir: string, input: DirectPatchInput): Promise<ReelSpec> {
-    const reelName = assertValidReelName(input.reel ?? (await this.getActive(sceneDir)))
-    let current = await this.load(sceneDir, reelName)
-    if (input.cloneFrom && input.cloneFrom.trim()) {
-      const srcName = assertValidReelName(input.cloneFrom)
-      const src = await this.load(sceneDir, srcName)
-      current = {
-        ...current,
-        durationS: src.durationS,
-        stepFps: src.stepFps,
-        bpm: src.bpm,
-        beatsPerBar: src.beatsPerBar,
-        jitterMm: src.jitterMm,
-        jitterDeg: src.jitterDeg,
-        cues: src.cues.map((c) => structuredClone(c)),
-      }
-    }
-    if (typeof input.durationS === 'number' && Number.isFinite(input.durationS) && input.durationS > 0) {
-      current.durationS = input.durationS
-    }
-    if (typeof input.loop === 'boolean') {
-      current.loop = input.loop
-    }
-    if (input.stepFps === null || input.stepFps === 0) {
-      delete current.stepFps
-    } else if (typeof input.stepFps === 'number' && Number.isFinite(input.stepFps) && input.stepFps > 0) {
-      current.stepFps = input.stepFps
-    }
-    if (input.bpm === null || input.bpm === 0) {
-      delete current.bpm
-    } else if (typeof input.bpm === 'number' && Number.isFinite(input.bpm) && input.bpm > 0) {
-      current.bpm = input.bpm
-    }
-    if (input.beatsPerBar === null || input.beatsPerBar === 0) {
-      delete current.beatsPerBar
-    } else if (typeof input.beatsPerBar === 'number' && Number.isFinite(input.beatsPerBar) && input.beatsPerBar > 0) {
-      current.beatsPerBar = input.beatsPerBar
-    }
-    if (typeof input.jitterMm === 'number' && Number.isFinite(input.jitterMm)) {
-      if (input.jitterMm <= 0) delete current.jitterMm
-      else current.jitterMm = input.jitterMm
-    }
-    if (typeof input.jitterDeg === 'number' && Number.isFinite(input.jitterDeg)) {
-      if (input.jitterDeg <= 0) delete current.jitterDeg
-      else current.jitterDeg = input.jitterDeg
-    }
-    const mode = input.mode ?? 'merge'
-    if (mode === 'replace') {
-      current.cues = Array.isArray(input.cues) ? [...input.cues] : []
-    } else {
-      const removeSet = new Set(input.removeIds ?? [])
-      const next = current.cues.filter((c) => !removeSet.has(c.id))
-      const byId = new Map(next.map((c, idx) => [c.id, idx]))
-      for (const cue of input.cues ?? []) {
-        const existingIdx = byId.get(cue.id)
-        if (existingIdx !== undefined) {
-          next[existingIdx] = cue
-        } else {
-          byId.set(cue.id, next.length)
-          next.push(cue)
+    return this.withSceneLock(sceneDir, async () => {
+      const reelName = assertValidReelName(input.reel ?? (await this.getActive(sceneDir)))
+      let current = await this.load(sceneDir, reelName)
+      if (input.cloneFrom && input.cloneFrom.trim()) {
+        const srcName = assertValidReelName(input.cloneFrom)
+        const src = await this.load(sceneDir, srcName)
+        current = {
+          ...current,
+          durationS: src.durationS,
+          stepFps: src.stepFps,
+          bpm: src.bpm,
+          beatsPerBar: src.beatsPerBar,
+          jitterMm: src.jitterMm,
+          jitterDeg: src.jitterDeg,
+          cues: src.cues.map((c) => structuredClone(c)),
         }
       }
-      current.cues = next
-    }
-    const saved = await this.save(sceneDir, current)
-    await this.setActive(sceneDir, saved.name)
-    return saved
+      if (typeof input.durationS === 'number' && Number.isFinite(input.durationS) && input.durationS > 0) {
+        current.durationS = input.durationS
+      }
+      if (typeof input.loop === 'boolean') {
+        current.loop = input.loop
+      }
+      if (input.stepFps === null || input.stepFps === 0) {
+        delete current.stepFps
+      } else if (typeof input.stepFps === 'number' && Number.isFinite(input.stepFps) && input.stepFps > 0) {
+        current.stepFps = input.stepFps
+      }
+      if (input.bpm === null || input.bpm === 0) {
+        delete current.bpm
+      } else if (typeof input.bpm === 'number' && Number.isFinite(input.bpm) && input.bpm > 0) {
+        current.bpm = input.bpm
+      }
+      if (input.beatsPerBar === null || input.beatsPerBar === 0) {
+        delete current.beatsPerBar
+      } else if (typeof input.beatsPerBar === 'number' && Number.isFinite(input.beatsPerBar) && input.beatsPerBar > 0) {
+        current.beatsPerBar = input.beatsPerBar
+      }
+      if (typeof input.jitterMm === 'number' && Number.isFinite(input.jitterMm)) {
+        if (input.jitterMm <= 0) delete current.jitterMm
+        else current.jitterMm = input.jitterMm
+      }
+      if (typeof input.jitterDeg === 'number' && Number.isFinite(input.jitterDeg)) {
+        if (input.jitterDeg <= 0) delete current.jitterDeg
+        else current.jitterDeg = input.jitterDeg
+      }
+      const mode = input.mode ?? 'merge'
+      if (mode === 'replace') {
+        current.cues = Array.isArray(input.cues) ? [...input.cues] : []
+      } else {
+        const removeSet = new Set(input.removeIds ?? [])
+        const next = current.cues.filter((c) => !removeSet.has(c.id))
+        const byId = new Map(next.map((c, idx) => [c.id, idx]))
+        for (const cue of input.cues ?? []) {
+          const existingIdx = byId.get(cue.id)
+          if (existingIdx !== undefined) {
+            next[existingIdx] = cue
+          } else {
+            byId.set(cue.id, next.length)
+            next.push(cue)
+          }
+        }
+        current.cues = next
+      }
+      const saved = await this.saveUnlocked(sceneDir, current)
+      await this.setActiveUnlocked(sceneDir, saved.name)
+      return saved
+    })
   }
 
   async clone(sceneDir: string, input: CloneReelInput): Promise<ReelSpec> {
-    const fromName = assertValidReelName(input.from)
-    const toName = assertValidReelName(input.to)
-    const existingList = await this.list(sceneDir)
-    if (!existingList.some((r) => r.name === fromName)) {
-      throw new Error(`dsh-reel: source reel ${JSON.stringify(fromName)} does not exist`)
-    }
-    if (input.overwrite === false && existingList.some((r) => r.name === toName)) {
-      throw new Error(`dsh-reel: target reel ${JSON.stringify(toName)} already exists (pass overwrite: true to replace)`)
-    }
-    const src = await this.load(sceneDir, fromName)
-    const dstExisting = await this.load(sceneDir, toName)
-    const includeCues = input.includeCues !== false
-    const includeShots = input.includeShots !== false
-    const next: ReelSpec = {
-      version: 1,
-      name: toName,
-      durationS:
-        typeof input.durationS === 'number' && Number.isFinite(input.durationS) && input.durationS > 0
-          ? input.durationS
-          : src.durationS,
-      loop: typeof input.loop === 'boolean' ? input.loop : src.loop,
-      ...(src.stepFps ? { stepFps: src.stepFps } : {}),
-      ...(src.bpm ? { bpm: src.bpm } : {}),
-      ...(src.beatsPerBar ? { beatsPerBar: src.beatsPerBar } : {}),
-      ...(src.jitterMm ? { jitterMm: src.jitterMm } : {}),
-      ...(src.jitterDeg ? { jitterDeg: src.jitterDeg } : {}),
-      cues: includeCues ? src.cues.map((c) => structuredClone(c)) : dstExisting.cues,
-      shots: includeShots ? src.shots.map((s) => structuredClone(s)) : dstExisting.shots,
-      updatedAt: new Date().toISOString(),
-    }
-    const saved = await this.save(sceneDir, next)
-    await this.setActive(sceneDir, saved.name)
-    return saved
+    return this.withSceneLock(sceneDir, async () => {
+      const fromName = assertValidReelName(input.from)
+      const toName = assertValidReelName(input.to)
+      const existingList = await this.list(sceneDir)
+      if (!existingList.some((r) => r.name === fromName)) {
+        throw new Error(`dsh-reel: source reel ${JSON.stringify(fromName)} does not exist`)
+      }
+      if (input.overwrite === false && existingList.some((r) => r.name === toName)) {
+        throw new Error(`dsh-reel: target reel ${JSON.stringify(toName)} already exists (pass overwrite: true to replace)`)
+      }
+      const src = await this.load(sceneDir, fromName)
+      const dstExisting = await this.load(sceneDir, toName)
+      const includeCues = input.includeCues !== false
+      const includeShots = input.includeShots !== false
+      const next: ReelSpec = {
+        version: 1,
+        name: toName,
+        durationS:
+          typeof input.durationS === 'number' && Number.isFinite(input.durationS) && input.durationS > 0
+            ? input.durationS
+            : src.durationS,
+        loop: typeof input.loop === 'boolean' ? input.loop : src.loop,
+        ...(src.stepFps ? { stepFps: src.stepFps } : {}),
+        ...(src.bpm ? { bpm: src.bpm } : {}),
+        ...(src.beatsPerBar ? { beatsPerBar: src.beatsPerBar } : {}),
+        ...(src.jitterMm ? { jitterMm: src.jitterMm } : {}),
+        ...(src.jitterDeg ? { jitterDeg: src.jitterDeg } : {}),
+        cues: includeCues ? src.cues.map((c) => structuredClone(c)) : dstExisting.cues,
+        shots: includeShots ? src.shots.map((s) => structuredClone(s)) : dstExisting.shots,
+        updatedAt: new Date().toISOString(),
+      }
+      const saved = await this.saveUnlocked(sceneDir, next)
+      await this.setActiveUnlocked(sceneDir, saved.name)
+      return saved
+    })
   }
 
   async patchCamera(sceneDir: string, input: CameraPatchInput): Promise<ReelSpec> {
-    const reelName = assertValidReelName(input.reel ?? (await this.getActive(sceneDir)))
-    const current = await this.load(sceneDir, reelName)
-    if (typeof input.durationS === 'number' && Number.isFinite(input.durationS) && input.durationS > 0) {
-      current.durationS = input.durationS
-    }
-    const mode = input.mode ?? 'merge'
-    if (mode === 'replace') {
-      current.shots = Array.isArray(input.shots) ? [...input.shots] : []
-    } else {
-      const removeSet = new Set(input.removeIds ?? [])
-      const next = current.shots.filter((s) => !removeSet.has(s.id))
-      const byId = new Map(next.map((s, idx) => [s.id, idx]))
-      for (const shot of input.shots ?? []) {
-        const existingIdx = byId.get(shot.id)
-        if (existingIdx !== undefined) {
-          next[existingIdx] = shot
-        } else {
-          byId.set(shot.id, next.length)
-          next.push(shot)
-        }
+    return this.withSceneLock(sceneDir, async () => {
+      const reelName = assertValidReelName(input.reel ?? (await this.getActive(sceneDir)))
+      const current = await this.load(sceneDir, reelName)
+      if (typeof input.durationS === 'number' && Number.isFinite(input.durationS) && input.durationS > 0) {
+        current.durationS = input.durationS
       }
-      current.shots = next
-    }
-    // Keep shots chronologically ordered by start time
-    current.shots.sort((a, b) => (a.t?.[0] ?? 0) - (b.t?.[0] ?? 0))
-    const saved = await this.save(sceneDir, current)
-    await this.setActive(sceneDir, saved.name)
-    return saved
+      const mode = input.mode ?? 'merge'
+      if (mode === 'replace') {
+        current.shots = Array.isArray(input.shots) ? [...input.shots] : []
+      } else {
+        const removeSet = new Set(input.removeIds ?? [])
+        const next = current.shots.filter((s) => !removeSet.has(s.id))
+        const byId = new Map(next.map((s, idx) => [s.id, idx]))
+        for (const shot of input.shots ?? []) {
+          const existingIdx = byId.get(shot.id)
+          if (existingIdx !== undefined) {
+            next[existingIdx] = shot
+          } else {
+            byId.set(shot.id, next.length)
+            next.push(shot)
+          }
+        }
+        current.shots = next
+      }
+      // Keep shots chronologically ordered by resolved start time (handles both t and beats)
+      current.shots.sort((a, b) => resolveShotWindow(a, current)[0] - resolveShotWindow(b, current)[0])
+      const saved = await this.saveUnlocked(sceneDir, current)
+      await this.setActiveUnlocked(sceneDir, saved.name)
+      return saved
+    })
   }
 
   async delete(sceneDir: string, name: string): Promise<{ deleted: boolean; activeReel: string }> {
-    const valid = assertValidReelName(name)
-    let deleted = false
-    try {
-      await rm(this.reelPath(sceneDir, valid))
-      deleted = true
-    } catch {
-      deleted = false
-    }
-    const active = await this.getActive(sceneDir)
-    let nextActive = active
-    if (active === valid) {
-      const remaining = await this.list(sceneDir)
-      nextActive = remaining[0]?.name ?? DEFAULT_REEL_NAME
-      await this.setActive(sceneDir, nextActive)
-    }
-    return { deleted, activeReel: nextActive }
+    return this.withSceneLock(sceneDir, async () => {
+      const valid = assertValidReelName(name)
+      let deleted = false
+      try {
+        await rm(this.reelPath(sceneDir, valid))
+        deleted = true
+      } catch {
+        deleted = false
+      }
+      const active = await this.getActive(sceneDir)
+      let nextActive = active
+      if (active === valid) {
+        const remaining = await this.list(sceneDir)
+        nextActive = remaining[0]?.name ?? DEFAULT_REEL_NAME
+        await this.setActiveUnlocked(sceneDir, nextActive)
+      }
+      return { deleted, activeReel: nextActive }
+    })
   }
 }

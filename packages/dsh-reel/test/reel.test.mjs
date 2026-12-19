@@ -7,9 +7,12 @@ import { EventEmitter } from 'node:events'
 import {
   buildCastSheet,
   buildReelRenderPlan,
+  decomposeThreeAxisGimbal,
+  discoverArmChain,
   evaluateCameraAt,
   evaluateReelAt,
   getReelApiRef,
+  HAND_PRESETS,
   lensMmToFovDeg,
   lintReel,
   parseGlbHierarchy,
@@ -17,6 +20,8 @@ import {
   REEL_API_TOPICS,
   ReelStore,
   requestReelPilotVerdict,
+  resolveCueWindow,
+  resolveShotWindow,
 } from '../lib/core.mjs'
 import { apply, ReelService } from '../lib/index.js'
 
@@ -990,4 +995,701 @@ test('dsh-reel host plugin registers 7 closed-schema tools + HTTP routes includi
   } finally {
     await rm(storeDir, { recursive: true, force: true })
   }
+})
+
+test('beats-only shots & cues (no t), stepFps: 0 clear, single-subject over_shoulder track, and parallel store bursts', async () => {
+  const h = parseGlbHierarchy(makeDancersGlb())
+
+  // 1. Beats-only camera shots & pose wave + pose_frame cues (NO `t` field anywhere)
+  const beatSpec = {
+    version: 1,
+    name: 'cardio_hiit_sync',
+    durationS: 16,
+    loop: true,
+    stepFps: 12,
+    bpm: 120,
+    beatsPerBar: 4,
+    jitterMm: 1.5,
+    jitterDeg: 0.5,
+    updatedAt: '',
+    cues: [
+      {
+        id: 'hiit_box_head_beat',
+        target: 'man_neck_yaw',
+        verb: 'pose',
+        wave: 'sine',
+        beats: [24, 32], // [12s, 16s] at 120 bpm
+        periodBeats: 1,  // 0.5s period
+        ampDeg: 25,
+      },
+      {
+        id: 'pf_b0',
+        target: 'man',
+        verb: 'pose_frame',
+        beats: 0,
+        joints: { man_waist_pitch: 0 },
+      },
+      {
+        id: 'pf_b8',
+        target: 'man',
+        verb: 'pose_frame',
+        beats: 8, // 4.0s at 120 bpm
+        joints: { man_waist_pitch: 20 },
+      },
+    ],
+    shots: [
+      // Intentionally out-of-order beats to verify chronological sorting & window resolution
+      { id: 'sh_late', beats: [16, 32], move: 'track', subject: 'man', angle: 'over_shoulder', azimuthDeg: -135 },
+      { id: 'sh_early', beats: [0, 8], move: 'orbit', subject: 'man', framing: 'medium' },
+      { id: 'sh_mid', beats: [8, 16], move: 'static', subject: 'woman', framing: 'closeup' },
+    ],
+  }
+
+  // resolveShotWindow & resolveCueWindow resolve beats cleanly when t is omitted
+  assert.deepEqual(resolveShotWindow(beatSpec.shots[1], beatSpec), [0, 4])
+  assert.deepEqual(resolveShotWindow(beatSpec.shots[0], beatSpec), [8, 16])
+  assert.deepEqual(resolveCueWindow(beatSpec.cues[0], beatSpec), [12, 16])
+
+  // Pose wave with beats: [24, 32] (12..16s) MUST be silent before t=12s and active inside [12..16s]
+  const fBefore = evaluateReelAt(beatSpec, h, 2.0)
+  const neckBefore = fBefore.actors.get('man/man_torso/man_neck')
+  assert.equal(neckBefore ? neckBefore.rotationDeg[2] : 0, 0)
+
+  const fDuring = evaluateReelAt(beatSpec, h, 12.125) // quarter-period of 0.5s => sin(pi/2) = 1
+  const neckDuring = fDuring.actors.get('man/man_torso/man_neck')
+  assert.ok(neckDuring, 'neck node materialized during wave')
+  assert.ok(Math.abs(neckDuring.rotationDeg[2]) > 15, `expected head wave active inside [12,16]s, got ${neckDuring.rotationDeg[2]}`)
+
+  // Grouped pose_frame with scalar `beats` interpolates at beat 4 (t=2s) -> ~10 deg
+  const waistMid = fBefore.actors.get('man/man_torso')
+  assert.ok(waistMid && waistMid.rotationDeg[1] > 5 && waistMid.rotationDeg[1] < 15)
+
+  // Single-subject move: "track" + angle: "over_shoulder" without endSubject evaluates cleanly with finite coords
+  const fTrack = evaluateReelAt(beatSpec, h, 10.0)
+  const camTrack = evaluateCameraAt(beatSpec, h, fTrack, 10.0)
+  assert.equal(camTrack.shotId, 'sh_late')
+  assert.ok(camTrack.eyeMm.every((n) => Number.isFinite(n)))
+  assert.ok(camTrack.targetMm.every((n) => Number.isFinite(n)))
+
+  // Linter handles beats-only shots/cues cleanly and catches out-of-range beats & missing bpm
+  const lintOk = lintReel('dancers', beatSpec, h, 8)
+  assert.equal(lintOk.errorCount, 0)
+  const lintNoBpm = lintReel('dancers', { ...beatSpec, bpm: null }, h, 8)
+  assert.ok(lintNoBpm.findings.some((f) => f.kind === 'timing' && /without reel\.bpm/.test(f.message)))
+  const lintOob = lintReel('dancers', { ...beatSpec, durationS: 6 }, h, 8)
+  assert.ok(lintOob.findings.some((f) => f.kind === 'timing' && f.id === 'hiit_box_head_beat'))
+
+  // 2. Store: beats-based shot sorting, clearing stepFps: 0 / jitter: 0, and parallel burst safety!
+  const storeDir = await mkdtemp(join(tmpdir(), 'dsh-reel-burst-'))
+  try {
+    const store = new ReelStore()
+    const sceneDir = join(storeDir, 'doll_v0_robot_poses')
+
+    await store.patchDirect(sceneDir, {
+      reel: 'cardio_hiit_sync',
+      durationS: 16,
+      loop: true,
+      stepFps: 12,
+      bpm: 120,
+      jitterMm: 1.5,
+      jitterDeg: 0.5,
+      cues: beatSpec.cues,
+    })
+    const camSaved = await store.patchCamera(sceneDir, {
+      reel: 'cardio_hiit_sync',
+      shots: beatSpec.shots,
+    })
+    // Shots sorted chronologically by resolved beats: sh_early (0..8), sh_mid (8..16), sh_late (16..32)
+    assert.deepEqual(
+      camSaved.shots.map((s) => s.id),
+      ['sh_early', 'sh_mid', 'sh_late'],
+    )
+
+    // Parallel burst: 5 simultaneous reel_clone calls
+    await Promise.all([
+      store.clone(sceneDir, { from: 'cardio_hiit_sync', to: 'ex_01' }),
+      store.clone(sceneDir, { from: 'cardio_hiit_sync', to: 'ex_02' }),
+      store.clone(sceneDir, { from: 'cardio_hiit_sync', to: 'ex_03_60fps' }),
+      store.clone(sceneDir, { from: 'cardio_hiit_sync', to: 'ex_04_60fps' }),
+      store.clone(sceneDir, { from: 'cardio_hiit_sync', to: 'ex_05_track' }),
+    ])
+
+    // Parallel burst: 8 simultaneous reel_direct + reel_camera writes, INCLUDING same-reel concurrent direct+camera!
+    await Promise.all([
+      store.patchDirect(sceneDir, { reel: 'ex_03_60fps', mode: 'merge', cues: [], stepFps: 0, jitterMm: 0, jitterDeg: 0 }),
+      store.patchCamera(sceneDir, {
+        reel: 'ex_03_60fps',
+        mode: 'replace',
+        shots: [{ id: 'profile_60', beats: [0, 32], move: 'track', subject: 'man', angle: 'eye_level', azimuthDeg: 90 }],
+      }),
+      store.patchDirect(sceneDir, { reel: 'ex_04_60fps', mode: 'merge', cues: [], stepFps: 0, jitterMm: 0, jitterDeg: 0 }),
+      store.patchCamera(sceneDir, {
+        reel: 'ex_04_60fps',
+        mode: 'replace',
+        shots: [{ id: 'high34_60', beats: [0, 32], move: 'orbit', subject: 'man', angle: 'high_34' }],
+      }),
+      store.patchCamera(sceneDir, {
+        reel: 'ex_05_track',
+        mode: 'replace',
+        shots: [{ id: 'ots_track', beats: [0, 32], move: 'track', subject: 'man', angle: 'over_shoulder', azimuthDeg: -135 }],
+      }),
+      store.patchDirect(sceneDir, { reel: 'ex_01', mode: 'merge', cues: [{ id: 'extra_1', target: 'man', verb: 'bob', ampMm: 10 }] }),
+      store.patchDirect(sceneDir, { reel: 'ex_02', mode: 'merge', cues: [{ id: 'extra_2', target: 'woman', verb: 'bob', ampMm: 10 }] }),
+      store.patchCamera(sceneDir, {
+        reel: 'ex_01',
+        mode: 'merge',
+        shots: [{ id: 'sh_extra', beats: [4, 12], move: 'dolly_in', subject: 'man' }],
+      }),
+    ])
+
+    // Verify ZERO lost updates on reels that received concurrent patchDirect + patchCamera!
+    const ex03 = await store.load(sceneDir, 'ex_03_60fps')
+    assert.equal(ex03.stepFps, undefined, 'stepFps: 0 cleared stepFps')
+    assert.equal(ex03.jitterMm, undefined, 'jitterMm: 0 cleared jitterMm')
+    assert.equal(ex03.jitterDeg, undefined, 'jitterDeg: 0 cleared jitterDeg')
+    assert.equal(ex03.shots.length, 1, 'concurrent camera patch preserved on ex_03_60fps')
+    assert.equal(ex03.shots[0].id, 'profile_60')
+    assert.equal(quantizeReelTime(ex03, 1.234).tickIndex, null)
+    assert.equal(quantizeReelTime(ex03, 1.234).tS, 1.234)
+
+    const ex04 = await store.load(sceneDir, 'ex_04_60fps')
+    assert.equal(ex04.stepFps, undefined)
+    assert.equal(ex04.shots.length, 1)
+    assert.equal(ex04.shots[0].id, 'high34_60')
+
+    const ex01 = await store.load(sceneDir, 'ex_01')
+    assert.ok(ex01.cues.some((c) => c.id === 'extra_1'), 'concurrent direct cue preserved on ex_01')
+    assert.ok(ex01.shots.some((s) => s.id === 'sh_extra'), 'concurrent camera shot preserved on ex_01')
+    assert.deepEqual(ex01.shots.map((s) => s.id), ['sh_early', 'sh_extra', 'sh_mid', 'sh_late'])
+  } finally {
+    await rm(storeDir, { recursive: true, force: true })
+  }
+})
+
+/**
+ * Build a synthetic doll_v1_2_human_rig partner GLB with:
+ * - Kai at y=-260mm (facing +Y) & Lyra at y=+260mm (facing -Y)
+ * - 3-DOF shoulder gimbal (yaw -> pitch -> roll), 1-DOF elbow, 3-DOF wrist gimbal
+ *   (wri_yaw +Z -> wri +X -> wri_roll +Y), 2-DOF articulated hands (fingers_curl, thumb_curl)
+ * - Explicit meshless IK & contact anchors: {prefix}_grip_{l,r} and {prefix}_sole_{l,r}
+ * - Explicit role tags on Kai's left arm & canonical name discovery on Kai's right arm & Lyra's right arm
+ * - lyra_waist_sash body target & teacup_handle prop
+ */
+function makeDollV12CoupleGlb() {
+  const accessors = []
+  const meshes = []
+  const nodes = []
+
+  const addBoxMesh = (name, halfX, halfY, halfZ) => {
+    const accIdx = accessors.length
+    // glTF y-up metres: (X, Z, -Y)
+    accessors.push({
+      min: [-halfX / 1000, -halfZ / 1000, -halfY / 1000],
+      max: [halfX / 1000, halfZ / 1000, halfY / 1000],
+    })
+    const meshIdx = meshes.length
+    meshes.push({ name, primitives: [{ attributes: { POSITION: accIdx } }] })
+    return meshIdx
+  }
+
+  const addNode = (def) => {
+    const idx = nodes.length
+    nodes.push(def)
+    return idx
+  }
+
+  const s3dToGltf = (x, y, z) => [x / 1000, z / 1000, -y / 1000]
+
+  const buildDancer = (prefix, posY, facingSign, useExplicitRoles) => {
+    const torsoMesh = addBoxMesh(`${prefix}_torso_m`, 140, 90, 260)
+    const upperMesh = addBoxMesh(`${prefix}_upper_m`, 40, 40, 140)
+    const foreMesh = addBoxMesh(`${prefix}_fore_m`, 34, 34, 130)
+    const palmMesh = addBoxMesh(`${prefix}_palm_m`, 38, 16, 48)
+    const fingerMesh = addBoxMesh(`${prefix}_finger_m`, 34, 12, 42)
+    const thumbMesh = addBoxMesh(`${prefix}_thumb_m`, 14, 14, 30)
+    const sashMesh = addBoxMesh(`${prefix}_sash_m`, 145, 95, 45)
+    const footMesh = addBoxMesh(`${prefix}_foot_m`, 45, 110, 35)
+
+    const buildArm = (side, sideSign) => {
+      const xOff = sideSign * 190 * facingSign
+      const tagged = useExplicitRoles && side === 'l'
+      const axSign = facingSign >= 0 ? '+X' : '-X'
+      const gripY = 14 * facingSign
+
+      const gripIdx = addNode({
+        name: `${prefix}_grip_${side}`,
+        translation: s3dToGltf(0, gripY, -75),
+        extras: tagged ? { s3d_anchor: { name: `${prefix}_grip_${side}`, role: `hand_${side}.grip` } } : undefined,
+      })
+      const fingersIdx = addNode({
+        name: `${prefix}_fingers_${side}_curl`,
+        mesh: fingerMesh,
+        translation: s3dToGltf(0, 0, -68),
+        extras: {
+          s3d_joint: {
+            name: `${prefix}_fingers_${side}_curl`,
+            ...(tagged ? { role: `hand_${side}.fingers_curl` } : {}),
+            kind: 'revolute',
+            axis: axSign,
+            range: [-20, 105],
+          },
+        },
+      })
+      const thumbIdx = addNode({
+        name: `${prefix}_thumb_${side}_curl`,
+        mesh: thumbMesh,
+        translation: s3dToGltf(-sideSign * 30 * facingSign, gripY, -25),
+        extras: {
+          s3d_joint: {
+            name: `${prefix}_thumb_${side}_curl`,
+            ...(tagged ? { role: `hand_${side}.thumb_curl` } : {}),
+            kind: 'revolute',
+            axis: axSign,
+            range: [-15, 85],
+          },
+        },
+      })
+      const wriRollIdx = addNode({
+        name: `${prefix}_wri_${side}_roll`,
+        mesh: palmMesh,
+        translation: [0, 0, 0],
+        children: [gripIdx, fingersIdx, thumbIdx],
+        extras: {
+          s3d_joint: {
+            name: `${prefix}_wri_${side}_roll`,
+            ...(tagged ? { role: `arm_${side}.wrist_roll` } : {}),
+            kind: 'revolute',
+            axis: '+Y',
+            range: [-45, 45],
+          },
+        },
+      })
+      const wriPitchIdx = addNode({
+        name: `${prefix}_wri_${side}`,
+        translation: [0, 0, 0],
+        children: [wriRollIdx],
+        extras: {
+          s3d_joint: {
+            name: `${prefix}_wri_${side}`,
+            ...(tagged ? { role: `arm_${side}.wrist` } : {}),
+            kind: 'revolute',
+            axis: '+X',
+            range: [-85, 85],
+          },
+        },
+      })
+      const wriYawIdx = addNode({
+        name: `${prefix}_wri_${side}_yaw`,
+        translation: s3dToGltf(0, 0, -260),
+        children: [wriPitchIdx],
+        extras: {
+          s3d_joint: {
+            name: `${prefix}_wri_${side}_yaw`,
+            ...(tagged ? { role: `arm_${side}.wrist_yaw` } : {}),
+            kind: 'revolute',
+            axis: '+Z',
+            range: [-95, 95],
+          },
+        },
+      })
+      const elbIdx = addNode({
+        name: `${prefix}_elb_${side}`,
+        mesh: foreMesh,
+        translation: s3dToGltf(0, 0, -280),
+        children: [wriYawIdx],
+        extras: {
+          s3d_joint: {
+            name: `${prefix}_elb_${side}`,
+            ...(tagged ? { role: `arm_${side}.elbow` } : {}),
+            kind: 'revolute',
+            axis: axSign,
+            range: [0, 145],
+          },
+        },
+      })
+      const shRollIdx = addNode({
+        name: `${prefix}_sh_${side}_roll`,
+        mesh: upperMesh,
+        translation: [0, 0, 0],
+        children: [elbIdx],
+        extras: {
+          s3d_joint: {
+            name: `${prefix}_sh_${side}_roll`,
+            ...(tagged ? { role: `arm_${side}.shoulder_roll` } : {}),
+            kind: 'revolute',
+            axis: '+Y',
+            range: [-160, 160],
+          },
+        },
+      })
+      const shPitchIdx = addNode({
+        name: `${prefix}_sh_${side}_pitch`,
+        translation: [0, 0, 0],
+        children: [shRollIdx],
+        extras: {
+          s3d_joint: {
+            name: `${prefix}_sh_${side}_pitch`,
+            ...(tagged ? { role: `arm_${side}.shoulder_pitch` } : {}),
+            kind: 'revolute',
+            axis: '+X',
+            range: [-175, 175],
+          },
+        },
+      })
+      return addNode({
+        name: `${prefix}_sh_${side}_yaw`,
+        translation: s3dToGltf(xOff, 0, 220),
+        children: [shPitchIdx],
+        extras: {
+          s3d_joint: {
+            name: `${prefix}_sh_${side}_yaw`,
+            ...(tagged ? { role: `arm_${side}.shoulder_yaw` } : {}),
+            kind: 'revolute',
+            axis: '+Z',
+            range: [-175, 175],
+          },
+        },
+      })
+    }
+
+    const leftArmIdx = buildArm('l', -1)
+    const rightArmIdx = buildArm('r', 1)
+    const sashIdx = addNode({
+      name: `${prefix}_waist_sash`,
+      mesh: sashMesh,
+      translation: s3dToGltf(0, 0, -160),
+    })
+    const torsoIdx = addNode({
+      name: `${prefix}_torso`,
+      mesh: torsoMesh,
+      translation: s3dToGltf(0, 0, 1200),
+      children: [leftArmIdx, rightArmIdx, sashIdx],
+    })
+    const soleLIdx = addNode({
+      name: `${prefix}_sole_l`,
+      translation: s3dToGltf(-90, 0, -35),
+      extras: useExplicitRoles ? { s3d_anchor: { name: `${prefix}_sole_l`, role: 'foot_l.sole' } } : undefined,
+    })
+    const footLIdx = addNode({
+      name: `${prefix}_foot_l`,
+      mesh: footMesh,
+      translation: s3dToGltf(-90, 0, 35),
+      children: [soleLIdx],
+    })
+    return addNode({
+      name: prefix,
+      translation: s3dToGltf(0, posY, 0),
+      children: [torsoIdx, footLIdx],
+    })
+  }
+
+  const kaiIdx = buildDancer('kai', -260, +1, true)
+  const lyraIdx = buildDancer('lyra', +260, -1, false)
+  const teacupMesh = addBoxMesh('teacup_m', 35, 35, 45)
+  const teacupIdx = addNode({
+    name: 'teacup_handle',
+    mesh: teacupMesh,
+    translation: s3dToGltf(420, -180, 1040),
+  })
+  const rootIdx = addNode({
+    name: 'scene',
+    children: [kaiIdx, lyraIdx, teacupIdx],
+  })
+
+  return makeGlb({
+    asset: { version: '2.0' },
+    scene: 0,
+    scenes: [{ nodes: [rootIdx] }],
+    nodes,
+    meshes,
+    accessors,
+  })
+}
+
+test('doll_v1_2: role + meshless anchors, handL/handR presets, 2-bone Arm-IK & 3-DOF wrist palm_to_palm lock', () => {
+  const glb = makeDollV12CoupleGlb()
+  const h = parseGlbHierarchy(glb)
+  const cast = buildCastSheet('ballroom_v12', h)
+
+  // 1. Anchors & role contract
+  assert.ok(Array.isArray(cast.anchors) && cast.anchors.length >= 6, 'anchors exposed on CastSheet')
+  const kaiGripL = cast.anchors.find((a) => a.name === 'kai_grip_l')
+  const lyraGripR = cast.anchors.find((a) => a.name === 'lyra_grip_r')
+  const kaiSoleL = cast.anchors.find((a) => a.name === 'kai_sole_l')
+  assert.ok(kaiGripL && kaiGripL.role === 'hand_l.grip')
+  assert.ok(lyraGripR && lyraGripR.role === 'hand_r.grip', 'inferred grip role without explicit extras')
+  assert.ok(kaiSoleL && kaiSoleL.role === 'foot_l.sole')
+  assert.equal(kaiSoleL.positionMm[2], 0, 'sole anchor rests cleanly at z=0.0 mm')
+  // Top-level actors stay clean (kai, lyra, teacup_handle — no stray empty anchor roots)
+  assert.deepEqual(
+    cast.actors.map((a) => a.name).sort(),
+    ['kai', 'lyra', 'teacup_handle'],
+  )
+  // Role parsed on s3d_joint
+  const shRoleJoint = cast.joints.find((j) => j.name === 'kai_sh_l_yaw')
+  assert.equal(shRoleJoint?.role, 'arm_l.shoulder_yaw')
+
+  // Arm chain discovery works via BOTH role tags (kai_grip_l) and canonical names (lyra_grip_r)
+  const kaiChainL = discoverArmChain(h, 'kai_grip_l')
+  const lyraChainR = discoverArmChain(h, 'lyra_grip_r')
+  assert.ok(kaiChainL && kaiChainL.shoulderDofs.length === 3 && kaiChainL.wristDofs.length === 3)
+  assert.ok(lyraChainR && lyraChainR.shoulderDofs.length === 3 && lyraChainR.wristDofs.length === 3)
+  // Palm normal points +Y on Kai and -Y on Lyra (facing each other)
+  assert.ok(kaiChainL.n0Hat[1] > 0.95, `Kai rest palm normal should face +Y, got ${kaiChainL.n0Hat}`)
+  assert.ok(lyraChainR.n0Hat[1] < -0.95, `Lyra rest palm normal should face -Y, got ${lyraChainR.n0Hat}`)
+
+  // 2. Semantic hand presets on pose_frame (handL / handR) + explicit override
+  const presetSpec = {
+    version: 1,
+    name: 'hand_presets',
+    durationS: 8,
+    loop: false,
+    cues: [
+      {
+        id: 'kai_hands',
+        verb: 'pose_frame',
+        target: 'kai',
+        frames: [
+          { t: 0, handL: 'open', handR: 'relaxed' },
+          { t: 2, handL: 'cup', handR: 'hold' },
+          { t: 4, handL: 'fist', handR: 'hold', joints: { thumb_r_curl: 10 } },
+        ],
+      },
+    ],
+    shots: [],
+    updatedAt: new Date().toISOString(),
+  }
+  const f0 = evaluateReelAt(presetSpec, h, 0)
+  assert.equal(f0.actors.get(h.nodeByJointName.get('kai_fingers_l_curl').path).rotationDeg[0], HAND_PRESETS.open.fingersCurlDeg)
+  assert.equal(f0.actors.get(h.nodeByJointName.get('kai_thumb_l_curl').path).rotationDeg[0], HAND_PRESETS.open.thumbCurlDeg)
+  assert.equal(f0.actors.get(h.nodeByJointName.get('kai_fingers_r_curl').path).rotationDeg[0], HAND_PRESETS.relaxed.fingersCurlDeg)
+
+  const f2 = evaluateReelAt(presetSpec, h, 2)
+  assert.equal(f2.actors.get(h.nodeByJointName.get('kai_fingers_l_curl').path).rotationDeg[0], HAND_PRESETS.cup.fingersCurlDeg)
+  assert.equal(f2.actors.get(h.nodeByJointName.get('kai_fingers_r_curl').path).rotationDeg[0], HAND_PRESETS.hold.fingersCurlDeg)
+
+  const f4 = evaluateReelAt(presetSpec, h, 4)
+  assert.equal(f4.actors.get(h.nodeByJointName.get('kai_fingers_l_curl').path).rotationDeg[0], HAND_PRESETS.fist.fingersCurlDeg)
+  assert.equal(f4.actors.get(h.nodeByJointName.get('kai_fingers_r_curl').path).rotationDeg[0], HAND_PRESETS.hold.fingersCurlDeg)
+  // Explicit thumb_r_curl: 10 overrides hold's 48°
+  assert.equal(f4.actors.get(h.nodeByJointName.get('kai_thumb_r_curl').path).rotationDeg[0], 10)
+
+  // Linter catches invalid hand preset names
+  const badPresetReport = lintReel('ballroom_v12', {
+    ...presetSpec,
+    cues: [{ id: 'bad_hand', verb: 'pose_frame', target: 'kai', t: 1, handL: 'claw' }],
+  }, h, 4)
+  assert.ok(badPresetReport.findings.some((f) => f.id === 'bad_hand' && f.severity === 'error'))
+
+  // 3. Partner-to-partner hand_lock (palm_to_palm) + hand-to-body waist hold + smooth blendS release
+  const lockSpec = {
+    version: 1,
+    name: 'waltz_locks',
+    durationS: 10,
+    loop: false,
+    cues: [
+      {
+        id: 'waltz_hand_hold',
+        verb: 'hand_lock',
+        from: 'kai_grip_l',
+        to: 'lyra_grip_r',
+        t: [2.0, 8.0],
+        mode: 'palm_to_palm',
+        handPose: 'hold',
+        blendS: 0.5,
+      },
+      {
+        id: 'waist_support',
+        verb: 'hand_lock',
+        from: 'kai_grip_r',
+        to: 'lyra_waist_sash',
+        offsetMm: [120, -90, 0],
+        t: [2.0, 8.0],
+        mode: 'palm_to_target',
+        handPose: 'cup',
+        blendS: 0.5,
+      },
+    ],
+    shots: [],
+    updatedAt: new Date().toISOString(),
+  }
+
+  const gripPathA = h.byName.get('kai_grip_l').path
+  const gripPathB = h.byName.get('lyra_grip_r').path
+  const gripPathAR = h.byName.get('kai_grip_r').path
+  const sashPath = h.byName.get('lyra_waist_sash').path
+
+  // Before lock window: grips remain at rest separation (~500mm)
+  const fBefore = evaluateReelAt(lockSpec, h, 1.5)
+  const pA0 = fBefore.actors.get(gripPathA)?.worldOriginMm ?? h.byName.get('kai_grip_l').originMm
+  const pB0 = fBefore.actors.get(gripPathB)?.worldOriginMm ?? h.byName.get('lyra_grip_r').originMm
+  const restSep = Math.hypot(pA0[0] - pB0[0], pA0[1] - pB0[1], pA0[2] - pB0[2])
+  assert.ok(restSep > 400, `Expected rest grip separation > 400mm, got ${restSep}`)
+
+  // Mid blend-in (t=2.25): smoothly halfway
+  const fBlend = evaluateReelAt(lockSpec, h, 2.25)
+  const pAB = fBlend.actors.get(gripPathA).worldOriginMm
+  const pBB = fBlend.actors.get(gripPathB).worldOriginMm
+  const blendSep = Math.hypot(pAB[0] - pBB[0], pAB[1] - pBB[1], pAB[2] - pBB[2])
+  assert.ok(blendSep < restSep && blendSep > 10, `blendS should smoothly interpolate separation, got ${blendSep}`)
+  const blendFinger = fBlend.actors.get(h.nodeByJointName.get('kai_fingers_l_curl').path).rotationDeg[0]
+  assert.ok(blendFinger > 15 && blendFinger < 55, `handPose should blend smoothly, got ${blendFinger}`)
+
+  // Full hold plateau (t=5.0): grips meet to <2 mm AND palm normals align opposite each other!
+  const fHold = evaluateReelAt(lockSpec, h, 5.0)
+  const pAH = fHold.actors.get(gripPathA).worldOriginMm
+  const pBH = fHold.actors.get(gripPathB).worldOriginMm
+  const holdSep = Math.hypot(pAH[0] - pBH[0], pAH[1] - pBH[1], pAH[2] - pBH[2])
+  assert.ok(holdSep < 2.0, `Expected palm_to_palm grips to meet within 2 mm, got ${holdSep.toFixed(2)} mm`)
+
+  // Verify 3-DOF wrist orientation lock aligned palm normals opposite each other
+  const transformDir = (m, v) => [
+    m[0] * v[0] + m[4] * v[1] + m[8] * v[2],
+    m[1] * v[0] + m[5] * v[1] + m[9] * v[2],
+    m[2] * v[0] + m[6] * v[1] + m[10] * v[2],
+  ]
+  const nAWorld = transformDir(fHold.actors.get(gripPathA).worldMatrix, kaiChainL.n0Hat)
+  const nBWorld = transformDir(fHold.actors.get(gripPathB).worldMatrix, lyraChainR.n0Hat)
+  const palmDot = nAWorld[0] * nBWorld[0] + nAWorld[1] * nBWorld[1] + nAWorld[2] * nBWorld[2]
+  assert.ok(palmDot < -0.95, `Expected opposing palm normals (dot < -0.95), got ${palmDot.toFixed(3)}`)
+
+  // Verify handPose: "hold" applied on both clasped hands, and "cup" on waist support hand
+  assert.equal(fHold.actors.get(h.nodeByJointName.get('kai_fingers_l_curl').path).rotationDeg[0], 65)
+  assert.equal(fHold.actors.get(h.nodeByJointName.get('lyra_fingers_r_curl').path).rotationDeg[0], -65) // axis -X
+  assert.equal(fHold.actors.get(h.nodeByJointName.get('kai_fingers_r_curl').path).rotationDeg[0], 48)
+
+  // Verify waist support hand reached lyra_waist_sash + offsetMm [120, -90, 0] within < 2 mm
+  const pAR = fHold.actors.get(gripPathAR).worldOriginMm
+  const sashC = fHold.actors.get(sashPath).worldCenterMm
+  const waistErr = Math.hypot(pAR[0] - (sashC[0] + 120), pAR[1] - (sashC[1] - 90), pAR[2] - sashC[2])
+  assert.ok(waistErr < 2.0, `Expected waist support grip error < 2 mm, got ${waistErr.toFixed(2)} mm`)
+
+  // After release (t=8.5): returns cleanly to rest FK
+  const fAfter = evaluateReelAt(lockSpec, h, 8.5)
+  const pAA = fAfter.actors.get(gripPathA)?.worldOriginMm ?? h.byName.get('kai_grip_l').originMm
+  assert.ok(Math.hypot(pAA[0] - pA0[0], pAA[1] - pA0[1], pAA[2] - pA0[2]) < 0.1)
+
+  // Linter passes with zero errors and zero hand_drift / collision warnings!
+  const lockLint = lintReel('ballroom_v12', lockSpec, h, 6)
+  assert.equal(lockLint.errorCount, 0)
+  assert.equal(lockLint.findings.filter((f) => f.kind === 'hand_drift').length, 0)
+  assert.equal(lockLint.findings.filter((f) => f.kind === 'collision').length, 0)
+
+  // 3b. Hand-to-prop hold (kai_grip_r -> teacup_handle)
+  const propSpec = {
+    version: 1,
+    name: 'teacup_hold',
+    durationS: 4,
+    loop: false,
+    cues: [
+      {
+        id: 'grab_teacup',
+        verb: 'hand_lock',
+        from: 'kai_grip_r',
+        to: 'teacup_handle',
+        t: [0.5, 3.5],
+        mode: 'palm_to_target',
+        handPose: 'fist',
+        blendS: 0.3,
+      },
+    ],
+    shots: [],
+    updatedAt: new Date().toISOString(),
+  }
+  const fProp = evaluateReelAt(propSpec, h, 2.0)
+  const pPropGrip = fProp.actors.get(gripPathAR).worldOriginMm
+  const pTeacup = fProp.actors.get(h.byName.get('teacup_handle').path).worldCenterMm
+  const propErr = Math.hypot(pPropGrip[0] - pTeacup[0], pPropGrip[1] - pTeacup[1], pPropGrip[2] - pTeacup[2])
+  assert.ok(propErr < 2.0, `Expected teacup grip error < 2 mm, got ${propErr.toFixed(2)} mm`)
+  assert.equal(fProp.actors.get(h.nodeByJointName.get('kai_fingers_r_curl').path).rotationDeg[0], 98)
+  assert.equal(lintReel('ballroom_v12', propSpec, h, 6).findings.filter((f) => f.kind === 'collision').length, 0)
+
+  // 4. Active handLink on couple_orbit keeps hands locked during a 180° spin!
+  const coupleActiveSpec = {
+    version: 1,
+    name: 'waltz_active_link',
+    durationS: 6,
+    loop: false,
+    cues: [
+      {
+        id: 'spin_couple',
+        verb: 'couple_orbit',
+        target: 'kai',
+        partner: 'lyra',
+        t: [0, 6],
+        spinDeg: 180,
+        handLink: {
+          from: 'kai_grip_l',
+          to: 'lyra_grip_r',
+          active: true,
+          mode: 'palm_to_palm',
+          handPose: 'hold',
+          blendS: 0.2,
+          maxDriftMm: 20,
+        },
+      },
+    ],
+    shots: [],
+    updatedAt: new Date().toISOString(),
+  }
+  for (const tCheck of [1.0, 3.0, 5.0]) {
+    const fc = evaluateReelAt(coupleActiveSpec, h, tCheck)
+    const pa = fc.actors.get(gripPathA).worldOriginMm
+    const pb = fc.actors.get(gripPathB).worldOriginMm
+    const sep = Math.hypot(pa[0] - pb[0], pa[1] - pb[1], pa[2] - pb[2])
+    assert.ok(sep < 2.0, `couple_orbit active handLink at t=${tCheck}s separation ${sep.toFixed(2)}mm`)
+  }
+  assert.equal(lintReel('ballroom_v12', coupleActiveSpec, h, 6).findings.filter((f) => f.kind === 'hand_drift').length, 0)
+
+  // 5. Out-of-reach partners trigger clean hand_drift warning (zero NaNs)
+  const farSpec = {
+    version: 1,
+    name: 'too_far',
+    durationS: 4,
+    loop: false,
+    cues: [
+      { id: 'move_far', target: 'lyra', verb: 'move', by: [0, 1800, 0], t: [0, 0.1] },
+      {
+        id: 'far_hold',
+        verb: 'hand_lock',
+        from: 'kai_grip_l',
+        to: 'lyra_grip_r',
+        t: [0.5, 3.5],
+        mode: 'palm_to_palm',
+        blendS: 0.2,
+        maxDriftMm: 50,
+      },
+    ],
+    shots: [],
+    updatedAt: new Date().toISOString(),
+  }
+  const fFar = evaluateReelAt(farSpec, h, 2.0)
+  for (const v of fFar.actors.get(gripPathA).worldOriginMm) assert.ok(Number.isFinite(v))
+  const farLint = lintReel('ballroom_v12', farSpec, h, 4)
+  assert.ok(farLint.findings.some((f) => f.kind === 'hand_drift' && f.id === 'far_hold'))
+
+  // 6. Tait-Bryan ZXY decomposition precision test (doll_v1_2 wrist gimbal order)
+  const rx = (a) => [1, 0, 0, 0, Math.cos(a), -Math.sin(a), 0, Math.sin(a), Math.cos(a)]
+  const ry = (a) => [Math.cos(a), 0, Math.sin(a), 0, 1, 0, -Math.sin(a), 0, Math.cos(a)]
+  const rz = (a) => [Math.cos(a), -Math.sin(a), 0, Math.sin(a), Math.cos(a), 0, 0, 0, 1]
+  const m3mul = (A, B) => {
+    const out = new Array(9).fill(0)
+    for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) for (let k = 0; k < 3; k++) out[r * 3 + c] += A[r * 3 + k] * B[k * 3 + c]
+    return out
+  }
+  const targetR = m3mul(m3mul(rz(0.6), rx(-0.45)), ry(0.32))
+  const fakeDofs = [
+    { node: h.topActors[0], jointMeta: { name: 'w_yaw', node: 'w_yaw', kind: 'revolute', axis: '+Z', range: [-95, 95], follows: null, ratio: null, positionMm: [0, 0, 0] }, idx: 2, sign: 1 },
+    { node: h.topActors[0], jointMeta: { name: 'w_pitch', node: 'w_pitch', kind: 'revolute', axis: '+X', range: [-85, 85], follows: null, ratio: null, positionMm: [0, 0, 0] }, idx: 0, sign: 1 },
+    { node: h.topActors[0], jointMeta: { name: 'w_roll', node: 'w_roll', kind: 'revolute', axis: '+Y', range: [-45, 45], follows: null, ratio: null, positionMm: [0, 0, 0] }, idx: 1, sign: 1 },
+  ]
+  const degs = decomposeThreeAxisGimbal(targetR, fakeDofs, [0, 0, 0])
+  const recR = m3mul(m3mul(rz((degs[0] * Math.PI) / 180), rx((degs[1] * Math.PI) / 180)), ry((degs[2] * Math.PI) / 180))
+  for (let i = 0; i < 9; i++) {
+    assert.ok(Math.abs(targetR[i] - recR[i]) < 1e-6, `ZXY matrix entry ${i} mismatch`)
+  }
+  // reel_api('hands') documents presets + hand_lock + role contract
+  assert.ok(REEL_API_TOPICS.includes('hands'))
+  const handsRef = getReelApiRef('hands')
+  assert.ok(handsRef.reference.includes('hand_lock') && handsRef.reference.includes('palm_to_palm'))
 })

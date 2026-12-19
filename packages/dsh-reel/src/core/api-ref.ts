@@ -10,6 +10,7 @@ export const REEL_API_TOPICS = [
   'all',
   'verbs',
   'keyframes',
+  'hands',
   'couple',
   'stopmotion',
   'camera',
@@ -43,8 +44,9 @@ Clone shortcut: pass cloneFrom: "trailer" on reel_direct (or call reel_clone) to
 - orbit: { around?: actor|[x,y,z], radiusMm?, turns? (default 1), bankDeg?, faceMotion? (default true), heightOffsetMm?, phaseDeg?, ease? }
 - pose (s3d_joint): { joint?, from?, toDeg?, pingPong?, periodS?, keys?, wave?, ampDeg?, phaseDeg?, offsetDeg?, fadeInS?, fadeOutS?, axis?, ease? }
   - Supports single transitions, keyframe arrays (keys), AND rhythmic oscillation (wave). See topic "keyframes" & "joints".
-- pose_frame (whole-body): { target/actor, frames?: [{ t, joints: { shortOrFullJoint: deg }, ease? }], OR single-frame t + joints: { ... }, footContact?, groundClamp? }
-- couple_orbit (alias: couple): Shared moving/spinning virtual pivot for 2 coupled partners (waltz, twirl, dip, lift). See topic "couple".
+- pose_frame (whole-body): { target/actor, frames?: [{ t|beats, handL?, handR?, joints?: { shortOrFullJoint: deg }, ease? }], OR single-frame t|beats + handL?/handR? + joints?, footContact?, groundClamp? }
+- hand_lock (2-Bone Arm-IK + 3-DOF wrist lock): { from: "kai_grip_l", to: "lyra_grip_r"|"lyra_waist_sash"|[x,y,z], t|beats, mode?: "palm_to_palm"|"palm_to_target"|"midpoint"|"follow"|"position", handPose?, partnerHandPose?, blendS?, offsetMm?, pole? }. See topic "hands".
+- couple_orbit (alias: couple): Shared moving/spinning virtual pivot for 2 coupled partners (waltz, twirl, dip, lift; optional active handLink). See topic "couple".
 - swap (stop-motion replacement animation): { target, variants: ["v1","v2",...], mode?: "exclusive"|"cumulative", fps?, stepS?, stepBeats?, loop?, swapKeys?: [[tS, variantOrIdx], ...] }. See topic "stopmotion".
 - look_at: { aimAt: actor|[x,y,z] } — continuously aims target toward aimAt's live evaluated world center.
 - light_cue: { target: lightName, intensity?: number|[start,end], color?: '#rrggbb'|['#a','#b'], flicker?: { amp, periodS }, ease? }
@@ -100,7 +102,56 @@ Author an entire 45 s dance in ~10 compact cues instead of 240 single-segment cu
 }
 \`\`\`
 - Short joint keys (e.g. "waist_pitch") auto-resolve under target actor ("woman_waist_pitch" or "woman/.../waist_pitch"); full joint names also work.
-- You may also author separate scalar-t cues: { id: "dip", verb: "pose_frame", target: "woman", t: 38.0, joints: { ... } } — cues on the same actor auto-interpolate in time!`,
+- Semantic hand presets: add handL / handR ("open" | "relaxed" | "cup" | "hold" | "fist") on any frame or single-frame pose_frame — explicit entries in joints override individual finger/thumb curls.
+- You may also author separate scalar-t cues: { id: "dip", verb: "pose_frame", target: "woman", t: 38.0, handL: "hold", joints: { ... } } — cues on the same actor auto-interpolate in time!`,
+
+  hands: `## Semantic Hand Presets, 2-Bone Arm-IK & 3-DOF Wrist Lock (hand_lock)
+Effortless articulated hands & partner holds with zero manual trigonometry or per-finger keyframes (designed for doll_v1_2_human_rig & any role-tagged rig):
+
+1. Semantic Hand Presets on pose_frame (handL / handR):
+\`\`\`json
+{ "t": 7.5, "handL": "hold", "handR": "cup", "joints": { "waist_pitch": 6 } }
+\`\`\`
+Preset table (auto-maps to fingers_{l,r}_curl & thumb_{l,r}_curl; explicit joints override):
+- "open"    → fingers_curl: -12°, thumb_curl: -8°  (lyrical / ballet)
+- "relaxed" → fingers_curl:  22°, thumb_curl: 15°  (natural idle)
+- "cup"     → fingers_curl:  48°, thumb_curl: 32°  (partner waist / back hold)
+- "hold"    → fingers_curl:  65°, thumb_curl: 48°  (clasped partner hand)
+- "fist"    → fingers_curl:  98°, thumb_curl: 72°  (karate / tight prop grip)
+
+2. Active 2-Bone Arm-IK + 3-DOF Wrist Orientation Lock (hand_lock):
+- Partner-to-partner hand clasp (moves both grips to their shared mutually reachable midpoint & aligns both palms flat opposite each other via wri_yaw/wri/wri_roll):
+\`\`\`json
+{
+  "id": "waltz_hand_hold",
+  "verb": "hand_lock",
+  "from": "kai_grip_l",
+  "to": "lyra_grip_r",
+  "t": [7.5, 13.5],
+  "mode": "palm_to_palm",
+  "handPose": "hold",
+  "blendS": 0.4
+}
+\`\`\`
+- Hand-to-body / Hand-to-prop hold (e.g. ballroom waist support or teacup handle, with local offsetMm rotated in target's frame & smooth blendS ease-in/out release):
+\`\`\`json
+{
+  "id": "waist_support",
+  "verb": "hand_lock",
+  "from": "kai_grip_r",
+  "to": "lyra_waist_sash",
+  "offsetMm": [0, -60, 20],
+  "t": [7.5, 13.5],
+  "mode": "palm_to_target",
+  "handPose": "cup",
+  "blendS": 0.4
+}
+\`\`\`
+- Modes: "palm_to_palm" (dual-arm midpoint + opposing palm normals), "midpoint" (dual-arm position only), "follow" (locks from onto moving to), "palm_to_target" (single-arm + palm flat against target surface), "position" (single-arm position only).
+- Active handLink shortcut on couple_orbit: set handLink: { from, to, active: true, mode: "palm_to_palm", handPose: "hold", blendS: 0.4 }.
+
+3. Shared Sand3D role + anchor contract:
+- dsh-reel honors extras.s3d_joint.role ("arm_l.shoulder" | "arm_l.elbow" | "arm_l.wrist" | "hand_l.fingers_curl" | "hand_l.thumb_curl" | "leg_l.hip" | "leg_l.knee" | "leg_l.ankle") and extras.s3d_anchor / grip_{l,r} / sole_{l,r} anchors (surfaced in reel_cast().anchors), with automatic canonical-name fallback for doll_v0/doll_v1_2 rigs.`,
 
   couple: `## Coupled Partner Frame (couple_orbit / couple)
 Moves and spins two partners rigidly around a shared virtual center so hands stay locked in closed-hold waltz, twirls, lifts, and dips without trig or hand drift.
