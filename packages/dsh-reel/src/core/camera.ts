@@ -62,10 +62,33 @@ function bboxCenter(b: BboxMm): Vec3 {
   ]
 }
 
+const CORE_ANCHOR_PRIMARY_RE = /(?:^|[_/-])(pelvis|hip_root|hips|floorpan|chassis|hull)(?:$|[_/-])/i
+const CORE_ANCHOR_SECONDARY_RE = /(?:^|[_/-])(torso|chest|trunk|body|cabin)(?:$|[_/-])/i
+
+function findCoreAnchorPath(
+  actorPath: string,
+  hierarchy: ParsedGlbHierarchy,
+): string | null {
+  const actor = hierarchy.byName.get(actorPath)
+  if (!actor || actor.children.length === 0) return null
+  const prefix = `${actor.path}/`
+  let secondary: string | null = null
+  const seen = new Set<string>()
+  for (const node of hierarchy.byName.values()) {
+    if (seen.has(node.path)) continue
+    seen.add(node.path)
+    if (!node.path.startsWith(prefix)) continue
+    if (CORE_ANCHOR_PRIMARY_RE.test(node.nodeName)) return node.path
+    if (!secondary && CORE_ANCHOR_SECONDARY_RE.test(node.nodeName)) secondary = node.path
+  }
+  return secondary
+}
+
 function resolveSubject(
   subject: string | Vec3 | undefined,
   hierarchy: ParsedGlbHierarchy,
   frame: ReelFrame,
+  trackAnchor: 'core' | 'bbox' = 'core',
 ): { center: Vec3; radius: number; actorPath: string | null } {
   if (Array.isArray(subject) && subject.length === 3) {
     const fallbackR = hierarchy.totalBboxMm ? bboxRadius(hierarchy.totalBboxMm) * 0.25 : 500
@@ -75,6 +98,34 @@ function resolveSubject(
     const node = hierarchy.byName.get(subject)
     if (node) {
       const pose = frame.actors.get(node.path)
+      if (trackAnchor === 'core' && pose) {
+        const restCenter = bboxCenter(node.bboxMm)
+        const restRadius = bboxRadius(node.bboxMm)
+        const corePath = findCoreAnchorPath(node.path, hierarchy)
+        if (corePath) {
+          const coreNode = hierarchy.byName.get(corePath)
+          const corePose = frame.actors.get(corePath)
+          if (coreNode && corePose) {
+            const coreRestCenter = bboxCenter(coreNode.bboxMm)
+            const center: Vec3 = [
+              nz(corePose.worldCenterMm[0] + (restCenter[0] - coreRestCenter[0])),
+              nz(corePose.worldCenterMm[1] + (restCenter[1] - coreRestCenter[1])),
+              nz(corePose.worldCenterMm[2] + (restCenter[2] - coreRestCenter[2])),
+            ]
+            return { center, radius: restRadius, actorPath: node.path }
+          }
+        }
+        // Fallback: track root origin displacement with locked rest radius (no limb-flail bounce)
+        const dx = pose.worldOriginMm[0] - node.originMm[0]
+        const dy = pose.worldOriginMm[1] - node.originMm[1]
+        const dz = pose.worldOriginMm[2] - node.originMm[2]
+        const center: Vec3 = [
+          nz(restCenter[0] + dx),
+          nz(restCenter[1] + dy),
+          nz(restCenter[2] + dz),
+        ]
+        return { center, radius: restRadius, actorPath: node.path }
+      }
       const box = pose ? pose.worldBboxMm : node.bboxMm
       return { center: bboxCenter(box), radius: bboxRadius(box), actorPath: node.path }
     }
@@ -116,6 +167,32 @@ function pointInsideExpandedBox(p: Vec3, b: BboxMm, margin: number): boolean {
   )
 }
 
+/** Slab ray-AABB intersection for segment p0 -> p1; returns earliest hit t in (minT, maxT) or null. */
+function segmentBoxFirstHit(p0: Vec3, p1: Vec3, b: BboxMm, minT = 0.16, maxT = 0.98): number | null {
+  let tNear = minT
+  let tFar = maxT
+  for (let i = 0; i < 3; i++) {
+    const dir = p1[i]! - p0[i]!
+    const lo = b.min[i]!
+    const hi = b.max[i]!
+    if (Math.abs(dir) < 1e-6) {
+      if (p0[i]! < lo || p0[i]! > hi) return null
+    } else {
+      let t1 = (lo - p0[i]!) / dir
+      let t2 = (hi - p0[i]!) / dir
+      if (t1 > t2) {
+        const tmp = t1
+        t1 = t2
+        t2 = tmp
+      }
+      tNear = Math.max(tNear, t1)
+      tFar = Math.min(tFar, t2)
+      if (tNear > tFar) return null
+    }
+  }
+  return tNear >= minT && tNear <= maxT ? tNear : null
+}
+
 function applyAutoClearance(
   eye: Vec3,
   target: Vec3,
@@ -133,7 +210,7 @@ function applyAutoClearance(
   for (const [path, pose] of frame.actors) {
     if (!pose.visible) continue
     if (subjectRootPath && (path === subjectRootPath || pose.rootPath === subjectRootPath)) continue
-    const b = pose.worldBboxMm
+    const b = pose.directWorldBboxMm ?? pose.worldBboxMm
     const margin = Math.min(200, Math.max(20, bboxRadius(b) * 0.08))
     if (pointInsideExpandedBox(out, b, margin)) {
       const dx = out[0] - target[0]
@@ -145,6 +222,36 @@ function applyAutoClearance(
         nz(out[0] + (dx / d) * push),
         nz(out[1] + (dy / d) * push),
         nz(Math.max(minClearZ, out[2] + Math.max(0, dz / d) * push + margin)),
+      ]
+      nudged = true
+    }
+  }
+
+  // Sightline-ray pullback: if a solid wall/roof/frame bar sits strictly between target and eye,
+  // pull eye just inside the clear span in front of the nearest occluder (prevents roof/wall clipping).
+  const rayDist = Math.hypot(out[0] - target[0], out[1] - target[1], out[2] - target[2])
+  if (rayDist > 120) {
+    let earliestT = 1.0
+    for (const [path, pose] of frame.actors) {
+      if (!pose.visible) continue
+      if (subjectRootPath && (path === subjectRootPath || pose.rootPath === subjectRootPath)) continue
+      const b = pose.directWorldBboxMm
+      if (!b) continue
+      // Skip thin ground slabs and enclosing room shells that contain both target and eye
+      if (b.max[2] - b.min[2] < 40) continue
+      if (pointInsideExpandedBox(target, b, 0) && pointInsideExpandedBox(out, b, 0)) continue
+      if (pointInsideExpandedBox(target, b, 10)) continue
+      const hit = segmentBoxFirstHit(target, out, b, 0.18, 0.96)
+      if (hit !== null && hit < earliestT) {
+        earliestT = hit
+      }
+    }
+    if (earliestT < 0.96) {
+      const pullT = Math.max(0.28, earliestT - Math.min(0.08, 60 / rayDist))
+      out = [
+        nz(target[0] + (out[0] - target[0]) * pullT),
+        nz(target[1] + (out[1] - target[1]) * pullT),
+        nz(Math.max(minClearZ, target[2] + (out[2] - target[2]) * pullT)),
       ]
       nudged = true
     }
@@ -232,8 +339,9 @@ export function evaluateCameraAt(
   const rawU = Math.max(0, Math.min(1, (tS - t0) / (t1 - t0)))
   const u = applyEase(rawU, shot.ease ?? 'in_out')
 
-  const startSub = resolveSubject(shot.subject, hierarchy, frame)
-  const endSub = shot.endSubject !== undefined ? resolveSubject(shot.endSubject, hierarchy, frame) : startSub
+  const trackAnchor = shot.trackAnchor ?? 'core'
+  const startSub = resolveSubject(shot.subject, hierarchy, frame, trackAnchor)
+  const endSub = shot.endSubject !== undefined ? resolveSubject(shot.endSubject, hierarchy, frame, trackAnchor) : startSub
 
   const target = lerp3(startSub.center, endSub.center, u)
   const radius = startSub.radius + (endSub.radius - startSub.radius) * u

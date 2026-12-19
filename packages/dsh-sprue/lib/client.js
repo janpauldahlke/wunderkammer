@@ -36541,6 +36541,17 @@ function SpruePane() {
                   children: "Clean Cache"
                 }
               ),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                "button",
+                {
+                  style: btnStyle,
+                  onClick: () => {
+                    window.open("/api/reel/player?mode=sprue&follow=1", "wunderkammer-reel-player", "width=1200,height=760");
+                  },
+                  title: "Open dedicated Live Director & Sprue/Reel Watch Window (auto-follows agent)",
+                  children: "\u2197 Watch"
+                }
+              ),
               wright && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
                 "div",
                 {
@@ -36607,6 +36618,69 @@ function SpruePane() {
                       }
                     )
                   ]
+                }
+              )
+            ]
+          }
+        ),
+        state?.compressionAdvisory && state.compressionAdvisory.tier !== "none" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+          "div",
+          {
+            style: {
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              padding: "4px 8px",
+              borderBottom: C.border,
+              background: state.compressionAdvisory.muted ? "transparent" : "rgba(212, 161, 76, 0.12)",
+              fontSize: 11,
+              flexWrap: "wrap"
+            },
+            children: [
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { style: { color: state.compressionAdvisory.muted ? C.textSecondary : "inherit" }, children: state.compressionAdvisory.muted ? `${state.compressionAdvisory.meshCount} meshes (slow mode muted)` : `\u26A0 ${state.compressionAdvisory.meshCount} meshes (${state.compressionAdvisory.tier}) \u2014 viewport may slow` }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                "button",
+                {
+                  style: { ...btnStyle, marginLeft: "auto", fontSize: 10, padding: "2px 7px" },
+                  disabled: busy !== null,
+                  onClick: () => void runAction(
+                    "build",
+                    async () => {
+                      const res = await fetch("/api/sprue/compress", {
+                        method: "POST",
+                        headers: { "content-type": "application/json" },
+                        body: JSON.stringify({ action: "apply" })
+                      });
+                      return await res.json();
+                    },
+                    (r) => {
+                      const x = r;
+                      return `compressed static meshes: ${x.fromMeshes ?? "?"} \u2192 ${x.toMeshes ?? "?"} (${x.elapsedMs ?? 0} ms; program.py untouched)`;
+                    }
+                  ),
+                  title: "Deterministically merge static non-animated meshes by material (joints & reel actors stay untouched)",
+                  children: "Compress Static"
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                "button",
+                {
+                  style: { ...btnStyle, fontSize: 10, padding: "2px 7px" },
+                  disabled: busy !== null,
+                  onClick: () => void runAction(
+                    "scene",
+                    async () => {
+                      const res = await fetch("/api/sprue/compress", {
+                        method: "POST",
+                        headers: { "content-type": "application/json" },
+                        body: JSON.stringify({ action: state.compressionAdvisory?.muted ? "unmute" : "mute" })
+                      });
+                      return await res.json();
+                    },
+                    (r) => r.note ?? "updated compression reminder setting"
+                  ),
+                  title: "Toggle slow-scene compression reminders for this scene",
+                  children: state.compressionAdvisory.muted ? "Unmute" : "Mute (finish slow)"
                 }
               )
             ]

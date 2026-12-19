@@ -76,16 +76,20 @@ export interface HandLinkSpec {
   pole?: Vec3
 }
 
+export type ForwardAxis = '+Y' | '-Y' | '+X' | '-X'
+
 export type ReelCueVerb =
   | 'spin'
   | 'bob'
   | 'orbit'
   | 'move'
+  | 'turn'
   | 'pose'
   | 'pose_frame'
   | 'couple'
   | 'couple_orbit'
   | 'hand_lock'
+  | 'foot_lock'
   | 'swap'
   | 'look_at'
   | 'light_cue'
@@ -145,8 +149,30 @@ export interface ReelCue {
   stopDistanceMm?: number
   arcMm?: number
   groundClamp?: boolean
-  /** Pin lowest foot/base strictly to floor Z=groundZ (compensates knee bends & torso dips). */
+  /** Pin lowest foot/base strictly to floor Z=groundZ (defaults ON for ground-standing articulated dolls unless airborne=true). */
   footContact?: boolean
+  /** Opt-out of automatic ground-pinning for deliberate jumps, flying, or swimming cues. */
+  airborne?: boolean
+  /** Counter-rotate hip yaw/roll when pelvis twists/sways so legs stay planted instead of swinging like a pendulum. */
+  pelvisIsolate?: boolean
+  /** Counter-rotate ankles so foot soles remain parallel to the ground plane during knee bends/dips. */
+  flatFeet?: boolean
+  /** Canonical rest facing direction of the doll in Sand3D XY plane (default '+Y'). */
+  forwardAxis?: ForwardAxis
+  /** In-place `turn` target: cardinal ('+Y'|'-Y'|'+X'|'-X'), another actor name, or world [x,y,z] mm. */
+  face?: ForwardAxis | string | Vec3
+  /** Explicit yaw delta/target in degrees for in-place `turn` around the actor's bottom bbox center. */
+  rzDeg?: number
+  /** Snap actor minZ to groundZ during `turn` (default true). */
+  groundSnap?: boolean
+  /** 2-bone Leg-IK stance mode for `foot_lock`: 'both' (default) | 'left' | 'right'. */
+  stance?: 'both' | 'left' | 'right'
+  /** Optional explicit world floor target [x,y,z] mm for left sole on `foot_lock` (defaults to current planted X/Y on groundZ). */
+  footTargetL?: Vec3
+  /** Optional explicit world floor target [x,y,z] mm for right sole on `foot_lock` (defaults to current planted X/Y on groundZ). */
+  footTargetR?: Vec3
+  /** Optional floor height override in mm for `foot_lock` / `turn` (defaults to scene groundZ). */
+  groundZ?: number
   /** Absolute trajectory waypoints [[t, x, y, z, rz?], ...] in Sand3D world mm. */
   waypoints?: MoveWaypoint[]
   /** Reference point for absolute waypoints (default 'bottom' = [centerX, centerY, minZ]). */
@@ -289,6 +315,13 @@ export interface ReelShot {
   lensMm?: number
   ease?: EaseKind
   waypoints?: Vec3[]
+  /**
+   * Subject framing mode:
+   * - 'core' (default): tracks the stable core anchor (*_pelvis/*_floorpan/*_torso or root origin)
+   *   with locked rest-pose radius so waving arms, kicking legs, or popping car hoods NEVER bounce the camera.
+   * - 'bbox': recomputes center & radius from the live animated subtree AABB every frame.
+   */
+  trackAnchor?: 'core' | 'bbox'
   muted?: boolean
   note?: string
 }
@@ -411,6 +444,8 @@ export interface ReelCheckReport {
 
 export interface ReelPilotVerdict {
   verdict: 'forward' | 'revise' | 'reset'
+  /** Non-blocking advisory signal ('ok' | 'note'): reel_check is the hard gate; human operator is the visual gate. */
+  advisory?: 'ok' | 'note'
   poses?: string | null
   handContact?: string | null
   silhouette?: string | null
@@ -424,6 +459,13 @@ export interface ReelPreviewReport {
   scene: string
   reel: string
   times: number[]
+  /** 'browser_webgl' (zero disk writes, <400ms, 1:1 viewport parity) | 'blender' (fixed overwrite slots). */
+  source?: 'browser_webgl' | 'blender'
+  /** True when VLM call was skipped by the 1-shot advisory budget on an unchanged reel. */
+  skipped?: boolean
+  advisoryOnly?: boolean
+  diskBytesAdded?: number
+  operatorGateHint?: string
   frames?: string[]
   contactSheet?: string | null
   pilot?: ReelPilotVerdict | null
@@ -434,6 +476,14 @@ export interface ReelPreviewReport {
 }
 
 export type CameraMode = 'free' | 'director'
+
+export interface ReelActivityStamp {
+  at: number
+  kind: 'direct' | 'camera' | 'clone' | 'save' | 'delete' | 'active'
+  scene: string
+  reel: string
+  summary: string
+}
 
 export interface ReelStatePayload {
   ok: boolean
@@ -451,18 +501,22 @@ export interface ReelStatePayload {
   }>
   reel: ReelSpec
   cast: CastSheet | null
+  lastActivity?: ReelActivityStamp | null
   error?: string
 }
 
-/** Normalize -0 → +0 so every serialized number passes lossless-JSON checks. */
+/** Normalize -0 → +0 and clamp non-finite NaN/Infinity → 0 so every serialized number passes lossless-JSON checks. */
 export function nz(v: number): number {
-  return v === 0 ? 0 : v
+  if (!Number.isFinite(v) || v === 0) return 0
+  return v
 }
 
 export function round1(v: number): number {
+  if (!Number.isFinite(v)) return 0
   return nz(Math.round(v * 10) / 10)
 }
 
 export function round3(v: number): number {
+  if (!Number.isFinite(v)) return 0
   return nz(Math.round(v * 1000) / 1000)
 }

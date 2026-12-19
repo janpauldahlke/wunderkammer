@@ -109,7 +109,7 @@ async function sendFile(res: any, filePath: string): Promise<void> {
  * - `pilot`  — Pilot control loop: ephemeral stills (sprue_preview) + VLM verdict (sprue_pilot)
  */
 export const SPRUE_TOOL_CATALOGS = {
-  draft: ['sprue_api', 'sprue_generate', 'sprue_build', 'sprue_inspect', 'sprue_read_part', 'sprue_patch_part'] as const,
+  draft: ['sprue_api', 'sprue_generate', 'sprue_build', 'sprue_inspect', 'sprue_read_part', 'sprue_patch_part', 'sprue_compress'] as const,
   store: ['sprue_scene', 'sprue_save', 'sprue_load', 'sprue_import', 'sprue_export', 'sprue_remove'] as const,
   pilot: ['sprue_preview', 'sprue_pilot', 'sprue_health'] as const,
 } as const
@@ -363,6 +363,44 @@ function buildToolDefs(service: SprueService, observer: ObserverTracker): ToolDe
             })
           }
           return { ok: false, stage: 'store', error: `unknown scene action "${action}"` }
+        }),
+    },
+    {
+      name: 'sprue_compress',
+      description:
+        '[sprue · draft] Deterministic static-mesh GLB compression (<50 ms) that merges un-animated static background meshes by material while keeping every s3d_joint/anchor rig, light, and reel-animated actor untouched (program.py & revs/ stay 100% intact). Never run silently — offer when compressionAdvisory fires, or call action="mute" when the user wants to finish sculpting slowly without reminders.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['analyze', 'apply', 'mute', 'unmute'],
+            description: 'analyze = dry-run draw-call estimate; apply = merge static meshes in asset.glb; mute/unmute = silence or restore compression reminders on this scene.',
+          },
+          keepNames: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional extra node names to keep unmerged alongside auto-protected joints, lights, and reel actors.',
+          },
+          expectedScene: {
+            type: 'string',
+            description: 'Optional active-scene guard; refuses if active scene changed.',
+          },
+        },
+        required: ['action'],
+      },
+      output: { schema: { type: 'object' }, render: renderJson },
+      execute: (args) =>
+        guard('sprue_compress', () => {
+          const action = String(args.action ?? 'analyze')
+          if (action !== 'analyze' && action !== 'apply' && action !== 'mute' && action !== 'unmute') {
+            return Promise.resolve({ ok: false, stage: 'compress', error: `unknown action "${action}"` })
+          }
+          const keepNames = Array.isArray(args.keepNames)
+            ? args.keepNames.filter((x): x is string => typeof x === 'string')
+            : undefined
+          return service.compress({ action, keepNames, expectedScene: strOpt(args.expectedScene) })
         }),
     },
     {
@@ -694,6 +732,21 @@ function buildRouteDefs(service: SprueService, cfg: SprueConfig, observer: Obser
         } else {
           out = { ok: false, stage: 'store', error: `unknown scene action "${action ?? ''}"` }
         }
+        sendJson(res, out.ok ? 200 : 422, out)
+      },
+    },
+    {
+      path: '/api/sprue/compress',
+      run: async (req, res) => {
+        requireMethod(req, 'POST')
+        const body = await readJsonBody(req)
+        const rawAction = strOpt(body.action) ?? 'analyze'
+        const action =
+          rawAction === 'apply' || rawAction === 'mute' || rawAction === 'unmute' ? rawAction : 'analyze'
+        const keepNames = Array.isArray(body.keepNames)
+          ? body.keepNames.filter((x): x is string => typeof x === 'string')
+          : undefined
+        const out = await service.compress({ action, keepNames, expectedScene: strOpt(body.expectedScene) })
         sendJson(res, out.ok ? 200 : 422, out)
       },
     },

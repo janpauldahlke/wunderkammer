@@ -35,17 +35,20 @@ Every cue needs { id, target, verb } plus optional t: [startS, endS] (default [0
 Patching: mode="merge" (default) updates cues by stable id; pass removeIds to delete; mode="replace" overwrites all cues.
 Clone shortcut: pass cloneFrom: "trailer" on reel_direct (or call reel_clone) to copy choreography without resending cues!
 
-- move (ADDITIVE mode): { by?: [dx,dy,dz], to?: [x,y,z], toward?: actor, stopDistanceMm?, arcMm?, faceMotion?, groundClamp?, footContact?, ease? }
+- move (ADDITIVE mode): { by?: [dx,dy,dz], to?: [x,y,z], toward?: actor, stopDistanceMm?, arcMm?, faceMotion?, forwardAxis?: '+Y'|'-Y'|'+X'|'-X', groundClamp?, footContact?, airborne?, ease? }
   - Chained by/to cues are ADDITIVE deltas (to computes delta = to - restCenterMm and adds it).
   - For multi-point floor choreography WITHOUT additive math, use move with ABSOLUTE waypoints (see topic "keyframes")!
-- spin: { axis?: 'X'|'Y'|'Z' (default 'Z'), rpm?, degPerS?, deg?, pivot?: 'center'|'origin'|'bottom'|[x,y,z], follows?: cueIdOrTarget, gearRatio?, ease? }
+- turn (IN-PLACE rotation & ground-snap assist): { target, t|beats, face?: '+Y'|'-Y'|'+X'|'-X'|actor|[x,y,z], rzDeg?, from?, forwardAxis?: '+Y'|'-Y'|'+X'|'-X', groundSnap? (default true), ease? }
+  - Rotates the doll IN PLACE around its own bottom-bbox center (never world origin!) and snaps minZ to groundZ.
+- spin: { axis?: 'X'|'Y'|'Z' (default 'Z'), rpm?, degPerS?, deg?, pivot?: 'center'|'origin'|'bottom'|[x,y,z] (default 'center'), follows?: cueIdOrTarget, gearRatio?, ease? }
   - rpm and degPerS (= rpm * 6) rotate continuously over [t0, t1]; deg rotates a fixed total angle with ease.
 - bob: { axis?: 'X'|'Y'|'Z' (default 'Z'), ampMm? (default 40), periodS? (default 3), pitchDeg?, rollDeg?, phase? (rad) }
 - orbit: { around?: actor|[x,y,z], radiusMm?, turns? (default 1), bankDeg?, faceMotion? (default true), heightOffsetMm?, phaseDeg?, ease? }
 - pose (s3d_joint): { joint?, from?, toDeg?, pingPong?, periodS?, keys?, wave?, ampDeg?, phaseDeg?, offsetDeg?, fadeInS?, fadeOutS?, axis?, ease? }
   - Supports single transitions, keyframe arrays (keys), AND rhythmic oscillation (wave). See topic "keyframes" & "joints".
-- pose_frame (whole-body): { target/actor, frames?: [{ t|beats, handL?, handR?, joints?: { shortOrFullJoint: deg }, ease? }], OR single-frame t|beats + handL?/handR? + joints?, footContact?, groundClamp? }
+- pose_frame (whole-body): { target/actor, frames?: [{ t|beats, handL?, handR?, joints?: { shortOrFullJoint: deg }, ease? }], OR single-frame t|beats + handL?/handR? + joints?, footContact?, airborne?, pelvisIsolate?, flatFeet?, groundClamp? }
 - hand_lock (2-Bone Arm-IK + 3-DOF wrist lock): { from: "kai_grip_l", to: "lyra_grip_r"|"lyra_waist_sash"|[x,y,z], t|beats, mode?: "palm_to_palm"|"palm_to_target"|"midpoint"|"follow"|"position", handPose?, partnerHandPose?, blendS?, offsetMm?, pole? }. See topic "hands".
+- foot_lock (2-Bone Leg-IK + flat-foot ground plant): { target: actor, t|beats, stance?: "both"|"left"|"right" (default "both"), footTargetL?: [x,y,z], footTargetR?: [x,y,z], groundZ?, flatFeet? (default true), blendS? }. Keeps feet planted during dips, kneels, and hip grooves!
 - couple_orbit (alias: couple): Shared moving/spinning virtual pivot for 2 coupled partners (waltz, twirl, dip, lift; optional active handLink). See topic "couple".
 - swap (stop-motion replacement animation): { target, variants: ["v1","v2",...], mode?: "exclusive"|"cumulative", fps?, stepS?, stepBeats?, loop?, swapKeys?: [[tS, variantOrIdx], ...] }. See topic "stopmotion".
 - look_at: { aimAt: actor|[x,y,z] } — continuously aims target toward aimAt's live evaluated world center.
@@ -205,6 +208,7 @@ Give any diorama tactile claymation / Laika / model-kit stop-motion feel with 10
   camera: `## reel_camera — Subject-Relative Cinematography
 Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" default, or "replace").
 - subject: actor name, "__scene__" (whole diorama), or world [x, y, z] mm. Optional endSubject pans/tracks from subject → endSubject.
+- trackAnchor: 'core' (DEFAULT — locks camera onto stable *_pelvis / *_floorpan / *_torso + rest-pose radius so waving arms, kicking legs, or opening hoods NEVER bounce or pump the camera!) | 'bbox' (live dynamic AABB).
 - move: 'static' | 'establishing' | 'orbit' | 'dolly_in' | 'dolly_out' | 'crane_up' | 'crane_down' | 'track' | 'flythrough' (with waypoints: [[x,y,z], ...]).
 - framing: 'extreme_wide' (3.3×) | 'wide' (2.35×) | 'medium' (1.65×) | 'closeup' (1.08×) | 'detail' (0.68×).
 - angle: 'eye_level' (+9°) | 'low_hero' (-5°) | 'high_34' (+32°) | 'top_down' (+74°) | 'over_shoulder' (+14°).
@@ -213,7 +217,10 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
   - azimuthSpanDeg: [startAzDeg, endAzDeg] for 'orbit' and 'establishing'.
   - elevationDeg: vertical angle above XY plane in degrees (overrides angle preset).
   - lensMm: 35mm full-frame focal length (default 35; 24 wide, 50 portrait, 85 tight).
-- Auto-clearance nudges the camera out of solid obstacles and above groundZ + 25 mm.`,
+- Auto-clearance: nudges camera out of solid obstacles, keeps eye above groundZ + 25 mm, AND pulls eye inward along the sightline whenever a roof, wall, or frame bar slices between camera and subject.
+- Filmmaker Craft Rules (learned from live dogfood):
+  1. Prefer crisp 2–4 s closeups & mediums from multiple angles over long wandering camera drives — let the SUBJECT move while the camera holds steady or dollies gently.
+  2. Puppenhaus / Diorama-Podest Rule: in enclosed interiors/streets, keep camera distance proportional to open air (tighter framing + 38–50 mm lens) instead of pulling back through walls/roofs.`,
 
   joints: `## Articulated Skeletons, FK Propagation & Foot Contact
 - Call reel_cast() first to see top-level actors, lights, and ALL s3d_joint names, axes, ranges, and world positions. Pass expand: "actorName" to inspect sub-dolls.
@@ -221,15 +228,17 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
 - Axis & sign: dsh-reel reads s3d_joint.axis automatically — string ('X', '+X', '-X', 'Y', 'Z') OR vector ([1,0,0], [0,-1,0]). Joint range [minDeg, maxDeg] is enforced automatically.
 - Full Forward Kinematics (FK): parent move/spin/couple transforms propagate down the entire joint chain (torso → shoulder → elbow → hand, hip → knee → foot) in BOTH playback AND reel_check!
 - Sibling joints on the same body (same root actor) NEVER trigger self-collision noise in reel_check.
-- Grounding:
-  - groundClamp: true prevents any part of the articulated character (including pitched/dipped feet) from sinking below floor Z.
-  - footContact: true actively pins the character's lowest foot to z=groundZ during knee bends, pliés, and torso dips so feet neither sink nor float!`,
+- Grounding & Gravity (NO MORE "HANGING ON A HOOK"):
+  - Smart Default Grounding: articulated dolls resting on the floor auto-enable footContact=true when posed/moved! Pass airborne: true ONLY for deliberate jumps, flights, or underwater swimming.
+  - pelvisIsolate: true on pose_frame/couple_orbit auto-counter-rotates hip yaw/roll when pelvis twists/sways so legs stay planted instead of swinging like a pendulum.
+  - flatFeet: true counter-rotates ankles so soles remain flat against z=groundZ.
+  - verb: "foot_lock" runs analytical 2-bone Leg-IK (hip→knee→ankle→sole) to lock left/right/both soles onto world floor targets during kneels, squats, and grooves!
+  - verb: "turn" rotates any doll in place around its bottom-bbox center toward face: "+Y"|"-Y"|"+X"|"-X"|actor|[x,y,z] while snapping feet to z=groundZ.`,
 
-  preview: `## Visual Motion Inspection (reel_preview) & Cloning (reel_clone)
-1. reel_preview({ reel?, times?, camera?, size?, pilot?, focus? }):
-   - Renders animated frames at chosen timestamps (default 4 frames, e.g. times: [3.5, 16.5, 25.0, 38.0]) plus a 2×2 contact sheet PNG via headless Blender with the exact FK poses and active camera!
-   - When pilot !== false and pilotProvider is configured (local VLM on :8082), sends the contact sheet + frames to the VLM and returns a structured critique: { verdict, poses, handContact, silhouette, framing, anomalies, notes }.
-   - camera: 'director' (default when shots exist — uses reel_camera), 'auto' (3/4 studio framing around animated actors), or { azimuthDeg, elevationDeg, subject? }.
+  preview: `## Advisory Visual Sanity Check (reel_preview) & Cloning (reel_clone)
+1. reel_preview({ reel?, times?, camera?, size?, pilot?, focus?, source?, force? }):
+   - Fast Live-Canvas Path (default when browser stage is open): grabs 4 frames directly from Three.js WebGL (<400 ms, 1:1 visual parity with the operator's screen, ZERO disk growth!) and falls back to headless Blender if no browser tab is open.
+   - ADVISORY ONLY: reel_check (10 ms) is the hard deterministic gate and the HUMAN OPERATOR watching live is the visual gate. Call reel_preview at most ONCE per reel change (never loop 2+ times on VLM observations!).
 2. reel_clone({ from, to, includeCues?, includeShots?, loop?, overwrite? }):
    - Clones choreography (cues, durationS, optionally shots) from one named reel to another in 1 tool call (e.g. from: "trailer", to: "idle", includeShots: false, loop: true).`,
 
@@ -238,9 +247,9 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
 2. Additive vs. Absolute move:
    - Chained move cues with by: or to: ADD their deltas together.
    - Use ONE move cue with waypoints: [[t, x, y, z, rz?], ...] for absolute floor paths — zero manual delta math!
-3. Floor height with waypoints: default anchor is 'bottom', so z=0 places the actor's feet right on the floor (do NOT pass center-of-mass Z unless anchor: 'center').
+3. Floor height & facing: default waypoint anchor is 'bottom' (z=0 = feet on floor); pass forwardAxis ('+Y' default) if a fish/vehicle was sculpted facing '+X' or '-Y'; use verb: "turn" for clean in-place rotations.
 4. Do NOT duplicate 200 cues between "trailer" and "idle": author once, then call reel_clone({ from: "trailer", to: "idle", includeShots: false, loop: true }).
-5. Workflow loop: reel_api() → reel_cast() → reel_direct() + reel_camera() → reel_check() (10 ms physics/FK/foot-contact lint) → reel_preview(times=[...]) (VLM critique of actual animated poses) → patch by cue id.`,
+5. Fast Human-in-the-Loop Workflow: reel_api() → reel_cast() → reel_direct() + reel_camera() → reel_check() (10 ms deterministic gate) → OPTIONAL single reel_preview() sanity check → present the live 60 FPS stage to the human operator for eyes-on feedback!`,
 }
 
 export function getReelApiRef(topic?: string): ReelApiRef {

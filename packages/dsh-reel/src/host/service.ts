@@ -22,6 +22,7 @@ import {
   type DirectPatchInput,
   type ParsedGlbHierarchy,
   type PreviewCameraOption,
+  type ReelActivityStamp,
   type ReelApiRef,
   type ReelCheckReport,
   type ReelPilotProviderConfig,
@@ -82,6 +83,18 @@ export interface PreviewInput {
   size?: number
   pilot?: boolean
   focus?: string
+  /** 'auto' (live browser WebGL canvas if open, else headless Blender) | 'browser' | 'blender'. */
+  source?: 'auto' | 'browser' | 'blender'
+  /** Bypass the 1-shot advisory budget on an unchanged reel (use sparingly). */
+  force?: boolean
+}
+
+export interface PendingBrowserSnapshot {
+  id: string
+  scene: string
+  reel: string
+  plan: ReelRenderPlan
+  createdAt: number
 }
 
 const SCENE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
@@ -187,10 +200,75 @@ export class ReelService {
   private readonly cfg: ReelServiceConfig
   private spruePeer: SpruePeerLike | null = null
   private hierarchyCache: { key: string; hierarchy: ParsedGlbHierarchy } | null = null
+  /** Last live agent/UI mutation stamp for the Follow-Agent monitor. */
+  private lastActivity: ReelActivityStamp | null = null
+  /** Advisory 1-shot VLM budget: tracks last previewed signature ("scene:reel:updatedAt") to prevent blind loops. */
+  private lastPreviewedKey: string | null = null
+  /** Live browser WebGL snapshot relay (zero disk growth, <400ms, 1:1 viewport parity). */
+  private browserHeartbeatAt = 0
+  private browserHeartbeatScene: string | null = null
+  private snapshotSeq = 0
+  private pendingSnapshot: {
+    req: PendingBrowserSnapshot
+    resolve: (images: string[] | null) => void
+    timer: ReturnType<typeof setTimeout>
+  } | null = null
 
   constructor(cfg: ReelServiceConfig) {
     this.cfg = cfg
     this.storeDir = resolve(cfg.storeDir)
+  }
+
+  private recordActivity(kind: ReelActivityStamp['kind'], scene: string, reel: string, summary: string): void {
+    this.lastActivity = { at: Date.now(), kind, scene, reel, summary }
+  }
+
+  /** Called by browser UI pollers (/api/reel/state, /api/reel/snapshot/pending) to advertise a live WebGL canvas. */
+  markBrowserHeartbeat(scene?: string | null): void {
+    this.browserHeartbeatAt = Date.now()
+    if (scene && scene.trim()) this.browserHeartbeatScene = scene.trim()
+  }
+
+  getPendingSnapshot(): PendingBrowserSnapshot | null {
+    this.markBrowserHeartbeat()
+    return this.pendingSnapshot?.req ?? null
+  }
+
+  submitBrowserSnapshot(id: string, images: string[]): boolean {
+    if (!this.pendingSnapshot || this.pendingSnapshot.req.id !== id) return false
+    const valid = Array.isArray(images)
+      ? images.filter((u): u is string => typeof u === 'string' && u.startsWith('data:image/'))
+      : []
+    const pending = this.pendingSnapshot
+    this.pendingSnapshot = null
+    clearTimeout(pending.timer)
+    pending.resolve(valid.length > 0 ? valid : null)
+    return true
+  }
+
+  private requestBrowserSnapshot(plan: ReelRenderPlan, timeoutMs = 4_500): Promise<string[] | null> {
+    if (this.pendingSnapshot) {
+      clearTimeout(this.pendingSnapshot.timer)
+      this.pendingSnapshot.resolve(null)
+      this.pendingSnapshot = null
+    }
+    const id = `snap-${++this.snapshotSeq}-${Date.now()}`
+    const req: PendingBrowserSnapshot = {
+      id,
+      scene: plan.scene,
+      reel: plan.reel,
+      plan,
+      createdAt: Date.now(),
+    }
+    return new Promise<string[] | null>((resolveSnap) => {
+      const timer = setTimeout(() => {
+        if (this.pendingSnapshot?.req.id === id) {
+          this.pendingSnapshot = null
+          resolveSnap(null)
+        }
+      }, timeoutMs)
+      this.pendingSnapshot = { req, resolve: resolveSnap, timer }
+    })
   }
 
   attachSpruePeer(peer: SpruePeerLike | null): void {
@@ -219,7 +297,7 @@ export class ReelService {
         baseUrl: peerPilot.baseUrl,
         ...(peerPilot.model ? { model: peerPilot.model } : {}),
         ...(peerPilot.apiKey ? { apiKey: peerPilot.apiKey } : {}),
-        maxTokens: Math.max(peerPilot.maxTokens ?? 4_096, 4_096),
+        maxTokens: peerPilot.maxTokens ?? 1_536,
       }
     }
     const envBase = process.env.SPRUE_PILOT_BASE_URL?.trim()
@@ -333,6 +411,7 @@ export class ReelService {
   }> {
     const scene = await this.resolveSceneName(input.scene)
     const spec = await this.reels.patchDirect(this.sceneDir(scene), input)
+    this.recordActivity('direct', scene, spec.name, `${spec.cues.length} cues · ${spec.durationS}s`)
     return {
       ok: true,
       scene,
@@ -357,6 +436,7 @@ export class ReelService {
   }> {
     const scene = await this.resolveSceneName(input.scene)
     const spec = await this.reels.clone(this.sceneDir(scene), input)
+    this.recordActivity('clone', scene, spec.name, `cloned from ${input.from} (${spec.cues.length} cues)`)
     return {
       ok: true,
       scene,
@@ -380,6 +460,7 @@ export class ReelService {
   }> {
     const scene = await this.resolveSceneName(input.scene)
     const spec = await this.reels.patchCamera(this.sceneDir(scene), input)
+    this.recordActivity('camera', scene, spec.name, `${spec.shots.length} shots · ${spec.durationS}s`)
     return {
       ok: true,
       scene,
@@ -444,34 +525,96 @@ export class ReelService {
       size: input.size,
     })
     const times = plan.frames.map((f) => f.tS)
-    const outDir = join(dir, 'reels', 'stills', spec.name)
-    const renderFn = this.cfg.renderFramesFn ?? runBlenderRenderScript
-    const timeoutMs = Math.max(this.spruePeer?.cfg?.sidecarTimeoutMs ?? 30_000, 180_000)
+    const previewKey = `${scene}:${spec.name}:${spec.updatedAt ?? ''}:${loaded.stamp}:${times.join(',')}`
+    const operatorGateHint =
+      'Advisory visual observation only — reel_check (10 ms) is the deterministic gate and the human operator watching the live 60 FPS stage is the visual gate. Do not loop on reel_preview; present the live stage and ask the operator for feedback.'
 
-    const renderRes = await renderFn({
-      glbPath: this.glbPath(scene),
-      plan,
-      outDir,
-      pythonBin: this.effectivePythonBin(),
-      scriptPath: this.cfg.renderScriptPath ?? defaultRenderScriptPath(),
-      timeoutMs,
-    })
-
-    if (!renderRes.ok) {
+    // Soft 1-shot advisory budget on an unchanged reel (prevents 6–12x VLM loops)
+    if (input.pilot !== false && !input.force && this.lastPreviewedKey === previewKey) {
       return {
-        ok: false,
+        ok: true,
         scene,
         reel: spec.name,
         times,
-        stage: renderRes.stage ?? 'render',
-        error: renderRes.error ?? 'reel preview render failed',
+        skipped: true,
+        advisoryOnly: true,
+        diskBytesAdded: 0,
+        pilot: null,
+        operatorGateHint:
+          'Skipped duplicate VLM preview on unchanged reel — present the live 60 FPS stage to the human operator for eyes-on feedback (or pass force: true if explicitly asked).',
       }
     }
 
-    const frames = renderRes.frames ?? []
-    const contactSheet = renderRes.contactSheet ?? null
+    // Fast path: Live Browser WebGL 4-frame snapshot relay (<400ms, 1:1 visual parity, ZERO bytes written to disk!)
+    const sourcePref = input.source ?? 'auto'
+    const browserLive = Date.now() - this.browserHeartbeatAt < 6_000
+    const canTryBrowser =
+      !this.cfg.renderFramesFn &&
+      sourcePref !== 'blender' &&
+      (browserLive || sourcePref === 'browser')
 
-    // Optionally feed rendered frames (or contact sheet) to the configured VLM pilot
+    let images: string[] = []
+    let frames: string[] = []
+    let contactSheet: string | null = null
+    let sourceUsed: 'browser_webgl' | 'blender' = 'blender'
+    let diskBytesAdded = 0
+
+    if (canTryBrowser) {
+      const snapped = await this.requestBrowserSnapshot(plan, 4_500)
+      if (snapped && snapped.length > 0) {
+        images = snapped
+        sourceUsed = 'browser_webgl'
+        diskBytesAdded = 0
+      } else if (sourcePref === 'browser') {
+        return {
+          ok: false,
+          scene,
+          reel: spec.name,
+          times,
+          stage: 'browser_snapshot',
+          error: 'no open browser ReelStage responded within 4.5s — open The Reel pane or /api/reel/player, or omit source to allow Blender fallback',
+        }
+      }
+    }
+
+    if (images.length === 0) {
+      const outDir = join(dir, 'reels', 'stills', spec.name)
+      const renderFn = this.cfg.renderFramesFn ?? runBlenderRenderScript
+      const timeoutMs = Math.max(this.spruePeer?.cfg?.sidecarTimeoutMs ?? 30_000, 180_000)
+
+      const renderRes = await renderFn({
+        glbPath: this.glbPath(scene),
+        plan,
+        outDir,
+        pythonBin: this.effectivePythonBin(),
+        scriptPath: this.cfg.renderScriptPath ?? defaultRenderScriptPath(),
+        timeoutMs,
+      })
+
+      if (!renderRes.ok) {
+        return {
+          ok: false,
+          scene,
+          reel: spec.name,
+          times,
+          stage: renderRes.stage ?? 'render',
+          error: renderRes.error ?? 'reel preview render failed',
+        }
+      }
+
+      frames = renderRes.frames ?? []
+      contactSheet = renderRes.contactSheet ?? null
+      sourceUsed = 'blender'
+      const imagePaths = frames.length > 0 ? frames : contactSheet ? [contactSheet] : []
+      for (const fp of imagePaths) {
+        const data = await readFile(fp)
+        diskBytesAdded += data.byteLength
+        const mime = fp.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg'
+        images.push(`data:${mime};base64,${data.toString('base64')}`)
+      }
+    }
+
+    // Optionally feed rendered frames (or live browser JPEGs) to the configured VLM pilot
     const wantPilot = input.pilot !== false
     const pilotCfg = wantPilot ? this.effectivePilotConfig() : null
     if (!wantPilot || !pilotCfg) {
@@ -480,6 +623,10 @@ export class ReelService {
         scene,
         reel: spec.name,
         times,
+        source: sourceUsed,
+        advisoryOnly: true,
+        diskBytesAdded,
+        operatorGateHint,
         frames,
         contactSheet,
         pilot: null,
@@ -490,14 +637,6 @@ export class ReelService {
             }
           : {}),
       }
-    }
-
-    const imagePaths = frames.length > 0 ? frames : contactSheet ? [contactSheet] : []
-    const images: string[] = []
-    for (const fp of imagePaths) {
-      const data = await readFile(fp)
-      const mime = fp.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg'
-      images.push(`data:${mime};base64,${data.toString('base64')}`)
     }
 
     try {
@@ -513,11 +652,16 @@ export class ReelService {
         },
         this.cfg.fetchImpl,
       )
+      this.lastPreviewedKey = previewKey
       return {
         ok: true,
         scene,
         reel: spec.name,
         times,
+        source: sourceUsed,
+        advisoryOnly: true,
+        diskBytesAdded,
+        operatorGateHint,
         frames,
         contactSheet,
         pilot: verdictRes.verdict,
@@ -529,6 +673,10 @@ export class ReelService {
         scene,
         reel: spec.name,
         times,
+        source: sourceUsed,
+        advisoryOnly: true,
+        diskBytesAdded,
+        operatorGateHint,
         frames,
         contactSheet,
         pilot: null,
@@ -580,6 +728,7 @@ export class ReelService {
       reels,
       reel,
       cast,
+      lastActivity: this.lastActivity,
     }
   }
 }

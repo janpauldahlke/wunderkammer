@@ -679,6 +679,111 @@ export class ReelStage {
     this.applyDynamicFrame(this.currentTimeS)
   }
 
+  /** Return current Free-Orbit / Director camera pose in Sand3D z-up mm for 1-click human angle capture. */
+  getCameraHint(): {
+    eyeMm: [number, number, number]
+    targetMm: [number, number, number]
+    azimuthDeg: number
+    elevationDeg: number
+    lensMm: number
+  } {
+    // Three.js / glTF (x, y, z) -> Sand3D (x, -z, y)
+    const ep = this.camera.position
+    const tp = this.controls.target
+    const eyeMm: [number, number, number] = [Math.round(ep.x), Math.round(-ep.z), Math.round(ep.y)]
+    const targetMm: [number, number, number] = [Math.round(tp.x), Math.round(-tp.z), Math.round(tp.y)]
+    const dx = eyeMm[0] - targetMm[0]
+    const dy = eyeMm[1] - targetMm[1]
+    const dz = eyeMm[2] - targetMm[2]
+    const horiz = Math.hypot(dx, dy)
+    const azimuthDeg = Math.round((Math.atan2(dy, dx) * 180) / Math.PI)
+    const elevationDeg = Math.round((Math.atan2(dz, Math.max(1, horiz)) * 180) / Math.PI)
+    const fovRad = (this.camera.fov * Math.PI) / 180
+    const lensMm = Math.max(12, Math.min(200, Math.round(24 / (2 * Math.tan(fovRad / 2)))))
+    return { eyeMm, targetMm, azimuthDeg, elevationDeg, lensMm }
+  }
+
+  /** Smoothly re-frame the Free-Orbit camera onto a named actor from the Logic Inspector. */
+  focusActor(actorName: string): boolean {
+    if (!this.hierarchy) return false
+    const node = this.hierarchy.byName.get(actorName)
+    if (!node) return false
+    const c = sand3dToGltfVec3(node.centerMm)
+    const dx = node.bboxMm.max[0] - node.bboxMm.min[0]
+    const dy = node.bboxMm.max[1] - node.bboxMm.min[1]
+    const dz = node.bboxMm.max[2] - node.bboxMm.min[2]
+    const radius = Math.max(80, 0.5 * Math.hypot(dx, dy, dz))
+    const dist = radius * 3.0
+    this.controls.target.set(c[0], c[1], c[2])
+    this.camera.position.set(c[0] + dist * 0.65, c[1] + dist * 0.42, c[2] + dist * 0.65)
+    this.controls.update()
+    if (this.cameraMode !== 'free') {
+      this.cameraMode = 'free'
+      this.callbacks.onCameraModeChange?.('free')
+    }
+    return true
+  }
+
+  /**
+   * Render a ReelRenderPlan's frames directly on the live WebGL canvas (<300ms, 1:1 visual parity,
+   * 0 bytes written to disk!) and return JPEG data URLs, restoring camera & playback state afterward.
+   */
+  renderSnapshotPlan(plan: {
+    size?: number
+    frames: Array<{
+      tS: number
+      camera: { eyeMm: [number, number, number]; targetMm: [number, number, number]; fovDeg: number }
+    }>
+  }): string[] {
+    if (!this.hierarchy || !this.spec || plan.frames.length === 0) return []
+    const prevPlaying = this.playing
+    const prevTime = this.currentTimeS
+    const prevMode = this.cameraMode
+    const prevPos = this.camera.position.clone()
+    const prevQuat = this.camera.quaternion.clone()
+    const prevFov = this.camera.fov
+    const prevAspect = this.camera.aspect
+    const prevSize = new THREE.Vector2()
+    this.renderer.getSize(prevSize)
+    const prevPixelRatio = this.renderer.getPixelRatio()
+
+    const out: string[] = []
+    const dim = Math.max(256, Math.min(768, Math.trunc(plan.size ?? 512)))
+    try {
+      this.playing = false
+      this.renderer.setPixelRatio(1)
+      this.renderer.setSize(dim, dim, false)
+      this.camera.aspect = 1
+      for (const fr of plan.frames) {
+        if (this.mixer) this.mixer.setTime(fr.tS)
+        this.applyDynamicFrame(fr.tS)
+        const eye = sand3dToGltfVec3(fr.camera.eyeMm)
+        const tgt = sand3dToGltfVec3(fr.camera.targetMm)
+        this.camera.fov = fr.camera.fovDeg
+        this.camera.updateProjectionMatrix()
+        this.camera.position.set(eye[0], eye[1], eye[2])
+        this.camera.lookAt(tgt[0], tgt[1], tgt[2])
+        this.renderer.render(this.scene, this.camera)
+        out.push(this.renderer.domElement.toDataURL('image/jpeg', 0.84))
+      }
+    } finally {
+      this.renderer.setPixelRatio(prevPixelRatio)
+      this.renderer.setSize(Math.max(1, prevSize.x), Math.max(1, prevSize.y), false)
+      this.camera.aspect = prevAspect
+      this.camera.fov = prevFov
+      this.camera.updateProjectionMatrix()
+      this.camera.position.copy(prevPos)
+      this.camera.quaternion.copy(prevQuat)
+      this.cameraMode = prevMode
+      this.currentTimeS = prevTime
+      if (this.mixer) this.mixer.setTime(prevTime)
+      this.applyDynamicFrame(prevTime)
+      this.playing = prevPlaying
+      this.renderer.render(this.scene, this.camera)
+    }
+    return out
+  }
+
   resetView(): void {
     if (!this.lastBbox || this.lastBbox.isEmpty()) return
     const center = this.lastBbox.getCenter(new THREE.Vector3())

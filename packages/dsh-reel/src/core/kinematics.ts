@@ -22,6 +22,7 @@ import {
   type BboxMm,
   type CastJoint,
   type EaseKind,
+  type ForwardAxis,
   type HandLinkSpec,
   type HandLockMode,
   type HandPresetName,
@@ -39,6 +40,7 @@ import type { ParsedActorNode, ParsedGlbHierarchy } from './cast.ts'
 import {
   discoverArmChain,
   expandPoseFrameJoints,
+  solveFootLock,
   solveHandLock,
   type ArmIkPoseAccess,
 } from './ik.ts'
@@ -787,6 +789,63 @@ export function evaluateReelAt(
   const groupedPoseFrames = new Map<string, { actorNode: ParsedActorNode; cues: ReelCue[] }>()
   // Collect active hand_lock / active handLink Arm-IK constraints for Pass 3b
   const pendingHandLocks: PendingHandLock[] = []
+  // Collect active foot_lock 2-bone Leg-IK constraints for Pass 3c
+  const pendingFootLocks: Array<{
+    actorNode: ParsedActorNode
+    stance: 'both' | 'left' | 'right'
+    groundZ: number
+    footTargetL?: Vec3 | null
+    footTargetR?: Vec3 | null
+    flatFeet: boolean
+    t0: number
+    t1: number
+    blendS: number
+    ease?: EaseKind
+  }> = []
+  // Track actors that explicitly opted out of default doll grounding (airborne: true or footContact: false)
+  const airborneActors = new Set<string>()
+  const pelvisIsolateActors = new Set<string>()
+  const flatFeetActors = new Set<string>()
+
+  const forwardAxisToYawDeg = (axis?: ForwardAxis): number => {
+    switch (axis) {
+      case '+X': return 0
+      case '-X': return 180
+      case '-Y': return -90
+      case '+Y':
+      default: return 90
+    }
+  }
+
+  const normalizeAngleDeltaDeg = (deg: number): number => {
+    let d = ((deg + 180) % 360 + 360) % 360 - 180
+    if (d === -180) d = 180
+    return d
+  }
+
+  const resolveFaceYawDeg = (
+    actorNode: ParsedActorNode,
+    face: ReelCue['face'],
+    forwardAxis?: ForwardAxis,
+  ): number | null => {
+    const restYaw = forwardAxisToYawDeg(forwardAxis)
+    if (face === '+X' || face === '-X' || face === '+Y' || face === '-Y') {
+      return normalizeAngleDeltaDeg(forwardAxisToYawDeg(face) - restYaw)
+    }
+    let pt: Vec3 | null = null
+    if (Array.isArray(face) && face.length === 3) {
+      pt = [face[0], face[1], face[2]]
+    } else if (typeof face === 'string') {
+      const tgt = hierarchy.byName.get(face) ?? hierarchy.nodeByJointName.get(face)
+      if (tgt) pt = tgt.centerMm
+    }
+    if (!pt) return null
+    const dx = pt[0] - actorNode.centerMm[0]
+    const dy = pt[1] - actorNode.centerMm[1]
+    if (Math.hypot(dx, dy) < 1e-3) return 0
+    const targetYaw = (Math.atan2(dy, dx) * 180) / Math.PI
+    return normalizeAngleDeltaDeg(targetYaw - restYaw)
+  }
 
   const applyJointAngle = (
     node: ParsedActorNode,
@@ -812,6 +871,68 @@ export function evaluateReelAt(
   for (const cue of activeCues) {
     const [t0, t1] = resolveCueWindow(cue, spec)
     const span = t1 - t0
+
+    // Track explicit grounding / posture assist flags across all verbs (supports both actor & joint targets)
+    if (cue.target || cue.actor || cue.joint) {
+      const key = cue.target ?? cue.actor ?? cue.joint ?? ''
+      const flagNode = hierarchy.byName.get(key) ?? hierarchy.nodeByJointName.get(key)
+      if (flagNode) {
+        if (cue.airborne === true || cue.footContact === false) airborneActors.add(flagNode.rootPath)
+        if (cue.pelvisIsolate === true) pelvisIsolateActors.add(flagNode.rootPath)
+        if (cue.flatFeet === true) flatFeetActors.add(flagNode.rootPath)
+      }
+    }
+
+    if (cue.verb === 'foot_lock') {
+      const actorName = cue.target ?? cue.actor ?? ''
+      const actorNode = hierarchy.byName.get(actorName)
+      if (!actorNode) continue
+      if (tS < t0 || tS > t1) continue
+      ensureSubtree(hierarchy.byName.get(actorNode.rootPath) ?? actorNode)
+      const stance = cue.stance === 'left' || cue.stance === 'right' ? cue.stance : 'both'
+      pendingFootLocks.push({
+        actorNode: hierarchy.byName.get(actorNode.rootPath) ?? actorNode,
+        stance,
+        groundZ: typeof cue.groundZ === 'number' && Number.isFinite(cue.groundZ) ? cue.groundZ : groundZ,
+        footTargetL: Array.isArray(cue.footTargetL) && cue.footTargetL.length === 3 ? cue.footTargetL : null,
+        footTargetR: Array.isArray(cue.footTargetR) && cue.footTargetR.length === 3 ? cue.footTargetR : null,
+        flatFeet: cue.flatFeet !== false,
+        t0,
+        t1,
+        blendS: typeof cue.blendS === 'number' && Number.isFinite(cue.blendS) && cue.blendS >= 0 ? cue.blendS : 0.25,
+        ease: cue.ease,
+      })
+      continue
+    }
+
+    if (cue.verb === 'turn') {
+      if (tS < t0) continue
+      const res = ensureActor(cue.target ?? cue.actor ?? '')
+      if (!res) continue
+      const { node, pose } = res
+      const u = Math.max(0, Math.min(1, (Math.min(tS, t1) - t0) / Math.max(1e-6, span)))
+      const eu = applyEase(u, cue.ease ?? 'in_out')
+      const fromDeg = typeof cue.from === 'number' && Number.isFinite(cue.from) ? cue.from : 0
+      let targetYawDeg: number | null = null
+      if (typeof cue.rzDeg === 'number' && Number.isFinite(cue.rzDeg)) {
+        targetYawDeg = cue.rzDeg
+      } else if (typeof cue.deg === 'number' && Number.isFinite(cue.deg)) {
+        targetYawDeg = cue.deg
+      } else if (cue.face !== undefined) {
+        targetYawDeg = resolveFaceYawDeg(node, cue.face, cue.forwardAxis)
+      }
+      if (targetYawDeg !== null) {
+        pose.pivotMm = resolvePivot(node, cue.pivot ?? 'bottom')
+        pose.rotationDeg[2] = nz(pose.rotationDeg[2]! + fromDeg + (targetYawDeg - fromDeg) * eu)
+        pose.moved = true
+        pose.localMoved = true
+      }
+      if (cue.groundSnap !== false) {
+        pose.footContact = true
+        pose.groundClamped = true
+      }
+      continue
+    }
 
     if (cue.verb === 'swap') {
       if (!Array.isArray(cue.variants) || cue.variants.length === 0) continue
@@ -1345,7 +1466,9 @@ export function evaluateReelAt(
         if (wp.rzDeg !== null) {
           pose.rotationDeg[2] = wp.rzDeg
         } else if (cue.faceMotion && wp.tangentXY) {
-          pose.rotationDeg[2] = nz((Math.atan2(wp.tangentXY[1], wp.tangentXY[0]) * 180) / Math.PI)
+          const headingDeg = (Math.atan2(wp.tangentXY[1], wp.tangentXY[0]) * 180) / Math.PI
+          const restOffset = cue.forwardAxis ? forwardAxisToYawDeg(cue.forwardAxis) : 0
+          pose.rotationDeg[2] = nz(restOffset ? normalizeAngleDeltaDeg(headingDeg - restOffset) : headingDeg)
         }
         if (wp.pos[2] - groundZ > 30) {
           pose.hasVerticalLift = true
@@ -1383,7 +1506,9 @@ export function evaluateReelAt(
       }
       pose.offsetMm = add3(pose.offsetMm, [delta[0] * eu, delta[1] * eu, delta[2] * eu + arcZ])
       if (cue.faceMotion && (Math.abs(delta[0]) > 1e-3 || Math.abs(delta[1]) > 1e-3)) {
-        pose.rotationDeg[2] = nz((Math.atan2(delta[1], delta[0]) * 180) / Math.PI)
+        const headingDeg = (Math.atan2(delta[1], delta[0]) * 180) / Math.PI
+        const restOffset = cue.forwardAxis ? forwardAxisToYawDeg(cue.forwardAxis) : 0
+        pose.rotationDeg[2] = nz(restOffset ? normalizeAngleDeltaDeg(headingDeg - restOffset) : headingDeg)
       }
       if (cue.groundClamp) pose.groundClamped = true
       if (cue.footContact) pose.footContact = true
@@ -1583,14 +1708,81 @@ export function evaluateReelAt(
     return best
   }
 
+  // Optional pelvisIsolate & flatFeet kinematic assists (stops "hanging on a hook" pendulum legs)
+  for (const rootPath of pelvisIsolateActors) {
+    const rootActor = hierarchy.byName.get(rootPath)
+    if (!rootActor) continue
+    let pelvYaw = 0
+    let pelvRoll = 0
+    for (const j of hierarchy.joints) {
+      const n = (j.nodePath ? hierarchy.byName.get(j.nodePath) : null) ?? hierarchy.nodeByJointName.get(j.name)
+      if (!n || n.rootPath !== rootPath) continue
+      const p = actors.get(n.path)
+      if (!p) continue
+      const low = `${j.name} ${n.nodeName}`.toLowerCase()
+      if (/pelvis.*yaw/.test(low)) pelvYaw += p.rotationDeg[2] ?? 0
+      if (/pelvis.*roll/.test(low)) pelvRoll += p.rotationDeg[1] ?? 0
+    }
+    if (Math.abs(pelvYaw) > 0.1 || Math.abs(pelvRoll) > 0.1) {
+      for (const j of hierarchy.joints) {
+        const n = (j.nodePath ? hierarchy.byName.get(j.nodePath) : null) ?? hierarchy.nodeByJointName.get(j.name)
+        if (!n || n.rootPath !== rootPath) continue
+        const low = `${j.name} ${n.nodeName}`.toLowerCase()
+        if (/hip_[lr]_yaw/.test(low) && Math.abs(pelvYaw) > 0.1) {
+          applyJointAngle(n, j, -pelvYaw)
+        } else if (/hip_[lr]_roll/.test(low) && Math.abs(pelvRoll) > 0.1) {
+          applyJointAngle(n, j, -pelvRoll)
+        }
+      }
+    }
+  }
+  for (const rootPath of flatFeetActors) {
+    const rootActor = hierarchy.byName.get(rootPath)
+    if (!rootActor) continue
+    for (const side of ['l', 'r'] as const) {
+      let sumPitch = 0
+      let ankleNode: ParsedActorNode | null = null
+      let ankleMeta: CastJoint | null = null
+      for (const j of hierarchy.joints) {
+        const n = (j.nodePath ? hierarchy.byName.get(j.nodePath) : null) ?? hierarchy.nodeByJointName.get(j.name)
+        if (!n || n.rootPath !== rootPath) continue
+        const p = actors.get(n.path)
+        const low = `${j.name} ${n.nodeName}`.toLowerCase()
+        if (new RegExp(`(?:^|[_/-])(hip|thigh|knee)_${side}(?:_pitch)?$`).test(low) || j.role === `leg_${side}.hip` || j.role === `leg_${side}.knee`) {
+          if (p) sumPitch += p.rotationDeg[0] ?? 0
+        }
+        if (new RegExp(`(?:^|[_/-])(ank|ankle)_${side}(?:_pitch)?$`).test(low) || j.role === `leg_${side}.ankle`) {
+          ankleNode = n
+          ankleMeta = j
+        }
+      }
+      if (ankleNode && Math.abs(sumPitch) > 0.5) {
+        applyJointAngle(ankleNode, ankleMeta, -sumPitch)
+      }
+    }
+  }
+
   for (const top of hierarchy.topActors) {
     propagateSubtree(top, matIdentity(), false, true)
     const rootPose = actors.get(top.path)!
-    if (rootPose.groundClamped || rootPose.footContact) {
-      const footMinZ = findLowestFootZ(top)
+    // Smart Default Grounding: articulated dolls resting near floor (<= 80 mm) auto-enable footContact
+    // when posed/animated unless explicitly marked airborne: true or footContact: false.
+    const footMinZRest = findLowestFootZ(top)
+    const isGroundArticulatedDoll =
+      footMinZRest !== null &&
+      top.joints.length >= 2 &&
+      Math.abs(top.bboxMm.min[2] - groundZ) <= 80 &&
+      !airborneActors.has(top.path) &&
+      !rootPose.hasVerticalLift &&
+      rootPose.attachedTo === null &&
+      (rootPose.moved || [...actors.values()].some((p) => p.rootPath === top.path && p.moved))
+    const effectiveFootContact = rootPose.footContact || isGroundArticulatedDoll
+
+    if (rootPose.groundClamped || effectiveFootContact) {
+      const footMinZ = footMinZRest
       const lowestZ = footMinZ !== null ? Math.min(footMinZ, rootPose.worldBboxMm.min[2]) : rootPose.worldBboxMm.min[2]
       let dz = 0
-      if (rootPose.footContact && !rootPose.hasVerticalLift) {
+      if (effectiveFootContact && !rootPose.hasVerticalLift) {
         dz = groundZ - lowestZ
       } else if (rootPose.groundClamped && lowestZ < groundZ) {
         dz = groundZ - lowestZ
@@ -1738,6 +1930,53 @@ export function evaluateReelAt(
           targetPointMm: tgtPt,
         })
       }
+    }
+  }
+
+  // Pass 3c: Active 2-Bone Leg-IK + Flat-Feet Ground Planting (`foot_lock`)
+  if (pendingFootLocks.length > 0) {
+    const legIkAccess: ArmIkPoseAccess = {
+      getWorldMatrix: (nodePath: string | null): Mat4 => {
+        if (!nodePath) return matIdentity()
+        const p = actors.get(nodePath)
+        return p ? p.worldMatrix : matIdentity()
+      },
+      getAxisRotDeg: (nodePath: string, idx: 0 | 1 | 2): number => {
+        const p = actors.get(nodePath)
+        return p ? (p.rotationDeg[idx] ?? 0) : 0
+      },
+      setAxisRotDeg: (nodePath: string, pivotMm: Vec3, idx: 0 | 1 | 2, deg: number): void => {
+        const res = ensureActor(nodePath)
+        if (!res) return
+        res.pose.pivotMm = [...pivotMm]
+        res.pose.rotationDeg[idx] = nz(deg)
+        res.pose.moved = true
+        res.pose.localMoved = true
+      },
+      propagateActor: (rootActor: ParsedActorNode): void => {
+        ensureSubtree(rootActor)
+        propagateSubtree(rootActor, matIdentity(), false, true)
+      },
+    }
+    for (const fl of pendingFootLocks) {
+      const span = Math.max(1e-6, fl.t1 - fl.t0)
+      const blendS = Math.min(fl.blendS, span * 0.5)
+      let weight = 1
+      if (blendS > 1e-4) {
+        if (tS < fl.t0 + blendS) weight = applyEase((tS - fl.t0) / blendS, fl.ease ?? 'in_out')
+        else if (tS > fl.t1 - blendS) weight = applyEase((fl.t1 - tS) / blendS, fl.ease ?? 'in_out')
+      }
+      if (weight <= 1e-5) continue
+      solveFootLock(legIkAccess, {
+        hierarchy,
+        actorNode: fl.actorNode,
+        stance: fl.stance,
+        groundZ: fl.groundZ,
+        footTargetL: fl.footTargetL,
+        footTargetR: fl.footTargetR,
+        flatFeet: fl.flatFeet,
+        weight,
+      })
     }
   }
 

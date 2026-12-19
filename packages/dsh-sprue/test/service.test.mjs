@@ -786,7 +786,7 @@ test('pilot: verdict round-trip, wire contract, bounded maxShots, rev reset', as
   // Wire contract: fixed system message, verdict schema, stills as image items
   const body = pilotCalls.bodies[0]
   assert.equal(body.messages[0].role, 'system')
-  assert.match(body.messages[0].content, /visual QA pilot/)
+  assert.match(body.messages[0].content, /advisory visual observer/)
   assert.equal(body.max_tokens, 2800)
   const userContent = body.messages[1].content
   assert.equal(userContent.filter((c) => c.type === 'image_url').length, 4)

@@ -1120,3 +1120,202 @@ export function solveHandLock(access: ArmIkPoseAccess, input: SolveHandLockInput
     handPose,
   })
 }
+
+// ------------------------------------------------------------------ 2-Bone Analytical Leg-IK (`foot_lock`)
+
+function classifyLegJoint(j: CastJoint, node: ParsedActorNode): 'hip' | 'knee' | 'ankle' | null {
+  const r = j.role?.toLowerCase() ?? ''
+  if (r.includes('.hip') || r.endsWith('_hip')) return 'hip'
+  if (r.includes('.knee') || r.endsWith('_knee')) return 'knee'
+  if (r.includes('.ankle') || r.endsWith('_ankle')) return 'ankle'
+  const txt = `${j.name} ${node.nodeName}`.toLowerCase()
+  if (/(?:^|[_/-])(hip|thigh)(?:$|[_/-])/.test(txt)) return 'hip'
+  if (/(?:^|[_/-])(knee|shin|calf)(?:$|[_/-])/.test(txt)) return 'knee'
+  if (/(?:^|[_/-])(ank|ankle|foot)(?:$|[_/-])/.test(txt)) return 'ankle'
+  return null
+}
+
+/**
+ * Discover a character's left or right 2-bone leg chain (`hip -> knee -> ankle -> sole`)
+ * using `role` metadata first, falling back to canonical naming (`hip_l`, `knee_l`, `ank_l`, `sole_l`).
+ * Reuses the exact `ArmChain` data structure so our proven analytical 2-bone solver drives legs 1:1.
+ */
+export function discoverLegChain(
+  hierarchy: ParsedGlbHierarchy,
+  actorNode: ParsedActorNode,
+  side: 'l' | 'r',
+): ArmIkChain | null {
+  const rootActor = hierarchy.byName.get(actorNode.rootPath) ?? actorNode
+  const prefix = `${rootActor.path}/`
+  const sideRe = side === 'l' ? /(?:^|[_/-])(l|left)(?:$|[_/-])/i : /(?:^|[_/-])(r|right)(?:$|[_/-])/i
+  const uniqueNodes = [...new Map([...hierarchy.byName.values()].map((n) => [n.path, n])).values()]
+
+  // 1. Locate end effector: prefer role `foot_{l,r}.sole` or `sole_{l,r}` anchor, else foot/ankle leaf node
+  let endNode: ParsedActorNode | null = null
+  for (const n of uniqueNodes) {
+    if (n.path !== rootActor.path && !n.path.startsWith(prefix)) continue
+    const r = n.role?.toLowerCase() ?? ''
+    if (r === `foot_${side}.sole` || r === `sole_${side}`) {
+      endNode = n
+      break
+    }
+  }
+  if (!endNode) {
+    for (const n of uniqueNodes) {
+      if (n.path !== rootActor.path && !n.path.startsWith(prefix)) continue
+      if (/(?:^|[_/-])sole(?:$|[_/-])/i.test(n.nodeName) && sideRe.test(n.nodeName)) {
+        endNode = n
+        break
+      }
+    }
+  }
+  if (!endNode) {
+    for (const n of uniqueNodes) {
+      if (n.path !== rootActor.path && !n.path.startsWith(prefix)) continue
+      if (/(?:^|[_/-])(foot|boot|shoe|toe|ank|ankle)(?:$|[_/-])/i.test(n.nodeName) && sideRe.test(n.nodeName)) {
+        endNode = n
+        break
+      }
+    }
+  }
+  if (!endNode) return null
+
+  const ancestors: ParsedActorNode[] = []
+  let cur: ParsedActorNode | null = endNode
+  while (cur) {
+    ancestors.push(cur)
+    if (cur.path === rootActor.path) break
+    cur = cur.parentPath ? (hierarchy.byName.get(cur.parentPath) ?? null) : null
+  }
+  ancestors.reverse()
+
+  const hipDofs: GimbalDof[] = []
+  const kneeDofs: GimbalDof[] = []
+  const ankleDofs: GimbalDof[] = []
+
+  for (const anc of ancestors) {
+    const jlist = hierarchy.joints.filter((j) => (j.nodePath ? j.nodePath === anc.path : j.node === anc.nodeName))
+    const sorted = jlist
+      .map((j) => {
+        const ax = resolveAxisFromMeta(j)
+        return { node: anc, jointMeta: j, idx: ax.idx, sign: ax.sign }
+      })
+      .sort((a, b) => b.idx - a.idx)
+
+    for (const dof of sorted) {
+      const cls = classifyLegJoint(dof.jointMeta, anc)
+      if (cls === 'hip') hipDofs.push(dof)
+      else if (cls === 'knee') kneeDofs.push(dof)
+      else if (cls === 'ankle') ankleDofs.push(dof)
+    }
+  }
+
+  if (hipDofs.length === 0 || kneeDofs.length === 0) return null
+
+  const kneeDof = kneeDofs[0]!
+  const outermostHip = hipDofs[0]!
+  const parentOfHipPath = outermostHip.node.parentPath
+
+  const S0: Vec3 = [...outermostHip.jointMeta.positionMm]
+  const E0: Vec3 = [...kneeDof.jointMeta.positionMm]
+  const G0: Vec3 = endNode.isAnchor
+    ? [...endNode.originMm]
+    : [nz((endNode.bboxMm.min[0] + endNode.bboxMm.max[0]) * 0.5), nz((endNode.bboxMm.min[1] + endNode.bboxMm.max[1]) * 0.5), nz(endNode.bboxMm.min[2])]
+  const W0: Vec3 = ankleDofs.length > 0 ? [...ankleDofs[0]!.jointMeta.positionMm] : [...G0]
+
+  const u0 = vSub(E0, S0)
+  const f0 = vSub(W0, E0)
+  const L1 = vLen(u0)
+  const L2 = vLen(f0)
+  if (L1 < 5 || L2 < 5) return null
+
+  const u0Hat = vNorm(u0, [0, 0, -1])
+  const f0Hat = vNorm(f0, u0Hat)
+  const h0Vec = vSub(G0, W0)
+  const Lh = vLen(h0Vec)
+  const h0Hat: Vec3 = Lh > 2 ? vNorm(h0Vec, [0, 0, -1]) : [0, 0, -1]
+  // Sole normal points straight down (-Z) in Sand3D rest pose
+  const n0Hat: Vec3 = [0, 0, -1]
+
+  const kRawAxis = axisUnitVec(kneeDof.idx, kneeDof.sign)
+  const kRange = kneeDof.jointMeta.range
+  const kneeBendSign: 1 | -1 = kRange && Math.abs(kRange[0]) > Math.abs(kRange[1]) ? -1 : 1
+  const kneeBendAxis0 = vNorm(vScale(kRawAxis, kneeBendSign), [1, 0, 0])
+  const restKneeBendRad = Math.atan2(vDot(vCross(u0Hat, f0Hat), kneeBendAxis0), vDot(u0Hat, f0Hat))
+
+  // Natural anatomical knee pole points forward (+Y in Sand3D)
+  const fwdDir = vNorm(vCross(kneeBendAxis0, u0Hat), [0, 1, 0])
+  const defaultPole0 = fwdDir[1] < 0 ? vScale(fwdDir, -1) : fwdDir
+
+  return {
+    rootActor,
+    endNode,
+    side,
+    parentOfShoulderPath: parentOfHipPath,
+    shoulderDofs: hipDofs,
+    elbowDof: kneeDof,
+    wristDofs: ankleDofs,
+    fingersJoint: null,
+    thumbJoint: null,
+    S0,
+    E0,
+    W0,
+    G0,
+    L1,
+    L2,
+    Lh,
+    u0Hat,
+    f0Hat,
+    h0Vec,
+    h0Hat,
+    n0Hat,
+    elbowBendAxis0: kneeBendAxis0,
+    elbowBendSign: kneeBendSign,
+    restElbowBendRad: restKneeBendRad,
+    defaultPole0,
+  }
+}
+
+export interface FootLockSolveInput {
+  hierarchy: ParsedGlbHierarchy
+  actorNode: ParsedActorNode
+  stance: 'both' | 'left' | 'right'
+  groundZ: number
+  footTargetL?: Vec3 | null
+  footTargetR?: Vec3 | null
+  flatFeet?: boolean
+  weight: number
+}
+
+/**
+ * Plant left, right, or both feet onto world floor targets using analytical 2-bone Leg-IK
+ * + optional `flatFeet` ankle orientation lock so soles stay level with z = groundZ.
+ */
+export function solveFootLock(access: ArmIkPoseAccess, input: FootLockSolveInput): void {
+  const { hierarchy, actorNode, stance, groundZ, footTargetL, footTargetR, flatFeet = true, weight } = input
+  const w = Math.max(0, Math.min(1, weight))
+  if (w <= 1e-5) return
+
+  const sides: Array<'l' | 'r'> = stance === 'left' ? ['l'] : stance === 'right' ? ['r'] : ['l', 'r']
+  for (const side of sides) {
+    const chain = discoverLegChain(hierarchy, actorNode, side)
+    if (!chain) continue
+    const explicitTarget = side === 'l' ? footTargetL : footTargetR
+    let targetSoleMm: Vec3
+    if (explicitTarget) {
+      targetSoleMm = [nz(explicitTarget[0]), nz(explicitTarget[1]), nz(explicitTarget[2])]
+    } else {
+      // Default planted spot: keep rest X/Y transformed by top-level root actor (not pelvis sway!) at z = groundZ
+      const rootMat = access.getWorldMatrix(chain.rootActor.path)
+      const planted = mat4TransformPoint(rootMat, chain.G0)
+      targetSoleMm = [nz(planted[0]), nz(planted[1]), nz(groundZ)]
+    }
+    solveSingleArmIK(access, {
+      chain,
+      targetGripMm: targetSoleMm,
+      desiredPalmNormalWorld: flatFeet ? [0, 0, -1] : null,
+      poleOverrideWorld: null,
+      weight: w,
+    })
+  }
+}

@@ -76,7 +76,7 @@ export interface ReelPilotRequest {
 }
 
 export const REEL_PILOT_SYSTEM_MESSAGE =
-  'You are a choreography & cinematography visual QA pilot for animated 3D scenes. Inspect the temporal storyboard frames (in chronological order) for pose readability, partner hand contact, grounded feet, silhouette, and camera framing. Reply with ONE JSON object only.'
+  'You are an advisory visual observer for animated 3D scenes. Report concise, grounded observations on pose readability, hand contact, grounded feet, silhouette, and framing (the human operator in the live 60 FPS viewport is the final visual gate — never invent defects). Reply with ONE JSON object only.'
 
 function unionBbox(a: BboxMm, b: BboxMm): BboxMm {
   return {
@@ -244,10 +244,10 @@ export function buildReelPilotMessages(req: ReelPilotRequest): Array<{ role: str
     `Scene "${req.scene}", reel "${req.reel}". Timestamps: ${timesStr}.`,
     actorsStr,
     focusStr,
-    'Inspect poses, hand contact, grounded feet, silhouette, and camera framing across the frames.',
+    'Report brief advisory observations on poses, hand contact, grounded feet, silhouette, and camera framing.',
     'Reply with ONE JSON object exactly of the form:',
-    '{"verdict":"forward|revise|reset","poses":"natural|stiff|clipping","handContact":"ok|drifted|na","silhouette":"clear|occluded|cropped","framing":"ok|too_tight|too_wide|occluded","anomalies":[],"notes":null}',
-    'Use verdict=forward when motion & framing read clearly; revise when targeted cue/shot fixes are needed; reset only if fundamentally broken.',
+    '{"advisory":"ok|note","verdict":"forward|revise|reset","poses":"natural|stiff|clipping","handContact":"ok|drifted|na","silhouette":"clear|occluded|cropped","framing":"ok|too_tight|too_wide|occluded","anomalies":[],"notes":null}',
+    'Use advisory=ok and verdict=forward whenever frames read clearly; list only concrete, visually certain anomalies.',
   ]
     .filter(Boolean)
     .join('\n')
@@ -283,22 +283,35 @@ export function extractReelPilotVerdict(raw: string): ReelPilotVerdict {
     throw new Error(`reel pilot JSON is not an object`)
   }
   const obj = parsed as Record<string, unknown>
+  const rawAdvisory = obj.advisory
   const verdict = typeof obj.verdict === 'string' && VALID_REEL_VERDICTS.has(obj.verdict)
     ? (obj.verdict as ReelPilotVerdict['verdict'])
     : obj.verdict === 'reshot_part'
       ? 'revise'
-      : null
+      : rawAdvisory === 'ok'
+        ? 'forward'
+        : rawAdvisory === 'note'
+          ? 'revise'
+          : null
   if (!verdict) {
     throw new Error(`reel pilot verdict must be forward|revise|reset, got ${JSON.stringify(obj.verdict)}`)
   }
   const strOrNull = (v: unknown): string | null => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : null)
+  const anomalies = Array.isArray(obj.anomalies) ? obj.anomalies.filter((a): a is string => typeof a === 'string') : []
+  const advisory: 'ok' | 'note' =
+    rawAdvisory === 'ok' || rawAdvisory === 'note'
+      ? rawAdvisory
+      : verdict === 'forward' && anomalies.length === 0
+        ? 'ok'
+        : 'note'
   return {
     verdict,
+    advisory,
     poses: strOrNull(obj.poses),
     handContact: strOrNull(obj.handContact),
     silhouette: strOrNull(obj.silhouette),
     framing: strOrNull(obj.framing),
-    anomalies: Array.isArray(obj.anomalies) ? obj.anomalies.filter((a): a is string => typeof a === 'string') : [],
+    anomalies,
     notes: strOrNull(obj.notes),
   }
 }

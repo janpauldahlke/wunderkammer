@@ -23,7 +23,7 @@ import {
 } from '../shared/types.ts'
 import type { ParsedGlbHierarchy } from './cast.ts'
 import { evaluateCameraAt, resolveShotWindow } from './camera.ts'
-import { discoverArmChain, HAND_PRESET_NAMES, isHandPresetName } from './ik.ts'
+import { discoverArmChain, discoverLegChain, HAND_PRESET_NAMES, isHandPresetName } from './ik.ts'
 import {
   beatToSeconds,
   evaluateReelAt,
@@ -253,6 +253,57 @@ export function lintReel(
           tS: startT,
           message: `hand_lock "${cue.id}" has unknown partnerHandPose ${JSON.stringify(cue.partnerHandPose)}`,
           fix: `use one of: ${HAND_PRESET_NAMES.join(', ')}`,
+        })
+      }
+    } else if (cue.verb === 'foot_lock') {
+      const actorName = cueTarget || cue.actor || ''
+      const actorNode = hierarchy.byName.get(actorName)
+      if (!actorNode) {
+        const hint = closestName(actorName, actorNames)
+        findings.push({
+          severity: 'error',
+          kind: 'missing_target',
+          id: cue.id,
+          tS: startT,
+          message: `foot_lock "${cue.id}" targets unknown actor "${actorName}"`,
+          fix: hint ? `replace target with "${hint}" or call reel_cast()` : 'call reel_cast() to list valid actors',
+        })
+      } else {
+        const stance = cue.stance === 'left' || cue.stance === 'right' ? cue.stance : 'both'
+        const needL = stance === 'both' || stance === 'left'
+        const needR = stance === 'both' || stance === 'right'
+        if (needL && !discoverLegChain(hierarchy, actorNode, 'l')) {
+          findings.push({
+            severity: 'warn',
+            kind: 'foot_contact',
+            id: cue.id,
+            tS: startT,
+            message: `foot_lock "${cue.id}" could not discover left hip→knee leg chain on "${actorName}"`,
+            fix: 'ensure hip_l/knee_l joints (or role="leg_l.hip"/"leg_l.knee") + sole_l/foot_l exist',
+          })
+        }
+        if (needR && !discoverLegChain(hierarchy, actorNode, 'r')) {
+          findings.push({
+            severity: 'warn',
+            kind: 'foot_contact',
+            id: cue.id,
+            tS: startT,
+            message: `foot_lock "${cue.id}" could not discover right hip→knee leg chain on "${actorName}"`,
+            fix: 'ensure hip_r/knee_r joints (or role="leg_r.hip"/"leg_r.knee") + sole_r/foot_r exist',
+          })
+        }
+      }
+    } else if (cue.verb === 'turn') {
+      const actorName = cueTarget || cue.actor || ''
+      if (!hierarchy.byName.has(actorName)) {
+        const hint = closestName(actorName, actorNames)
+        findings.push({
+          severity: 'error',
+          kind: 'missing_target',
+          id: cue.id,
+          tS: startT,
+          message: `turn "${cue.id}" targets unknown actor "${actorName}"`,
+          fix: hint ? `replace target with "${hint}" or call reel_cast()` : 'call reel_cast() to list valid actors',
         })
       }
     } else if (cue.verb === 'couple' || cue.verb === 'couple_orbit') {

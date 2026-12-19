@@ -19,6 +19,30 @@ import {
 import { resolveShotWindow } from '../core/camera.ts'
 import { ReelStage } from './stage.ts'
 
+function insertReelNoteIntoComposer(text: string): boolean {
+  try {
+    const el = document.querySelector<HTMLElement>('[data-composer-input]')
+    if (el) {
+      el.focus()
+      if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
+        const start = el.selectionStart ?? el.value.length
+        const end = el.selectionEnd ?? el.value.length
+        el.value = el.value.slice(0, start) + text + el.value.slice(end)
+        el.selectionStart = el.selectionEnd = start + text.length
+        el.dispatchEvent(new Event('input', { bubbles: true }))
+        return true
+      }
+      if (typeof document.execCommand === 'function' && document.execCommand('insertText', false, text)) {
+        return true
+      }
+    }
+  } catch {
+    /* fallback to clipboard */
+  }
+  void navigator.clipboard?.writeText(text).catch(() => undefined)
+  return false
+}
+
 const SPEEDS = [0.5, 1, 2] as const
 const TICK_MODES: Array<{ label: string; fps: number | null }> = [
   { label: 'Smooth', fps: null },
@@ -211,7 +235,7 @@ export function ReelPane(): React.JSX.Element {
   const fetchState = React.useCallback(async () => {
     const seq = ++fetchSeqRef.current
     try {
-      const res = await fetch('/api/reel/state', { cache: 'no-store' })
+      const res = await fetch('/api/reel/state?client=live', { cache: 'no-store' })
       if (!res.ok || seq !== fetchSeqRef.current) return
       const payload = (await res.json()) as ReelStatePayload
       if (!payload.ok || seq !== fetchSeqRef.current) return
@@ -261,10 +285,31 @@ export function ReelPane(): React.JSX.Element {
   React.useEffect(() => {
     void fetchState()
     const timer = window.setInterval(() => void fetchState(), 2000)
+    const snapTimer = window.setInterval(async () => {
+      const stage = stageRef.current
+      if (!stage || !loadedStampRef.current) return
+      try {
+        const res = await fetch('/api/reel/snapshot/pending', { cache: 'no-store' })
+        if (!res.ok) return
+        const data = (await res.json()) as { pending?: { id: string; scene: string; plan: any } | null }
+        if (!data.pending || !loadedStampRef.current.startsWith(`${data.pending.scene}:`)) return
+        const images = stage.renderSnapshotPlan(data.pending.plan)
+        if (images.length > 0) {
+          await fetch('/api/reel/snapshot/submit', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ id: data.pending.id, images }),
+          })
+        }
+      } catch {
+        /* non-fatal */
+      }
+    }, 600)
     const onFocus = () => void fetchState()
     window.addEventListener('focus', onFocus)
     return () => {
       window.clearInterval(timer)
+      window.clearInterval(snapTimer)
       window.removeEventListener('focus', onFocus)
     }
   }, [fetchState])
@@ -329,10 +374,10 @@ export function ReelPane(): React.JSX.Element {
   }
 
   const openPopout = () => {
-    const q = new URLSearchParams()
+    const q = new URLSearchParams({ follow: '1', mode: 'reel' })
     if (state?.scene) q.set('scene', state.scene)
     if (state?.activeReel) q.set('reel', state.activeReel)
-    window.open(`/api/reel/player?${q.toString()}`, 'wunderkammer-reel-player', 'width=1160,height=720')
+    window.open(`/api/reel/player?${q.toString()}`, 'wunderkammer-reel-player', 'width=1200,height=760')
   }
 
   const reel = state?.reel
@@ -480,6 +525,35 @@ export function ReelPane(): React.JSX.Element {
           </button>
           <button type="button" style={s.btn} onClick={() => void runCheck()}>
             Check
+          </button>
+          <button
+            type="button"
+            style={s.btn}
+            title="Insert current timecode & shot reference directly into chat composer"
+            onClick={() => {
+              const sc = state?.scene ?? 'current'
+              const rl = state?.activeReel ?? 'idle'
+              const sh = activeShotId ? ` @shot:${activeShotId}` : ''
+              const ref = `@scene:${sc} @reel:${rl} @t:${timeS.toFixed(1)}s${sh} `
+              insertReelNoteIntoComposer(ref)
+              setStatusMsg(`Pinned ${ref.trim()}`)
+            }}
+          >
+            📌 Pin @t
+          </button>
+          <button
+            type="button"
+            style={s.btn}
+            title="Insert current Free-Orbit camera angle into chat composer"
+            onClick={() => {
+              const h = stageRef.current?.getCameraHint()
+              if (!h) return
+              const ref = `@camera(az:${h.azimuthDeg}deg el:${h.elevationDeg}deg lens:${h.lensMm}mm eye:[${h.eyeMm.join(',')}] target:[${h.targetMm.join(',')}]) `
+              insertReelNoteIntoComposer(ref)
+              setStatusMsg(`Captured angle az=${h.azimuthDeg}° el=${h.elevationDeg}°`)
+            }}
+          >
+            📷 Angle
           </button>
           <button
             type="button"

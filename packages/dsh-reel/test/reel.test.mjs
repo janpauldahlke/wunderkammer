@@ -561,10 +561,10 @@ test('FK-aware reel_check: zero ghost collisions on floor swap, zero sibling-joi
   const collisions = crashReport.findings.filter((f) => f.kind === 'collision')
   assert.equal(collisions.length, 1, 'expected exactly 1 deduplicated inter-character collision')
 
-  // 3. Foot-contact float warning when knee bends lift foot off floor, solved by footContact: true
-  const kneeFloatSpec = {
+  // 3. Smart Default Grounding pins articulated dolls automatically; explicit footContact:false triggers float warning
+  const kneeAutoGroundedSpec = {
     version: 1,
-    name: 'knee_float',
+    name: 'knee_auto_grounded',
     durationS: 4,
     loop: false,
     updatedAt: '',
@@ -573,10 +573,28 @@ test('FK-aware reel_check: zero ghost collisions on floor swap, zero sibling-joi
     ],
     shots: [],
   }
+  const autoGroundedReport = lintReel('dance', kneeAutoGroundedSpec, h, 10)
+  assert.equal(
+    autoGroundedReport.findings.filter((f) => f.kind === 'foot_contact').length,
+    0,
+    'smart default grounding should pin articulated dolls automatically without requiring explicit footContact:true',
+  )
+
+  const kneeFloatSpec = {
+    version: 1,
+    name: 'knee_float',
+    durationS: 4,
+    loop: false,
+    updatedAt: '',
+    cues: [
+      { id: 'w_knee', target: 'woman_knee_l_pitch', verb: 'pose', footContact: false, t: [0, 4], from: 0, toDeg: 75, ease: 'linear' },
+    ],
+    shots: [],
+  }
   const floatReport = lintReel('dance', kneeFloatSpec, h, 10)
   assert.ok(
     floatReport.findings.some((f) => f.kind === 'foot_contact'),
-    `expected foot_contact float warning, got: ${JSON.stringify(floatReport.findings)}`,
+    `expected foot_contact float warning when footContact:false, got: ${JSON.stringify(floatReport.findings)}`,
   )
 
   const pinnedSpec = {
@@ -1692,4 +1710,124 @@ test('doll_v1_2: role + meshless anchors, handL/handR presets, 2-bone Arm-IK & 3
   assert.ok(REEL_API_TOPICS.includes('hands'))
   const handsRef = getReelApiRef('hands')
   assert.ok(handsRef.reference.includes('hand_lock') && handsRef.reference.includes('palm_to_palm'))
+})
+
+test('Wave 6: core-anchor steady camera, sightline pullback, in-place turn, Leg-IK foot_lock & browser WebGL snapshot relay', async () => {
+  const glb = makeDancersGlb()
+  const h = parseGlbHierarchy(glb)
+
+  // 1. Core-anchor tracking eliminates limb-flail camera bounce (waving arm does NOT move eye/target)
+  const waveSpec = {
+    version: 1,
+    name: 'steady_cam',
+    durationS: 4,
+    loop: false,
+    updatedAt: '',
+    cues: [
+      { id: 'arm_flail', target: 'woman_sh_l_pitch', verb: 'pose', t: [0, 4], from: 0, toDeg: -145, ease: 'linear' },
+    ],
+    shots: [
+      { id: 'core_shot', t: [0, 4], move: 'static', subject: 'woman', framing: 'medium', angle: 'eye_level', azimuthDeg: 30 },
+    ],
+  }
+  const f0 = evaluateReelAt(waveSpec, h, 0)
+  const f4 = evaluateReelAt(waveSpec, h, 4)
+  const cam0 = evaluateCameraAt(waveSpec, h, f0, 0)
+  const cam4 = evaluateCameraAt(waveSpec, h, f4, 4)
+  const eyeDrift = Math.hypot(
+    cam4.eyeMm[0] - cam0.eyeMm[0],
+    cam4.eyeMm[1] - cam0.eyeMm[1],
+    cam4.eyeMm[2] - cam0.eyeMm[2],
+  )
+  assert.ok(eyeDrift < 1.0, `core-anchor camera should not bounce when arm waves (drift=${eyeDrift} mm)`)
+
+  // 2. In-place `turn` rotates around bottom bbox center and snaps to ground
+  const turnSpec = {
+    version: 1,
+    name: 'turn_in_place',
+    durationS: 2,
+    loop: false,
+    updatedAt: '',
+    cues: [
+      { id: 'face_east', target: 'man', verb: 'turn', t: [0, 2], face: '+X', forwardAxis: '+Y', groundSnap: true },
+    ],
+    shots: [],
+  }
+  const tf = evaluateReelAt(turnSpec, h, 2)
+  const manPose = tf.actors.get('man')
+  assert.ok(manPose, 'man pose should exist')
+  assert.ok(Math.abs(manPose.rotationDeg[2] - -90) < 0.5, `turning +Y -> +X should yield -90 deg, got ${manPose.rotationDeg[2]}`)
+  assert.ok(Math.abs(manPose.worldBboxMm.min[2]) < 2.0, `groundSnap should keep feet on z=0, got ${manPose.worldBboxMm.min[2]}`)
+  const turnLint = lintReel('dance', turnSpec, h, 5)
+  assert.equal(turnLint.errorCount, 0)
+
+  // 3. 2-bone Leg-IK `foot_lock` runs cleanly with zero errors & finite numbers
+  const footLockSpec = {
+    version: 1,
+    name: 'leg_ik',
+    durationS: 2,
+    loop: false,
+    updatedAt: '',
+    cues: [
+      { id: 'plant_feet', target: 'woman', verb: 'foot_lock', stance: 'left', t: [0, 2], groundZ: 0 },
+    ],
+    shots: [],
+  }
+  const flFrame = evaluateReelAt(footLockSpec, h, 1)
+  assert.ok(flFrame.actors.get('woman'), 'woman pose evaluated under foot_lock')
+  for (const v of flFrame.actors.get('woman').worldCenterMm) assert.ok(Number.isFinite(v))
+
+  // 4. Browser WebGL snapshot relay: 0 bytes written to disk + advisory 1-shot cap on unchanged reel
+  const tmpDir = await mkdtemp(join(tmpdir(), 'dsh-reel-snap-'))
+  try {
+    const sceneDir = join(tmpDir, 'snap_scene')
+    await mkdir(join(sceneDir, 'build'), { recursive: true })
+    await writeFile(join(sceneDir, 'build', 'asset.glb'), glb)
+
+    let pilotCalls = 0
+    const mockFetch = async () => {
+      pilotCalls++
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({ advisory: 'ok', verdict: 'forward', poses: 'natural', anomalies: [] }) } }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
+
+    const svc = new ReelService({
+      storeDir: tmpDir,
+      pilot: { baseUrl: 'http://127.0.0.1:8082/v1', maxTokens: 1536 },
+      fetchImpl: mockFetch,
+    })
+    await svc.direct({ scene: 'snap_scene', reel: 'idle', durationS: 4, cues: [{ id: 't1', target: 'man', verb: 'turn', face: '+X' }] })
+    svc.markBrowserHeartbeat('snap_scene')
+
+    const previewPromise = svc.preview({ scene: 'snap_scene', reel: 'idle', times: [0.5, 2.0] })
+    // Simulate open browser tab polling /api/reel/snapshot/pending and submitting JPEG data URLs
+    await new Promise((r) => setTimeout(r, 15))
+    const pending = svc.getPendingSnapshot()
+    assert.ok(pending && pending.scene === 'snap_scene', 'pending browser snapshot should be queued')
+    const accepted = svc.submitBrowserSnapshot(pending.id, [
+      'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
+      'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
+    ])
+    assert.equal(accepted, true)
+
+    const res1 = await previewPromise
+    assert.equal(res1.ok, true)
+    assert.equal(res1.source, 'browser_webgl')
+    assert.equal(res1.diskBytesAdded, 0)
+    assert.equal(res1.advisoryOnly, true)
+    assert.equal(res1.pilot?.advisory, 'ok')
+    assert.equal(pilotCalls, 1)
+
+    // Second preview on unchanged reel is skipped by 1-shot advisory budget (no VLM loop!)
+    const res2 = await svc.preview({ scene: 'snap_scene', reel: 'idle', times: [0.5, 2.0] })
+    assert.equal(res2.ok, true)
+    assert.equal(res2.skipped, true)
+    assert.equal(pilotCalls, 1, 'should not burn a second VLM call on unchanged reel')
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true })
+  }
 })

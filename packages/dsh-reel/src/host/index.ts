@@ -348,7 +348,7 @@ function buildToolDefs(service: ReelService) {
     {
       name: 'reel_preview',
       description:
-        'Render animated keyframes (default 4 timestamps, e.g. times: [3.5, 16.5, 25.0, 38.0]) + a 2x2 contact sheet PNG of the live FK reel via headless Blender, and optionally send them to the configured pilotProvider VLM (default pilot: true) to critique actual poses, hand contact, grounded feet, silhouette, and camera framing.',
+        'Optional 1-shot advisory visual sanity check (at most 1 call per reel mutation — reel_check is the hard gate and the human operator in the live 60 FPS stage is the visual gate). Uses the open browser Three.js WebGL stage when available (<400 ms, 1:1 parity, 0 bytes disk growth) and falls back to headless Blender.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -378,8 +378,14 @@ function buildToolDefs(service: ReelService) {
             ],
           },
           size: { type: 'integer', description: 'Per-frame render resolution in px (256..1024, default 512).' },
-          pilot: { type: 'boolean', description: 'Send rendered frames to pilotProvider VLM for structured critique (default true).' },
-          focus: { type: 'string', description: 'Optional critique focus hint for the VLM (e.g. "check hand hold and dip posture at t=38s").' },
+          pilot: { type: 'boolean', description: 'Send rendered frames to pilotProvider VLM for advisory observations (default true).' },
+          focus: { type: 'string', description: 'Optional observation focus hint for the VLM.' },
+          source: {
+            type: 'string',
+            enum: ['auto', 'browser', 'blender'],
+            description: 'Snapshot source: "auto" (default: live browser WebGL canvas if open, else Blender), "browser", or "blender".',
+          },
+          force: { type: 'boolean', description: 'Bypass 1-shot advisory cap on an unchanged reel (use only if explicitly requested).' },
         },
       },
       output: {
@@ -396,6 +402,11 @@ function buildToolDefs(service: ReelService) {
             size: numOpt(args.size),
             pilot: typeof args.pilot === 'boolean' ? args.pilot : undefined,
             focus: strOpt(args.focus),
+            source:
+              args.source === 'browser' || args.source === 'blender' || args.source === 'auto'
+                ? args.source
+                : undefined,
+            force: typeof args.force === 'boolean' ? args.force : undefined,
           }),
         ),
     },
@@ -499,10 +510,35 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
           handler: async (req, res) => {
             try {
               const q = queryParams(req)
+              if (q.get('client') === 'live') {
+                service.markBrowserHeartbeat(q.get('scene'))
+              }
               const payload = await service.state(q.get('scene') ?? undefined, q.get('reel') ?? undefined)
               sendJson(res, 200, payload)
             } catch (err) {
               sendJson(res, 500, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/snapshot/pending',
+          handler: async (_req, res) => {
+            const pending = service.getPendingSnapshot()
+            sendJson(res, 200, { ok: true, pending })
+          },
+        },
+        {
+          path: '/api/reel/snapshot/submit',
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req, 6 * 1024 * 1024)
+              const id = strOpt(body.id)
+              const images = Array.isArray(body.images) ? (body.images as string[]) : []
+              if (!id) return sendJson(res, 400, { ok: false, error: 'missing snapshot id' })
+              const accepted = service.submitBrowserSnapshot(id, images)
+              sendJson(res, 200, { ok: true, accepted })
+            } catch (err) {
+              sendJson(res, 400, { ok: false, error: msg(err) })
             }
           },
         },
