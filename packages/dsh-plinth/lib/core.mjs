@@ -96,8 +96,19 @@ function generateScatter(req) {
 }
 
 // src/core/compose.ts
-var DEF_RE = /^def\s+([A-Za-z_]\w*)\s*\(/gm;
+var DEF_RE = /^def\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?:->[^:]+)?:/gm;
+var PREFERRED_ROOTS = /* @__PURE__ */ new Set(["scene", "main", "root"]);
 var TOP_CONST_RE = /^([A-Za-z_]\w*)\s*=(?!=)/gm;
+function isCallableZeroArg(rawParams) {
+  const cleaned = rawParams.replace(/#[^\n]*/g, "").trim();
+  if (!cleaned) return true;
+  for (const part of cleaned.split(",")) {
+    const p = part.trim();
+    if (!p || p === "/" || p === "*" || p.startsWith("*")) continue;
+    if (!p.includes("=")) return false;
+  }
+  return true;
+}
 var SKIP_CONST_NAMES = /* @__PURE__ */ new Set(["s3d", "np", "math", "random", "sand3d", "numpy"]);
 var IMPORT_LINE_RE = /^(?:import\s+\S.*|from\s+\S+\s+import\s+.*)$/gm;
 var SAFE_EXTRA_IMPORT_RE = /^(?:from\s+(?:sand3d|numpy|math|random)(?:\.\w+)*\s+import\s+\S.*|import\s+(?:sand3d|numpy|math|random)(?:\.\w+)*(?:\s+as\s+[A-Za-z_]\w*)?)$/;
@@ -125,14 +136,18 @@ function namespaceAssetSource(slug, source) {
   });
   const stripped = normalizeAssetFacets(strippedRaw).trim();
   const defs = [];
+  const zeroArgDefs = [];
   DEF_RE.lastIndex = 0;
   let m;
   while ((m = DEF_RE.exec(stripped)) !== null) {
-    if (!defs.includes(m[1])) defs.push(m[1]);
+    const dname = m[1];
+    if (!defs.includes(dname)) defs.push(dname);
+    if (isCallableZeroArg(m[2] ?? "") && !zeroArgDefs.includes(dname)) zeroArgDefs.push(dname);
   }
   if (defs.length === 0) {
     throw new Error(`plinth: asset "${slug}" defines no top-level functions`);
   }
+  const resolvedRoot = zeroArgDefs.find((d) => PREFERRED_ROOTS.has(d)) ?? zeroArgDefs[0] ?? defs[0];
   const renameMap = new Map(defs.map((d) => [d, `${prefix}__${d}`]));
   TOP_CONST_RE.lastIndex = 0;
   while ((m = TOP_CONST_RE.exec(stripped)) !== null) {
@@ -203,8 +218,9 @@ function namespaceAssetSource(slug, source) {
   }
   return {
     prefix,
-    entryFn: `${prefix}__${defs[0]}`,
+    entryFn: `${prefix}__${resolvedRoot}`,
     defs,
+    zeroArgDefs,
     imports,
     body: out.trim()
   };
@@ -220,7 +236,8 @@ function composeSceneProgram(input) {
     for (const imp of ns.imports) {
       if (!extraImports.includes(imp)) extraImports.push(imp);
     }
-    const entryFn = `${ns.prefix}__${a.entryDef || ns.defs[0]}`;
+    const useExplicit = a.entryDef && ns.zeroArgDefs.includes(a.entryDef);
+    const entryFn = useExplicit ? `${ns.prefix}__${a.entryDef}` : ns.entryFn;
     assetMap.set(a.slug, { entryFn, body: ns.body });
   }
   const lines = [

@@ -143,6 +143,12 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
         properties: {
           goal: { type: 'string', description: 'Concise scene/model objective.' },
           scale: { type: 'string', description: 'Scale convention (e.g. "z-up mm, 60m village radius").' },
+          craftMode: { type: 'string', description: 'Craft discipline label (e.g. "russian-doll", "kitbox-asset", "plinth-diorama").' },
+          hierarchy: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Compact Russian-Doll group hierarchy lines (e.g. "scene -> observatory -> dome, orrery").',
+          },
           zones: { type: 'array', items: { type: 'string' }, description: 'Named scene zones.' },
           palette: { type: 'array', items: { type: 'string' }, description: 'Color/material palette hints.' },
           constraints: { type: 'array', items: { type: 'string' }, description: 'Hard design or geometry constraints.' },
@@ -155,6 +161,8 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
           const patch: Record<string, unknown> = {}
           if (typeof args.goal === 'string') patch.goal = args.goal.trim()
           if (typeof args.scale === 'string') patch.scale = args.scale.trim()
+          if (typeof args.craftMode === 'string') patch.craftMode = args.craftMode.trim()
+          if (Array.isArray(args.hierarchy)) patch.hierarchy = args.hierarchy.map(String)
           if (Array.isArray(args.zones)) patch.zones = args.zones.map(String)
           if (Array.isArray(args.palette)) patch.palette = args.palette.map(String)
           if (Array.isArray(args.constraints)) patch.constraints = args.constraints.map(String)

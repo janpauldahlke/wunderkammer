@@ -224,7 +224,8 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
     },
     {
       name: 'kitbox_list',
-      description: '[kitbox · vault] List all saved reusable Musterstück assets in the Kitbox (optionally filtered by tag).',
+      description:
+        '[kitbox · vault] List all saved reusable Musterstück assets in the Kitbox (optionally filtered by tag). Pass tag="pattern" to list curated built-in starter meta-patterns (pattern_terrain_ridged, pattern_water_surface, pattern_russian_doll_building, pattern_fk_figure_rig).',
       parameters: {
         type: 'object',
         additionalProperties: false,

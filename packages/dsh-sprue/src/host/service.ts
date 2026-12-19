@@ -36,8 +36,10 @@ import {
   type Bbox,
   type CompilerBackend,
   type DraftProviderConfig,
+  type GlbJoint,
   type GlbLight,
   type GlbPart,
+  lintRussianDollStructure,
   type PilotVerdict,
   type SpawnFn,
 } from '../core/index.ts'
@@ -100,6 +102,8 @@ export interface BuildOutput {
   parts?: GlbPart[]
   totalBboxMm?: Bbox | null
   buildMs?: number
+  /** Non-blocking Russian-Doll soft structural lint advisories (Pre-GNF Bridge). */
+  warnings?: string[]
   /** Present when parallel Best-of-N drafting (shots > 1) ran. */
   shotsAttempted?: number
   shotsSucceeded?: number
@@ -199,7 +203,7 @@ export class SprueService {
   /** Content-addressed build cache: sha256(source) → compiled result (in-memory LRU). */
   private readonly buildCache = new BuildCache()
   /** Hot cache for state(): the parsed asset.glb summary, keyed (mtimeMs:size). */
-  private glbSummaryCache: { key: string; parts: GlbPart[]; lights: GlbLight[]; totalBboxMm: Bbox | null } | null = null
+  private glbSummaryCache: { key: string; parts: GlbPart[]; lights: GlbLight[]; joints: GlbJoint[]; totalBboxMm: Bbox | null } | null = null
   /** Hot cache for state(): partHints + partsDefined, keyed by (programKey:glbKey). */
   private partHintsCache: { key: string; partsDefined: string[]; partHints: Record<string, unknown> } | null = null
   /** Per-service promise-queue write mutex (M4): serializes store mutations. */
@@ -308,12 +312,14 @@ export class SprueService {
       }
     }
     const compilerHealth = await this.compiler.health({ probe: opts?.probeProviders })
+    const storage = await this.storageStats().catch(() => null)
     return {
       ok: true,
       plugin: PLUGIN_NAME,
       version: PLUGIN_VERSION,
       activeScene: this.modelId,
       store: storeInfo,
+      ...(storage ? { storage } : {}),
       compiler: compilerHealth,
       sidecar: {
         pythonBin: this.cfg.pythonBin,
@@ -348,6 +354,7 @@ export class SprueService {
     const hasStl = !hasGlb && (await store.hasBuildFile('asset.stl'))
     let parts: GlbPart[] = []
     let lights: GlbLight[] = []
+    let joints: GlbJoint[] = []
     let totalBboxMm: Bbox | null = null
     let glbKey: string | null = null
     if (hasGlb) {
@@ -360,6 +367,7 @@ export class SprueService {
       if (cacheKey !== null && this.glbSummaryCache !== null && this.glbSummaryCache.key === cacheKey) {
         parts = this.glbSummaryCache.parts
         lights = this.glbSummaryCache.lights
+        joints = this.glbSummaryCache.joints
         totalBboxMm = this.glbSummaryCache.totalBboxMm
       } else {
         const glb = await store.readBuildFile('asset.glb')
@@ -368,8 +376,9 @@ export class SprueService {
             const summary = (this.deps.parseGlbSummary ?? parseGlbSummary)(glb)
             parts = summary.parts
             lights = summary.lights ?? []
+            joints = summary.joints ?? []
             totalBboxMm = summary.totalBboxMm
-            if (cacheKey !== null) this.glbSummaryCache = { key: cacheKey, parts, lights, totalBboxMm }
+            if (cacheKey !== null) this.glbSummaryCache = { key: cacheKey, parts, lights, joints, totalBboxMm }
           } catch (err) {
             this.deps.observer?.record('state.glb', err)
           }
@@ -416,6 +425,7 @@ export class SprueService {
       partCount: parts.length,
       parts,
       lights,
+      joints,
       totalBboxMm,
       programChars: program?.source.length ?? 0,
       partsDefined,
@@ -448,7 +458,7 @@ export class SprueService {
     const buildKind = hasGlb ? 'glb' : 'stl'
     const inputPath = join(store.buildDir, `asset.${buildKind}`)
     const views = await this.compiler.renderViews(inputPath, store.stillsDir, {
-      timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 120_000),
+      timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 180_000),
     })
     if (!views.ok) {
       return { ok: false, rev: meta.rev, stage: views.stage ?? 'render', error: views.error ?? 'preview render failed' }
@@ -513,7 +523,7 @@ export class SprueService {
     const buildKind = hasGlb ? 'glb' : 'stl'
     const inputPath = join(store.buildDir, `asset.${buildKind}`)
     const views = await this.compiler.renderViews(inputPath, store.stillsDir, {
-      timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 120_000),
+      timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 180_000),
     })
     if (!views.ok) {
       return { ok: false, rev: meta.rev, stage: views.stage ?? 'render', error: views.error ?? 'pilot render failed' }
@@ -886,7 +896,16 @@ export class SprueService {
     }
     await store.writeBuildFile('asset.glb', glb)
     await store.removeBuildFile('asset.stl') // a glb build supersedes an imported stl
-    return { ok: true, activeScene: this.modelId, rev, parts, totalBboxMm, buildMs }
+    const warnings = lintRussianDollStructure(current.source, parts)
+    return {
+      ok: true,
+      activeScene: this.modelId,
+      rev,
+      parts,
+      totalBboxMm,
+      buildMs,
+      ...(warnings.length > 0 ? { warnings } : {}),
+    }
   }
 
   // ----------------------------------------------------------- read / patch
@@ -1214,10 +1233,8 @@ export class SprueService {
         return { ok: false, activeScene: this.modelId, stage: 'store', error: msg(err) }
       }
       const rev = await target.saveProgram(current.source, note ?? `saved from ${fromScene}`)
-      const glb = await curStore.readBuildFile('asset.glb')
-      if (glb) await target.writeBuildFile('asset.glb', glb)
-      const stl = !glb ? await curStore.readBuildFile('asset.stl') : null
-      if (stl) await target.writeBuildFile('asset.stl', stl)
+      const hasGlb = await target.linkBuildFileFrom(curStore, 'asset.glb')
+      const hasStl = !hasGlb ? await target.linkBuildFileFrom(curStore, 'asset.stl') : false
       const switched = opts?.switchTo === true
       if (switched) {
         this.modelId = id
@@ -1233,7 +1250,165 @@ export class SprueService {
         activeScene: this.modelId,
         switched,
         rev,
-        hasBuild: Boolean(glb || stl),
+        hasBuild: Boolean(hasGlb || hasStl),
+      }
+    })
+  }
+
+  /**
+   * Storage telemetry for `<storeDir>`: reports scene count, total bytes,
+   * regenerable cache bytes (GLB/STL builds + PNG stills), source bytes
+   * (`program.py` + `revs/`), and the 5 largest scenes.
+   */
+  async storageStats(): Promise<{
+    sceneCount: number
+    totalBytes: number
+    buildBytes: number
+    stillsBytes: number
+    sourceBytes: number
+    topScenes: Array<{ id: string; totalBytes: number; buildBytes: number }>
+  }> {
+    let entries
+    try {
+      entries = await readdir(this.cfg.storeDir, { withFileTypes: true })
+    } catch {
+      return { sceneCount: 0, totalBytes: 0, buildBytes: 0, stillsBytes: 0, sourceBytes: 0, topScenes: [] }
+    }
+    let sceneCount = 0
+    let totalBytes = 0
+    let buildBytes = 0
+    let stillsBytes = 0
+    let sourceBytes = 0
+    const perScene: Array<{ id: string; totalBytes: number; buildBytes: number }> = []
+    const sumDir = async (dir: string): Promise<number> => {
+      let acc = 0
+      try {
+        const items = await readdir(dir, { withFileTypes: true })
+        for (const it of items) {
+          if (!it.isFile()) continue
+          try {
+            acc += (await stat(join(dir, it.name))).size
+          } catch {
+            /* skip vanished */
+          }
+        }
+      } catch {
+        /* dir missing */
+      }
+      return acc
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory() || ent.name.startsWith('.')) continue
+      sceneCount++
+      const dir = join(this.cfg.storeDir, ent.name)
+      const b = await sumDir(join(dir, 'build'))
+      const s = await sumDir(join(dir, 'stills'))
+      const r = await sumDir(join(dir, 'revs'))
+      let rootSz = 0
+      for (const f of ['program.py', 'meta.json']) {
+        try {
+          rootSz += (await stat(join(dir, f))).size
+        } catch {
+          /* optional */
+        }
+      }
+      const tot = b + s + r + rootSz
+      buildBytes += b
+      stillsBytes += s
+      sourceBytes += r + rootSz
+      totalBytes += tot
+      perScene.push({ id: ent.name, totalBytes: tot, buildBytes: b })
+    }
+    perScene.sort((a, b) => b.totalBytes - a.totalBytes)
+    return {
+      sceneCount,
+      totalBytes,
+      buildBytes,
+      stillsBytes,
+      sourceBytes,
+      topScenes: perScene.slice(0, 5),
+    }
+  }
+
+  /**
+   * Lossless `.dsh` leaf cache hygiene: removes regenerable `build/*.glb`,
+   * `build/*.stl`, and `stills/*.png` from INACTIVE scenes older than
+   * `olderThanDays` (default 3; pass 0 for all inactive scenes) while
+   * preserving 100% of `program.py`, `revs/`, and `meta.json`.
+   */
+  async sweepBuildCache(opts?: {
+    olderThanDays?: number
+    dryRun?: boolean
+  }): Promise<Record<string, unknown>> {
+    return this.withWriteLock(async () => {
+      await this.ensure()
+      const olderThanDays =
+        typeof opts?.olderThanDays === 'number' && Number.isFinite(opts.olderThanDays) && opts.olderThanDays >= 0
+          ? opts.olderThanDays
+          : 3
+      const dryRun = opts?.dryRun === true
+      const cutoffMs = Date.now() - olderThanDays * 86_400_000
+      let entries
+      try {
+        entries = await readdir(this.cfg.storeDir, { withFileTypes: true })
+      } catch {
+        return { ok: true, activeScene: this.modelId, sweptScenes: 0, freedBytes: 0, dryRun }
+      }
+      let sweptScenes = 0
+      let freedBytes = 0
+      const sweptIds: string[] = []
+      for (const ent of entries) {
+        if (!ent.isDirectory() || ent.name.startsWith('.') || ent.name === this.modelId) continue
+        const dir = join(this.cfg.storeDir, ent.name)
+        let updatedMs = 0
+        try {
+          const meta = JSON.parse(await readFile(join(dir, 'meta.json'), 'utf8')) as { updatedAt?: string }
+          const parsed = Date.parse(meta.updatedAt ?? '')
+          updatedMs = Number.isFinite(parsed) ? parsed : (await stat(dir)).mtimeMs
+        } catch {
+          try {
+            updatedMs = (await stat(dir)).mtimeMs
+          } catch {
+            continue
+          }
+        }
+        if (olderThanDays > 0 && updatedMs > cutoffMs) continue
+        let sceneFreed = 0
+        for (const sub of ['build', 'stills']) {
+          const subDir = join(dir, sub)
+          let files
+          try {
+            files = await readdir(subDir, { withFileTypes: true })
+          } catch {
+            continue
+          }
+          for (const f of files) {
+            if (!f.isFile()) continue
+            const p = join(subDir, f.name)
+            try {
+              const sz = (await stat(p)).size
+              if (!dryRun) await rm(p, { force: true })
+              sceneFreed += sz
+            } catch {
+              /* skip vanished */
+            }
+          }
+        }
+        if (sceneFreed > 0) {
+          sweptScenes++
+          freedBytes += sceneFreed
+          sweptIds.push(ent.name)
+        }
+      }
+      return {
+        ok: true,
+        activeScene: this.modelId,
+        olderThanDays,
+        dryRun,
+        sweptScenes,
+        freedBytes,
+        freedMb: +(freedBytes / (1024 * 1024)).toFixed(2),
+        sweptIds: sweptIds.slice(0, 20),
       }
     })
   }
@@ -1282,7 +1457,7 @@ export class SprueService {
     let renderError: string | undefined
     try {
       const views = await this.compiler.renderViews(join(store.buildDir, `asset.${ext}`), store.stillsDir, {
-        timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 120_000),
+        timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 180_000),
       })
       if (views.ok) stills = views.views ?? []
       else renderError = views.error ?? `render failed (${views.stage})`
@@ -1338,7 +1513,7 @@ export class SprueService {
     }
     if (format === 'png') {
       const views = await this.compiler.renderViews(inputPath, this.cfg.exportDir, {
-        timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 120_000),
+        timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 180_000),
       })
       if (!views.ok) return { ok: false, stage: views.stage, error: views.error ?? 'render failed' }
       return { ok: true, format, paths: views.views ?? [] }
@@ -1391,7 +1566,7 @@ export class SprueService {
       }
       if (format === 'png') {
         const views = await this.compiler.renderViews(inputPath, tmpDir, {
-          timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 120_000),
+          timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 180_000),
         })
         if (!views.ok || !views.views?.[0]) {
           return { ok: false, stage: views.stage ?? 'render', error: views.error ?? 'render failed' }

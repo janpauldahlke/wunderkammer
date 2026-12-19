@@ -301,3 +301,19 @@ test('L4: partSpans excludes trailing module-level code from the last def', () =
   assert.ok(patched.includes('SCALE = 1.0'), 'trailing module-level constant preserved')
   assert.ok(patched.includes('if __name__ == "__main__":'), 'trailing main guard preserved')
 })
+
+test('Sprint C: lintRussianDollStructure flags duplicate defs, flat monoliths, and .00N spam', async () => {
+  const { lintRussianDollStructure } = await import(new URL('../lib/core.mjs', import.meta.url).href)
+  const clean = 'import sand3d as s3d\n\ndef scene():\n    return doll()\n\ndef doll():\n    return s3d.box("a", 10, 10, 10)\n'
+  assert.deepEqual(lintRussianDollStructure(clean, [{ name: 'a' }]), [])
+
+  const dupAndMonolith = 'def scene():\n    pass\n\ndef scene():\n    pass\n'
+  const w1 = lintRussianDollStructure(dupAndMonolith, [{ name: 'p' }])
+  assert.ok(w1.some((m) => m.includes('duplicate top-level def')))
+
+  const flat = 'def scene():\n    pass\n'
+  const manyParts = Array.from({ length: 45 }, (_, i) => ({ name: i < 8 ? `leaf.${String(i + 1).padStart(3, '0')}` : `part_${i}` }))
+  const w2 = lintRussianDollStructure(flat, manyParts)
+  assert.ok(w2.some((m) => m.includes('flat monolith')))
+  assert.ok(w2.some((m) => m.includes('auto-suffixed duplicate node names')))
+})

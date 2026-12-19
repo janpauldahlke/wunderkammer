@@ -13,6 +13,8 @@ export interface SceneBrief {
   lockedBy: LockAuthority
   goal: string
   scale: string
+  craftMode?: string
+  hierarchy?: string[]
   zones: string[]
   palette: string[]
   constraints: string[]
@@ -93,6 +95,8 @@ export function createDefaultBrief(): SceneBrief {
     lockedBy: 'auto',
     goal: '',
     scale: 'z-up mm',
+    craftMode: '',
+    hierarchy: [],
     zones: [],
     palette: [],
     constraints: [],
@@ -106,8 +110,10 @@ export function renderCompass(brief: SceneBrief, activeScene?: string | null): s
   const parts = [
     `[WUNDERKAMMER · ${brief.mode.toUpperCase()}${brief.lockedBy === 'human' ? ' (PINNED)' : ''}]`,
     activeScene ? `Scene: ${activeScene}` : null,
+    brief.craftMode ? `Craft: ${brief.craftMode}` : null,
     brief.goal ? `Goal: ${brief.goal}` : null,
     brief.scale ? `Scale: ${brief.scale}` : null,
+    brief.hierarchy && brief.hierarchy.length > 0 ? `Tree: ${brief.hierarchy.slice(0, 6).join('; ')}` : null,
     brief.zones.length > 0 ? `Zones: ${brief.zones.join(', ')}` : null,
     brief.palette.length > 0 ? `Palette: ${brief.palette.join(', ')}` : null,
     brief.pinnedAssets.length > 0 ? `Kitbox: ${brief.pinnedAssets.slice(0, 12).join(', ')}` : null,

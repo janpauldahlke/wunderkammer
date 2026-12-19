@@ -77,4 +77,14 @@ test('dsh-wright host registers tools, routes, DSH-compliant store shield guard,
   const rendered = promptCtxEntry.text()
   assert.ok(rendered.includes('15-asset gardening diorama'))
   assert.ok(rendered.length <= 560)
+
+  // Sprint C: hierarchy + craftMode survive inside compact <= 560-char compass
+  await briefTool.execute({
+    craftMode: 'russian-doll',
+    hierarchy: ['scene -> observatory -> dome, orrery', 'scene -> jetty -> skiff'],
+  })
+  const withTree = promptCtxEntry.text()
+  assert.ok(withTree.includes('Craft: russian-doll'))
+  assert.ok(withTree.includes('Tree: scene -> observatory -> dome, orrery'))
+  assert.ok(withTree.length <= 560)
 })

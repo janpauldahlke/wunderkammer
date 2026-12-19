@@ -14859,6 +14859,32 @@ var PlaneGeometry = class _PlaneGeometry extends BufferGeometry {
     return new _PlaneGeometry(data.width, data.height, data.widthSegments, data.heightSegments);
   }
 };
+var ShadowMaterial = class extends Material {
+  /**
+   * Constructs a new shadow material.
+   *
+   * @param {Object} [parameters] - An object with one or more properties
+   * defining the material's appearance. Any property of the material
+   * (including any property from inherited materials) can be passed
+   * in here. Color values can be passed any type of value accepted
+   * by {@link Color#set}.
+   */
+  constructor(parameters) {
+    super();
+    this.isShadowMaterial = true;
+    this.type = "ShadowMaterial";
+    this.color = new Color(0);
+    this.transparent = true;
+    this.fog = true;
+    this.setValues(parameters);
+  }
+  copy(source) {
+    super.copy(source);
+    this.color.copy(source.color);
+    this.fog = source.fog;
+    return this;
+  }
+};
 function cloneUniforms(src) {
   const dst = {};
   for (const u in src) {
@@ -15456,6 +15482,89 @@ var MeshPhysicalMaterial = class extends MeshStandardMaterial {
     this.specularIntensityMap = source.specularIntensityMap;
     this.specularColor.copy(source.specularColor);
     this.specularColorMap = source.specularColorMap;
+    return this;
+  }
+};
+var MeshLambertMaterial = class extends Material {
+  /**
+   * Constructs a new mesh lambert material.
+   *
+   * @param {Object} [parameters] - An object with one or more properties
+   * defining the material's appearance. Any property of the material
+   * (including any property from inherited materials) can be passed
+   * in here. Color values can be passed any type of value accepted
+   * by {@link Color#set}.
+   */
+  constructor(parameters) {
+    super();
+    this.isMeshLambertMaterial = true;
+    this.type = "MeshLambertMaterial";
+    this.color = new Color(16777215);
+    this.map = null;
+    this.lightMap = null;
+    this.lightMapIntensity = 1;
+    this.aoMap = null;
+    this.aoMapIntensity = 1;
+    this.emissive = new Color(0);
+    this.emissiveIntensity = 1;
+    this.emissiveMap = null;
+    this.bumpMap = null;
+    this.bumpScale = 1;
+    this.normalMap = null;
+    this.normalMapType = TangentSpaceNormalMap;
+    this.normalScale = new Vector2(1, 1);
+    this.displacementMap = null;
+    this.displacementScale = 1;
+    this.displacementBias = 0;
+    this.specularMap = null;
+    this.alphaMap = null;
+    this.envMap = null;
+    this.envMapRotation = new Euler();
+    this.combine = MultiplyOperation;
+    this.reflectivity = 1;
+    this.envMapIntensity = 1;
+    this.refractionRatio = 0.98;
+    this.wireframe = false;
+    this.wireframeLinewidth = 1;
+    this.wireframeLinecap = "round";
+    this.wireframeLinejoin = "round";
+    this.flatShading = false;
+    this.fog = true;
+    this.setValues(parameters);
+  }
+  copy(source) {
+    super.copy(source);
+    this.color.copy(source.color);
+    this.map = source.map;
+    this.lightMap = source.lightMap;
+    this.lightMapIntensity = source.lightMapIntensity;
+    this.aoMap = source.aoMap;
+    this.aoMapIntensity = source.aoMapIntensity;
+    this.emissive.copy(source.emissive);
+    this.emissiveMap = source.emissiveMap;
+    this.emissiveIntensity = source.emissiveIntensity;
+    this.bumpMap = source.bumpMap;
+    this.bumpScale = source.bumpScale;
+    this.normalMap = source.normalMap;
+    this.normalMapType = source.normalMapType;
+    this.normalScale.copy(source.normalScale);
+    this.displacementMap = source.displacementMap;
+    this.displacementScale = source.displacementScale;
+    this.displacementBias = source.displacementBias;
+    this.specularMap = source.specularMap;
+    this.alphaMap = source.alphaMap;
+    this.envMap = source.envMap;
+    this.envMapRotation.copy(source.envMapRotation);
+    this.combine = source.combine;
+    this.reflectivity = source.reflectivity;
+    this.envMapIntensity = source.envMapIntensity;
+    this.refractionRatio = source.refractionRatio;
+    this.wireframe = source.wireframe;
+    this.wireframeLinewidth = source.wireframeLinewidth;
+    this.wireframeLinecap = source.wireframeLinecap;
+    this.wireframeLinejoin = source.wireframeLinejoin;
+    this.flatShading = source.flatShading;
+    this.fog = source.fog;
     return this;
   }
 };
@@ -31730,6 +31839,107 @@ function interceptControlUp(event) {
   }
 }
 
+// ../../node_modules/.pnpm/three@0.187.0/node_modules/three/examples/jsm/environments/RoomEnvironment.js
+var RoomEnvironment = class extends Scene {
+  constructor() {
+    super();
+    this.name = "RoomEnvironment";
+    this.position.y = -3.5;
+    const geometry = new BoxGeometry();
+    geometry.deleteAttribute("uv");
+    const roomMaterial = new MeshStandardMaterial({ side: BackSide });
+    const boxMaterial = new MeshStandardMaterial();
+    const mainLight = new PointLight(16777215, 900, 28, 2);
+    mainLight.position.set(0.418, 16.199, 0.3);
+    this.add(mainLight);
+    const room = new Mesh(geometry, roomMaterial);
+    room.position.set(-0.757, 13.219, 0.717);
+    room.scale.set(31.713, 28.305, 28.591);
+    this.add(room);
+    const boxes = new InstancedMesh(geometry, boxMaterial, 6);
+    const transform = new Object3D();
+    transform.position.set(-10.906, 2.009, 1.846);
+    transform.rotation.set(0, -0.195, 0);
+    transform.scale.set(2.328, 7.905, 4.651);
+    transform.updateMatrix();
+    boxes.setMatrixAt(0, transform.matrix);
+    transform.position.set(-5.607, -0.754, -0.758);
+    transform.rotation.set(0, 0.994, 0);
+    transform.scale.set(1.97, 1.534, 3.955);
+    transform.updateMatrix();
+    boxes.setMatrixAt(1, transform.matrix);
+    transform.position.set(6.167, 0.857, 7.803);
+    transform.rotation.set(0, 0.561, 0);
+    transform.scale.set(3.927, 6.285, 3.687);
+    transform.updateMatrix();
+    boxes.setMatrixAt(2, transform.matrix);
+    transform.position.set(-2.017, 0.018, 6.124);
+    transform.rotation.set(0, 0.333, 0);
+    transform.scale.set(2.002, 4.566, 2.064);
+    transform.updateMatrix();
+    boxes.setMatrixAt(3, transform.matrix);
+    transform.position.set(2.291, -0.756, -2.621);
+    transform.rotation.set(0, -0.286, 0);
+    transform.scale.set(1.546, 1.552, 1.496);
+    transform.updateMatrix();
+    boxes.setMatrixAt(4, transform.matrix);
+    transform.position.set(-2.193, -0.369, -5.547);
+    transform.rotation.set(0, 0.516, 0);
+    transform.scale.set(3.875, 3.487, 2.986);
+    transform.updateMatrix();
+    boxes.setMatrixAt(5, transform.matrix);
+    this.add(boxes);
+    const light1 = new Mesh(geometry, createAreaLightMaterial(50));
+    light1.position.set(-16.116, 14.37, 8.208);
+    light1.scale.set(0.1, 2.428, 2.739);
+    this.add(light1);
+    const light2 = new Mesh(geometry, createAreaLightMaterial(50));
+    light2.position.set(-16.109, 18.021, -8.207);
+    light2.scale.set(0.1, 2.425, 2.751);
+    this.add(light2);
+    const light3 = new Mesh(geometry, createAreaLightMaterial(17));
+    light3.position.set(14.904, 12.198, -1.832);
+    light3.scale.set(0.15, 4.265, 6.331);
+    this.add(light3);
+    const light4 = new Mesh(geometry, createAreaLightMaterial(43));
+    light4.position.set(-0.462, 8.89, 14.52);
+    light4.scale.set(4.38, 5.441, 0.088);
+    this.add(light4);
+    const light5 = new Mesh(geometry, createAreaLightMaterial(20));
+    light5.position.set(3.235, 11.486, -12.541);
+    light5.scale.set(2.5, 2, 0.1);
+    this.add(light5);
+    const light6 = new Mesh(geometry, createAreaLightMaterial(100));
+    light6.position.set(0, 20, 0);
+    light6.scale.set(1, 0.1, 1);
+    this.add(light6);
+  }
+  /**
+   * Frees internal resources. This method should be called
+   * when the environment is no longer required.
+   */
+  dispose() {
+    const resources = /* @__PURE__ */ new Set();
+    this.traverse((object) => {
+      if (object.isMesh) {
+        resources.add(object.geometry);
+        resources.add(object.material);
+      }
+    });
+    for (const resource of resources) {
+      resource.dispose();
+    }
+  }
+};
+function createAreaLightMaterial(intensity) {
+  const material = new MeshLambertMaterial({
+    color: 0,
+    emissive: 16777215,
+    emissiveIntensity: intensity
+  });
+  return material;
+}
+
 // ../../node_modules/.pnpm/three@0.187.0/node_modules/three/examples/jsm/utils/BufferGeometryUtils.js
 function toTrianglesDrawMode(geometry, drawMode) {
   if (drawMode === TrianglesDrawMode) {
@@ -34781,6 +34991,25 @@ function stageGridMetrics(size) {
   const divisions = Math.round(extent / cell);
   return { size: extent, divisions, cell };
 }
+function normalizeGltfDirectionalIntensity(rawLux) {
+  if (!Number.isFinite(rawLux) || rawLux <= 0) return 0;
+  if (rawLux <= 6) return Math.min(rawLux, 4.5);
+  return Math.min(5, 3 + Math.log10(rawLux / 6 + 1) * 0.6);
+}
+function normalizeGltfPointIntensityForMmStage(rawCandela) {
+  if (!Number.isFinite(rawCandela) || rawCandela <= 0) return 0;
+  return rawCandela * MM_PER_M * MM_PER_M;
+}
+function stageShadowFrustum(size) {
+  const diag = Math.max(Math.hypot(size[0], size[1], size[2]), 10);
+  return {
+    halfExtent: Math.max(diag * 0.65, 25),
+    near: Math.max(diag * 0.05, 1),
+    far: Math.max(diag * 4.5, 200),
+    bias: -3e-4,
+    normalBias: Math.max(diag * 15e-4, 0.2)
+  };
+}
 
 // src/client/viewer.ts
 var STAGE_BG = 1316636;
@@ -34799,6 +35028,20 @@ var SprueViewer = class _SprueViewer {
   raycaster = new Raycaster();
   modelRoot;
   grid = null;
+  shadowFloor = null;
+  envTarget = null;
+  studioHemi;
+  studioKey;
+  studioRim;
+  studioAmbient;
+  sceneLights = [];
+  lightingMode = "auto";
+  shadowsEnabled = true;
+  exposureEv = 0;
+  lastBbox = null;
+  totalTris = 0;
+  baseDpr = 1;
+  interactiveDprActive = false;
   rafId = 0;
   // Render-on-demand (M6.3): the rAF chain runs only while the user is
   // interacting or the damping tail is still settling; otherwise the viewer
@@ -34830,9 +35073,13 @@ var SprueViewer = class _SprueViewer {
   // ~0.1% per event = "dead zoom" on large scenes) and subtle (5%/notch).
   // We drive the dolly ourselves with a device-normalized step instead.
   onWheel;
-  // M8a hover state: subtle part emissive + crease-clamped coplanar face overlay
+  // M8a hover state: O(1) lazy material clone on only the active hovered/selected
+  // mesh so shared GLTF materials stay shared across 1,000+ part scenes.
   selectedMesh = null;
   hoveredMesh = null;
+  activeEmissiveMeshes = /* @__PURE__ */ new Set();
+  origMaterials = /* @__PURE__ */ new WeakMap();
+  clonedEmissiveMats = /* @__PURE__ */ new WeakMap();
   baseEmissive = /* @__PURE__ */ new WeakMap();
   hoverOverlay = null;
   hoverOverlayMat;
@@ -34855,7 +35102,13 @@ var SprueViewer = class _SprueViewer {
     this.container = container;
     this.onPick = onPick ?? null;
     this.renderer = new WebGLRenderer({ antialias: true, alpha: false, powerPreference: "high-performance" });
-    this.renderer.setPixelRatio(Math.min(globalThis.devicePixelRatio ?? 1, 2));
+    this.baseDpr = Math.min(globalThis.devicePixelRatio ?? 1, 2);
+    this.renderer.setPixelRatio(this.baseDpr);
+    this.renderer.toneMapping = ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1;
+    this.renderer.outputColorSpace = SRGBColorSpace;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = PCFSoftShadowMap;
     this.renderer.domElement.style.display = "block";
     this.renderer.domElement.style.width = "100%";
     this.renderer.domElement.style.height = "100%";
@@ -34864,6 +35117,14 @@ var SprueViewer = class _SprueViewer {
     container.appendChild(this.renderer.domElement);
     this.scene = new Scene();
     this.scene.background = new Color(STAGE_BG);
+    try {
+      const pmrem = new PMREMGenerator(this.renderer);
+      this.envTarget = pmrem.fromScene(new RoomEnvironment(), 0.04);
+      this.scene.environment = this.envTarget.texture;
+      this.scene.environmentIntensity = 0.5;
+      pmrem.dispose();
+    } catch {
+    }
     this.camera = new PerspectiveCamera(45, 1, 0.1, 2e4);
     this.camera.position.set(120, 90, 120);
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
@@ -34878,11 +35139,15 @@ var SprueViewer = class _SprueViewer {
     this.controls.addEventListener("change", this.onControlsChange);
     this.onWheel = (ev) => this.handleWheel(ev);
     this.renderer.domElement.addEventListener("wheel", this.onWheel, { passive: false });
-    const hemi = new HemisphereLight(12571903, 3155998, 0.85);
-    const key = new DirectionalLight(16777215, 1.4);
-    key.position.set(1, 2, 1.2);
-    const ambient = new AmbientLight(16777215, 0.25);
-    this.scene.add(hemi, key, ambient);
+    this.studioHemi = new HemisphereLight(14412031, 3813928, 0.65);
+    this.studioKey = new DirectionalLight(16775406, 1.65);
+    this.studioKey.position.set(1, 2, 1.2);
+    this.studioKey.castShadow = true;
+    this.studioKey.shadow.mapSize.set(2048, 2048);
+    this.studioRim = new DirectionalLight(11061503, 0.45);
+    this.studioRim.position.set(-1.4, 0.9, -1.2);
+    this.studioAmbient = new AmbientLight(16777215, 0.14);
+    this.scene.add(this.studioHemi, this.studioKey, this.studioKey.target, this.studioRim, this.studioAmbient);
     this.modelRoot = new Group();
     this.scene.add(this.modelRoot);
     this.hoverOverlayMat = new MeshBasicMaterial({
@@ -34941,6 +35206,14 @@ var SprueViewer = class _SprueViewer {
     this.lastLoopTime = now;
     const keyMoved = this.applyKeyboardMove(dt);
     const moved = this.controls.update() || keyMoved;
+    const wantFastDpr = (this.interacting || this.pressedKeys.size > 0) && this.totalTris > 25e4;
+    if (wantFastDpr && !this.interactiveDprActive) {
+      this.interactiveDprActive = true;
+      this.renderer.setPixelRatio(this.totalTris > 1e6 ? 0.75 : 1);
+    } else if (!wantFastDpr && this.interactiveDprActive && !moved) {
+      this.interactiveDprActive = false;
+      this.renderer.setPixelRatio(this.baseDpr);
+    }
     this.renderer.render(this.scene, this.camera);
     if (moved) {
       this.idleFrames = 0;
@@ -34949,6 +35222,11 @@ var SprueViewer = class _SprueViewer {
     }
     this.idleFrames += 1;
     if (!this.interacting && this.pressedKeys.size === 0 && this.idleFrames > 4) {
+      if (this.interactiveDprActive) {
+        this.interactiveDprActive = false;
+        this.renderer.setPixelRatio(this.baseDpr);
+        this.renderer.render(this.scene, this.camera);
+      }
       this.loopActive = false;
       return;
     }
@@ -35095,25 +35373,51 @@ var SprueViewer = class _SprueViewer {
   }
   setModel(root, kind) {
     this.clearModel();
-    const seenMats = /* @__PURE__ */ new Set();
+    this.sceneLights = [];
+    this.totalTris = 0;
     root.traverse((obj) => {
+      const l = obj;
+      if (l.isLight) {
+        if (l.userData.__rawIntensity === void 0) {
+          l.userData.__rawIntensity = l.intensity;
+        }
+        const raw = Number(l.userData.__rawIntensity) || 0;
+        if (l.isDirectionalLight) {
+          l.intensity = normalizeGltfDirectionalIntensity(raw);
+        } else if (l.isPointLight || l.isSpotLight) {
+          ;
+          l.decay = 2;
+          l.intensity = normalizeGltfPointIntensityForMmStage(raw);
+        }
+        this.sceneLights.push(l);
+        return;
+      }
       const m = obj;
       if (!m.isMesh || !m.material) return;
-      const isolate = (mat) => {
-        const own = seenMats.has(mat) ? mat.clone() : mat;
-        seenMats.add(own);
-        const std = own;
-        if (std.emissive && !this.baseEmissive.has(own)) {
-          this.baseEmissive.set(own, std.emissive.getHex());
+      const idx = m.geometry?.getIndex();
+      const pos = m.geometry?.getAttribute("position");
+      if (idx) this.totalTris += Math.floor(idx.count / 3);
+      else if (pos) this.totalTris += Math.floor(pos.count / 3);
+      const mats = Array.isArray(m.material) ? m.material : [m.material];
+      for (const mat of mats) {
+        const std = mat;
+        if (std.emissive && !this.baseEmissive.has(mat)) {
+          this.baseEmissive.set(mat, std.emissive.getHex());
         }
-        return own;
-      };
-      m.material = Array.isArray(m.material) ? m.material.map(isolate) : isolate(m.material);
+      }
+      const firstMat = mats[0];
+      const phys = firstMat;
+      const isTransparent = Boolean(firstMat?.transparent || phys && phys.transmission > 0.15);
+      m.castShadow = !isTransparent;
+      m.receiveShadow = true;
     });
     this.modelRoot.add(root);
     const bbox = new Box3().setFromObject(this.modelRoot);
     if (bbox.isEmpty()) return;
+    this.lastBbox = bbox.clone();
     this.buildGrid(bbox);
+    this.buildShadowFloor(bbox);
+    this.applyLighting();
     if (!this.hasFramed || this.modelKind !== kind) {
       this.frameCamera(bbox);
       this.hasFramed = true;
@@ -35121,17 +35425,163 @@ var SprueViewer = class _SprueViewer {
     this.modelKind = kind;
     this.requestRender();
   }
+  removeShadowFloor() {
+    if (!this.shadowFloor) return;
+    this.scene.remove(this.shadowFloor);
+    this.shadowFloor.geometry.dispose();
+    this.shadowFloor.material.dispose();
+    this.shadowFloor = null;
+  }
+  /** Subtle ground shadow receiver sitting at bbox.min.y for grounded contact shadows. */
+  buildShadowFloor(bbox) {
+    this.removeShadowFloor();
+    const size3 = new Vector3();
+    const center = new Vector3();
+    bbox.getSize(size3);
+    bbox.getCenter(center);
+    const g = stageGridMetrics([size3.x, size3.y, size3.z]);
+    const geo = new PlaneGeometry(g.size, g.size);
+    geo.rotateX(-Math.PI / 2);
+    const mat = new ShadowMaterial({ opacity: 0.28, depthWrite: false });
+    const floor = new Mesh(geo, mat);
+    floor.position.set(center.x, bbox.min.y + 0.05, center.z);
+    floor.receiveShadow = true;
+    floor.raycast = () => void 0;
+    this.scene.add(floor);
+    this.shadowFloor = floor;
+  }
+  /** Configure studio vs authored GLB lights, IBL fill, and bbox-fitted shadow frustums. */
+  applyLighting() {
+    const hasSceneLights = this.sceneLights.length > 0;
+    const hasSceneDir = this.sceneLights.some((l) => l.isDirectionalLight);
+    const useSceneLights = hasSceneLights && this.lightingMode !== "studio";
+    const useStudioRig = !useSceneLights || this.lightingMode === "studio";
+    for (const l of this.sceneLights) {
+      l.visible = useSceneLights;
+      l.castShadow = false;
+    }
+    if (useStudioRig) {
+      this.studioKey.visible = true;
+      this.studioKey.intensity = 1.65;
+      this.studioKey.castShadow = this.shadowsEnabled;
+      this.studioHemi.visible = true;
+      this.studioHemi.intensity = 0.65;
+      this.studioRim.visible = true;
+      this.studioRim.intensity = 0.45;
+      this.studioAmbient.visible = true;
+      this.studioAmbient.intensity = 0.14;
+      this.scene.environmentIntensity = 0.55;
+    } else if (this.lightingMode === "scene") {
+      this.studioKey.visible = false;
+      this.studioKey.castShadow = false;
+      this.studioHemi.visible = true;
+      this.studioHemi.intensity = 0.18;
+      this.studioRim.visible = false;
+      this.studioAmbient.visible = false;
+      this.scene.environmentIntensity = 0.3;
+    } else {
+      this.studioKey.visible = !hasSceneDir;
+      this.studioKey.intensity = hasSceneDir ? 0 : 0.75;
+      this.studioKey.castShadow = !hasSceneDir && this.shadowsEnabled;
+      this.studioHemi.visible = true;
+      this.studioHemi.intensity = 0.32;
+      this.studioRim.visible = true;
+      this.studioRim.intensity = 0.22;
+      this.studioAmbient.visible = true;
+      this.studioAmbient.intensity = 0.08;
+      this.scene.environmentIntensity = 0.42;
+    }
+    this.renderer.shadowMap.enabled = this.shadowsEnabled;
+    this.renderer.toneMappingExposure = Math.pow(2, this.exposureEv);
+    if (this.shadowFloor) this.shadowFloor.visible = this.shadowsEnabled;
+    if (this.lastBbox) {
+      const size3 = new Vector3();
+      const center = new Vector3();
+      this.lastBbox.getSize(size3);
+      this.lastBbox.getCenter(center);
+      const diag = Math.max(size3.length(), 10);
+      const sf = stageShadowFrustum([size3.x, size3.y, size3.z]);
+      const keyDir = new Vector3(0.65, 1.35, 0.8).normalize();
+      this.studioKey.position.copy(center).addScaledVector(keyDir, diag * 1.8);
+      this.studioKey.target.position.copy(center);
+      this.studioKey.target.updateMatrixWorld();
+      const cam = this.studioKey.shadow.camera;
+      cam.left = -sf.halfExtent;
+      cam.right = sf.halfExtent;
+      cam.top = sf.halfExtent;
+      cam.bottom = -sf.halfExtent;
+      cam.near = sf.near;
+      cam.far = sf.far;
+      cam.updateProjectionMatrix();
+      this.studioKey.shadow.bias = sf.bias;
+      this.studioKey.shadow.normalBias = sf.normalBias;
+      if (useSceneLights && hasSceneDir && this.shadowsEnabled) {
+        let strongest = null;
+        for (const l of this.sceneLights) {
+          const d = l;
+          if (d.isDirectionalLight && (!strongest || d.intensity > strongest.intensity)) strongest = d;
+        }
+        if (strongest) {
+          strongest.updateWorldMatrix(true, false);
+          const dir = new Vector3(0, 0, -1).transformDirection(strongest.matrixWorld).normalize();
+          const worldPos = center.clone().addScaledVector(dir, -diag * 1.8);
+          if (strongest.parent) {
+            strongest.position.copy(strongest.parent.worldToLocal(worldPos.clone()));
+            strongest.target.position.copy(strongest.parent.worldToLocal(center.clone()));
+            if (!strongest.target.parent) strongest.parent.add(strongest.target);
+            strongest.target.updateMatrixWorld();
+          }
+          strongest.castShadow = true;
+          strongest.shadow.mapSize.set(2048, 2048);
+          const scam = strongest.shadow.camera;
+          scam.left = -sf.halfExtent;
+          scam.right = sf.halfExtent;
+          scam.top = sf.halfExtent;
+          scam.bottom = -sf.halfExtent;
+          scam.near = sf.near;
+          scam.far = sf.far;
+          scam.updateProjectionMatrix();
+          strongest.shadow.bias = sf.bias;
+          strongest.shadow.normalBias = sf.normalBias;
+        }
+      }
+    }
+    this.renderer.shadowMap.needsUpdate = true;
+  }
+  setLightingMode(mode) {
+    this.lightingMode = mode;
+    this.applyLighting();
+    this.requestRender();
+  }
+  setShadows(enabled) {
+    this.shadowsEnabled = enabled;
+    this.applyLighting();
+    this.requestRender();
+  }
+  setExposureEv(ev) {
+    this.exposureEv = Math.max(-2.5, Math.min(2.5, ev));
+    this.renderer.toneMappingExposure = Math.pow(2, this.exposureEv);
+    this.requestRender();
+  }
   clearModel() {
     this.clearHover();
     this.selectedMesh = null;
+    this.restoreActiveEmissives();
+    const disposedMats = /* @__PURE__ */ new Set();
     this.modelRoot.traverse((obj) => {
       const mesh = obj;
       if (mesh.geometry) mesh.geometry.dispose();
       const mat = mesh.material;
-      if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
-      else if (mat) mat.dispose();
+      const list = Array.isArray(mat) ? mat : mat ? [mat] : [];
+      for (const m of list) {
+        if (!disposedMats.has(m)) {
+          disposedMats.add(m);
+          m.dispose();
+        }
+      }
     });
     this.modelRoot.clear();
+    this.totalTris = 0;
   }
   /** Remove the floor grid (if any) and free its GPU resources. */
   removeGrid() {
@@ -35235,7 +35685,10 @@ var SprueViewer = class _SprueViewer {
   clearStage() {
     if (this.disposed) return;
     this.clearModel();
+    this.sceneLights = [];
+    this.lastBbox = null;
     this.removeGrid();
+    this.removeShadowFloor();
     this.hasFramed = false;
     this.modelKind = null;
     this.requestRender();
@@ -35279,7 +35732,9 @@ var SprueViewer = class _SprueViewer {
   }
   // ------------------------------------------------------- M8a hover overlay
   scheduleHover(ev) {
-    if (this.disposed || this.interacting || this.pressedKeys.size > 0 || this.modelRoot.children.length === 0) return;
+    if (this.disposed || this.interacting || this.pressedKeys.size > 0 || this.modelRoot.children.length === 0 || this.totalTris > 6e5) {
+      return;
+    }
     this.pendingHoverEv = ev;
     if (this.hoverRafId) return;
     this.hoverRafId = requestAnimationFrame(() => {
@@ -35374,19 +35829,44 @@ var SprueViewer = class _SprueViewer {
     }
     return null;
   }
-  applyEmissive() {
-    this.modelRoot.traverse((obj) => {
-      const m = obj;
-      if (!m.isMesh) return;
-      const mats = Array.isArray(m.material) ? m.material : [m.material];
-      const override = this.selectedMesh && m === this.selectedMesh ? HIGHLIGHT_EMISSIVE : this.hoveredMesh && m === this.hoveredMesh ? HOVER_EMISSIVE : null;
-      for (const mat of mats) {
-        const std = mat;
-        if (std.emissive) {
-          std.emissive.setHex(override !== null ? override : this.baseEmissive.get(mat) ?? 0);
-        }
+  restoreActiveEmissives() {
+    for (const m of this.activeEmissiveMeshes) {
+      const orig = this.origMaterials.get(m);
+      if (orig) m.material = orig;
+      const cloned = this.clonedEmissiveMats.get(m);
+      if (cloned) {
+        const list = Array.isArray(cloned) ? cloned : [cloned];
+        for (const c of list) c.dispose();
+        this.clonedEmissiveMats.delete(m);
       }
-    });
+    }
+    this.activeEmissiveMeshes.clear();
+  }
+  /** O(1) hover/selection emissive: touches only the 1–2 active meshes instead of walking the full scene. */
+  applyEmissive() {
+    this.restoreActiveEmissives();
+    const targets = [];
+    if (this.hoveredMesh && this.hoveredMesh !== this.selectedMesh) {
+      targets.push({ mesh: this.hoveredMesh, hex: HOVER_EMISSIVE });
+    }
+    if (this.selectedMesh) {
+      targets.push({ mesh: this.selectedMesh, hex: HIGHLIGHT_EMISSIVE });
+    }
+    for (const { mesh, hex } of targets) {
+      if (!mesh.material) continue;
+      if (!this.origMaterials.has(mesh)) this.origMaterials.set(mesh, mesh.material);
+      const orig = this.origMaterials.get(mesh);
+      const cloneOne = (mat) => {
+        const c = mat.clone();
+        const std = c;
+        if (std.emissive) std.emissive.setHex(hex);
+        return c;
+      };
+      const next = Array.isArray(orig) ? orig.map(cloneOne) : cloneOne(orig);
+      this.clonedEmissiveMats.set(mesh, next);
+      mesh.material = next;
+      this.activeEmissiveMeshes.add(mesh);
+    }
   }
   /** Emissive-highlight the selected mesh (or clear when null). */
   highlight(mesh) {
@@ -35445,6 +35925,9 @@ var SprueViewer = class _SprueViewer {
     this.clearModel();
     this.hoverOverlayMat.dispose();
     this.removeGrid();
+    this.removeShadowFloor();
+    this.envTarget?.dispose();
+    this.envTarget = null;
     this.renderer.dispose();
     this.renderer.domElement.remove();
   }
@@ -35535,6 +36018,9 @@ function SpruePane() {
   const [error2, setError] = (0, import_react.useState)(null);
   const [prompt, setPrompt] = (0, import_react.useState)("");
   const [wireframe, setWireframe] = (0, import_react.useState)(false);
+  const [lightMode, setLightMode] = (0, import_react.useState)("auto");
+  const [shadows, setShadows] = (0, import_react.useState)(true);
+  const [exposureEv, setExposureEv] = (0, import_react.useState)(0);
   const wireframeRef = (0, import_react.useRef)(wireframe);
   (0, import_react.useEffect)(() => {
     wireframeRef.current = wireframe;
@@ -36032,6 +36518,29 @@ function SpruePane() {
                   children: "Clear"
                 }
               ),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                "button",
+                {
+                  style: btnStyle,
+                  disabled: busy !== null,
+                  onClick: () => {
+                    void runAction(
+                      "scene",
+                      async () => {
+                        const res = await fetch("/api/sprue/scene", {
+                          method: "POST",
+                          headers: { "content-type": "application/json" },
+                          body: JSON.stringify({ action: "sweep_cache", olderThanDays: 0 })
+                        });
+                        return await res.json();
+                      },
+                      (r) => `cache swept: ${r.sweptScenes ?? 0} inactive scenes \xB7 ${r.freedMb ?? 0} MB freed (program.py & revs preserved)`
+                    );
+                  },
+                  title: "Lossless .dsh cache cleanup: remove regenerable GLB/stills from inactive scenes (preserves all program.py & revs/)",
+                  children: "Clean Cache"
+                }
+              ),
               wright && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
                 "div",
                 {
@@ -36194,6 +36703,76 @@ function SpruePane() {
           ] }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { style: btnStyle, disabled: busy !== null, onClick: doUndo, title: "Undo last change", children: busy === "undo" ? "Undoing\u2026" : "Undo" }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { style: { ...btnStyle, background: wireframe ? "rgba(128,128,128,0.25)" : "transparent" }, onClick: toggleWireframe, children: "Wireframe" }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+            "button",
+            {
+              style: btnStyle,
+              onClick: () => {
+                const next = lightMode === "auto" ? "studio" : lightMode === "studio" ? "scene" : "auto";
+                setLightMode(next);
+                viewerRef.current?.setLightingMode(next);
+              },
+              title: "Lighting rig: Auto (honor GLB lights + soft IBL fill) \xB7 Studio (calibrated 3-point rig) \xB7 Scene (authored GLB lights only)",
+              children: [
+                "Light: ",
+                lightMode
+              ]
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "button",
+            {
+              style: { ...btnStyle, background: shadows ? C.activeBg : "transparent" },
+              onClick: () => {
+                const next = !shadows;
+                setShadows(next);
+                viewerRef.current?.setShadows(next);
+              },
+              title: "Toggle soft shadow maps & ground contact shadow",
+              children: "Shadows"
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: { display: "inline-flex", alignItems: "center", gap: 1 }, title: "Viewer exposure (EV)", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              "button",
+              {
+                style: { ...btnStyle, padding: "2px 5px" },
+                onClick: () => {
+                  const next = Math.max(-2.5, +(exposureEv - 0.25).toFixed(2));
+                  setExposureEv(next);
+                  viewerRef.current?.setExposureEv(next);
+                },
+                children: "\u2212"
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+              "button",
+              {
+                style: { ...btnStyle, padding: "2px 5px", fontFamily: "monospace" },
+                onClick: () => {
+                  setExposureEv(0);
+                  viewerRef.current?.setExposureEv(0);
+                },
+                title: "Click to reset exposure to 0.0 EV",
+                children: [
+                  exposureEv >= 0 ? `+${exposureEv.toFixed(1)}` : exposureEv.toFixed(1),
+                  " EV"
+                ]
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              "button",
+              {
+                style: { ...btnStyle, padding: "2px 5px" },
+                onClick: () => {
+                  const next = Math.min(2.5, +(exposureEv + 0.25).toFixed(2));
+                  setExposureEv(next);
+                  viewerRef.current?.setExposureEv(next);
+                },
+                children: "+"
+              }
+            )
+          ] }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
             "button",
             {

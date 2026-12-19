@@ -150,3 +150,52 @@ test('lights: root-level `lights` (spec placement) also parses; missing extras s
   assert.equal(L.colorHex, null)
   assert.equal(L.shadow, null)
 })
+
+test('F2: point light strictly inside a mesh bbox is flagged via occludedBy', () => {
+  const s = parseGlbSummary(tinyGlb({
+    asset: { version: '2.0' }, scene: 0, scenes: [{ nodes: [0, 1] }],
+    nodes: [
+      { name: 'sun_sphere', mesh: 0 },
+      // glTF (0.05, 0.05, -0.05) m → sand3d mm (50, 50, 50), inside [0..100, 0..100, 0..100]
+      { name: 'trapped_lamp', translation: [0.05, 0.05, -0.05], extensions: { KHR_lights_punctual: { light: 0 } } },
+    ],
+    meshes: [{ name: 'm0', primitives: [{ attributes: { POSITION: 0 } }] }],
+    accessors: [{ min: [0, 0, -0.1], max: [0.1, 0.1, 0] }],
+    extensions: {
+      KHR_lights_punctual: {
+        lights: [{ name: 'trapped_lamp', type: 'point', intensity: 50 }],
+      },
+    },
+  }))
+  assert.equal(s.lights.length, 1)
+  assert.equal(s.lights[0].occludedBy, 'sun_sphere')
+})
+
+test('Sprint C: parses node.extras.s3d_joint into joints[] with world mm anchor', () => {
+  const s = parseGlbSummary(tinyGlb({
+    asset: { version: '2.0' }, scene: 0, scenes: [{ nodes: [0] }],
+    nodes: [
+      {
+        name: 'arm_L',
+        translation: [0.165, 0.41, 0],
+        extras: {
+          s3d_joint: {
+            name: 'shoulder_L',
+            kind: 'revolute',
+            axis: '+X',
+            range: [-120, 120],
+          },
+        },
+      },
+    ],
+    ...MESH0,
+  }))
+  assert.equal(s.joints.length, 1)
+  const j = s.joints[0]
+  assert.equal(j.name, 'shoulder_L')
+  assert.equal(j.node, 'arm_L')
+  assert.equal(j.kind, 'revolute')
+  assert.equal(j.axis, '+X')
+  assert.deepEqual(j.range, [-120, 120])
+  assert.deepEqual(j.positionMm, [165, 0, 410])
+})

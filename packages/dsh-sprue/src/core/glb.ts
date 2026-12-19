@@ -39,11 +39,26 @@ export interface GlbLight {
   shadow: boolean | null
   /** World position, sand3d convention (mm, z-up). */
   positionMm: [number, number, number]
+  /** Non-null when a point/spot light lies strictly inside a part's world bbox (F2 occlusion warning). */
+  occludedBy?: string | null
+}
+
+export interface GlbJoint {
+  name: string
+  node: string
+  kind: string | null
+  axis: [number, number, number] | string | null
+  range: [number, number] | null
+  follows: string | null
+  ratio: number | null
+  /** World anchor position, sand3d convention (mm, z-up). */
+  positionMm: [number, number, number]
 }
 
 export interface GlbSummary {
   parts: GlbPart[]
   lights: GlbLight[]
+  joints: GlbJoint[]
   totalBboxMm: Bbox | null
 }
 
@@ -60,6 +75,17 @@ interface GltfMesh {
   primitives?: Array<{ attributes?: { POSITION?: number } }>
 }
 
+interface GltfJointExtra {
+  name?: string
+  kind?: string
+  type?: string
+  axis?: number[] | string
+  range?: number[]
+  limits?: number[]
+  follows?: string
+  ratio?: number
+}
+
 interface GltfNode {
   name?: string
   mesh?: number
@@ -69,6 +95,7 @@ interface GltfNode {
   rotation?: number[]
   scale?: number[]
   extensions?: { KHR_lights_punctual?: { light?: number } }
+  extras?: { s3d_joint?: GltfJointExtra | GltfJointExtra[] }
 }
 
 interface GltfLightDef {
@@ -238,6 +265,7 @@ export function parseGlbSummary(input: Uint8Array | ArrayBuffer): GlbSummary {
   const lightDefs: GltfLightDef[] =
     json.extensions?.KHR_lights_punctual?.lights ?? json.lights ?? []
   const lights: GlbLight[] = []
+  const joints: GlbJoint[] = []
 
   // per-mesh local bbox (metres) from POSITION accessor min/max, unioned over primitives
   const meshLocal: Array<Bbox | null> = meshes.map((mesh) => {
@@ -316,6 +344,38 @@ export function parseGlbSummary(input: Uint8Array | ArrayBuffer): GlbSummary {
         positionMm: [nz(p[0] * 1000), nz(-p[2] * 1000), nz(p[1] * 1000)],
       })
     }
+    if (node.extras?.s3d_joint) {
+      const rawJoints = Array.isArray(node.extras.s3d_joint)
+        ? node.extras.s3d_joint
+        : [node.extras.s3d_joint]
+      const p = transformPoint(world, [0, 0, 0])
+      const posMm: [number, number, number] = [nz(p[0] * 1000), nz(-p[2] * 1000), nz(p[1] * 1000)]
+      const nodeName = node.name || `node_${nodeIndex}`
+      for (const j of rawJoints) {
+        if (!j || typeof j !== 'object') continue
+        const r = j.range ?? j.limits
+        const range: [number, number] | null =
+          Array.isArray(r) && r.length >= 2 && Number.isFinite(r[0]) && Number.isFinite(r[1])
+            ? [nz(r[0]!), nz(r[1]!)]
+            : null
+        const axis: [number, number, number] | string | null =
+          typeof j.axis === 'string'
+            ? j.axis
+            : Array.isArray(j.axis) && j.axis.length >= 3
+              ? [nz(j.axis[0]!), nz(j.axis[1]!), nz(j.axis[2]!)]
+              : null
+        joints.push({
+          name: typeof j.name === 'string' && j.name ? j.name : nodeName,
+          node: nodeName,
+          kind: j.kind ?? j.type ?? null,
+          axis,
+          range,
+          follows: typeof j.follows === 'string' ? j.follows : null,
+          ratio: typeof j.ratio === 'number' && Number.isFinite(j.ratio) ? nz(j.ratio) : null,
+          positionMm: posMm,
+        })
+      }
+    }
     for (const child of node.children ?? []) visit(child, world)
   }
 
@@ -324,5 +384,29 @@ export function parseGlbSummary(input: Uint8Array | ArrayBuffer): GlbSummary {
   let total: Bbox | null = null
   for (const part of parts) total = total ? unionBbox(total, part.bboxMm) : part.bboxMm
 
-  return { parts, lights, totalBboxMm: total }
+  // F2 occluded-light containment check: flag point/spot lights trapped strictly inside a mesh bbox
+  const EPS = 1.0
+  for (const light of lights) {
+    if (light.type === 'directional') continue
+    const [lx, ly, lz] = light.positionMm
+    let occluder: string | null = null
+    let bestVol = Infinity
+    for (const part of parts) {
+      const { min, max } = part.bboxMm
+      if (
+        lx > min[0] + EPS && lx < max[0] - EPS &&
+        ly > min[1] + EPS && ly < max[1] - EPS &&
+        lz > min[2] + EPS && lz < max[2] - EPS
+      ) {
+        const vol = (max[0] - min[0]) * (max[1] - min[1]) * (max[2] - min[2])
+        if (vol < bestVol) {
+          bestVol = vol
+          occluder = part.name
+        }
+      }
+    }
+    if (occluder) light.occludedBy = occluder
+  }
+
+  return { parts, lights, joints, totalBboxMm: total }
 }

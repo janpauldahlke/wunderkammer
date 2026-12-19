@@ -7,6 +7,7 @@
  */
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { BUILTIN_PATTERN_MAP, BUILTIN_PATTERNS } from './patterns.ts'
 
 export interface KitboxBboxMm {
   min: [number, number, number]
@@ -30,7 +31,8 @@ export interface KitboxIndex {
 }
 
 const SLUG_RE = /^[a-z][a-z0-9_-]{0,63}$/
-const DEF_RE = /^def\s+([A-Za-z_]\w*)\s*\(/gm
+const DEF_SIG_RE = /^def\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?:->[^:]+)?:/gm
+const PREFERRED_ROOTS = new Set(['scene', 'main', 'root'])
 
 let tmpSeq = 0
 
@@ -53,14 +55,46 @@ export function normalizeSlug(raw: string): string {
   return s
 }
 
+/** True when a Python parameter list can be invoked with 0 positional arguments. */
+function isCallableZeroArg(rawParams: string): boolean {
+  const cleaned = rawParams.replace(/#[^\n]*/g, '').trim()
+  if (!cleaned) return true
+  for (const part of cleaned.split(',')) {
+    const p = part.trim()
+    if (!p || p === '/' || p === '*' || p.startsWith('*')) continue
+    if (!p.includes('=')) return false
+  }
+  return true
+}
+
 export function extractTopLevelDefs(source: string): string[] {
   const defs: string[] = []
-  DEF_RE.lastIndex = 0
+  DEF_SIG_RE.lastIndex = 0
   let m: RegExpExecArray | null
-  while ((m = DEF_RE.exec(source)) !== null) {
+  while ((m = DEF_SIG_RE.exec(source)) !== null) {
     defs.push(m[1]!)
   }
   return defs
+}
+
+/**
+ * Resolve the zero-arg root entry def of a Sand3D asset (mirrors runner.py):
+ * prefer zero-arg `scene` / `main` / `root`, else first zero-arg top-level def
+ * (never a parameterized helper like `def J(v):` or `def mat_porc(ob):`), else defs[0].
+ */
+export function resolveEntryDef(source: string): string | null {
+  const all: Array<{ name: string; zeroArg: boolean }> = []
+  DEF_SIG_RE.lastIndex = 0
+  let m: RegExpExecArray | null
+  while ((m = DEF_SIG_RE.exec(source)) !== null) {
+    all.push({ name: m[1]!, zeroArg: isCallableZeroArg(m[2] ?? '') })
+  }
+  if (all.length === 0) return null
+  const preferred = all.find((d) => d.zeroArg && PREFERRED_ROOTS.has(d.name))
+  if (preferred) return preferred.name
+  const zeroArg = all.find((d) => d.zeroArg)
+  if (zeroArg) return zeroArg.name
+  return all[0]!.name
 }
 
 export class KitboxStore {
@@ -125,7 +159,7 @@ export class KitboxStore {
       const idx = await this.readIndex()
       const meta: KitboxAssetMeta = {
         slug,
-        entryDef: defs[0]!,
+        entryDef: resolveEntryDef(source) ?? defs[0]!,
         defs,
         tags: (input.tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean),
         ...(input.notes ? { notes: input.notes.trim() } : {}),
@@ -139,10 +173,16 @@ export class KitboxStore {
     })
   }
 
-  async list(tag?: string): Promise<KitboxAssetMeta[]> {
+  async list(tag?: string, opts?: { includePatterns?: boolean }): Promise<KitboxAssetMeta[]> {
     const idx = await this.readIndex()
     const cleanTag = tag?.trim().toLowerCase()
-    return Object.values(idx.assets)
+    const merged = new Map<string, KitboxAssetMeta>()
+    const wantPatterns = cleanTag === 'pattern' || opts?.includePatterns === true
+    if (wantPatterns) {
+      for (const p of BUILTIN_PATTERNS) merged.set(p.meta.slug, p.meta)
+    }
+    for (const a of Object.values(idx.assets)) merged.set(a.slug, a)
+    return Array.from(merged.values())
       .filter((a) => (!cleanTag ? true : a.tags.includes(cleanTag)))
       .sort((a, b) => a.slug.localeCompare(b.slug))
   }
@@ -151,13 +191,16 @@ export class KitboxStore {
     const slug = normalizeSlug(slugRaw)
     const idx = await this.readIndex()
     const meta = idx.assets[slug]
-    if (!meta) return null
-    try {
-      const source = await readFile(this.assetPath(slug), 'utf8')
-      return { meta, source }
-    } catch {
-      return null
+    if (meta) {
+      try {
+        const source = await readFile(this.assetPath(slug), 'utf8')
+        return { meta, source }
+      } catch {
+        return null
+      }
     }
+    const builtin = BUILTIN_PATTERN_MAP.get(slug)
+    return builtin ? { meta: builtin.meta, source: builtin.source } : null
   }
 
   async fork(input: {
@@ -172,11 +215,13 @@ export class KitboxStore {
       const fromSlug = normalizeSlug(input.fromSlug)
       const toSlug = normalizeSlug(input.toSlug)
       const idx = await this.readIndex()
-      const baseMeta = idx.assets[fromSlug]
+      const baseMeta = idx.assets[fromSlug] ?? BUILTIN_PATTERN_MAP.get(fromSlug)?.meta
       if (!baseMeta) {
         throw new Error(`kitbox: source asset "${fromSlug}" not found`)
       }
-      let source = await readFile(this.assetPath(fromSlug), 'utf8')
+      let source = idx.assets[fromSlug]
+        ? await readFile(this.assetPath(fromSlug), 'utf8')
+        : BUILTIN_PATTERN_MAP.get(fromSlug)!.source
       let replacementsApplied = 0
       for (const rep of input.replacements ?? []) {
         if (!rep.find) continue
@@ -201,7 +246,7 @@ export class KitboxStore {
       const nextBbox = input.bboxMm !== undefined ? input.bboxMm : baseMeta.bboxMm
       const meta: KitboxAssetMeta = {
         slug: toSlug,
-        entryDef: defs[0]!,
+        entryDef: resolveEntryDef(source) ?? defs[0]!,
         defs,
         tags: nextTags,
         ...(nextNotes ? { notes: nextNotes } : {}),

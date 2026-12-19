@@ -236,6 +236,7 @@ function parseGlbSummary(input) {
   const nodes = json.nodes ?? [];
   const lightDefs = json.extensions?.KHR_lights_punctual?.lights ?? json.lights ?? [];
   const lights = [];
+  const joints = [];
   const meshLocal = meshes.map((mesh) => {
     let box = null;
     for (const prim of mesh.primitives ?? []) {
@@ -307,12 +308,52 @@ function parseGlbSummary(input) {
         positionMm: [nz(p[0] * 1e3), nz(-p[2] * 1e3), nz(p[1] * 1e3)]
       });
     }
+    if (node.extras?.s3d_joint) {
+      const rawJoints = Array.isArray(node.extras.s3d_joint) ? node.extras.s3d_joint : [node.extras.s3d_joint];
+      const p = transformPoint(world, [0, 0, 0]);
+      const posMm = [nz(p[0] * 1e3), nz(-p[2] * 1e3), nz(p[1] * 1e3)];
+      const nodeName = node.name || `node_${nodeIndex}`;
+      for (const j of rawJoints) {
+        if (!j || typeof j !== "object") continue;
+        const r = j.range ?? j.limits;
+        const range = Array.isArray(r) && r.length >= 2 && Number.isFinite(r[0]) && Number.isFinite(r[1]) ? [nz(r[0]), nz(r[1])] : null;
+        const axis = typeof j.axis === "string" ? j.axis : Array.isArray(j.axis) && j.axis.length >= 3 ? [nz(j.axis[0]), nz(j.axis[1]), nz(j.axis[2])] : null;
+        joints.push({
+          name: typeof j.name === "string" && j.name ? j.name : nodeName,
+          node: nodeName,
+          kind: j.kind ?? j.type ?? null,
+          axis,
+          range,
+          follows: typeof j.follows === "string" ? j.follows : null,
+          ratio: typeof j.ratio === "number" && Number.isFinite(j.ratio) ? nz(j.ratio) : null,
+          positionMm: posMm
+        });
+      }
+    }
     for (const child of node.children ?? []) visit(child, world);
   };
   for (const root of sceneRoots) visit(root, identity());
   let total = null;
   for (const part of parts) total = total ? unionBbox(total, part.bboxMm) : part.bboxMm;
-  return { parts, lights, totalBboxMm: total };
+  const EPS = 1;
+  for (const light of lights) {
+    if (light.type === "directional") continue;
+    const [lx, ly, lz] = light.positionMm;
+    let occluder = null;
+    let bestVol = Infinity;
+    for (const part of parts) {
+      const { min, max } = part.bboxMm;
+      if (lx > min[0] + EPS && lx < max[0] - EPS && ly > min[1] + EPS && ly < max[1] - EPS && lz > min[2] + EPS && lz < max[2] - EPS) {
+        const vol = (max[0] - min[0]) * (max[1] - min[1]) * (max[2] - min[2]);
+        if (vol < bestVol) {
+          bestVol = vol;
+          occluder = part.name;
+        }
+      }
+    }
+    if (occluder) light.occludedBy = occluder;
+  }
+  return { parts, lights, joints, totalBboxMm: total };
 }
 
 // src/core/sidecar.ts
@@ -528,7 +569,7 @@ function createLocalPythonBackend(cfg) {
     },
     renderViews(inputPath, outDir, opts) {
       return renderGlbViews(inputPath, outDir, {
-        ...toSidecar(opts?.timeoutMs ?? Math.max(cfg.timeoutMs, 12e4)),
+        ...toSidecar(opts?.timeoutMs ?? Math.max(cfg.timeoutMs, 18e4)),
         ...opts?.size !== void 0 ? { size: opts.size } : {}
       });
     },
@@ -648,7 +689,7 @@ function createHttpCompilerBackend(cfg) {
       }
     },
     async renderViews(inputPath, outDir, opts) {
-      const timeoutMs = opts?.timeoutMs ?? Math.max(cfg.timeoutMs, 12e4);
+      const timeoutMs = opts?.timeoutMs ?? Math.max(cfg.timeoutMs, 18e4);
       try {
         const raw = await readFile2(inputPath);
         const kind = extname(inputPath).toLowerCase() === ".stl" ? "stl" : "glb";
@@ -779,7 +820,7 @@ function createHttpCompilerBackend(cfg) {
 }
 
 // src/core/store.ts
-import { mkdir as mkdir2, readFile as readFile3, readdir, rename, rm as rm2, stat, writeFile as writeFile3 } from "node:fs/promises";
+import { link, mkdir as mkdir2, readFile as readFile3, readdir, rename, rm as rm2, stat, writeFile as writeFile3 } from "node:fs/promises";
 import { join as join3 } from "node:path";
 var tmpSeq = 0;
 async function atomicWriteFile(path, data) {
@@ -940,6 +981,33 @@ var ProgramStore = class {
     const path = join3(this.dir, "build", name);
     await atomicWriteFile(path, data);
     return path;
+  }
+  /**
+   * Hardlink a build asset from another scene store (zero extra disk bytes on
+   * `save_as` snapshots); falls back to copy if cross-device. Returns true when
+   * the asset existed and was linked/copied.
+   */
+  async linkBuildFileFrom(sourceStore, name) {
+    const src = join3(sourceStore.dir, "build", name);
+    try {
+      await stat(src);
+    } catch {
+      return false;
+    }
+    await mkdir2(join3(this.dir, "build"), { recursive: true });
+    const dst = join3(this.dir, "build", name);
+    const tmp = `${dst}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
+    try {
+      await link(src, tmp);
+      await rename(tmp, dst);
+      return true;
+    } catch {
+      await rm2(tmp, { force: true }).catch(() => void 0);
+      const data = await sourceStore.readBuildFile(name);
+      if (!data) return false;
+      await this.writeBuildFile(name, data);
+      return true;
+    }
   }
   async readBuild() {
     return this.readBuildFile("asset.glb");
@@ -1612,6 +1680,30 @@ function spliceContextDraft(currentSource, defName, draftedProgram) {
   }
   return draftedProgram;
 }
+function lintRussianDollStructure(source, parts) {
+  const warnings = [];
+  const spans = partSpans(source);
+  const counts = /* @__PURE__ */ new Map();
+  for (const s of spans) counts.set(s.name, (counts.get(s.name) ?? 0) + 1);
+  const dupDefs = Array.from(counts.entries()).filter(([, n]) => n > 1).map(([name, n]) => `${name} (x${n})`);
+  if (dupDefs.length > 0) {
+    warnings.push(`duplicate top-level def(s): ${dupDefs.join(", ")} \u2014 remove shadowed copies`);
+  }
+  if (parts && parts.length > 40 && spans.length <= 1) {
+    warnings.push(
+      `flat monolith: ${parts.length} parts in ${spans.length} def \u2014 split into Russian-Doll sub-assembly defs returning s3d.group(...)`
+    );
+  }
+  if (parts && parts.length > 0) {
+    const suffixed = parts.filter((p) => /\.\d{3}$/.test(p.name));
+    if (suffixed.length >= 6) {
+      warnings.push(
+        `${suffixed.length} auto-suffixed duplicate node names (.001/.002/\u2026) \u2014 give distinct part names for clean @part targeting`
+      );
+    }
+  }
+  return warnings;
+}
 
 // src/core/reference.ts
 function toSand3d(v) {
@@ -1753,6 +1845,25 @@ function stageGridMetrics(size) {
   const divisions = Math.round(extent / cell);
   return { size: extent, divisions, cell };
 }
+function normalizeGltfDirectionalIntensity(rawLux) {
+  if (!Number.isFinite(rawLux) || rawLux <= 0) return 0;
+  if (rawLux <= 6) return Math.min(rawLux, 4.5);
+  return Math.min(5, 3 + Math.log10(rawLux / 6 + 1) * 0.6);
+}
+function normalizeGltfPointIntensityForMmStage(rawCandela) {
+  if (!Number.isFinite(rawCandela) || rawCandela <= 0) return 0;
+  return rawCandela * MM_PER_M * MM_PER_M;
+}
+function stageShadowFrustum(size) {
+  const diag = Math.max(Math.hypot(size[0], size[1], size[2]), 10);
+  return {
+    halfExtent: Math.max(diag * 0.65, 25),
+    near: Math.max(diag * 0.05, 1),
+    far: Math.max(diag * 4.5, 200),
+    bias: -3e-4,
+    normalBias: Math.max(diag * 15e-4, 0.2)
+  };
+}
 
 // src/core/build-cache.ts
 import { createHash } from "node:crypto";
@@ -1852,7 +1963,7 @@ var SECTIONS = {
 - Shines along its own -Z; orient with at(..., rx=..., ry=..., rz=...). Hang inside group/assembly like a part.
 - kind='point' \u2014 uses lm= (lumens, default 800; 250 small lamp). Do NOT pass lux=.
 - kind='spot'  \u2014 uses lm= (default 800), angle= (cone degrees 1..179, default 45), blend= (0..1, default 0.15).
-- kind='sun'   \u2014 uses lux= (default 100_000 noon; NOT lm=!), angle= (0.53 default, 0 sharp). Only rotation matters.
+- kind='sun'   \u2014 uses lux= (studio scenes: 1.5..4.0; outdoor bright: 4..8; sand3d default 100_000 is raw physical noon lux \u2014 NEVER use 100_000 in studio scenes or it clips to white! NEVER pass lm=), angle= (0.53 default, 0 sharp). Only rotation matters.
 - kind='ambient' \u2014 uses lux= (default 10_000); exported in USD, omitted in GLB.
 - shadow=False makes a fill light.`,
   joints: `## Joints & Posing (Articulated Assemblies)
@@ -1888,7 +1999,7 @@ def terrain():
 \`\`\``,
   water: `## Water Meta-Pattern (s3d.waves + Transmission/Absorption)
 - waves(wavelength, direction=None, centers=None, sharpness=0, spread=0, decay=None, phase=0, seed=0)
-  - Returns a bounded height-field callable in local XY (values in [-1, 1]); direction/phase/spread in degrees, sharpness in [0, 1].
+  - Returns a bounded height-field callable \`w(x, y, z)\` (3 positional args!) in local mm (values in [-1, 1]); direction/phase/spread in degrees, sharpness in [0, 1].
 - Starter snippet (water sheet with directional swell):
 \`\`\`python
 def water():
@@ -1896,7 +2007,7 @@ def water():
     w1 = s3d.waves(wavelength=9_000, direction=25, sharpness=0.35, spread=18, seed=3)
     w2 = s3d.waves(wavelength=3_200, direction=-40, sharpness=0.2, spread=25, seed=7)
     def swell(x, y, z):
-        return np.clip(0.7 * w1(x, y) + 0.3 * w2(x, y), -1.0, 1.0)
+        return np.clip(0.7 * w1(x, y, z) + 0.3 * w2(x, y, z), -1.0, 1.0)
     s3d.displace(sheet, amount=350, size=3_000, noise=swell, direction="+Z", faces="top", step=2_500)
     s3d.material(sheet, "water", color="#1b5e7a", roughness=0.08, opacity=0.85, transmission=0.75, ior=1.333, absorb="#0f3d52", absorb_distance=3_000)
     return s3d.group("water_group", sheet)
@@ -1954,8 +2065,11 @@ export {
   generateDraft,
   getSprueApiRef,
   guardProgram,
+  lintRussianDollStructure,
   listParts,
   looksLikeSand3d,
+  normalizeGltfDirectionalIntensity,
+  normalizeGltfPointIntensityForMmStage,
   parseGlbSummary,
   partSpans,
   patchPartSource,
@@ -1968,6 +2082,7 @@ export {
   spliceContextDraft,
   stageFrameMetrics,
   stageGridMetrics,
+  stageShadowFrustum,
   stripCodeFences,
   toSand3d
 };

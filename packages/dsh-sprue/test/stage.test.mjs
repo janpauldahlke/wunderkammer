@@ -6,7 +6,14 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-const { MM_PER_M, stageFrameMetrics, stageGridMetrics } = await import(
+const {
+  MM_PER_M,
+  normalizeGltfDirectionalIntensity,
+  normalizeGltfPointIntensityForMmStage,
+  stageFrameMetrics,
+  stageGridMetrics,
+  stageShadowFrustum,
+} = await import(
   new URL('../lib/core.mjs', import.meta.url).href
 )
 
@@ -80,4 +87,25 @@ test('H2 + Sprint B: stageGridMetrics scales cell by power-of-10 decades and bou
     assert.ok(m.divisions >= 10 && m.divisions <= 100, `dim=${dim}: divisions=${m.divisions} out of [10, 100]`)
     assert.equal(m.size, m.cell * m.divisions, `dim=${dim}: size must equal cell * divisions`)
   }
+})
+
+test('Sprint C: GLB light unit normalization prevents whiteout & mm-stage 1e6 point attenuation', () => {
+  assert.equal(normalizeGltfDirectionalIntensity(0), 0)
+  assert.equal(normalizeGltfDirectionalIntensity(2.8), 2.8)
+  // Raw lux (e.g. 70 lux owl or 100,000 noon sun) compresses into [3.0, 5.0] instead of clipping to white
+  const owl = normalizeGltfDirectionalIntensity(70)
+  assert.ok(owl >= 3.0 && owl <= 5.0, `70 lux -> ${owl}`)
+  const noon = normalizeGltfDirectionalIntensity(100_000)
+  assert.ok(noon >= 3.0 && noon <= 5.0, `100k lux -> ${noon}`)
+  assert.ok(noon >= owl)
+
+  // PointLight candela scales by MM_PER_M^2 (1e6) to counter mm-stage decay=2 attenuation
+  assert.equal(normalizeGltfPointIntensityForMmStage(100), 100 * MM_PER_M * MM_PER_M)
+  assert.equal(normalizeGltfPointIntensityForMmStage(0), 0)
+
+  // Shadow frustum scales cleanly from 60 mm part to 50 m forest
+  const small = stageShadowFrustum([60, 40, 12])
+  const large = stageShadowFrustum([50_000, 12_000, 50_000])
+  assert.ok(small.halfExtent >= 25 && small.normalBias >= 0.2)
+  assert.ok(large.halfExtent > 40_000 && large.far > 200_000 && large.normalBias > 50)
 })

@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-const { KitboxStore, normalizeSlug } = await import(new URL('../lib/core.mjs', import.meta.url).href)
+const { KitboxStore, normalizeSlug, resolveEntryDef } = await import(new URL('../lib/core.mjs', import.meta.url).href)
 const hostMod = await import(new URL('../lib/index.js', import.meta.url).href)
 
 const dirs = []
@@ -33,6 +33,55 @@ test('KitboxStore save/list/get/remove lifecycle and slug validation', async () 
   assert.equal(await store.remove('lamp_post_'), true)
   assert.equal((await store.list()).length, 0)
   assert.throws(() => normalizeSlug('123bad'), /invalid asset slug/)
+})
+
+test('resolveEntryDef skips parameterized helpers and prefers zero-arg scene()/root', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kitbox-root-'))
+  dirs.push(dir)
+  const store = new KitboxStore(dir)
+  const src = [
+    'import sand3d as s3d',
+    '',
+    'def J(v):',
+    '    return v * 2',
+    '',
+    'def mat_porc(ob, color="#eee"):',
+    '    return s3d.material(ob, "ceramic", color=color)',
+    '',
+    'def scene():',
+    '    b = s3d.box("body", J(50), 100, 100)',
+    '    mat_porc(b)',
+    '    return s3d.group("fig", b)',
+    '',
+  ].join('\n')
+  assert.equal(resolveEntryDef(src), 'scene')
+  const saved = await store.save({ slug: 'human_v3_bigtoe', source: src })
+  assert.equal(saved.entryDef, 'scene')
+})
+
+test('Sprint C: curated built-in meta-patterns are discoverable via tag="pattern", get, and fork', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kitbox-pat-'))
+  dirs.push(dir)
+  const store = new KitboxStore(dir)
+  // Vault stays clean by default
+  assert.equal((await store.list()).length, 0)
+  // Curated starter patterns appear on tag="pattern"
+  const pats = await store.list('pattern')
+  assert.ok(pats.length >= 4)
+  assert.ok(pats.some((p) => p.slug === 'pattern_terrain_ridged'))
+  assert.ok(pats.some((p) => p.slug === 'pattern_water_surface'))
+  assert.ok(pats.some((p) => p.slug === 'pattern_russian_doll_building'))
+  assert.ok(pats.some((p) => p.slug === 'pattern_fk_figure_rig'))
+  // Direct get + fork from built-in pattern works without polluting disk until forked
+  const water = await store.get('pattern_water_surface')
+  assert.ok(water && water.source.includes('w1(x, y, z)'))
+  const forked = await store.fork({
+    fromSlug: 'pattern_water_surface',
+    toSlug: 'harbor_sea',
+    replacements: [{ find: '#1b5e7a', replace: '#0d4a6b' }],
+  })
+  assert.equal(forked.meta.slug, 'harbor_sea')
+  assert.ok(forked.source.includes('#0d4a6b'))
 })
 
 test('dsh-kitbox host registers 7 tools + 3 routes, stashes from sprue peer, forks variants, and loads back onto sprue', async () => {

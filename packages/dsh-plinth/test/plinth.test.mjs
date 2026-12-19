@@ -131,6 +131,29 @@ test('Sprint B: composeSceneProgram namespaces colliding module-level constants 
   assert.ok(!composed.source.includes('\nCLAY = '), 'no un-namespaced module-level CLAY left')
 })
 
+test('Sprint C: composeSceneProgram heals legacy Kitbox entryDef pointing at parameterized helper', () => {
+  const legacyAsset = {
+    slug: 'human_v3_bigtoe',
+    entryDef: 'J', // legacy buggy entryDef captured from defs[0]
+    source: [
+      'import sand3d as s3d',
+      '',
+      'def J(v):',
+      '    return v * 2',
+      '',
+      'def scene():',
+      '    return s3d.box("body", J(50), 100, 100)',
+      '',
+    ].join('\n'),
+  }
+  const composed = composeSceneProgram({
+    assets: [legacyAsset],
+    placements: [{ asset: 'human_v3_bigtoe', x: 0, y: 0 }],
+  })
+  assert.ok(composed.source.includes('kb_human_v3_bigtoe__scene()'))
+  assert.ok(!composed.source.includes('kb_human_v3_bigtoe__J()'))
+})
+
 test('dsh-plinth host wires kitbox -> compose -> sprue.patch', async () => {
   const tools = []
   let patchedSource = ''

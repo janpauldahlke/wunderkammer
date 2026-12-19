@@ -68,7 +68,7 @@ var SECTIONS = {
 - Shines along its own -Z; orient with at(..., rx=..., ry=..., rz=...). Hang inside group/assembly like a part.
 - kind='point' \u2014 uses lm= (lumens, default 800; 250 small lamp). Do NOT pass lux=.
 - kind='spot'  \u2014 uses lm= (default 800), angle= (cone degrees 1..179, default 45), blend= (0..1, default 0.15).
-- kind='sun'   \u2014 uses lux= (default 100_000 noon; NOT lm=!), angle= (0.53 default, 0 sharp). Only rotation matters.
+- kind='sun'   \u2014 uses lux= (studio scenes: 1.5..4.0; outdoor bright: 4..8; sand3d default 100_000 is raw physical noon lux \u2014 NEVER use 100_000 in studio scenes or it clips to white! NEVER pass lm=), angle= (0.53 default, 0 sharp). Only rotation matters.
 - kind='ambient' \u2014 uses lux= (default 10_000); exported in USD, omitted in GLB.
 - shadow=False makes a fill light.`,
   joints: `## Joints & Posing (Articulated Assemblies)
@@ -104,7 +104,7 @@ def terrain():
 \`\`\``,
   water: `## Water Meta-Pattern (s3d.waves + Transmission/Absorption)
 - waves(wavelength, direction=None, centers=None, sharpness=0, spread=0, decay=None, phase=0, seed=0)
-  - Returns a bounded height-field callable in local XY (values in [-1, 1]); direction/phase/spread in degrees, sharpness in [0, 1].
+  - Returns a bounded height-field callable \`w(x, y, z)\` (3 positional args!) in local mm (values in [-1, 1]); direction/phase/spread in degrees, sharpness in [0, 1].
 - Starter snippet (water sheet with directional swell):
 \`\`\`python
 def water():
@@ -112,7 +112,7 @@ def water():
     w1 = s3d.waves(wavelength=9_000, direction=25, sharpness=0.35, spread=18, seed=3)
     w2 = s3d.waves(wavelength=3_200, direction=-40, sharpness=0.2, spread=25, seed=7)
     def swell(x, y, z):
-        return np.clip(0.7 * w1(x, y) + 0.3 * w2(x, y), -1.0, 1.0)
+        return np.clip(0.7 * w1(x, y, z) + 0.3 * w2(x, y, z), -1.0, 1.0)
     s3d.displace(sheet, amount=350, size=3_000, noise=swell, direction="+Z", faces="top", step=2_500)
     s3d.material(sheet, "water", color="#1b5e7a", roughness=0.08, opacity=0.85, transmission=0.75, ior=1.333, absorb="#0f3d52", absorb_distance=3_000)
     return s3d.group("water_group", sheet)
@@ -533,6 +533,7 @@ function parseGlbSummary(input) {
   const nodes = json.nodes ?? [];
   const lightDefs = json.extensions?.KHR_lights_punctual?.lights ?? json.lights ?? [];
   const lights = [];
+  const joints = [];
   const meshLocal = meshes.map((mesh) => {
     let box = null;
     for (const prim of mesh.primitives ?? []) {
@@ -604,12 +605,52 @@ function parseGlbSummary(input) {
         positionMm: [nz(p[0] * 1e3), nz(-p[2] * 1e3), nz(p[1] * 1e3)]
       });
     }
+    if (node.extras?.s3d_joint) {
+      const rawJoints = Array.isArray(node.extras.s3d_joint) ? node.extras.s3d_joint : [node.extras.s3d_joint];
+      const p = transformPoint(world, [0, 0, 0]);
+      const posMm = [nz(p[0] * 1e3), nz(-p[2] * 1e3), nz(p[1] * 1e3)];
+      const nodeName = node.name || `node_${nodeIndex}`;
+      for (const j of rawJoints) {
+        if (!j || typeof j !== "object") continue;
+        const r = j.range ?? j.limits;
+        const range = Array.isArray(r) && r.length >= 2 && Number.isFinite(r[0]) && Number.isFinite(r[1]) ? [nz(r[0]), nz(r[1])] : null;
+        const axis = typeof j.axis === "string" ? j.axis : Array.isArray(j.axis) && j.axis.length >= 3 ? [nz(j.axis[0]), nz(j.axis[1]), nz(j.axis[2])] : null;
+        joints.push({
+          name: typeof j.name === "string" && j.name ? j.name : nodeName,
+          node: nodeName,
+          kind: j.kind ?? j.type ?? null,
+          axis,
+          range,
+          follows: typeof j.follows === "string" ? j.follows : null,
+          ratio: typeof j.ratio === "number" && Number.isFinite(j.ratio) ? nz(j.ratio) : null,
+          positionMm: posMm
+        });
+      }
+    }
     for (const child of node.children ?? []) visit(child, world);
   };
   for (const root of sceneRoots) visit(root, identity());
   let total = null;
   for (const part of parts) total = total ? unionBbox(total, part.bboxMm) : part.bboxMm;
-  return { parts, lights, totalBboxMm: total };
+  const EPS = 1;
+  for (const light of lights) {
+    if (light.type === "directional") continue;
+    const [lx, ly, lz] = light.positionMm;
+    let occluder = null;
+    let bestVol = Infinity;
+    for (const part of parts) {
+      const { min, max } = part.bboxMm;
+      if (lx > min[0] + EPS && lx < max[0] - EPS && ly > min[1] + EPS && ly < max[1] - EPS && lz > min[2] + EPS && lz < max[2] - EPS) {
+        const vol = (max[0] - min[0]) * (max[1] - min[1]) * (max[2] - min[2]);
+        if (vol < bestVol) {
+          bestVol = vol;
+          occluder = part.name;
+        }
+      }
+    }
+    if (occluder) light.occludedBy = occluder;
+  }
+  return { parts, lights, joints, totalBboxMm: total };
 }
 
 // src/core/sidecar.ts
@@ -825,7 +866,7 @@ function createLocalPythonBackend(cfg) {
     },
     renderViews(inputPath, outDir, opts) {
       return renderGlbViews(inputPath, outDir, {
-        ...toSidecar(opts?.timeoutMs ?? Math.max(cfg.timeoutMs, 12e4)),
+        ...toSidecar(opts?.timeoutMs ?? Math.max(cfg.timeoutMs, 18e4)),
         ...opts?.size !== void 0 ? { size: opts.size } : {}
       });
     },
@@ -945,7 +986,7 @@ function createHttpCompilerBackend(cfg) {
       }
     },
     async renderViews(inputPath, outDir, opts) {
-      const timeoutMs = opts?.timeoutMs ?? Math.max(cfg.timeoutMs, 12e4);
+      const timeoutMs = opts?.timeoutMs ?? Math.max(cfg.timeoutMs, 18e4);
       try {
         const raw = await readFile2(inputPath);
         const kind = extname(inputPath).toLowerCase() === ".stl" ? "stl" : "glb";
@@ -1076,7 +1117,7 @@ function createHttpCompilerBackend(cfg) {
 }
 
 // src/core/store.ts
-import { mkdir as mkdir2, readFile as readFile3, readdir, rename, rm as rm2, stat, writeFile as writeFile3 } from "node:fs/promises";
+import { link, mkdir as mkdir2, readFile as readFile3, readdir, rename, rm as rm2, stat, writeFile as writeFile3 } from "node:fs/promises";
 import { join as join4 } from "node:path";
 var tmpSeq = 0;
 async function atomicWriteFile(path, data) {
@@ -1237,6 +1278,33 @@ var ProgramStore = class {
     const path = join4(this.dir, "build", name2);
     await atomicWriteFile(path, data);
     return path;
+  }
+  /**
+   * Hardlink a build asset from another scene store (zero extra disk bytes on
+   * `save_as` snapshots); falls back to copy if cross-device. Returns true when
+   * the asset existed and was linked/copied.
+   */
+  async linkBuildFileFrom(sourceStore, name2) {
+    const src = join4(sourceStore.dir, "build", name2);
+    try {
+      await stat(src);
+    } catch {
+      return false;
+    }
+    await mkdir2(join4(this.dir, "build"), { recursive: true });
+    const dst = join4(this.dir, "build", name2);
+    const tmp = `${dst}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
+    try {
+      await link(src, tmp);
+      await rename(tmp, dst);
+      return true;
+    } catch {
+      await rm2(tmp, { force: true }).catch(() => void 0);
+      const data = await sourceStore.readBuildFile(name2);
+      if (!data) return false;
+      await this.writeBuildFile(name2, data);
+      return true;
+    }
   }
   async readBuild() {
     return this.readBuildFile("asset.glb");
@@ -1909,6 +1977,30 @@ function spliceContextDraft(currentSource, defName, draftedProgram) {
   }
   return draftedProgram;
 }
+function lintRussianDollStructure(source, parts) {
+  const warnings = [];
+  const spans = partSpans(source);
+  const counts = /* @__PURE__ */ new Map();
+  for (const s of spans) counts.set(s.name, (counts.get(s.name) ?? 0) + 1);
+  const dupDefs = Array.from(counts.entries()).filter(([, n]) => n > 1).map(([name2, n]) => `${name2} (x${n})`);
+  if (dupDefs.length > 0) {
+    warnings.push(`duplicate top-level def(s): ${dupDefs.join(", ")} \u2014 remove shadowed copies`);
+  }
+  if (parts && parts.length > 40 && spans.length <= 1) {
+    warnings.push(
+      `flat monolith: ${parts.length} parts in ${spans.length} def \u2014 split into Russian-Doll sub-assembly defs returning s3d.group(...)`
+    );
+  }
+  if (parts && parts.length > 0) {
+    const suffixed = parts.filter((p) => /\.\d{3}$/.test(p.name));
+    if (suffixed.length >= 6) {
+      warnings.push(
+        `${suffixed.length} auto-suffixed duplicate node names (.001/.002/\u2026) \u2014 give distinct part names for clean @part targeting`
+      );
+    }
+  }
+  return warnings;
+}
 
 // src/core/build-cache.ts
 import { createHash } from "node:crypto";
@@ -2114,12 +2206,14 @@ var SprueService = class {
       }
     }
     const compilerHealth = await this.compiler.health({ probe: opts?.probeProviders });
+    const storage = await this.storageStats().catch(() => null);
     return {
       ok: true,
       plugin: PLUGIN_NAME,
       version: PLUGIN_VERSION,
       activeScene: this.modelId,
       store: storeInfo,
+      ...storage ? { storage } : {},
       compiler: compilerHealth,
       sidecar: {
         pythonBin: this.cfg.pythonBin,
@@ -2148,6 +2242,7 @@ var SprueService = class {
     const hasStl = !hasGlb && await store.hasBuildFile("asset.stl");
     let parts = [];
     let lights = [];
+    let joints = [];
     let totalBboxMm = null;
     let glbKey = null;
     if (hasGlb) {
@@ -2157,6 +2252,7 @@ var SprueService = class {
       if (cacheKey !== null && this.glbSummaryCache !== null && this.glbSummaryCache.key === cacheKey) {
         parts = this.glbSummaryCache.parts;
         lights = this.glbSummaryCache.lights;
+        joints = this.glbSummaryCache.joints;
         totalBboxMm = this.glbSummaryCache.totalBboxMm;
       } else {
         const glb = await store.readBuildFile("asset.glb");
@@ -2165,8 +2261,9 @@ var SprueService = class {
             const summary = (this.deps.parseGlbSummary ?? parseGlbSummary)(glb);
             parts = summary.parts;
             lights = summary.lights ?? [];
+            joints = summary.joints ?? [];
             totalBboxMm = summary.totalBboxMm;
-            if (cacheKey !== null) this.glbSummaryCache = { key: cacheKey, parts, lights, totalBboxMm };
+            if (cacheKey !== null) this.glbSummaryCache = { key: cacheKey, parts, lights, joints, totalBboxMm };
           } catch (err) {
             this.deps.observer?.record("state.glb", err);
           }
@@ -2207,6 +2304,7 @@ var SprueService = class {
       partCount: parts.length,
       parts,
       lights,
+      joints,
       totalBboxMm,
       programChars: program?.source.length ?? 0,
       partsDefined,
@@ -2235,7 +2333,7 @@ var SprueService = class {
     const buildKind = hasGlb ? "glb" : "stl";
     const inputPath = join5(store.buildDir, `asset.${buildKind}`);
     const views = await this.compiler.renderViews(inputPath, store.stillsDir, {
-      timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 12e4)
+      timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 18e4)
     });
     if (!views.ok) {
       return { ok: false, rev: meta.rev, stage: views.stage ?? "render", error: views.error ?? "preview render failed" };
@@ -2296,7 +2394,7 @@ var SprueService = class {
     const buildKind = hasGlb ? "glb" : "stl";
     const inputPath = join5(store.buildDir, `asset.${buildKind}`);
     const views = await this.compiler.renderViews(inputPath, store.stillsDir, {
-      timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 12e4)
+      timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 18e4)
     });
     if (!views.ok) {
       return { ok: false, rev: meta.rev, stage: views.stage ?? "render", error: views.error ?? "pilot render failed" };
@@ -2621,7 +2719,16 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
     }
     await store.writeBuildFile("asset.glb", glb);
     await store.removeBuildFile("asset.stl");
-    return { ok: true, activeScene: this.modelId, rev, parts, totalBboxMm, buildMs };
+    const warnings = lintRussianDollStructure(current.source, parts);
+    return {
+      ok: true,
+      activeScene: this.modelId,
+      rev,
+      parts,
+      totalBboxMm,
+      buildMs,
+      ...warnings.length > 0 ? { warnings } : {}
+    };
   }
   // ----------------------------------------------------------- read / patch
   async readPart(part) {
@@ -2918,10 +3025,8 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
         return { ok: false, activeScene: this.modelId, stage: "store", error: msg(err) };
       }
       const rev = await target.saveProgram(current.source, note ?? `saved from ${fromScene}`);
-      const glb = await curStore.readBuildFile("asset.glb");
-      if (glb) await target.writeBuildFile("asset.glb", glb);
-      const stl = !glb ? await curStore.readBuildFile("asset.stl") : null;
-      if (stl) await target.writeBuildFile("asset.stl", stl);
+      const hasGlb = await target.linkBuildFileFrom(curStore, "asset.glb");
+      const hasStl = !hasGlb ? await target.linkBuildFileFrom(curStore, "asset.stl") : false;
       const switched = opts?.switchTo === true;
       if (switched) {
         this.modelId = id;
@@ -2937,7 +3042,146 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
         activeScene: this.modelId,
         switched,
         rev,
-        hasBuild: Boolean(glb || stl)
+        hasBuild: Boolean(hasGlb || hasStl)
+      };
+    });
+  }
+  /**
+   * Storage telemetry for `<storeDir>`: reports scene count, total bytes,
+   * regenerable cache bytes (GLB/STL builds + PNG stills), source bytes
+   * (`program.py` + `revs/`), and the 5 largest scenes.
+   */
+  async storageStats() {
+    let entries;
+    try {
+      entries = await readdir2(this.cfg.storeDir, { withFileTypes: true });
+    } catch {
+      return { sceneCount: 0, totalBytes: 0, buildBytes: 0, stillsBytes: 0, sourceBytes: 0, topScenes: [] };
+    }
+    let sceneCount = 0;
+    let totalBytes = 0;
+    let buildBytes = 0;
+    let stillsBytes = 0;
+    let sourceBytes = 0;
+    const perScene = [];
+    const sumDir = async (dir) => {
+      let acc = 0;
+      try {
+        const items = await readdir2(dir, { withFileTypes: true });
+        for (const it of items) {
+          if (!it.isFile()) continue;
+          try {
+            acc += (await stat2(join5(dir, it.name))).size;
+          } catch {
+          }
+        }
+      } catch {
+      }
+      return acc;
+    };
+    for (const ent of entries) {
+      if (!ent.isDirectory() || ent.name.startsWith(".")) continue;
+      sceneCount++;
+      const dir = join5(this.cfg.storeDir, ent.name);
+      const b = await sumDir(join5(dir, "build"));
+      const s = await sumDir(join5(dir, "stills"));
+      const r = await sumDir(join5(dir, "revs"));
+      let rootSz = 0;
+      for (const f of ["program.py", "meta.json"]) {
+        try {
+          rootSz += (await stat2(join5(dir, f))).size;
+        } catch {
+        }
+      }
+      const tot = b + s + r + rootSz;
+      buildBytes += b;
+      stillsBytes += s;
+      sourceBytes += r + rootSz;
+      totalBytes += tot;
+      perScene.push({ id: ent.name, totalBytes: tot, buildBytes: b });
+    }
+    perScene.sort((a, b) => b.totalBytes - a.totalBytes);
+    return {
+      sceneCount,
+      totalBytes,
+      buildBytes,
+      stillsBytes,
+      sourceBytes,
+      topScenes: perScene.slice(0, 5)
+    };
+  }
+  /**
+   * Lossless `.dsh` leaf cache hygiene: removes regenerable `build/*.glb`,
+   * `build/*.stl`, and `stills/*.png` from INACTIVE scenes older than
+   * `olderThanDays` (default 3; pass 0 for all inactive scenes) while
+   * preserving 100% of `program.py`, `revs/`, and `meta.json`.
+   */
+  async sweepBuildCache(opts) {
+    return this.withWriteLock(async () => {
+      await this.ensure();
+      const olderThanDays = typeof opts?.olderThanDays === "number" && Number.isFinite(opts.olderThanDays) && opts.olderThanDays >= 0 ? opts.olderThanDays : 3;
+      const dryRun = opts?.dryRun === true;
+      const cutoffMs = Date.now() - olderThanDays * 864e5;
+      let entries;
+      try {
+        entries = await readdir2(this.cfg.storeDir, { withFileTypes: true });
+      } catch {
+        return { ok: true, activeScene: this.modelId, sweptScenes: 0, freedBytes: 0, dryRun };
+      }
+      let sweptScenes = 0;
+      let freedBytes = 0;
+      const sweptIds = [];
+      for (const ent of entries) {
+        if (!ent.isDirectory() || ent.name.startsWith(".") || ent.name === this.modelId) continue;
+        const dir = join5(this.cfg.storeDir, ent.name);
+        let updatedMs = 0;
+        try {
+          const meta = JSON.parse(await readFile4(join5(dir, "meta.json"), "utf8"));
+          const parsed = Date.parse(meta.updatedAt ?? "");
+          updatedMs = Number.isFinite(parsed) ? parsed : (await stat2(dir)).mtimeMs;
+        } catch {
+          try {
+            updatedMs = (await stat2(dir)).mtimeMs;
+          } catch {
+            continue;
+          }
+        }
+        if (olderThanDays > 0 && updatedMs > cutoffMs) continue;
+        let sceneFreed = 0;
+        for (const sub of ["build", "stills"]) {
+          const subDir = join5(dir, sub);
+          let files;
+          try {
+            files = await readdir2(subDir, { withFileTypes: true });
+          } catch {
+            continue;
+          }
+          for (const f of files) {
+            if (!f.isFile()) continue;
+            const p = join5(subDir, f.name);
+            try {
+              const sz = (await stat2(p)).size;
+              if (!dryRun) await rm3(p, { force: true });
+              sceneFreed += sz;
+            } catch {
+            }
+          }
+        }
+        if (sceneFreed > 0) {
+          sweptScenes++;
+          freedBytes += sceneFreed;
+          sweptIds.push(ent.name);
+        }
+      }
+      return {
+        ok: true,
+        activeScene: this.modelId,
+        olderThanDays,
+        dryRun,
+        sweptScenes,
+        freedBytes,
+        freedMb: +(freedBytes / (1024 * 1024)).toFixed(2),
+        sweptIds: sweptIds.slice(0, 20)
       };
     });
   }
@@ -2979,7 +3223,7 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
     let renderError;
     try {
       const views = await this.compiler.renderViews(join5(store.buildDir, `asset.${ext}`), store.stillsDir, {
-        timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 12e4)
+        timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 18e4)
       });
       if (views.ok) stills = views.views ?? [];
       else renderError = views.error ?? `render failed (${views.stage})`;
@@ -3030,7 +3274,7 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
     }
     if (format === "png") {
       const views = await this.compiler.renderViews(inputPath, this.cfg.exportDir, {
-        timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 12e4)
+        timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 18e4)
       });
       if (!views.ok) return { ok: false, stage: views.stage, error: views.error ?? "render failed" };
       return { ok: true, format, paths: views.views ?? [] };
@@ -3074,7 +3318,7 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
       }
       if (format === "png") {
         const views = await this.compiler.renderViews(inputPath, tmpDir, {
-          timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 12e4)
+          timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 18e4)
         });
         if (!views.ok || !views.views?.[0]) {
           return { ok: false, stage: views.stage ?? "render", error: views.error ?? "render failed" };
@@ -3325,14 +3569,14 @@ function buildToolDefs(service, observer) {
     // ── Catalog 2: [sprue · store] — Store & IO (scene lifecycle, persistence & disk exchange) ──
     {
       name: "sprue_scene",
-      description: "[sprue \xB7 store] Manage named workbench scenes: list all scenes, create a fresh empty scene (new), switch to another scene (switch), snapshot the current scene under a new name (save_as \u2014 snapshots and STAYS on the active scene by default; set switchTo=true to switch), or clear the active stage (clear). Shared with the human UI scene switcher.",
+      description: "[sprue \xB7 store] Manage named workbench scenes: list all scenes, create a fresh empty scene (new), switch to another scene (switch), snapshot the current scene under a new name (save_as \u2014 snapshots and STAYS on the active scene by default; set switchTo=true to switch), clear the active stage (clear), or sweep regenerable build/stills caches from inactive scenes (sweep_cache \u2014 lossless, preserves all program.py and revs/). Shared with the human UI scene switcher.",
       parameters: {
         type: "object",
         additionalProperties: false,
         properties: {
           action: {
             type: "string",
-            enum: ["list", "new", "switch", "save_as", "clear"],
+            enum: ["list", "new", "switch", "save_as", "clear", "sweep_cache"],
             description: "Scene operation to perform."
           },
           scene: {
@@ -3350,6 +3594,14 @@ function buildToolDefs(service, observer) {
           expectedScene: {
             type: "string",
             description: "Optional active-scene guard for clear/save_as; refuses if active scene changed."
+          },
+          olderThanDays: {
+            type: "number",
+            description: "For sweep_cache: prune inactive scene build/stills older than N days (default 3; 0 = all inactive scenes)."
+          },
+          dryRun: {
+            type: "boolean",
+            description: "For sweep_cache: preview bytes to be freed without deleting."
           }
         },
         required: ["action"]
@@ -3361,6 +3613,12 @@ function buildToolDefs(service, observer) {
         const expectedScene = strOpt(args.expectedScene);
         if (action === "list") return service.listScenes();
         if (action === "clear") return service.clearScene({ expectedScene });
+        if (action === "sweep_cache") {
+          return service.sweepBuildCache({
+            olderThanDays: typeof args.olderThanDays === "number" ? args.olderThanDays : void 0,
+            dryRun: args.dryRun === true
+          });
+        }
         if (!scene) return { ok: false, stage: "store", error: `scene slug is required for action "${action}"` };
         if (action === "new") return service.newScene(scene);
         if (action === "switch") return service.switchScene(scene);
@@ -3662,6 +3920,11 @@ function buildRouteDefs(service, cfg, observer) {
         let out;
         if (action === "clear") {
           out = await service.clearScene({ expectedScene });
+        } else if (action === "sweep_cache") {
+          out = await service.sweepBuildCache({
+            olderThanDays: typeof body.olderThanDays === "number" ? body.olderThanDays : void 0,
+            dryRun: body.dryRun === true
+          });
         } else if (!scene) {
           out = { ok: false, stage: "store", error: "scene slug is required" };
         } else if (action === "new") {

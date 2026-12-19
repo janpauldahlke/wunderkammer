@@ -302,14 +302,14 @@ function buildToolDefs(service: SprueService, observer: ObserverTracker): ToolDe
     {
       name: 'sprue_scene',
       description:
-        '[sprue · store] Manage named workbench scenes: list all scenes, create a fresh empty scene (new), switch to another scene (switch), snapshot the current scene under a new name (save_as — snapshots and STAYS on the active scene by default; set switchTo=true to switch), or clear the active stage (clear). Shared with the human UI scene switcher.',
+        '[sprue · store] Manage named workbench scenes: list all scenes, create a fresh empty scene (new), switch to another scene (switch), snapshot the current scene under a new name (save_as — snapshots and STAYS on the active scene by default; set switchTo=true to switch), clear the active stage (clear), or sweep regenerable build/stills caches from inactive scenes (sweep_cache — lossless, preserves all program.py and revs/). Shared with the human UI scene switcher.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
           action: {
             type: 'string',
-            enum: ['list', 'new', 'switch', 'save_as', 'clear'],
+            enum: ['list', 'new', 'switch', 'save_as', 'clear', 'sweep_cache'],
             description: 'Scene operation to perform.',
           },
           scene: {
@@ -328,6 +328,14 @@ function buildToolDefs(service: SprueService, observer: ObserverTracker): ToolDe
             type: 'string',
             description: 'Optional active-scene guard for clear/save_as; refuses if active scene changed.',
           },
+          olderThanDays: {
+            type: 'number',
+            description: 'For sweep_cache: prune inactive scene build/stills older than N days (default 3; 0 = all inactive scenes).',
+          },
+          dryRun: {
+            type: 'boolean',
+            description: 'For sweep_cache: preview bytes to be freed without deleting.',
+          },
         },
         required: ['action'],
       },
@@ -339,6 +347,12 @@ function buildToolDefs(service: SprueService, observer: ObserverTracker): ToolDe
           const expectedScene = strOpt(args.expectedScene)
           if (action === 'list') return service.listScenes()
           if (action === 'clear') return service.clearScene({ expectedScene })
+          if (action === 'sweep_cache') {
+            return service.sweepBuildCache({
+              olderThanDays: typeof args.olderThanDays === 'number' ? args.olderThanDays : undefined,
+              dryRun: args.dryRun === true,
+            })
+          }
           if (!scene) return { ok: false, stage: 'store', error: `scene slug is required for action "${action}"` }
           if (action === 'new') return service.newScene(scene)
           if (action === 'switch') return service.switchScene(scene)
@@ -664,6 +678,11 @@ function buildRouteDefs(service: SprueService, cfg: SprueConfig, observer: Obser
         let out: Record<string, unknown>
         if (action === 'clear') {
           out = await service.clearScene({ expectedScene })
+        } else if (action === 'sweep_cache') {
+          out = await service.sweepBuildCache({
+            olderThanDays: typeof body.olderThanDays === 'number' ? body.olderThanDays : undefined,
+            dryRun: body.dryRun === true,
+          })
         } else if (!scene) {
           out = { ok: false, stage: 'store', error: 'scene slug is required' }
         } else if (action === 'new') {

@@ -82,3 +82,51 @@ export function stageGridMetrics(size: [number, number, number]): StageGrid {
   const divisions = Math.round(extent / cell)
   return { size: extent, divisions, cell }
 }
+
+/**
+ * Normalize glTF KHR_lights_punctual DirectionalLight intensity (authored in
+ * raw `lux` by sand3d) into Three.js ACESFilmicToneMapping viewer space.
+ * Studio-range values (<= 6) pass through gently; raw physical noon lux
+ * (e.g. 70 or 100_000) is logarithmically compressed into [3.0, 5.0] so
+ * surfaces never clip to flat white.
+ */
+export function normalizeGltfDirectionalIntensity(rawLux: number): number {
+  if (!Number.isFinite(rawLux) || rawLux <= 0) return 0
+  if (rawLux <= 6) return Math.min(rawLux, 4.5)
+  return Math.min(5.0, 3.0 + Math.log10(rawLux / 6 + 1) * 0.6)
+}
+
+/**
+ * Rescale glTF PointLight / SpotLight candela intensity for the mm stage:
+ * `loadGlb()` scales the metric glTF scene by `MM_PER_M` (1000×), so inverse-
+ * square (`decay = 2`) attenuation drops by `MM_PER_M²` (1e6×) unless
+ * intensity is scaled by the same factor.
+ */
+export function normalizeGltfPointIntensityForMmStage(rawCandela: number): number {
+  if (!Number.isFinite(rawCandela) || rawCandela <= 0) return 0
+  return rawCandela * MM_PER_M * MM_PER_M
+}
+
+export interface StageShadowFrustum {
+  halfExtent: number
+  near: number
+  far: number
+  bias: number
+  normalBias: number
+}
+
+/**
+ * Pure orthographic shadow-camera frustum metrics for a MILLIMETRE-sized stage
+ * bbox. Keeps shadow resolution tight around the model and scales normalBias
+ * with scene diagonal so 60 mm parts and 100 m dioramas both stay acne-free.
+ */
+export function stageShadowFrustum(size: [number, number, number]): StageShadowFrustum {
+  const diag = Math.max(Math.hypot(size[0], size[1], size[2]), 10)
+  return {
+    halfExtent: Math.max(diag * 0.65, 25),
+    near: Math.max(diag * 0.05, 1),
+    far: Math.max(diag * 4.5, 200),
+    bias: -0.0003,
+    normalBias: Math.max(diag * 0.0015, 0.2),
+  }
+}
