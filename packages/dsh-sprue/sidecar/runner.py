@@ -83,6 +83,32 @@ def first_function_def(tree: ast.AST):
     return walk(tree.body)
 
 
+def _is_zero_arg_callable(fn: ast.FunctionDef) -> bool:
+    """True when fn() can be called with zero arguments (all params have defaults)."""
+    a = fn.args
+    required_pos = len(a.posonlyargs) + len(a.args) - len(a.defaults)
+    required_kw = sum(1 for d in a.kw_defaults if d is None)
+    return required_pos <= 0 and required_kw == 0
+
+
+def resolve_entry_def(tree: ast.AST):
+    """Resolve the root entry FunctionDef by priority:
+    1. top-level `def scene()`
+    2. top-level `def main()`
+    3. first zero-arg-callable top-level FunctionDef (all params have defaults)
+    4. fallback: first FunctionDef in source order (for explicit error reporting)
+    """
+    top_defs = [n for n in getattr(tree, "body", []) if isinstance(n, ast.FunctionDef)]
+    for preferred in ("scene", "main"):
+        for fn in top_defs:
+            if fn.name == preferred:
+                return fn
+    for fn in top_defs:
+        if _is_zero_arg_callable(fn):
+            return fn
+    return first_function_def(tree)
+
+
 def _program_frame(exc: BaseException, program_path: pathlib.Path) -> dict:
     """Return deepest traceback frame belonging to program.py ({line, def})."""
     target = str(program_path)
@@ -157,11 +183,15 @@ def main(argv: list[str]) -> int:
         return 3
     t_exec_done = time.perf_counter()
 
-    # 5. auto-call the first FunctionDef
-    func = first_function_def(tree)
+    # 5. auto-call the resolved root entry FunctionDef
+    func = resolve_entry_def(tree)
     if func is None:
         print(json.dumps({"ok": False, "stage": "build",
-                          "error": "no FunctionDef found in program; runner cannot auto-call a root"}))
+                          "error": "no FunctionDef found in program; define a zero-arg entry function (e.g. def scene():) returning the root object"}))
+        return 3
+    if not _is_zero_arg_callable(func):
+        print(json.dumps({"ok": False, "stage": "build",
+                          "error": f"{func.name}() requires arguments; runner expects a zero-arg entry function (e.g. def scene(): or def main():) returning the root object"}))
         return 3
     try:
         root = namespace[func.name]()
@@ -173,7 +203,7 @@ def main(argv: list[str]) -> int:
         return 3
     if root is None:
         print(json.dumps({"ok": False, "stage": "build",
-                          "error": f"{func.name}() returned None; the first FunctionDef must return the root object"}))
+                          "error": f"{func.name}() returned None; the entry function must return the root object"}))
         return 3
     t_build_done = time.perf_counter()
 

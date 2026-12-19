@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -133,4 +134,32 @@ test('timeout kills the child and reports the timeout stage', async () => {
   assert.equal(r.stage, 'timeout')
   assert.equal(r.exitCode, null)
   assert.ok(killed, 'child was killed')
+})
+
+test('Sprint B: runner.py resolve_entry_def prioritizes scene() -> main() -> first zero-arg def', () => {
+  const sidecarDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'sidecar')
+  const py = [
+    'import ast, json, sys',
+    `sys.path.insert(0, ${JSON.stringify(sidecarDir)})`,
+    'import runner',
+    'cases = {',
+    '  "helper_above_scene": "def stone(name, d, mat):\\n    pass\\ndef scene():\\n    pass\\n",',
+    '  "helper_above_main": "def stone(name, d):\\n    pass\\ndef main():\\n    pass\\n",',
+    '  "scene_beats_main": "def main():\\n    pass\\ndef scene():\\n    pass\\n",',
+    '  "zero_arg_after_helper": "def stone(name, d):\\n    pass\\ndef lantern(h=200):\\n    pass\\n",',
+    '  "only_required_args": "def stone(name, d):\\n    pass\\n",',
+    '}',
+    'out = {}',
+    'for k, src in cases.items():',
+    '  fn = runner.resolve_entry_def(ast.parse(src))',
+    '  out[k] = [fn.name if fn else None, runner._is_zero_arg_callable(fn) if fn else False]',
+    'print(json.dumps(out))',
+  ].join('\n')
+  const raw = execFileSync('python3', ['-B', '-c', py], { encoding: 'utf8' })
+  const res = JSON.parse(raw)
+  assert.deepEqual(res.helper_above_scene, ['scene', true])
+  assert.deepEqual(res.helper_above_main, ['main', true])
+  assert.deepEqual(res.scene_beats_main, ['scene', true])
+  assert.deepEqual(res.zero_arg_after_helper, ['lantern', true])
+  assert.deepEqual(res.only_required_args, ['stone', false])
 })

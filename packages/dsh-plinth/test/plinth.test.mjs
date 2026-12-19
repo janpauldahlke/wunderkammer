@@ -86,6 +86,51 @@ test('composeSceneProgram hoists safe extra imports and normalizes conflicting f
   assert.ok(!composed.source.includes('smooth=False'))
 })
 
+test('Sprint B: composeSceneProgram namespaces colliding module-level constants across forked assets', () => {
+  const catGold = {
+    slug: 'cat_gold',
+    entryDef: 'cat',
+    source: [
+      'import sand3d as s3d',
+      'CLAY = "#d4a24c"',
+      'color = "#111111"',
+      '',
+      'def cat():',
+      '    b = s3d.sphere("body", 120)',
+      '    s3d.material(b, "ceramic", color=CLAY)',
+      '    return s3d.group("cat", b)',
+      '',
+    ].join('\n'),
+  }
+  const catJade = {
+    slug: 'cat_jade',
+    entryDef: 'cat',
+    source: [
+      'import sand3d as s3d',
+      'CLAY = "#3a7d5c"',
+      '',
+      'def cat():',
+      '    b = s3d.sphere("body", 120)',
+      '    s3d.material(b, "ceramic", color=CLAY)',
+      '    return s3d.group("cat", b)',
+      '',
+    ].join('\n'),
+  }
+
+  const composed = composeSceneProgram({
+    assets: [catGold, catJade],
+    placements: [
+      { asset: 'cat_gold', x: -200, y: 0 },
+      { asset: 'cat_jade', x: 200, y: 0 },
+    ],
+  })
+  assert.ok(composed.source.includes('kb_cat_gold__CLAY = "#d4a24c"'))
+  assert.ok(composed.source.includes('kb_cat_jade__CLAY = "#3a7d5c"'))
+  assert.ok(composed.source.includes('color=kb_cat_gold__CLAY'), 'kwarg key `color=` preserved while value is namespaced')
+  assert.ok(composed.source.includes('color=kb_cat_jade__CLAY'))
+  assert.ok(!composed.source.includes('\nCLAY = '), 'no un-namespaced module-level CLAY left')
+})
+
 test('dsh-plinth host wires kitbox -> compose -> sprue.patch', async () => {
   const tools = []
   let patchedSource = ''
