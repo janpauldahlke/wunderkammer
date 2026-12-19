@@ -21,6 +21,7 @@ var REEL_API_TOPICS = [
   "verbs",
   "keyframes",
   "couple",
+  "stopmotion",
   "camera",
   "joints",
   "preview",
@@ -43,6 +44,7 @@ Clone shortcut: pass cloneFrom: "trailer" on reel_direct (or call reel_clone) to
   - Supports single transitions, keyframe arrays (keys), AND rhythmic oscillation (wave). See topic "keyframes" & "joints".
 - pose_frame (whole-body): { target/actor, frames?: [{ t, joints: { shortOrFullJoint: deg }, ease? }], OR single-frame t + joints: { ... }, footContact?, groundClamp? }
 - couple_orbit (alias: couple): Shared moving/spinning virtual pivot for 2 coupled partners (waltz, twirl, dip, lift). See topic "couple".
+- swap (stop-motion replacement animation): { target, variants: ["v1","v2",...], mode?: "exclusive"|"cumulative", fps?, stepS?, stepBeats?, loop?, swapKeys?: [[tS, variantOrIdx], ...] }. See topic "stopmotion".
 - look_at: { aimAt: actor|[x,y,z] } \u2014 continuously aims target toward aimAt's live evaluated world center.
 - light_cue: { target: lightName, intensity?: number|[start,end], color?: '#rrggbb'|['#a','#b'], flicker?: { amp, periodS }, ease? }
 - attach: { target: childActor, parent: parentActor, t?: [t0, t1] } \u2014 full rigid parent-child lock (inherits parent translation AND rotation around parent pivot).`,
@@ -119,6 +121,31 @@ Fields:
   - footContact: true / groundClamp: true keeps leader/grounded feet planted on z=0.
   - allowContact: true (default) suppresses benign partner-hold collision noise in reel_check.
   - handLink: { from: "man_hand_l", to: "woman_hand_r", maxDriftMm: 120 } \u2014 reel_check measures real world hand distance across the window and flags hand_drift if they separate!`,
+  stopmotion: `## Stop-Motion Master Tick (stepFps), Musical Beat Sync (bpm) & Replacement swap
+Give any diorama tactile claymation / Laika / model-kit stop-motion feel with 100% atomic tick sync across actors, joints, swaps, lights, and cameras:
+
+1. Master Stop-Motion Tick on reel_direct:
+   - stepFps: 12 ("on twos", classic Wallace & Gromit / Fantastic Mr. Fox), 8, 6, or 24; omit or set 0/null for smooth 60 FPS.
+   - All actors, joints, cameras, lights, and swap frames quantize to the EXACT same tick (tTick = floor(tS * stepFps) / stepFps) using discrete stepped holds (zero sub-frame slerp drift!).
+   - Optional handmade puppet micro-life: jitterMm (e.g. 1.2) and jitterDeg (e.g. 0.4) \u2014 deterministic per (actor, tickIndex) so playback, reel_check, and Blender reel_preview match 1:1.
+
+2. Musical / Clockwork Beat Sync:
+   - Set bpm (e.g. 120 \u2192 0.5 s/beat) and beatsPerBar (e.g. 3 for 3/4 waltz, 4 for march) on reel_direct.
+   - Any cue can specify beats: [startBeat, endBeat] (or scalar beat for pose_frame) instead of t, and periodBeats (e.g. periodBeats: 3 for 1 full waltz bar) instead of periodS on pose waves, bob, and light flicker!
+   - Camera shots in reel_camera also accept beats: [startBeat, endBeat].
+
+3. Replacement-Animation swap verb (Laika / Coraline flipbook & kit-assembly timelapses):
+\`\`\`json
+// Exclusive replacement faces / swirling cloth / flames (1 visible at a time):
+{ "id": "face_swaps", "target": "woman", "verb": "swap", "variants": ["face_calm", "face_smile", "face_gasp"], "swapKeys": [[0, "face_calm"], [12, "face_smile"], [36, "face_gasp"]] }
+
+// Cyclic flipbook synced to stepFps or stepBeats:
+{ "id": "skirt_flutter", "target": "woman", "verb": "swap", "variants": ["skirt_a", "skirt_b", "skirt_c"], "fps": 8, "loop": true }
+
+// Cumulative stop-motion kit-assembly timelapse (builds piece-by-piece on the tick!):
+{ "id": "build_kit", "target": "lighthouse", "verb": "swap", "mode": "cumulative", "variants": ["base", "tower", "gallery", "lantern", "dome"], "stepBeats": 2 }
+\`\`\`
+- Hidden variants are excluded from reel_check collisions/grounding and hidden in BOTH Three.js ReelStage and Blender reel_preview!`,
   camera: `## reel_camera \u2014 Subject-Relative Cinematography
 Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" default, or "replace").
 - subject: actor name, "__scene__" (whole diorama), or world [x, y, z] mm. Optional endSubject pans/tracks from subject \u2192 endSubject.
@@ -666,6 +693,11 @@ var ReelStore = class {
         name: reelName,
         durationS: typeof parsed.durationS === "number" && parsed.durationS > 0 ? parsed.durationS : DEFAULT_DURATION_S,
         loop: typeof parsed.loop === "boolean" ? parsed.loop : true,
+        ...typeof parsed.stepFps === "number" && parsed.stepFps > 0 ? { stepFps: parsed.stepFps } : {},
+        ...typeof parsed.bpm === "number" && parsed.bpm > 0 ? { bpm: parsed.bpm } : {},
+        ...typeof parsed.beatsPerBar === "number" && parsed.beatsPerBar > 0 ? { beatsPerBar: parsed.beatsPerBar } : {},
+        ...typeof parsed.jitterMm === "number" && parsed.jitterMm > 0 ? { jitterMm: parsed.jitterMm } : {},
+        ...typeof parsed.jitterDeg === "number" && parsed.jitterDeg > 0 ? { jitterDeg: parsed.jitterDeg } : {},
         cues: Array.isArray(parsed.cues) ? parsed.cues : [],
         shots: Array.isArray(parsed.shots) ? parsed.shots : [],
         updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : (/* @__PURE__ */ new Date()).toISOString()
@@ -683,6 +715,11 @@ var ReelStore = class {
       name: validName,
       durationS: Number.isFinite(spec.durationS) && spec.durationS > 0 ? spec.durationS : DEFAULT_DURATION_S,
       loop: typeof spec.loop === "boolean" ? spec.loop : true,
+      ...typeof spec.stepFps === "number" && Number.isFinite(spec.stepFps) && spec.stepFps > 0 ? { stepFps: Math.max(1, Math.min(60, spec.stepFps)) } : {},
+      ...typeof spec.bpm === "number" && Number.isFinite(spec.bpm) && spec.bpm > 0 ? { bpm: Math.max(20, Math.min(300, spec.bpm)) } : {},
+      ...typeof spec.beatsPerBar === "number" && Number.isFinite(spec.beatsPerBar) && spec.beatsPerBar > 0 ? { beatsPerBar: Math.max(1, Math.min(16, Math.trunc(spec.beatsPerBar))) } : {},
+      ...typeof spec.jitterMm === "number" && Number.isFinite(spec.jitterMm) && spec.jitterMm > 0 ? { jitterMm: Math.min(50, spec.jitterMm) } : {},
+      ...typeof spec.jitterDeg === "number" && Number.isFinite(spec.jitterDeg) && spec.jitterDeg > 0 ? { jitterDeg: Math.min(15, spec.jitterDeg) } : {},
       cues: Array.isArray(spec.cues) ? spec.cues : [],
       shots: Array.isArray(spec.shots) ? spec.shots : [],
       updatedAt: (/* @__PURE__ */ new Date()).toISOString()
@@ -699,6 +736,11 @@ var ReelStore = class {
       current = {
         ...current,
         durationS: src.durationS,
+        stepFps: src.stepFps,
+        bpm: src.bpm,
+        beatsPerBar: src.beatsPerBar,
+        jitterMm: src.jitterMm,
+        jitterDeg: src.jitterDeg,
         cues: src.cues.map((c) => structuredClone(c))
       };
     }
@@ -707,6 +749,29 @@ var ReelStore = class {
     }
     if (typeof input.loop === "boolean") {
       current.loop = input.loop;
+    }
+    if (input.stepFps === null || input.stepFps === 0) {
+      delete current.stepFps;
+    } else if (typeof input.stepFps === "number" && Number.isFinite(input.stepFps) && input.stepFps > 0) {
+      current.stepFps = input.stepFps;
+    }
+    if (input.bpm === null || input.bpm === 0) {
+      delete current.bpm;
+    } else if (typeof input.bpm === "number" && Number.isFinite(input.bpm) && input.bpm > 0) {
+      current.bpm = input.bpm;
+    }
+    if (input.beatsPerBar === null || input.beatsPerBar === 0) {
+      delete current.beatsPerBar;
+    } else if (typeof input.beatsPerBar === "number" && Number.isFinite(input.beatsPerBar) && input.beatsPerBar > 0) {
+      current.beatsPerBar = input.beatsPerBar;
+    }
+    if (typeof input.jitterMm === "number" && Number.isFinite(input.jitterMm)) {
+      if (input.jitterMm <= 0) delete current.jitterMm;
+      else current.jitterMm = input.jitterMm;
+    }
+    if (typeof input.jitterDeg === "number" && Number.isFinite(input.jitterDeg)) {
+      if (input.jitterDeg <= 0) delete current.jitterDeg;
+      else current.jitterDeg = input.jitterDeg;
     }
     const mode = input.mode ?? "merge";
     if (mode === "replace") {
@@ -749,6 +814,11 @@ var ReelStore = class {
       name: toName,
       durationS: typeof input.durationS === "number" && Number.isFinite(input.durationS) && input.durationS > 0 ? input.durationS : src.durationS,
       loop: typeof input.loop === "boolean" ? input.loop : src.loop,
+      ...src.stepFps ? { stepFps: src.stepFps } : {},
+      ...src.bpm ? { bpm: src.bpm } : {},
+      ...src.beatsPerBar ? { beatsPerBar: src.beatsPerBar } : {},
+      ...src.jitterMm ? { jitterMm: src.jitterMm } : {},
+      ...src.jitterDeg ? { jitterDeg: src.jitterDeg } : {},
       cues: includeCues ? src.cues.map((c) => structuredClone(c)) : dstExisting.cues,
       shots: includeShots ? src.shots.map((s) => structuredClone(s)) : dstExisting.shots,
       updatedAt: (/* @__PURE__ */ new Date()).toISOString()
@@ -807,6 +877,33 @@ var ReelStore = class {
 };
 
 // src/core/kinematics.ts
+function beatToSeconds(beat, bpm) {
+  return nz(beat * 60 / Math.max(1, bpm));
+}
+function quantizeReelTime(spec, rawTS) {
+  const durationS = Math.max(0.1, spec.durationS);
+  if (typeof spec.stepFps === "number" && Number.isFinite(spec.stepFps) && spec.stepFps > 0) {
+    const stepFps = Math.max(1, Math.min(60, spec.stepFps));
+    const clamped = Math.max(0, Math.min(durationS, rawTS));
+    const tickIndex = Math.floor(clamped * stepFps + 1e-9);
+    const tS = Math.min(durationS, tickIndex / stepFps);
+    return { tS: nz(tS), tickIndex, stepFps };
+  }
+  return { tS: nz(rawTS), tickIndex: null, stepFps: null };
+}
+function deterministicJitter(seedKey) {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < seedKey.length; i++) {
+    h ^= seedKey.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  h ^= h >>> 16;
+  h = Math.imul(h, 2246822507) >>> 0;
+  h ^= h >>> 13;
+  h = Math.imul(h, 3266489909) >>> 0;
+  h ^= h >>> 16;
+  return nz(h / 4294967295 * 2 - 1);
+}
 var FOOT_NAME_RE = /(?:^|[_/-])(foot|feet|shoe|boot|sole|heel|toe)(?:$|[_/-]|[lr0-9])/i;
 function isFootNodeName(nodeName) {
   return FOOT_NAME_RE.test(nodeName);
@@ -965,13 +1062,55 @@ function resolveAnchor(actor, anchor = "bottom") {
   }
   return [actor.centerMm[0], actor.centerMm[1], actor.bboxMm.min[2]];
 }
-function cueWindow(cue, durationS) {
+function resolveCueWindow(cue, spec) {
+  const durationS = Math.max(0.1, spec.durationS);
   if (typeof cue.t === "number") {
     return [cue.t, cue.t + 1e-6];
   }
-  const start = cue.t?.[0] ?? 0;
-  const end = cue.t?.[1] ?? durationS;
-  return [start, Math.max(start + 1e-6, end)];
+  if (Array.isArray(cue.t)) {
+    const start = cue.t[0] ?? 0;
+    const end = cue.t[1] ?? durationS;
+    return [start, Math.max(start + 1e-6, end)];
+  }
+  if (cue.beats !== void 0 && typeof spec.bpm === "number" && spec.bpm > 0) {
+    if (typeof cue.beats === "number") {
+      const s = beatToSeconds(cue.beats, spec.bpm);
+      return [s, s + 1e-6];
+    }
+    if (Array.isArray(cue.beats)) {
+      const start = beatToSeconds(cue.beats[0] ?? 0, spec.bpm);
+      const end = beatToSeconds(cue.beats[1] ?? 0, spec.bpm);
+      return [start, Math.max(start + 1e-6, end)];
+    }
+  }
+  return [0, durationS];
+}
+function resolvePeriodS(cue, spec, fallbackS) {
+  if (typeof cue.periodS === "number" && Number.isFinite(cue.periodS) && cue.periodS > 0) {
+    return cue.periodS;
+  }
+  if (typeof cue.periodBeats === "number" && Number.isFinite(cue.periodBeats) && cue.periodBeats > 0 && typeof spec.bpm === "number" && spec.bpm > 0) {
+    return beatToSeconds(cue.periodBeats, spec.bpm);
+  }
+  return fallbackS;
+}
+function resolveSwapVariant(hierarchy, parentActor, variantName) {
+  if (parentActor) {
+    const scoped = hierarchy.byName.get(`${parentActor.path}/${variantName}`);
+    if (scoped) return scoped;
+    const prefixed = `${parentActor.nodeName}_${variantName}`;
+    const walkFind = (n) => {
+      if (n.nodeName === variantName || n.nodeName === prefixed) return n;
+      for (const c of n.children) {
+        const hit = walkFind(c);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const found = walkFind(parentActor);
+    if (found) return found;
+  }
+  return hierarchy.byName.get(variantName) ?? null;
 }
 function catmull1D(p0, p1, p2, p3, u) {
   const u2 = u * u;
@@ -1180,8 +1319,9 @@ function resolveScopedJoint(hierarchy, actorNode, key) {
   }
   return null;
 }
-function evaluateReelAt(spec, hierarchy, tS) {
+function evaluateReelAt(spec, hierarchy, rawTS) {
   const durationS = Math.max(0.1, spec.durationS);
+  const { tS, tickIndex } = quantizeReelTime(spec, rawTS);
   const groundZ = hierarchy.totalBboxMm?.min[2] ?? 0;
   const actors = /* @__PURE__ */ new Map();
   const lights = /* @__PURE__ */ new Map();
@@ -1202,6 +1342,7 @@ function evaluateReelAt(spec, hierarchy, tS) {
         worldBboxMm: { min: [...node.bboxMm.min], max: [...node.bboxMm.max] },
         directWorldBboxMm: node.directMeshBboxMm ? { min: [...node.directMeshBboxMm.min], max: [...node.directMeshBboxMm.max] } : null,
         worldCenterMm: [...node.centerMm],
+        visible: true,
         moved: false,
         localMoved: false,
         groundClamped: false,
@@ -1242,8 +1383,61 @@ function evaluateReelAt(spec, hierarchy, tS) {
     res.pose.localMoved = true;
   };
   for (const cue of activeCues) {
-    const [t0, t1] = cueWindow(cue, durationS);
+    const [t0, t1] = resolveCueWindow(cue, spec);
     const span = t1 - t0;
+    if (cue.verb === "swap") {
+      if (!Array.isArray(cue.variants) || cue.variants.length === 0) continue;
+      const parentActor = cue.target && cue.target !== "__scene__" ? hierarchy.byName.get(cue.target) ?? null : null;
+      const resolvedVariants = cue.variants.map((v) => ({ name: v, node: resolveSwapVariant(hierarchy, parentActor, v) })).filter((x) => x.node !== null);
+      if (resolvedVariants.length === 0) continue;
+      const mode = cue.mode ?? "exclusive";
+      let activeIdx = 0;
+      const inWindow = tS >= t0 && tS <= t1;
+      if (Array.isArray(cue.swapKeys) && cue.swapKeys.length > 0) {
+        const sortedKeys = [...cue.swapKeys].sort((a, b) => a[0] - b[0]);
+        let chosen = sortedKeys[0][1];
+        for (const [kt, val] of sortedKeys) {
+          if (tS + 1e-6 >= kt) chosen = val;
+          else break;
+        }
+        if (typeof chosen === "number") {
+          activeIdx = Math.max(0, Math.min(resolvedVariants.length - 1, Math.trunc(chosen)));
+        } else {
+          const hitIdx = resolvedVariants.findIndex(
+            (rv) => rv.name === chosen || rv.node.nodeName === chosen || rv.node.path === chosen
+          );
+          activeIdx = hitIdx >= 0 ? hitIdx : 0;
+        }
+      } else {
+        let stepDurS;
+        if (typeof cue.stepS === "number" && cue.stepS > 0) {
+          stepDurS = cue.stepS;
+        } else if (typeof cue.stepBeats === "number" && cue.stepBeats > 0 && typeof spec.bpm === "number" && spec.bpm > 0) {
+          stepDurS = beatToSeconds(cue.stepBeats, spec.bpm);
+        } else if (typeof cue.fps === "number" && cue.fps > 0) {
+          stepDurS = 1 / cue.fps;
+        } else if (typeof spec.stepFps === "number" && spec.stepFps > 0) {
+          stepDurS = 1 / spec.stepFps;
+        } else {
+          stepDurS = 1 / 8;
+        }
+        const elapsed = Math.max(0, Math.min(tS, t1) - t0);
+        const rawStep = Math.floor(elapsed / Math.max(1e-4, stepDurS) + 1e-9);
+        const shouldLoop = typeof cue.loop === "boolean" ? cue.loop : mode === "exclusive";
+        activeIdx = shouldLoop ? rawStep % resolvedVariants.length : Math.min(resolvedVariants.length - 1, rawStep);
+      }
+      for (let i = 0; i < resolvedVariants.length; i++) {
+        const res = ensureActor(resolvedVariants[i].node.path);
+        if (!res) continue;
+        if (mode === "cumulative") {
+          res.pose.visible = tS < t0 ? false : i <= activeIdx;
+        } else {
+          res.pose.visible = inWindow || tS > t1 ? i === activeIdx : i === 0;
+        }
+        res.pose.moved = true;
+      }
+      continue;
+    }
     if (cue.verb === "light_cue") {
       if (tS < t0 || tS > t1) continue;
       const u = Math.max(0, Math.min(1, (tS - t0) / span));
@@ -1456,7 +1650,7 @@ function evaluateReelAt(spec, hierarchy, tS) {
           angle += evalWave(
             cue.wave,
             cue.ampDeg ?? 10,
-            cue.periodS ?? 2,
+            resolvePeriodS(cue, spec, 2),
             tS - t0,
             span,
             cue.phaseDeg,
@@ -1473,7 +1667,7 @@ function evaluateReelAt(spec, hierarchy, tS) {
         const toDeg = cue.toDeg ?? (typeof cue.to === "number" ? cue.to : 0);
         let u;
         if (cue.pingPong) {
-          const period = Math.max(0.2, cue.periodS ?? span);
+          const period = Math.max(0.2, resolvePeriodS(cue, spec, span));
           u = 0.5 - 0.5 * Math.cos(2 * Math.PI * elapsed / period);
         } else {
           u = applyEase(Math.max(0, Math.min(1, elapsed / span)), cue.ease ?? "in_out");
@@ -1512,7 +1706,7 @@ function evaluateReelAt(spec, hierarchy, tS) {
     }
     if (cue.verb === "bob") {
       if (tS < t0 || tS > t1) continue;
-      const period = Math.max(0.1, cue.periodS ?? 3);
+      const period = Math.max(0.1, resolvePeriodS(cue, spec, 3));
       const phase = typeof cue.phaseDeg === "number" ? cue.phaseDeg * Math.PI / 180 : cue.phase ?? 0;
       const theta = 2 * Math.PI * (tS - t0) / period + phase;
       const amp = cue.ampMm ?? 40;
@@ -1662,7 +1856,7 @@ function evaluateReelAt(spec, hierarchy, tS) {
   }
   for (const cue of activeCues) {
     if (cue.verb !== "attach" || !cue.parent) continue;
-    const [t0, t1] = cueWindow(cue, durationS);
+    const [t0, t1] = resolveCueWindow(cue, spec);
     if (tS < t0 || tS > t1) continue;
     const childRes = ensureActor(cue.target);
     const parentRes = ensureActor(cue.parent);
@@ -1680,6 +1874,29 @@ function evaluateReelAt(spec, hierarchy, tS) {
     childRes.pose.moved = childRes.pose.moved || parentRes.pose.moved;
     childRes.pose.localMoved = childRes.pose.localMoved || parentRes.pose.localMoved;
   }
+  const jitterMm = typeof spec.jitterMm === "number" && spec.jitterMm > 0 ? spec.jitterMm : 0;
+  const jitterDeg = typeof spec.jitterDeg === "number" && spec.jitterDeg > 0 ? spec.jitterDeg : 0;
+  if (jitterMm > 0 || jitterDeg > 0) {
+    const jTick = tickIndex ?? Math.floor(Math.max(0, tS) * 12 + 1e-9);
+    for (const top of hierarchy.topActors) {
+      const p = actors.get(top.path);
+      if (!p) continue;
+      const hasAnyMotion = p.moved || [...actors.values()].some((x) => x.rootPath === top.path && x.moved);
+      if (!hasAnyMotion) continue;
+      if (jitterMm > 0) {
+        p.offsetMm[0] = nz(p.offsetMm[0] + jitterMm * deterministicJitter(`${top.path}:${jTick}:x`));
+        p.offsetMm[1] = nz(p.offsetMm[1] + jitterMm * deterministicJitter(`${top.path}:${jTick}:y`));
+        p.offsetMm[2] = nz(p.offsetMm[2] + jitterMm * 0.35 * deterministicJitter(`${top.path}:${jTick}:z`));
+      }
+      if (jitterDeg > 0) {
+        p.rotationDeg[0] = nz(p.rotationDeg[0] + jitterDeg * deterministicJitter(`${top.path}:${jTick}:rx`));
+        p.rotationDeg[1] = nz(p.rotationDeg[1] + jitterDeg * deterministicJitter(`${top.path}:${jTick}:ry`));
+        p.rotationDeg[2] = nz(p.rotationDeg[2] + jitterDeg * deterministicJitter(`${top.path}:${jTick}:rz`));
+      }
+      p.moved = true;
+      p.localMoved = true;
+    }
+  }
   for (const top of hierarchy.topActors) {
     const topPose = actors.get(top.path);
     const hasMovedDescendant = topPose?.moved || [...actors.values()].some((p) => p.rootPath === top.path && p.moved);
@@ -1687,21 +1904,26 @@ function evaluateReelAt(spec, hierarchy, tS) {
       ensureSubtree(top);
     }
   }
-  const propagateSubtree = (node, parentMatrix, parentMoved) => {
+  const propagateSubtree = (node, parentMatrix, parentMoved, parentVisible) => {
     const pose = actors.get(node.path);
     const localMat = makeLocalTransformMatrix(pose.pivotMm, pose.rotationDeg, pose.offsetMm);
     const worldMat = matMul(parentMatrix, localMat);
     const moved = pose.moved || parentMoved;
+    const visible = pose.visible && parentVisible;
     pose.worldMatrix = worldMat;
     pose.moved = moved;
+    pose.visible = visible;
     pose.worldOriginMm = matTransformPoint(worldMat, node.originMm);
     const ownBox = node.directMeshBboxMm ? matTransformBbox(node.directMeshBboxMm, worldMat) : null;
     pose.directWorldBboxMm = ownBox;
     let accBox = ownBox;
     for (const child of node.children) {
       if (actors.has(child.path)) {
-        const cb = propagateSubtree(child, worldMat, moved);
-        accBox = accBox ? unionBbox2(accBox, cb) : cb;
+        const cb = propagateSubtree(child, worldMat, moved, visible);
+        const childVisible = actors.get(child.path).visible;
+        if (childVisible) {
+          accBox = accBox ? unionBbox2(accBox, cb) : cb;
+        }
       } else {
         const cb = matTransformBbox(child.bboxMm, worldMat);
         accBox = accBox ? unionBbox2(accBox, cb) : cb;
@@ -1749,7 +1971,7 @@ function evaluateReelAt(spec, hierarchy, tS) {
     return best;
   };
   for (const top of hierarchy.topActors) {
-    propagateSubtree(top, matIdentity(), false);
+    propagateSubtree(top, matIdentity(), false, true);
     const rootPose = actors.get(top.path);
     if (rootPose.groundClamped || rootPose.footContact) {
       const footMinZ = findLowestFootZ(top);
@@ -1769,7 +1991,7 @@ function evaluateReelAt(spec, hierarchy, tS) {
   }
   for (const cue of activeCues) {
     if (cue.verb !== "look_at" || cue.aimAt === void 0) continue;
-    const [t0, t1] = cueWindow(cue, durationS);
+    const [t0, t1] = resolveCueWindow(cue, spec);
     if (tS < t0 || tS > t1) continue;
     const res = ensureActor(cue.target);
     if (!res) continue;
@@ -1793,7 +2015,7 @@ function evaluateReelAt(spec, hierarchy, tS) {
       res.pose.localMoved = true;
     }
   }
-  return { tS, actors, lights, handLinks };
+  return { tS, tickIndex, actors, lights, handLinks };
 }
 
 // src/core/camera.ts
@@ -1898,21 +2120,33 @@ function applyAutoClearance(eye, target, frame, groundZ, subjectPath) {
   }
   return { eye: out, nudged };
 }
-function findActiveShot(spec, tS) {
+function resolveShotWindow(shot, spec) {
+  if (Array.isArray(shot.t) && shot.t.length >= 2) {
+    return [shot.t[0], Math.max(shot.t[0] + 1e-4, shot.t[1])];
+  }
+  if (Array.isArray(shot.beats) && shot.beats.length >= 2 && typeof spec.bpm === "number" && spec.bpm > 0) {
+    const t0 = beatToSeconds(shot.beats[0], spec.bpm);
+    const t1 = beatToSeconds(shot.beats[1], spec.bpm);
+    return [t0, Math.max(t0 + 1e-4, t1)];
+  }
+  return [0, Math.max(0.1, spec.durationS)];
+}
+function findActiveShot(spec, rawTS) {
+  const { tS } = quantizeReelTime(spec, rawTS);
   const unmuted = spec.shots.filter((s) => !s.muted);
   if (unmuted.length === 0) return null;
   for (const shot of unmuted) {
-    const t0 = shot.t?.[0] ?? 0;
-    const t1 = shot.t?.[1] ?? spec.durationS;
+    const [t0, t1] = resolveShotWindow(shot, spec);
     if (tS >= t0 && tS <= t1) return shot;
   }
   let fallback = unmuted[0];
   for (const shot of unmuted) {
-    if ((shot.t?.[0] ?? 0) <= tS) fallback = shot;
+    if (resolveShotWindow(shot, spec)[0] <= tS) fallback = shot;
   }
   return fallback;
 }
-function evaluateCameraAt(spec, hierarchy, frame, tS) {
+function evaluateCameraAt(spec, hierarchy, frame, rawTS) {
+  const { tS } = quantizeReelTime(spec, rawTS);
   const shot = findActiveShot(spec, tS);
   const groundZ = hierarchy.totalBboxMm?.min[2] ?? 0;
   if (!shot) {
@@ -1931,8 +2165,7 @@ function evaluateCameraAt(spec, hierarchy, frame, tS) {
       nudged: false
     };
   }
-  const t0 = shot.t?.[0] ?? 0;
-  const t1 = Math.max(t0 + 1e-4, shot.t?.[1] ?? spec.durationS);
+  const [t0, t1] = resolveShotWindow(shot, spec);
   const rawU = Math.max(0, Math.min(1, (tS - t0) / (t1 - t0)));
   const u = applyEase(rawU, shot.ease ?? "in_out");
   const startSub = resolveSubject(shot.subject, hierarchy, frame);
@@ -2171,6 +2404,32 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10) {
           }
         }
       }
+    } else if (cue.verb === "swap") {
+      const parentActor = cue.target && cue.target !== "__scene__" ? hierarchy.byName.get(cue.target) ?? null : null;
+      if (cue.target && cue.target !== "__scene__" && !parentActor) {
+        const hint = closestName(cue.target, actorNames);
+        findings.push({
+          severity: "error",
+          kind: "missing_target",
+          id: cue.id,
+          tS: startT,
+          message: `swap "${cue.id}" targets unknown actor "${cue.target}"`,
+          fix: hint ? `replace target with "${hint}" or "__scene__"` : 'use "__scene__" or call reel_cast()'
+        });
+      }
+      for (const v of cue.variants ?? []) {
+        if (!resolveSwapVariant(hierarchy, parentActor, v)) {
+          const hint = closestName(v, actorNames);
+          findings.push({
+            severity: "error",
+            kind: "missing_target",
+            id: cue.id,
+            tS: startT,
+            message: `swap "${cue.id}" references unknown variant "${v}"`,
+            fix: hint ? `replace variant "${v}" with "${hint}" or call reel_cast(expand=...)` : "call reel_cast(expand=...) to list variant nodes"
+          });
+        }
+      }
     } else if (!hierarchy.byName.has(cue.target) && !hierarchy.nodeByJointName.has(cue.target)) {
       const hint = closestName(cue.target, actorNames);
       findings.push({
@@ -2248,6 +2507,7 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10) {
     const poses = [...frame.actors.values()];
     const colliders = [];
     for (const p of poses) {
+      if (!p.visible) continue;
       const node = hierarchy.byName.get(p.name);
       if (!node) continue;
       const hasMaterializedChild = node.children.some((c) => frame.actors.has(c.path));
@@ -2257,8 +2517,8 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10) {
     }
     for (const top of hierarchy.topActors) {
       const rootPose = frame.actors.get(top.path);
-      if (!rootPose) continue;
-      const descendants = poses.filter((p) => p.rootPath === top.path);
+      if (!rootPose || !rootPose.visible) continue;
+      const descendants = poses.filter((p) => p.rootPath === top.path && p.visible);
       const anyMoved = descendants.some((p) => p.moved);
       if (!anyMoved) continue;
       let lowestZ = rootPose.worldBboxMm.min[2];
@@ -2465,7 +2725,13 @@ function buildReelRenderPlan(scene, spec, hierarchy, opts) {
   const frames = times.map((tS, index) => {
     const frame = evaluateReelAt(spec, hierarchy, tS);
     const transforms = {};
+    const hiddenSet = /* @__PURE__ */ new Set();
     for (const [path, pose] of frame.actors) {
+      if (!pose.visible) {
+        hiddenSet.add(path);
+        const node2 = hierarchy.byName.get(path);
+        if (node2) hiddenSet.add(node2.nodeName);
+      }
       if (!pose.moved) continue;
       transforms[path] = pose.worldMatrix;
       const node = hierarchy.byName.get(path);
@@ -2541,9 +2807,11 @@ function buildReelRenderPlan(scene, spec, hierarchy, opts) {
     }
     return {
       index,
-      tS,
-      label: `t=${tS.toFixed(1)}s`,
+      tS: frame.tS,
+      tickIndex: frame.tickIndex,
+      label: frame.tickIndex !== null ? `f${frame.tickIndex} (t=${frame.tS.toFixed(2)}s)` : `t=${frame.tS.toFixed(1)}s`,
       transforms,
+      hidden: [...hiddenSet],
       lights,
       camera: cam
     };
@@ -3240,6 +3508,11 @@ function buildToolDefs(service) {
           cloneFrom: { type: "string", description: "Optional source reel to clone cues & duration from before patching." },
           durationS: { type: "number", description: "Reel duration in seconds (default 12)." },
           loop: { type: "boolean", description: "Loop playback continuously (default true)." },
+          stepFps: { type: "number", description: 'Master stop-motion tick rate in fps (e.g. 12 = "on twos", 8, 6; 0 = smooth 60 FPS).' },
+          bpm: { type: "number", description: "Optional musical tempo (beats per minute) for beat-locked timing (beats / periodBeats / stepBeats)." },
+          beatsPerBar: { type: "integer", description: "Optional beats per bar (default 4; e.g. 3 for 3/4 waltz)." },
+          jitterMm: { type: "number", description: "Optional deterministic per-tick stop-motion puppet position tremor in mm (e.g. 1.2)." },
+          jitterDeg: { type: "number", description: "Optional deterministic per-tick stop-motion puppet angle tremor in deg (e.g. 0.4)." },
           mode: { type: "string", enum: ["merge", "replace"], description: "Merge cues by id (default) or replace all cues." },
           removeIds: {
             type: "array",
@@ -3264,6 +3537,11 @@ function buildToolDefs(service) {
           cloneFrom: strOpt(args.cloneFrom),
           durationS: numOpt(args.durationS),
           loop: typeof args.loop === "boolean" ? args.loop : void 0,
+          stepFps: args.stepFps === null ? null : numOpt(args.stepFps),
+          bpm: args.bpm === null ? null : numOpt(args.bpm),
+          beatsPerBar: args.beatsPerBar === null ? null : numOpt(args.beatsPerBar),
+          jitterMm: numOpt(args.jitterMm),
+          jitterDeg: numOpt(args.jitterDeg),
           mode: args.mode === "replace" ? "replace" : "merge",
           removeIds: Array.isArray(args.removeIds) ? args.removeIds : void 0,
           cues: Array.isArray(args.cues) ? args.cues : void 0
@@ -3550,6 +3828,11 @@ function apply(ctx, rawConfig) {
                 cloneFrom: strOpt(body.cloneFrom),
                 durationS: numOpt(body.durationS),
                 loop: typeof body.loop === "boolean" ? body.loop : void 0,
+                stepFps: body.stepFps === null ? null : numOpt(body.stepFps),
+                bpm: body.bpm === null ? null : numOpt(body.bpm),
+                beatsPerBar: body.beatsPerBar === null ? null : numOpt(body.beatsPerBar),
+                jitterMm: numOpt(body.jitterMm),
+                jitterDeg: numOpt(body.jitterDeg),
                 mode: body.mode === "replace" ? "replace" : "merge",
                 removeIds: Array.isArray(body.removeIds) ? body.removeIds : void 0,
                 cues: Array.isArray(body.cues) ? body.cues : void 0

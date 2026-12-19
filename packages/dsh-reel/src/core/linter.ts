@@ -28,6 +28,7 @@ import {
   isFootNodeName,
   resolvePoseTarget,
   resolveScopedJoint,
+  resolveSwapVariant,
   type ActorPose,
 } from './kinematics.ts'
 
@@ -209,6 +210,33 @@ export function lintReel(
           }
         }
       }
+    } else if (cue.verb === 'swap') {
+      const parentActor =
+        cue.target && cue.target !== '__scene__' ? (hierarchy.byName.get(cue.target) ?? null) : null
+      if (cue.target && cue.target !== '__scene__' && !parentActor) {
+        const hint = closestName(cue.target, actorNames)
+        findings.push({
+          severity: 'error',
+          kind: 'missing_target',
+          id: cue.id,
+          tS: startT,
+          message: `swap "${cue.id}" targets unknown actor "${cue.target}"`,
+          fix: hint ? `replace target with "${hint}" or "__scene__"` : 'use "__scene__" or call reel_cast()',
+        })
+      }
+      for (const v of cue.variants ?? []) {
+        if (!resolveSwapVariant(hierarchy, parentActor, v)) {
+          const hint = closestName(v, actorNames)
+          findings.push({
+            severity: 'error',
+            kind: 'missing_target',
+            id: cue.id,
+            tS: startT,
+            message: `swap "${cue.id}" references unknown variant "${v}"`,
+            fix: hint ? `replace variant "${v}" with "${hint}" or call reel_cast(expand=...)` : 'call reel_cast(expand=...) to list variant nodes',
+          })
+        }
+      }
     } else if (!hierarchy.byName.has(cue.target) && !hierarchy.nodeByJointName.has(cue.target)) {
       const hint = closestName(cue.target, actorNames)
       findings.push({
@@ -295,9 +323,10 @@ export function lintReel(
     const poses = [...frame.actors.values()]
 
     // Build leaf/mesh collider set so articulated skeletons test true limb geometry
-    // (skipping giant outer-envelope parent groups when children are materialized).
+    // (skipping hidden swap variants & giant outer-envelope parent groups when children are materialized).
     const colliders: ActorPose[] = []
     for (const p of poses) {
+      if (!p.visible) continue
       const node = hierarchy.byName.get(p.name)
       if (!node) continue
       const hasMaterializedChild = node.children.some((c) => frame.actors.has(c.path))
@@ -309,9 +338,9 @@ export function lintReel(
     // Ground clamp & foot-contact checks per top-level actor
     for (const top of hierarchy.topActors) {
       const rootPose = frame.actors.get(top.path)
-      if (!rootPose) continue
+      if (!rootPose || !rootPose.visible) continue
 
-      const descendants = poses.filter((p) => p.rootPath === top.path)
+      const descendants = poses.filter((p) => p.rootPath === top.path && p.visible)
       const anyMoved = descendants.some((p) => p.moved)
       if (!anyMoved) continue
 

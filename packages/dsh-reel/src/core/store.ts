@@ -59,10 +59,15 @@ export interface ReelSummary {
 
 export interface DirectPatchInput {
   reel?: string
-  /** Optional source reel name to clone cues/duration from before applying patch. */
+  /** Optional source reel name to clone cues/duration/clock from before applying patch. */
   cloneFrom?: string
   durationS?: number
   loop?: boolean
+  stepFps?: number | null
+  bpm?: number | null
+  beatsPerBar?: number | null
+  jitterMm?: number
+  jitterDeg?: number
   cues?: ReelCue[]
   removeIds?: string[]
   mode?: 'merge' | 'replace'
@@ -166,6 +171,11 @@ export class ReelStore {
         name: reelName,
         durationS: typeof parsed.durationS === 'number' && parsed.durationS > 0 ? parsed.durationS : DEFAULT_DURATION_S,
         loop: typeof parsed.loop === 'boolean' ? parsed.loop : true,
+        ...(typeof parsed.stepFps === 'number' && parsed.stepFps > 0 ? { stepFps: parsed.stepFps } : {}),
+        ...(typeof parsed.bpm === 'number' && parsed.bpm > 0 ? { bpm: parsed.bpm } : {}),
+        ...(typeof parsed.beatsPerBar === 'number' && parsed.beatsPerBar > 0 ? { beatsPerBar: parsed.beatsPerBar } : {}),
+        ...(typeof parsed.jitterMm === 'number' && parsed.jitterMm > 0 ? { jitterMm: parsed.jitterMm } : {}),
+        ...(typeof parsed.jitterDeg === 'number' && parsed.jitterDeg > 0 ? { jitterDeg: parsed.jitterDeg } : {}),
         cues: Array.isArray(parsed.cues) ? parsed.cues : [],
         shots: Array.isArray(parsed.shots) ? parsed.shots : [],
         updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
@@ -184,6 +194,21 @@ export class ReelStore {
       name: validName,
       durationS: Number.isFinite(spec.durationS) && spec.durationS > 0 ? spec.durationS : DEFAULT_DURATION_S,
       loop: typeof spec.loop === 'boolean' ? spec.loop : true,
+      ...(typeof spec.stepFps === 'number' && Number.isFinite(spec.stepFps) && spec.stepFps > 0
+        ? { stepFps: Math.max(1, Math.min(60, spec.stepFps)) }
+        : {}),
+      ...(typeof spec.bpm === 'number' && Number.isFinite(spec.bpm) && spec.bpm > 0
+        ? { bpm: Math.max(20, Math.min(300, spec.bpm)) }
+        : {}),
+      ...(typeof spec.beatsPerBar === 'number' && Number.isFinite(spec.beatsPerBar) && spec.beatsPerBar > 0
+        ? { beatsPerBar: Math.max(1, Math.min(16, Math.trunc(spec.beatsPerBar))) }
+        : {}),
+      ...(typeof spec.jitterMm === 'number' && Number.isFinite(spec.jitterMm) && spec.jitterMm > 0
+        ? { jitterMm: Math.min(50, spec.jitterMm) }
+        : {}),
+      ...(typeof spec.jitterDeg === 'number' && Number.isFinite(spec.jitterDeg) && spec.jitterDeg > 0
+        ? { jitterDeg: Math.min(15, spec.jitterDeg) }
+        : {}),
       cues: Array.isArray(spec.cues) ? spec.cues : [],
       shots: Array.isArray(spec.shots) ? spec.shots : [],
       updatedAt: new Date().toISOString(),
@@ -201,6 +226,11 @@ export class ReelStore {
       current = {
         ...current,
         durationS: src.durationS,
+        stepFps: src.stepFps,
+        bpm: src.bpm,
+        beatsPerBar: src.beatsPerBar,
+        jitterMm: src.jitterMm,
+        jitterDeg: src.jitterDeg,
         cues: src.cues.map((c) => structuredClone(c)),
       }
     }
@@ -209,6 +239,29 @@ export class ReelStore {
     }
     if (typeof input.loop === 'boolean') {
       current.loop = input.loop
+    }
+    if (input.stepFps === null || input.stepFps === 0) {
+      delete current.stepFps
+    } else if (typeof input.stepFps === 'number' && Number.isFinite(input.stepFps) && input.stepFps > 0) {
+      current.stepFps = input.stepFps
+    }
+    if (input.bpm === null || input.bpm === 0) {
+      delete current.bpm
+    } else if (typeof input.bpm === 'number' && Number.isFinite(input.bpm) && input.bpm > 0) {
+      current.bpm = input.bpm
+    }
+    if (input.beatsPerBar === null || input.beatsPerBar === 0) {
+      delete current.beatsPerBar
+    } else if (typeof input.beatsPerBar === 'number' && Number.isFinite(input.beatsPerBar) && input.beatsPerBar > 0) {
+      current.beatsPerBar = input.beatsPerBar
+    }
+    if (typeof input.jitterMm === 'number' && Number.isFinite(input.jitterMm)) {
+      if (input.jitterMm <= 0) delete current.jitterMm
+      else current.jitterMm = input.jitterMm
+    }
+    if (typeof input.jitterDeg === 'number' && Number.isFinite(input.jitterDeg)) {
+      if (input.jitterDeg <= 0) delete current.jitterDeg
+      else current.jitterDeg = input.jitterDeg
     }
     const mode = input.mode ?? 'merge'
     if (mode === 'replace') {
@@ -255,6 +308,11 @@ export class ReelStore {
           ? input.durationS
           : src.durationS,
       loop: typeof input.loop === 'boolean' ? input.loop : src.loop,
+      ...(src.stepFps ? { stepFps: src.stepFps } : {}),
+      ...(src.bpm ? { bpm: src.bpm } : {}),
+      ...(src.beatsPerBar ? { beatsPerBar: src.beatsPerBar } : {}),
+      ...(src.jitterMm ? { jitterMm: src.jitterMm } : {}),
+      ...(src.jitterDeg ? { jitterDeg: src.jitterDeg } : {}),
       cues: includeCues ? src.cues.map((c) => structuredClone(c)) : dstExisting.cues,
       shots: includeShots ? src.shots.map((s) => structuredClone(s)) : dstExisting.shots,
       updatedAt: new Date().toISOString(),

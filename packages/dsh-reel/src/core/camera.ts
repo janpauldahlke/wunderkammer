@@ -13,7 +13,7 @@ import {
   type Vec3,
 } from '../shared/types.ts'
 import type { ParsedGlbHierarchy } from './cast.ts'
-import { applyEase, type ReelFrame } from './kinematics.ts'
+import { applyEase, beatToSeconds, quantizeReelTime, type ReelFrame } from './kinematics.ts'
 
 export interface CameraPose {
   shotId: string | null
@@ -151,32 +151,45 @@ function applyAutoClearance(
   return { eye: out, nudged }
 }
 
+export function resolveShotWindow(shot: ReelShot, spec: Pick<ReelSpec, 'durationS' | 'bpm'>): [number, number] {
+  if (Array.isArray(shot.t) && shot.t.length >= 2) {
+    return [shot.t[0], Math.max(shot.t[0] + 1e-4, shot.t[1])]
+  }
+  if (Array.isArray(shot.beats) && shot.beats.length >= 2 && typeof spec.bpm === 'number' && spec.bpm > 0) {
+    const t0 = beatToSeconds(shot.beats[0], spec.bpm)
+    const t1 = beatToSeconds(shot.beats[1], spec.bpm)
+    return [t0, Math.max(t0 + 1e-4, t1)]
+  }
+  return [0, Math.max(0.1, spec.durationS)]
+}
+
 /** Find the active unmuted shot at time `tS` (or null if none). */
-export function findActiveShot(spec: ReelSpec, tS: number): ReelShot | null {
+export function findActiveShot(spec: ReelSpec, rawTS: number): ReelShot | null {
+  const { tS } = quantizeReelTime(spec, rawTS)
   const unmuted = spec.shots.filter((s) => !s.muted)
   if (unmuted.length === 0) return null
   for (const shot of unmuted) {
-    const t0 = shot.t?.[0] ?? 0
-    const t1 = shot.t?.[1] ?? spec.durationS
+    const [t0, t1] = resolveShotWindow(shot, spec)
     if (tS >= t0 && tS <= t1) return shot
   }
   // Fallback: last shot before tS, else first shot
   let fallback = unmuted[0]!
   for (const shot of unmuted) {
-    if ((shot.t?.[0] ?? 0) <= tS) fallback = shot
+    if (resolveShotWindow(shot, spec)[0] <= tS) fallback = shot
   }
   return fallback
 }
 
 /**
- * Evaluate the camera pose in Sand3D z-up mm at time `tS`.
+ * Evaluate the camera pose in Sand3D z-up mm at time `tS` (synced to reel.stepFps tick).
  */
 export function evaluateCameraAt(
   spec: ReelSpec,
   hierarchy: ParsedGlbHierarchy,
   frame: ReelFrame,
-  tS: number,
+  rawTS: number,
 ): CameraPose {
+  const { tS } = quantizeReelTime(spec, rawTS)
   const shot = findActiveShot(spec, tS)
   const groundZ = hierarchy.totalBboxMm?.min[2] ?? 0
 
@@ -197,8 +210,7 @@ export function evaluateCameraAt(
     }
   }
 
-  const t0 = shot.t?.[0] ?? 0
-  const t1 = Math.max(t0 + 1e-4, shot.t?.[1] ?? spec.durationS)
+  const [t0, t1] = resolveShotWindow(shot, spec)
   const rawU = Math.max(0, Math.min(1, (tS - t0) / (t1 - t0)))
   const u = applyEase(rawU, shot.ease ?? 'in_out')
 

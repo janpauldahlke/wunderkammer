@@ -34,6 +34,11 @@ export type MoveWaypoint = [number, number, number, number] | [number, number, n
 /** Joint pose keyframe: [tS, angleDeg]. */
 export type PoseKey = [number, number]
 
+/** Replacement-animation swap keyframe: [tS, variantNameOrIndex]. */
+export type SwapKey = [number, string | number]
+
+export type SwapMode = 'exclusive' | 'cumulative'
+
 /** Whole-body keyframe for pose_frame verb. */
 export interface PoseFrameKeyframe {
   t: number
@@ -58,6 +63,7 @@ export type ReelCueVerb =
   | 'pose_frame'
   | 'couple'
   | 'couple_orbit'
+  | 'swap'
   | 'look_at'
   | 'light_cue'
   | 'attach'
@@ -73,6 +79,10 @@ export interface ReelCue {
   verb: ReelCueVerb
   /** Time window [startS, endS] (defaults to [0, durationS]), or scalar tS for single-instant pose_frame keyframes. */
   t?: [number, number] | number
+  /** Optional musical beat window [startBeat, endBeat] or scalar beat (converted to seconds when reel.bpm > 0). */
+  beats?: [number, number] | number
+  /** Optional musical period in beats (converted to periodS via reel.bpm for pose wave/pingPong, bob, light flicker). */
+  periodBeats?: number
   muted?: boolean
   note?: string
 
@@ -169,6 +179,22 @@ export interface ReelCue {
   /** Optional hand-link nodes verified by reel_check for drift. */
   handLink?: HandLinkSpec
 
+  // swap (Laika/stop-motion replacement animation — visibility toggle across sibling sub-dolls)
+  /** Ordered list of sibling actor/sub-doll names to cycle or switch between. */
+  variants?: string[]
+  /** 'exclusive' (default: show only active variant) or 'cumulative' (show 0..active for kit-assembly timelapses). */
+  mode?: SwapMode
+  /** Flipbook rate in swaps/sec (defaults to reel.stepFps ?? 8 when swapKeys omitted). */
+  fps?: number
+  /** Seconds per variant step (alternative to fps). */
+  stepS?: number
+  /** Musical beats per variant step when reel.bpm > 0. */
+  stepBeats?: number
+  /** Loop cycling through variants (default true for 'exclusive', false for 'cumulative'). */
+  loop?: boolean
+  /** Explicit timestamped variant switches [[tS, variantNameOrIndex], ...]. */
+  swapKeys?: SwapKey[]
+
   // look_at
   aimAt?: string | Vec3
 
@@ -203,6 +229,8 @@ export type ShotAngleKind = 'eye_level' | 'low_hero' | 'high_34' | 'top_down' | 
 export interface ReelShot {
   id: string
   t: [number, number]
+  /** Optional musical beat window [startBeat, endBeat] (converted to seconds when reel.bpm > 0). */
+  beats?: [number, number]
   move: ShotMoveKind
   /** Actor name, '__scene__' for whole diorama, or world point [x,y,z] mm. */
   subject: string | Vec3
@@ -224,6 +252,16 @@ export interface ReelSpec {
   name: string
   durationS: number
   loop: boolean
+  /** Master stop-motion tick rate in fps (e.g. 12 = "on twos", 8, 6). Null/omitted = smooth 60 FPS. */
+  stepFps?: number | null
+  /** Optional master musical tempo (beats per minute) for beat-locked choreography & camera cuts. */
+  bpm?: number | null
+  /** Beats per musical bar (default 4; e.g. 3 for 3/4 waltz). */
+  beatsPerBar?: number | null
+  /** Optional deterministic per-tick stop-motion puppet position tremor in mm (default 0). */
+  jitterMm?: number
+  /** Optional deterministic per-tick stop-motion puppet rotation tremor in deg (default 0). */
+  jitterDeg?: number
   cues: ReelCue[]
   shots: ReelShot[]
   updatedAt: string

@@ -56,6 +56,8 @@ export interface ActorPose {
   directWorldBboxMm: BboxMm | null
   /** Evaluated FK world center in Sand3D mm. */
   worldCenterMm: Vec3
+  /** Visibility flag (false when swapped out by a `swap` replacement-animation cue). */
+  visible: boolean
   /** True if this node or any ancestor moved/rotated at time tS. */
   moved: boolean
   /** True if THIS node itself had a local transform applied (for Three.js/Blender track emission). */
@@ -89,9 +91,50 @@ export interface ActiveHandLink {
 
 export interface ReelFrame {
   tS: number
+  /** Discrete stop-motion tick index when reel.stepFps > 0 (null in smooth mode). */
+  tickIndex: number | null
   actors: Map<string, ActorPose>
   lights: Map<string, LightPose>
   handLinks: ActiveHandLink[]
+}
+
+export function beatToSeconds(beat: number, bpm: number): number {
+  return nz((beat * 60) / Math.max(1, bpm))
+}
+
+/**
+ * Quantize a continuous playback time `rawTS` onto the reel's master stop-motion
+ * tick grid when `spec.stepFps > 0`. Returns `{ tS, tickIndex, stepFps }`.
+ */
+export function quantizeReelTime(
+  spec: Pick<ReelSpec, 'durationS' | 'stepFps'>,
+  rawTS: number,
+): { tS: number; tickIndex: number | null; stepFps: number | null } {
+  const durationS = Math.max(0.1, spec.durationS)
+  if (typeof spec.stepFps === 'number' && Number.isFinite(spec.stepFps) && spec.stepFps > 0) {
+    const stepFps = Math.max(1, Math.min(60, spec.stepFps))
+    const clamped = Math.max(0, Math.min(durationS, rawTS))
+    const tickIndex = Math.floor(clamped * stepFps + 1e-9)
+    const tS = Math.min(durationS, tickIndex / stepFps)
+    return { tS: nz(tS), tickIndex, stepFps }
+  }
+  return { tS: nz(rawTS), tickIndex: null, stepFps: null }
+}
+
+/** Deterministic pseudo-random number in [-1, 1] for per-tick stop-motion jitter. */
+function deterministicJitter(seedKey: string): number {
+  let h = 2166136261 >>> 0
+  for (let i = 0; i < seedKey.length; i++) {
+    h ^= seedKey.charCodeAt(i)
+    h = Math.imul(h, 16777619) >>> 0
+  }
+  // Final avalanche mix
+  h ^= h >>> 16
+  h = Math.imul(h, 0x85ebca6b) >>> 0
+  h ^= h >>> 13
+  h = Math.imul(h, 0xc2b2ae35) >>> 0
+  h ^= h >>> 16
+  return nz((h / 0xffffffff) * 2 - 1)
 }
 
 const FOOT_NAME_RE = /(?:^|[_/-])(foot|feet|shoe|boot|sole|heel|toe)(?:$|[_/-]|[lr0-9])/i
@@ -295,13 +338,67 @@ function resolveAnchor(actor: ParsedActorNode, anchor: WaypointAnchor = 'bottom'
   return [actor.centerMm[0], actor.centerMm[1], actor.bboxMm.min[2]]
 }
 
-function cueWindow(cue: ReelCue, durationS: number): [number, number] {
+export function resolveCueWindow(cue: ReelCue, spec: Pick<ReelSpec, 'durationS' | 'bpm'>): [number, number] {
+  const durationS = Math.max(0.1, spec.durationS)
   if (typeof cue.t === 'number') {
     return [cue.t, cue.t + 1e-6]
   }
-  const start = cue.t?.[0] ?? 0
-  const end = cue.t?.[1] ?? durationS
-  return [start, Math.max(start + 1e-6, end)]
+  if (Array.isArray(cue.t)) {
+    const start = cue.t[0] ?? 0
+    const end = cue.t[1] ?? durationS
+    return [start, Math.max(start + 1e-6, end)]
+  }
+  if (cue.beats !== undefined && typeof spec.bpm === 'number' && spec.bpm > 0) {
+    if (typeof cue.beats === 'number') {
+      const s = beatToSeconds(cue.beats, spec.bpm)
+      return [s, s + 1e-6]
+    }
+    if (Array.isArray(cue.beats)) {
+      const start = beatToSeconds(cue.beats[0] ?? 0, spec.bpm)
+      const end = beatToSeconds(cue.beats[1] ?? 0, spec.bpm)
+      return [start, Math.max(start + 1e-6, end)]
+    }
+  }
+  return [0, durationS]
+}
+
+function resolvePeriodS(cue: ReelCue, spec: Pick<ReelSpec, 'bpm'>, fallbackS: number): number {
+  if (typeof cue.periodS === 'number' && Number.isFinite(cue.periodS) && cue.periodS > 0) {
+    return cue.periodS
+  }
+  if (
+    typeof cue.periodBeats === 'number' &&
+    Number.isFinite(cue.periodBeats) &&
+    cue.periodBeats > 0 &&
+    typeof spec.bpm === 'number' &&
+    spec.bpm > 0
+  ) {
+    return beatToSeconds(cue.periodBeats, spec.bpm)
+  }
+  return fallbackS
+}
+
+export function resolveSwapVariant(
+  hierarchy: ParsedGlbHierarchy,
+  parentActor: ParsedActorNode | null,
+  variantName: string,
+): ParsedActorNode | null {
+  if (parentActor) {
+    const scoped = hierarchy.byName.get(`${parentActor.path}/${variantName}`)
+    if (scoped) return scoped
+    const prefixed = `${parentActor.nodeName}_${variantName}`
+    const walkFind = (n: ParsedActorNode): ParsedActorNode | null => {
+      if (n.nodeName === variantName || n.nodeName === prefixed) return n
+      for (const c of n.children) {
+        const hit = walkFind(c)
+        if (hit) return hit
+      }
+      return null
+    }
+    const found = walkFind(parentActor)
+    if (found) return found
+  }
+  return hierarchy.byName.get(variantName) ?? null
 }
 
 // ------------------------------------------------------------------ Splines & Waves
@@ -576,9 +673,10 @@ export function resolveScopedJoint(
 export function evaluateReelAt(
   spec: ReelSpec,
   hierarchy: ParsedGlbHierarchy,
-  tS: number,
+  rawTS: number,
 ): ReelFrame {
   const durationS = Math.max(0.1, spec.durationS)
+  const { tS, tickIndex } = quantizeReelTime(spec, rawTS)
   const groundZ = hierarchy.totalBboxMm?.min[2] ?? 0
   const actors = new Map<string, ActorPose>()
   const lights = new Map<string, LightPose>()
@@ -602,6 +700,7 @@ export function evaluateReelAt(
           ? { min: [...node.directMeshBboxMm.min], max: [...node.directMeshBboxMm.max] }
           : null,
         worldCenterMm: [...node.centerMm],
+        visible: true,
         moved: false,
         localMoved: false,
         groundClamped: false,
@@ -653,10 +752,77 @@ export function evaluateReelAt(
     res.pose.localMoved = true
   }
 
-  // Pass 1: primary motion verbs (spin, bob, orbit, move, pose, pose_frame, couple/couple_orbit, light_cue)
+  // Pass 1: primary motion verbs (spin, bob, orbit, move, pose, pose_frame, couple/couple_orbit, swap, light_cue)
   for (const cue of activeCues) {
-    const [t0, t1] = cueWindow(cue, durationS)
+    const [t0, t1] = resolveCueWindow(cue, spec)
     const span = t1 - t0
+
+    if (cue.verb === 'swap') {
+      if (!Array.isArray(cue.variants) || cue.variants.length === 0) continue
+      const parentActor =
+        cue.target && cue.target !== '__scene__' ? (hierarchy.byName.get(cue.target) ?? null) : null
+      const resolvedVariants = cue.variants
+        .map((v) => ({ name: v, node: resolveSwapVariant(hierarchy, parentActor, v) }))
+        .filter((x): x is { name: string; node: ParsedActorNode } => x.node !== null)
+      if (resolvedVariants.length === 0) continue
+
+      const mode = cue.mode ?? 'exclusive'
+      let activeIdx = 0
+      const inWindow = tS >= t0 && tS <= t1
+
+      if (Array.isArray(cue.swapKeys) && cue.swapKeys.length > 0) {
+        const sortedKeys = [...cue.swapKeys].sort((a, b) => a[0] - b[0])
+        let chosen: string | number = sortedKeys[0]![1]
+        for (const [kt, val] of sortedKeys) {
+          if (tS + 1e-6 >= kt) chosen = val
+          else break
+        }
+        if (typeof chosen === 'number') {
+          activeIdx = Math.max(0, Math.min(resolvedVariants.length - 1, Math.trunc(chosen)))
+        } else {
+          const hitIdx = resolvedVariants.findIndex(
+            (rv) => rv.name === chosen || rv.node.nodeName === chosen || rv.node.path === chosen,
+          )
+          activeIdx = hitIdx >= 0 ? hitIdx : 0
+        }
+      } else {
+        let stepDurS: number
+        if (typeof cue.stepS === 'number' && cue.stepS > 0) {
+          stepDurS = cue.stepS
+        } else if (
+          typeof cue.stepBeats === 'number' &&
+          cue.stepBeats > 0 &&
+          typeof spec.bpm === 'number' &&
+          spec.bpm > 0
+        ) {
+          stepDurS = beatToSeconds(cue.stepBeats, spec.bpm)
+        } else if (typeof cue.fps === 'number' && cue.fps > 0) {
+          stepDurS = 1 / cue.fps
+        } else if (typeof spec.stepFps === 'number' && spec.stepFps > 0) {
+          stepDurS = 1 / spec.stepFps
+        } else {
+          stepDurS = 1 / 8
+        }
+        const elapsed = Math.max(0, Math.min(tS, t1) - t0)
+        const rawStep = Math.floor(elapsed / Math.max(1e-4, stepDurS) + 1e-9)
+        const shouldLoop = typeof cue.loop === 'boolean' ? cue.loop : mode === 'exclusive'
+        activeIdx = shouldLoop
+          ? rawStep % resolvedVariants.length
+          : Math.min(resolvedVariants.length - 1, rawStep)
+      }
+
+      for (let i = 0; i < resolvedVariants.length; i++) {
+        const res = ensureActor(resolvedVariants[i]!.node.path)
+        if (!res) continue
+        if (mode === 'cumulative') {
+          res.pose.visible = tS < t0 ? false : i <= activeIdx
+        } else {
+          res.pose.visible = inWindow || tS > t1 ? i === activeIdx : i === 0
+        }
+        res.pose.moved = true
+      }
+      continue
+    }
 
     if (cue.verb === 'light_cue') {
       if (tS < t0 || tS > t1) continue
@@ -908,7 +1074,7 @@ export function evaluateReelAt(
           angle += evalWave(
             cue.wave,
             cue.ampDeg ?? 10,
-            cue.periodS ?? 2.0,
+            resolvePeriodS(cue, spec, 2.0),
             tS - t0,
             span,
             cue.phaseDeg,
@@ -930,7 +1096,7 @@ export function evaluateReelAt(
             : 0)
         let u: number
         if (cue.pingPong) {
-          const period = Math.max(0.2, cue.periodS ?? span)
+          const period = Math.max(0.2, resolvePeriodS(cue, spec, span))
           u = 0.5 - 0.5 * Math.cos((2 * Math.PI * elapsed) / period)
         } else {
           u = applyEase(Math.max(0, Math.min(1, elapsed / span)), cue.ease ?? 'in_out')
@@ -973,7 +1139,7 @@ export function evaluateReelAt(
 
     if (cue.verb === 'bob') {
       if (tS < t0 || tS > t1) continue
-      const period = Math.max(0.1, cue.periodS ?? 3.0)
+      const period = Math.max(0.1, resolvePeriodS(cue, spec, 3.0))
       const phase = typeof cue.phaseDeg === 'number' ? (cue.phaseDeg * Math.PI) / 180 : (cue.phase ?? 0)
       const theta = (2 * Math.PI * (tS - t0)) / period + phase
       const amp = cue.ampMm ?? 40
@@ -1136,7 +1302,7 @@ export function evaluateReelAt(
   // Pass 2: rigid attach cues (inherit parent translation AND rotation around parent pivot)
   for (const cue of activeCues) {
     if (cue.verb !== 'attach' || !cue.parent) continue
-    const [t0, t1] = cueWindow(cue, durationS)
+    const [t0, t1] = resolveCueWindow(cue, spec)
     if (tS < t0 || tS > t1) continue
     const childRes = ensureActor(cue.target)
     const parentRes = ensureActor(cue.parent)
@@ -1155,6 +1321,32 @@ export function evaluateReelAt(
     childRes.pose.localMoved = childRes.pose.localMoved || parentRes.pose.localMoved
   }
 
+  // Optional deterministic per-tick stop-motion puppet micro-jitter (whole top-level moved bodies only)
+  const jitterMm = typeof spec.jitterMm === 'number' && spec.jitterMm > 0 ? spec.jitterMm : 0
+  const jitterDeg = typeof spec.jitterDeg === 'number' && spec.jitterDeg > 0 ? spec.jitterDeg : 0
+  if (jitterMm > 0 || jitterDeg > 0) {
+    const jTick = tickIndex ?? Math.floor(Math.max(0, tS) * 12 + 1e-9)
+    for (const top of hierarchy.topActors) {
+      const p = actors.get(top.path)
+      if (!p) continue
+      const hasAnyMotion =
+        p.moved || [...actors.values()].some((x) => x.rootPath === top.path && x.moved)
+      if (!hasAnyMotion) continue
+      if (jitterMm > 0) {
+        p.offsetMm[0] = nz(p.offsetMm[0] + jitterMm * deterministicJitter(`${top.path}:${jTick}:x`))
+        p.offsetMm[1] = nz(p.offsetMm[1] + jitterMm * deterministicJitter(`${top.path}:${jTick}:y`))
+        p.offsetMm[2] = nz(p.offsetMm[2] + jitterMm * 0.35 * deterministicJitter(`${top.path}:${jTick}:z`))
+      }
+      if (jitterDeg > 0) {
+        p.rotationDeg[0] = nz(p.rotationDeg[0] + jitterDeg * deterministicJitter(`${top.path}:${jTick}:rx`))
+        p.rotationDeg[1] = nz(p.rotationDeg[1] + jitterDeg * deterministicJitter(`${top.path}:${jTick}:ry`))
+        p.rotationDeg[2] = nz(p.rotationDeg[2] + jitterDeg * deterministicJitter(`${top.path}:${jTick}:rz`))
+      }
+      p.moved = true
+      p.localMoved = true
+    }
+  }
+
   // Ensure every descendant of any moved or articulated root actor is materialized
   // so FK transforms propagate through the entire skeleton (joints, limbs, feet, hands).
   for (const top of hierarchy.topActors) {
@@ -1167,15 +1359,22 @@ export function evaluateReelAt(
     }
   }
 
-  // Pass 3: Top-down FK propagation & bottom-up bbox union
-  const propagateSubtree = (node: ParsedActorNode, parentMatrix: Mat4, parentMoved: boolean): BboxMm => {
+  // Pass 3: Top-down FK propagation, visibility inheritance & bottom-up bbox union
+  const propagateSubtree = (
+    node: ParsedActorNode,
+    parentMatrix: Mat4,
+    parentMoved: boolean,
+    parentVisible: boolean,
+  ): BboxMm => {
     const pose = actors.get(node.path)!
     const localMat = makeLocalTransformMatrix(pose.pivotMm, pose.rotationDeg, pose.offsetMm)
     const worldMat = matMul(parentMatrix, localMat)
     const moved = pose.moved || parentMoved
+    const visible = pose.visible && parentVisible
 
     pose.worldMatrix = worldMat
     pose.moved = moved
+    pose.visible = visible
     pose.worldOriginMm = matTransformPoint(worldMat, node.originMm)
 
     const ownBox = node.directMeshBboxMm ? matTransformBbox(node.directMeshBboxMm, worldMat) : null
@@ -1183,8 +1382,11 @@ export function evaluateReelAt(
     let accBox: BboxMm | null = ownBox
     for (const child of node.children) {
       if (actors.has(child.path)) {
-        const cb = propagateSubtree(child, worldMat, moved)
-        accBox = accBox ? unionBbox(accBox, cb) : cb
+        const cb = propagateSubtree(child, worldMat, moved, visible)
+        const childVisible = actors.get(child.path)!.visible
+        if (childVisible) {
+          accBox = accBox ? unionBbox(accBox, cb) : cb
+        }
       } else {
         const cb = matTransformBbox(child.bboxMm, worldMat)
         accBox = accBox ? unionBbox(accBox, cb) : cb
@@ -1235,7 +1437,7 @@ export function evaluateReelAt(
   }
 
   for (const top of hierarchy.topActors) {
-    propagateSubtree(top, matIdentity(), false)
+    propagateSubtree(top, matIdentity(), false, true)
     const rootPose = actors.get(top.path)!
     if (rootPose.groundClamped || rootPose.footContact) {
       const footMinZ = findLowestFootZ(top)
@@ -1257,7 +1459,7 @@ export function evaluateReelAt(
   // Pass 4: look_at cues (orient toward evaluated FK worldCenterMm of aimAt)
   for (const cue of activeCues) {
     if (cue.verb !== 'look_at' || cue.aimAt === undefined) continue
-    const [t0, t1] = cueWindow(cue, durationS)
+    const [t0, t1] = resolveCueWindow(cue, spec)
     if (tS < t0 || tS > t1) continue
     const res = ensureActor(cue.target)
     if (!res) continue
@@ -1282,5 +1484,5 @@ export function evaluateReelAt(
     }
   }
 
-  return { tS, actors, lights, handLinks }
+  return { tS, tickIndex, actors, lights, handLinks }
 }

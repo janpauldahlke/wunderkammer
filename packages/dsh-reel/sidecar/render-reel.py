@@ -216,16 +216,21 @@ def main(argv):
     for fspec in frames_spec:
         idx = int(fspec.get("index", len(rendered_paths)))
         transforms = fspec.get("transforms") or {}
+        hidden = set(fspec.get("hidden") or [])
         lights_ov = fspec.get("lights") or {}
 
-        # Apply exact FK world delta matrix to every mesh & light
+        # Apply exact FK world delta matrix & swap visibility to every mesh & light
         for ob in mesh_objs + light_objs:
             rw = rest_world[ob.name]
             matched_m = None
+            is_hidden = False
             for k in lookup_keys[ob.name]:
-                if k in transforms:
+                if k in hidden:
+                    is_hidden = True
+                if matched_m is None and k in transforms:
                     matched_m = transforms[k]
-                    break
+            ob.hide_render = is_hidden
+            ob.hide_viewport = is_hidden
             if matched_m is not None:
                 delta = _col_major_mm_to_blender_mat(matched_m)
                 ob.matrix_world = delta @ rw

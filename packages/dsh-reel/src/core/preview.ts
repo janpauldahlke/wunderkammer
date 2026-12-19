@@ -32,9 +32,12 @@ export type PreviewCameraOption = 'director' | 'auto' | PreviewCameraOverride
 export interface PlannedFrame {
   index: number
   tS: number
+  tickIndex: number | null
   label: string
   /** Map of actor/node path (and unique leaf nodeName) -> 4x4 column-major Sand3D mm delta matrix. */
   transforms: Record<string, Mat4>
+  /** Paths / node names hidden at this frame by `swap` replacement-animation cues. */
+  hidden: string[]
   /** Map of light name -> { intensityScale, colorHex }. */
   lights: Record<string, { intensityScale: number; colorHex: string | null }>
   camera: {
@@ -126,7 +129,13 @@ export function buildReelRenderPlan(
   const frames: PlannedFrame[] = times.map((tS, index) => {
     const frame = evaluateReelAt(spec, hierarchy, tS)
     const transforms: Record<string, Mat4> = {}
+    const hiddenSet = new Set<string>()
     for (const [path, pose] of frame.actors) {
+      if (!pose.visible) {
+        hiddenSet.add(path)
+        const node = hierarchy.byName.get(path)
+        if (node) hiddenSet.add(node.nodeName)
+      }
       if (!pose.moved) continue
       transforms[path] = pose.worldMatrix
       const node = hierarchy.byName.get(path)
@@ -208,9 +217,11 @@ export function buildReelRenderPlan(
 
     return {
       index,
-      tS,
-      label: `t=${tS.toFixed(1)}s`,
+      tS: frame.tS,
+      tickIndex: frame.tickIndex,
+      label: frame.tickIndex !== null ? `f${frame.tickIndex} (t=${frame.tS.toFixed(2)}s)` : `t=${frame.tS.toFixed(1)}s`,
       transforms,
+      hidden: [...hiddenSet],
       lights,
       camera: cam,
     }

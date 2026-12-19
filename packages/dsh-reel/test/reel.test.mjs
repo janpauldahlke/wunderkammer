@@ -13,6 +13,7 @@ import {
   lensMmToFovDeg,
   lintReel,
   parseGlbHierarchy,
+  quantizeReelTime,
   REEL_API_TOPICS,
   ReelStore,
   requestReelPilotVerdict,
@@ -226,6 +227,11 @@ test('getReelApiRef returns verified documentation for all topics (mirroring spr
   assert.equal(couple.topic, 'couple')
   assert.match(couple.reference, /handLink/)
   assert.ok(!couple.reference.includes('reel_camera'))
+
+  const sm = getReelApiRef('stopmotion')
+  assert.equal(sm.topic, 'stopmotion')
+  assert.match(sm.reference, /stepFps/)
+  assert.match(sm.reference, /cumulative/)
 })
 
 test('parseGlbHierarchy & buildCastSheet unwrap root, expose compact cast + expand sub-dolls + joints + lights', () => {
@@ -751,6 +757,123 @@ test('buildReelRenderPlan + requestReelPilotVerdict + ReelService.preview end-to
   } finally {
     await rm(storeDir, { recursive: true, force: true })
   }
+})
+
+test('stop-motion master tick (stepFps), BPM beat sync, deterministic jitter, and replacement swap (exclusive & cumulative)', () => {
+  const h = parseGlbHierarchy(makeDioramaGlb())
+
+  // 1. Master tick quantization: 8 fps -> tick 2 is [0.25s, 0.375s), tick 3 starts at 0.375s
+  const specStepped = {
+    version: 1,
+    name: 'stopmo',
+    durationS: 8,
+    loop: true,
+    stepFps: 8,
+    bpm: 120,
+    beatsPerBar: 4,
+    jitterMm: 2,
+    jitterDeg: 0.5,
+    updatedAt: '',
+    cues: [
+      { id: 'move_beat', target: 'skiff', verb: 'move', beats: [0, 8], by: [0, 800, 0], ease: 'linear' },
+      { id: 'bob_beat', target: 'crane_arm', verb: 'bob', periodBeats: 2, ampMm: 60 },
+    ],
+    shots: [
+      { id: 'sh_beat', t: [0, 4], beats: [0, 8], move: 'orbit', subject: 'skiff', framing: 'medium' },
+    ],
+  }
+
+  const qA = quantizeReelTime(specStepped, 0.26)
+  const qB = quantizeReelTime(specStepped, 0.36)
+  const qC = quantizeReelTime(specStepped, 0.38)
+  assert.equal(qA.tickIndex, 2)
+  assert.equal(qB.tickIndex, 2)
+  assert.equal(qC.tickIndex, 3)
+
+  // Inside same tick (0.26s vs 0.36s): actors, jitter, and camera are bit-identical!
+  const fA = evaluateReelAt(specStepped, h, 0.26)
+  const fB = evaluateReelAt(specStepped, h, 0.36)
+  const fC = evaluateReelAt(specStepped, h, 0.38)
+  assert.deepEqual(fA.actors.get('skiff').offsetMm, fB.actors.get('skiff').offsetMm)
+  assert.deepEqual(fA.actors.get('skiff').rotationDeg, fB.actors.get('skiff').rotationDeg)
+  assert.notDeepEqual(fA.actors.get('skiff').offsetMm, fC.actors.get('skiff').offsetMm)
+
+  const camA = evaluateCameraAt(specStepped, h, fA, 0.26)
+  const camB = evaluateCameraAt(specStepped, h, fB, 0.36)
+  const camC = evaluateCameraAt(specStepped, h, fC, 0.38)
+  assert.deepEqual(camA.eyeMm, camB.eyeMm)
+  assert.notDeepEqual(camA.eyeMm, camC.eyeMm)
+
+  // 2. Replacement animation `swap` — exclusive mode (flipbook / replacement faces)
+  const swapExcl = {
+    version: 1,
+    name: 'swap_excl',
+    durationS: 4,
+    loop: true,
+    stepFps: 4,
+    updatedAt: '',
+    cues: [
+      {
+        id: 'parts_flip',
+        target: 'orrery',
+        verb: 'swap',
+        mode: 'exclusive',
+        variants: ['gear_main', 'ring'],
+        fps: 2, // swaps every 0.5s
+      },
+    ],
+    shots: [],
+  }
+  const fe0 = evaluateReelAt(swapExcl, h, 0.1)
+  assert.equal(fe0.actors.get('orrery/gear_main').visible, true)
+  assert.equal(fe0.actors.get('orrery/ring').visible, false)
+
+  const fe1 = evaluateReelAt(swapExcl, h, 0.6)
+  assert.equal(fe1.actors.get('orrery/gear_main').visible, false)
+  assert.equal(fe1.actors.get('orrery/ring').visible, true)
+
+  // Verify buildReelRenderPlan surfaces hidden nodes for Blender render-reel.py
+  const plan = buildReelRenderPlan('demo', swapExcl, h, { times: [0.1, 0.6] })
+  assert.ok(plan.frames[0].hidden.includes('orrery/ring'))
+  assert.ok(plan.frames[1].hidden.includes('orrery/gear_main'))
+
+  // 3. Replacement animation `swap` — cumulative mode (model-kit piece-by-piece assembly timelapse)
+  const swapCum = {
+    version: 1,
+    name: 'kit_build',
+    durationS: 4,
+    loop: false,
+    bpm: 120,
+    updatedAt: '',
+    cues: [
+      {
+        id: 'assemble',
+        target: '__scene__',
+        verb: 'swap',
+        mode: 'cumulative',
+        variants: ['orrery', 'pillar', 'skiff'],
+        stepBeats: 2, // 1.0s per step at 120 bpm
+      },
+    ],
+    shots: [],
+  }
+  const fc0 = evaluateReelAt(swapCum, h, 0.2)
+  assert.equal(fc0.actors.get('orrery').visible, true)
+  assert.equal(fc0.actors.get('pillar').visible, false)
+  assert.equal(fc0.actors.get('skiff').visible, false)
+
+  const fc2 = evaluateReelAt(swapCum, h, 2.2)
+  assert.equal(fc2.actors.get('orrery').visible, true)
+  assert.equal(fc2.actors.get('pillar').visible, true)
+  assert.equal(fc2.actors.get('skiff').visible, true)
+
+  // Hidden variant causes zero lint errors; unknown variant is caught by reel_check
+  assert.equal(lintReel('demo', swapCum, h, 8).ok, true)
+  const badSwap = {
+    ...swapCum,
+    cues: [{ id: 'bad_swap', target: 'orrery', verb: 'swap', variants: ['gear_main', 'ghost_variant'] }],
+  }
+  assert.equal(lintReel('demo', badSwap, h, 8).ok, false)
 })
 
 test('dsh-reel host plugin registers 7 closed-schema tools + HTTP routes including /api/reel/player', async () => {

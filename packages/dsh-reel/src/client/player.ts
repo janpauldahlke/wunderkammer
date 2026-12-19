@@ -34,6 +34,7 @@ function mountStandalonePlayer(): void {
         <input id="wk-scrub" type="range" min="0" max="12" step="0.05" value="0" style="flex:1;accent-color:#d4a14c;cursor:pointer;" />
         <span id="wk-time" style="font-variant-numeric:tabular-nums;min-width:86px;text-align:right;">0.0s / 12.0s</span>
         <button id="wk-loop" style="padding:3px 8px;border-radius:4px;border:1px solid #d4a14c;background:rgba(212,161,76,0.2);color:#d4a14c;cursor:pointer;">Loop</button>
+        <button id="wk-tick" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;" title="Toggle Stop-Motion tick (Smooth / 12 fps / 8 fps / 6 fps)">🎞 Smooth</button>
         <button id="wk-reset" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;">Reset</button>
       </div>
     </div>
@@ -47,6 +48,7 @@ function mountStandalonePlayer(): void {
   const scrubEl = document.getElementById('wk-scrub') as HTMLInputElement
   const timeEl = document.getElementById('wk-time')!
   const loopBtn = document.getElementById('wk-loop') as HTMLButtonElement
+  const tickBtn = document.getElementById('wk-tick') as HTMLButtonElement
   const resetBtn = document.getElementById('wk-reset') as HTMLButtonElement
   const freeBtn = document.getElementById('wk-free') as HTMLButtonElement
   const dirBtn = document.getElementById('wk-director') as HTMLButtonElement
@@ -86,6 +88,25 @@ function mountStandalonePlayer(): void {
     loop = !loop
     stage.setLoop(loop)
     loopBtn.style.opacity = loop ? '1' : '0.45'
+  }
+  const tickModes: Array<{ label: string; fps: number | null }> = [
+    { label: 'Smooth', fps: null },
+    { label: '12 fps', fps: 12 },
+    { label: '8 fps', fps: 8 },
+    { label: '6 fps', fps: 6 },
+  ]
+  let tickIdx = 0
+  const paintTick = () => {
+    const m = tickModes[tickIdx]!
+    tickBtn.textContent = `🎞 ${m.label}`
+    tickBtn.style.cssText = m.fps
+      ? 'padding:3px 8px;border-radius:4px;border:1px solid #d4a14c;background:rgba(212,161,76,0.2);color:#d4a14c;cursor:pointer;'
+      : 'padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;'
+  }
+  tickBtn.onclick = () => {
+    tickIdx = (tickIdx + 1) % tickModes.length
+    paintTick()
+    stage.setStepFps(tickModes[tickIdx]!.fps)
   }
   resetBtn.onclick = () => stage.resetView()
   freeBtn.onclick = () => stage.setCameraMode('free')
@@ -131,11 +152,18 @@ function mountStandalonePlayer(): void {
         }
       }
 
-      const reelKey = `${payload.scene}:${payload.reel.name}:${payload.reel.updatedAt}:${payload.reel.cues.length}:${payload.reel.shots.length}`
+      const reelKey = `${payload.scene}:${payload.reel.name}:${payload.reel.updatedAt}:${payload.reel.cues.length}:${payload.reel.shots.length}:${payload.reel.stepFps ?? ''}:${payload.reel.bpm ?? ''}`
       if (reelKey !== loadedReelKey) {
         durationS = payload.reel.durationS
         scrubEl.max = String(durationS)
         stage.setReel(payload.reel)
+        if (payload.reel.stepFps) {
+          const hit = tickModes.findIndex((m) => m.fps === payload.reel.stepFps)
+          if (hit >= 0) {
+            tickIdx = hit
+            paintTick()
+          }
+        }
         loadedReelKey = reelKey
       }
     } catch {

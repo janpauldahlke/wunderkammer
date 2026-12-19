@@ -11,6 +11,7 @@ export const REEL_API_TOPICS = [
   'verbs',
   'keyframes',
   'couple',
+  'stopmotion',
   'camera',
   'joints',
   'preview',
@@ -44,6 +45,7 @@ Clone shortcut: pass cloneFrom: "trailer" on reel_direct (or call reel_clone) to
   - Supports single transitions, keyframe arrays (keys), AND rhythmic oscillation (wave). See topic "keyframes" & "joints".
 - pose_frame (whole-body): { target/actor, frames?: [{ t, joints: { shortOrFullJoint: deg }, ease? }], OR single-frame t + joints: { ... }, footContact?, groundClamp? }
 - couple_orbit (alias: couple): Shared moving/spinning virtual pivot for 2 coupled partners (waltz, twirl, dip, lift). See topic "couple".
+- swap (stop-motion replacement animation): { target, variants: ["v1","v2",...], mode?: "exclusive"|"cumulative", fps?, stepS?, stepBeats?, loop?, swapKeys?: [[tS, variantOrIdx], ...] }. See topic "stopmotion".
 - look_at: { aimAt: actor|[x,y,z] } — continuously aims target toward aimAt's live evaluated world center.
 - light_cue: { target: lightName, intensity?: number|[start,end], color?: '#rrggbb'|['#a','#b'], flicker?: { amp, periodS }, ease? }
 - attach: { target: childActor, parent: parentActor, t?: [t0, t1] } — full rigid parent-child lock (inherits parent translation AND rotation around parent pivot).`,
@@ -122,6 +124,32 @@ Fields:
   - footContact: true / groundClamp: true keeps leader/grounded feet planted on z=0.
   - allowContact: true (default) suppresses benign partner-hold collision noise in reel_check.
   - handLink: { from: "man_hand_l", to: "woman_hand_r", maxDriftMm: 120 } — reel_check measures real world hand distance across the window and flags hand_drift if they separate!`,
+
+  stopmotion: `## Stop-Motion Master Tick (stepFps), Musical Beat Sync (bpm) & Replacement swap
+Give any diorama tactile claymation / Laika / model-kit stop-motion feel with 100% atomic tick sync across actors, joints, swaps, lights, and cameras:
+
+1. Master Stop-Motion Tick on reel_direct:
+   - stepFps: 12 ("on twos", classic Wallace & Gromit / Fantastic Mr. Fox), 8, 6, or 24; omit or set 0/null for smooth 60 FPS.
+   - All actors, joints, cameras, lights, and swap frames quantize to the EXACT same tick (tTick = floor(tS * stepFps) / stepFps) using discrete stepped holds (zero sub-frame slerp drift!).
+   - Optional handmade puppet micro-life: jitterMm (e.g. 1.2) and jitterDeg (e.g. 0.4) — deterministic per (actor, tickIndex) so playback, reel_check, and Blender reel_preview match 1:1.
+
+2. Musical / Clockwork Beat Sync:
+   - Set bpm (e.g. 120 → 0.5 s/beat) and beatsPerBar (e.g. 3 for 3/4 waltz, 4 for march) on reel_direct.
+   - Any cue can specify beats: [startBeat, endBeat] (or scalar beat for pose_frame) instead of t, and periodBeats (e.g. periodBeats: 3 for 1 full waltz bar) instead of periodS on pose waves, bob, and light flicker!
+   - Camera shots in reel_camera also accept beats: [startBeat, endBeat].
+
+3. Replacement-Animation swap verb (Laika / Coraline flipbook & kit-assembly timelapses):
+\`\`\`json
+// Exclusive replacement faces / swirling cloth / flames (1 visible at a time):
+{ "id": "face_swaps", "target": "woman", "verb": "swap", "variants": ["face_calm", "face_smile", "face_gasp"], "swapKeys": [[0, "face_calm"], [12, "face_smile"], [36, "face_gasp"]] }
+
+// Cyclic flipbook synced to stepFps or stepBeats:
+{ "id": "skirt_flutter", "target": "woman", "verb": "swap", "variants": ["skirt_a", "skirt_b", "skirt_c"], "fps": 8, "loop": true }
+
+// Cumulative stop-motion kit-assembly timelapse (builds piece-by-piece on the tick!):
+{ "id": "build_kit", "target": "lighthouse", "verb": "swap", "mode": "cumulative", "variants": ["base", "tower", "gallery", "lantern", "dome"], "stepBeats": 2 }
+\`\`\`
+- Hidden variants are excluded from reel_check collisions/grounding and hidden in BOTH Three.js ReelStage and Blender reel_preview!`,
 
   camera: `## reel_camera — Subject-Relative Cinematography
 Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" default, or "replace").

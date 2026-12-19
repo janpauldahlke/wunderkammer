@@ -18,6 +18,12 @@ import type {
 import { ReelStage } from './stage.ts'
 
 const SPEEDS = [0.5, 1, 2] as const
+const TICK_MODES: Array<{ label: string; fps: number | null }> = [
+  { label: 'Smooth', fps: null },
+  { label: '12 fps', fps: 12 },
+  { label: '8 fps', fps: 8 },
+  { label: '6 fps', fps: 6 },
+]
 
 const s: Record<string, React.CSSProperties> = {
   root: {
@@ -170,6 +176,7 @@ export function ReelPane(): React.JSX.Element {
   const [playing, setPlaying] = React.useState(true)
   const [loop, setLoop] = React.useState(true)
   const [speedIdx, setSpeedIdx] = React.useState(1)
+  const [tickModeIdx, setTickModeIdx] = React.useState(0)
   const [cameraMode, setCameraMode] = React.useState<CameraMode>('free')
   const [timeS, setTimeS] = React.useState(0)
   const [activeShotId, setActiveShotId] = React.useState<string | null>(null)
@@ -222,10 +229,14 @@ export function ReelPane(): React.JSX.Element {
       }
 
       // Recompile AnimationClip only when reel changed
-      const reelKey = `${payload.scene}:${payload.reel.name}:${payload.reel.updatedAt}:${payload.reel.cues.length}:${payload.reel.shots.length}`
+      const reelKey = `${payload.scene}:${payload.reel.name}:${payload.reel.updatedAt}:${payload.reel.cues.length}:${payload.reel.shots.length}:${payload.reel.stepFps ?? ''}:${payload.reel.bpm ?? ''}`
       if (reelKey !== loadedReelKeyRef.current) {
         stage.setReel(payload.reel)
         setLoop(payload.reel.loop)
+        if (payload.reel.stepFps) {
+          const hit = TICK_MODES.findIndex((m) => m.fps === payload.reel.stepFps)
+          if (hit >= 0) setTickModeIdx(hit)
+        }
         loadedReelKeyRef.current = reelKey
       }
     } catch {
@@ -370,6 +381,8 @@ export function ReelPane(): React.JSX.Element {
         <div ref={stageContainerRef} style={{ width: '100%', height: '100%' }} />
         <div style={s.hudPill}>
           {cameraMode === 'director' ? `🎬 ${activeShotId ?? 'Director Cut'}` : '🌐 Free Orbit'}
+          {TICK_MODES[tickModeIdx]?.fps ? ` · 🎞 ${TICK_MODES[tickModeIdx]!.label}` : reel?.stepFps ? ` · 🎞 ${reel.stepFps} fps` : ''}
+          {reel?.bpm ? ` · ♩ ${reel.bpm} bpm` : ''}
           {reel ? ` · ${reel.cues.length} cues · ${reel.shots.length} shots` : ''}
         </div>
         {!state?.hasGlb && (
@@ -427,6 +440,18 @@ export function ReelPane(): React.JSX.Element {
             }}
           >
             {SPEEDS[speedIdx]}×
+          </button>
+          <button
+            type="button"
+            style={TICK_MODES[tickModeIdx]?.fps ? s.btnActive : s.btn}
+            onClick={() => {
+              const nextIdx = (tickModeIdx + 1) % TICK_MODES.length
+              setTickModeIdx(nextIdx)
+              stageRef.current?.setStepFps(TICK_MODES[nextIdx]!.fps)
+            }}
+            title="Toggle Stop-Motion master tick (Smooth 60 FPS / 12 fps on twos / 8 fps / 6 fps)"
+          >
+            🎞 {TICK_MODES[tickModeIdx]!.label}
           </button>
           <button type="button" style={s.btn} onClick={() => stageRef.current?.resetView()}>
             Reset

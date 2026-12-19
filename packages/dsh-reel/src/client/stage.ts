@@ -13,7 +13,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { parseGlbHierarchy, type ParsedGlbHierarchy } from '../core/cast.ts'
 import { evaluateCameraAt } from '../core/camera.ts'
-import { evaluateReelAt, sand3dToGltfVec3 } from '../core/kinematics.ts'
+import { evaluateReelAt, quantizeReelTime, sand3dToGltfVec3 } from '../core/kinematics.ts'
 import type { CameraMode, ReelSpec } from '../shared/types.ts'
 
 const STAGE_BG = 0x14171c
@@ -84,6 +84,9 @@ export class ReelStage {
   private loop = true
   private speed = 1
   private currentTimeS = 0
+  /** Optional live UI override for stop-motion tick rate (undefined = inherit spec.stepFps, null/0 = smooth 60 FPS). */
+  private stepFpsOverride: number | null | undefined = undefined
+  private hiddenNodes = new Set<THREE.Object3D>()
   private cameraMode: CameraMode = 'free'
   private lastShotId: string | null = null
   private hasFramed = false
@@ -332,6 +335,7 @@ export class ReelStage {
     this.nodeByName.clear()
     this.pivots.clear()
     this.lightsByName.clear()
+    this.hiddenNodes.clear()
     if (this.grid) {
       this.scene.remove(this.grid)
       this.grid.dispose()
@@ -376,35 +380,73 @@ export class ReelStage {
     return entry
   }
 
+  private effectiveSpec(): ReelSpec | null {
+    if (!this.spec) return null
+    if (this.stepFpsOverride === undefined) return this.spec
+    if (this.stepFpsOverride === null || this.stepFpsOverride <= 0) {
+      const { stepFps: _drop, ...rest } = this.spec
+      return rest
+    }
+    return { ...this.spec, stepFps: this.stepFpsOverride }
+  }
+
   setReel(spec: ReelSpec): void {
     this.spec = spec
     this.loop = spec.loop
     if (this.hierarchy && this.modelRoot.children.length > 0) {
-      this.compileReel(spec)
+      this.compileReel(this.effectiveSpec()!)
+    }
+  }
+
+  setStepFps(fps: number | null | undefined): void {
+    this.stepFpsOverride = fps
+    if (this.spec && this.hierarchy && this.modelRoot.children.length > 0) {
+      this.compileReel(this.effectiveSpec()!)
     }
   }
 
   /**
    * Compile declarative ReelSpec into an in-memory THREE.AnimationClip (<5 ms)
-   * and attach it to THREE.AnimationMixer.
+   * and attach it to THREE.AnimationMixer. Uses THREE.InterpolateDiscrete when
+   * `spec.stepFps > 0` for authentic stop-motion stepped holds.
    */
   private compileReel(spec: ReelSpec): void {
     if (!this.hierarchy) return
     const durationS = Math.max(0.1, spec.durationS)
-    const sampleCount = Math.min(480, Math.max(2, Math.ceil(durationS * CLIP_SAMPLE_HZ) + 1))
+    const stepFps = typeof spec.stepFps === 'number' && spec.stepFps > 0 ? spec.stepFps : null
 
-    // Reset any previously animated pivots back to rest pose
+    // Reset any previously animated pivots & swap visibility back to rest pose
     for (const p of this.pivots.values()) {
       p.wrapper.position.copy(p.restPos)
       p.wrapper.quaternion.copy(p.restQuat)
     }
-
-    // Collect ALL locally animated actor/joint paths across sampled frames
-    // (covers move, spin, bob, orbit, pose, pose_frame child joints, couple_orbit partners, attach, footContact)
-    const times: number[] = []
-    for (let i = 0; i < sampleCount; i++) {
-      times.push((durationS * i) / (sampleCount - 1))
+    for (const obj of this.hiddenNodes) {
+      obj.visible = true
     }
+    this.hiddenNodes.clear()
+
+    // Build exact tick timestamps for stop-motion mode, or 24 Hz samples for smooth mode
+    const times: number[] = []
+    if (stepFps) {
+      const totalTicks = Math.min(720, Math.max(2, Math.ceil(durationS * stepFps) + 1))
+      const dt = durationS / (totalTicks - 1)
+      const tickStep = 1 / stepFps
+      if (Math.ceil(durationS * stepFps) + 1 <= 720) {
+        for (let k = 0; k < totalTicks; k++) {
+          times.push(Math.min(durationS, k * tickStep))
+        }
+      } else {
+        for (let i = 0; i < totalTicks; i++) {
+          times.push(i * dt)
+        }
+      }
+    } else {
+      const sampleCount = Math.min(480, Math.max(2, Math.ceil(durationS * CLIP_SAMPLE_HZ) + 1))
+      for (let i = 0; i < sampleCount; i++) {
+        times.push((durationS * i) / (sampleCount - 1))
+      }
+    }
+    const sampleCount = times.length
 
     const sampledFrames = times.map((t) => evaluateReelAt(spec, this.hierarchy!, t))
     const animatedPaths = new Set<string>()
@@ -461,11 +503,12 @@ export class ReelStage {
       }
     }
 
+    const interp = stepFps ? THREE.InterpolateDiscrete : THREE.InterpolateLinear
     const tracks: THREE.KeyframeTrack[] = []
     for (const [path, pivot] of pivotByPath) {
       const wName = pivot.wrapper.name
-      tracks.push(new THREE.VectorKeyframeTrack(`${wName}.position`, times, posBuffers.get(path)!))
-      tracks.push(new THREE.QuaternionKeyframeTrack(`${wName}.quaternion`, times, quatBuffers.get(path)!))
+      tracks.push(new THREE.VectorKeyframeTrack(`${wName}.position`, times, posBuffers.get(path)!, interp))
+      tracks.push(new THREE.QuaternionKeyframeTrack(`${wName}.quaternion`, times, quatBuffers.get(path)!, interp))
     }
 
     if (this.mixer) {
@@ -479,13 +522,32 @@ export class ReelStage {
     this.activeAction.play()
 
     this.currentTimeS = Math.min(this.currentTimeS, durationS)
-    this.mixer.setTime(this.currentTimeS)
-    this.applyDynamicFrame(this.currentTimeS)
+    const tEval = quantizeReelTime(spec, this.currentTimeS).tS
+    this.mixer.setTime(tEval)
+    this.applyDynamicFrame(tEval)
   }
 
-  private applyDynamicFrame(tS: number): void {
-    if (!this.spec || !this.hierarchy) return
-    const frame = evaluateReelAt(this.spec, this.hierarchy, tS)
+  private applyDynamicFrame(rawTS: number): void {
+    const spec = this.effectiveSpec()
+    if (!spec || !this.hierarchy) return
+    const tS = quantizeReelTime(spec, rawTS).tS
+    const frame = evaluateReelAt(spec, this.hierarchy, tS)
+
+    // Apply `swap` replacement-animation visibility toggles
+    for (const obj of this.hiddenNodes) {
+      obj.visible = true
+    }
+    this.hiddenNodes.clear()
+    for (const [path, pose] of frame.actors) {
+      if (!pose.visible) {
+        const leaf = path.includes('/') ? path.slice(path.lastIndexOf('/') + 1) : path
+        const obj = this.nodeByName.get(path) ?? this.nodeByName.get(leaf)
+        if (obj) {
+          obj.visible = false
+          this.hiddenNodes.add(obj)
+        }
+      }
+    }
 
     // Apply light_cue intensity & color overrides
     for (const [name, entry] of this.lightsByName) {
@@ -502,7 +564,7 @@ export class ReelStage {
 
     // Apply Director Cut camera rail when active
     if (this.cameraMode === 'director') {
-      const camPose = evaluateCameraAt(this.spec, this.hierarchy, frame, tS)
+      const camPose = evaluateCameraAt(spec, this.hierarchy, frame, tS)
       const eyeGltf = sand3dToGltfVec3(camPose.eyeMm)
       const targetGltf = sand3dToGltfVec3(camPose.targetMm)
       this.camera.position.set(eyeGltf[0], eyeGltf[1], eyeGltf[2])
@@ -514,7 +576,7 @@ export class ReelStage {
       this.camera.lookAt(this.controls.target)
       this.lastShotId = camPose.shotId
     } else {
-      const camPose = evaluateCameraAt(this.spec, this.hierarchy, frame, tS)
+      const camPose = evaluateCameraAt(spec, this.hierarchy, frame, tS)
       this.lastShotId = camPose.shotId
     }
   }
@@ -558,8 +620,10 @@ export class ReelStage {
         this.callbacks.onPlayingChange?.(false)
       }
       this.currentTimeS = nextT
-      if (this.mixer) this.mixer.setTime(this.currentTimeS)
-      this.applyDynamicFrame(this.currentTimeS)
+      const eff = this.effectiveSpec()!
+      const tEval = quantizeReelTime(eff, this.currentTimeS).tS
+      if (this.mixer) this.mixer.setTime(tEval)
+      this.applyDynamicFrame(tEval)
     }
 
     if (this.cameraMode === 'free') {
@@ -581,10 +645,12 @@ export class ReelStage {
   }
 
   seek(tS: number): void {
-    const durationS = Math.max(0.1, this.spec?.durationS ?? 12)
+    const eff = this.effectiveSpec()
+    const durationS = Math.max(0.1, eff?.durationS ?? 12)
     this.currentTimeS = Math.max(0, Math.min(durationS, tS))
-    if (this.mixer) this.mixer.setTime(this.currentTimeS)
-    this.applyDynamicFrame(this.currentTimeS)
+    const tEval = eff ? quantizeReelTime(eff, this.currentTimeS).tS : this.currentTimeS
+    if (this.mixer) this.mixer.setTime(tEval)
+    this.applyDynamicFrame(tEval)
     this.callbacks.onTimeUpdate?.(this.currentTimeS, this.lastShotId)
   }
 
