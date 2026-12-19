@@ -40,6 +40,12 @@ export interface StoreMeta {
   undoStack?: number[]
   /** Revs redo may step forward to (LIFO, popped from the end). */
   redoStack?: number[]
+  /** When true, user muted mesh-count compression advisories for this scene to finish sculpting slowly. */
+  compressMuted?: boolean
+  /** Monotonic build counter used for escalating compression reminder cadence. */
+  compressBuildCounter?: number
+  /** Last deterministic compression summary (cleared automatically on next CAD rebuild). */
+  lastCompression?: { at: string; fromMeshes: number; toMeshes: number; mergedBuckets: number } | null
 }
 
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
@@ -288,6 +294,20 @@ export class ProgramStore {
 
   async meta(): Promise<StoreMeta> {
     return this.readMeta()
+  }
+
+  async updateCompressionMeta(patch: {
+    compressMuted?: boolean
+    incrementBuildCounter?: boolean
+    lastCompression?: StoreMeta['lastCompression']
+  }): Promise<StoreMeta> {
+    const meta = await this.readMeta()
+    if (typeof patch.compressMuted === 'boolean') meta.compressMuted = patch.compressMuted
+    if (patch.incrementBuildCounter) meta.compressBuildCounter = (meta.compressBuildCounter ?? 0) + 1
+    if (patch.lastCompression !== undefined) meta.lastCompression = patch.lastCompression
+    meta.updatedAt = new Date().toISOString()
+    await this.writeMeta(meta)
+    return meta
   }
 
   async hasBuild(): Promise<boolean> {

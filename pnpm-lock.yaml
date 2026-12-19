@@ -50,6 +50,30 @@ importers:
         specifier: 5.9.3
         version: 5.9.3
 
+  packages/dsh-reel:
+    devDependencies:
+      '@types/node':
+        specifier: ^22.0.0
+        version: 22.20.8
+      '@types/react':
+        specifier: ^19.0.0
+        version: 19.3.4
+      '@types/three':
+        specifier: ^0.187.0
+        version: 0.187.0
+      dsh-build-tools:
+        specifier: workspace:*
+        version: link:../dsh-build-tools
+      esbuild:
+        specifier: ^0.25.12
+        version: 0.25.12
+      three:
+        specifier: ^0.187.0
+        version: 0.187.0
+      typescript:
+        specifier: ^5.9.3
+        version: 5.9.3
+
   packages/dsh-sprue:
     devDependencies:
       '@types/node':

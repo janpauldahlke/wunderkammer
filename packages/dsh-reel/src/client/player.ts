@@ -1,0 +1,621 @@
+/**
+ * Standalone Live Director & Watch-Along Monitor served at `/api/reel/player`.
+ * Bundled as IIFE (`lib/player.js`) with zero React/DSH externals so it can be
+ * popped out beside DSH or locked on a second monitor.
+ *
+ * Designed to structure the Wunderkammer mental model with zero clutter:
+ * - Unified Sprue (Model) | Reel (Cinema) switch in one pop-out window
+ * - 🔗 Follow Agent toggle (default ON) auto-syncs to whichever scene & reel the agent edits
+ * - Visual Shot rail + clickable reel_check pins + collapsible Actors / Shots / Cues tree
+ * - 1-click Human-in-the-Loop pins (`📌 Pin @t` + `📷 Angle`) straight to chat composer / clipboard
+ * - Live browser WebGL snapshot relay (<300 ms, 0 bytes disk growth) for `reel_preview`
+ */
+import { resolveShotWindow } from '../core/camera.ts'
+import { round1, type CameraMode, type ReelCheckReport, type ReelStatePayload } from '../shared/types.ts'
+import { ReelStage } from './stage.ts'
+
+function sendTextToComposerOrClipboard(text: string): 'composer' | 'clipboard' {
+  const tryDoc = (doc: Document | null | undefined): boolean => {
+    if (!doc) return false
+    try {
+      const el = doc.querySelector<HTMLElement>('[data-composer-input]')
+      if (!el) return false
+      el.focus()
+      if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
+        const start = el.selectionStart ?? el.value.length
+        const end = el.selectionEnd ?? el.value.length
+        el.value = el.value.slice(0, start) + text + el.value.slice(end)
+        el.selectionStart = el.selectionEnd = start + text.length
+        el.dispatchEvent(new Event('input', { bubbles: true }))
+        return true
+      }
+      if (typeof doc.execCommand === 'function' && doc.execCommand('insertText', false, text)) {
+        return true
+      }
+    } catch {
+      /* cross-origin or detached opener */
+    }
+    return false
+  }
+
+  if (tryDoc(window.opener?.document) || tryDoc(document)) return 'composer'
+  void navigator.clipboard?.writeText(text).catch(() => undefined)
+  return 'clipboard'
+}
+
+const SHOT_COLORS = ['#d4a14c', '#5ea3d0', '#8bb96e', '#c97b84', '#9e84d6', '#d68952']
+
+function mountStandalonePlayer(): void {
+  const root = document.getElementById('app')
+  if (!root) return
+
+  const params = new URLSearchParams(window.location.search)
+  let followAgent = params.get('follow') !== '0'
+  let viewKind: 'reel' | 'sprue' = params.get('mode') === 'sprue' ? 'sprue' : 'reel'
+  let pinnedScene = followAgent ? '' : (params.get('scene') || '')
+  let pinnedReel = followAgent ? '' : (params.get('reel') || '')
+
+  root.innerHTML = `
+    <div style="display:flex;flex-direction:column;width:100%;height:100%;background:#14171c;color:#e8e2d5;font-size:12px;">
+      <!-- Top Logic Breadcrumb & Mode Bar -->
+      <div style="display:flex;align-items:center;gap:6px;padding:7px 10px;background:#1c1f26;border-bottom:1px solid #2b303c;flex-wrap:wrap;">
+        <span style="font-weight:700;color:#d4a14c;letter-spacing:0.06em;">WUNDERKAMMER</span>
+        <div style="display:inline-flex;border:1px solid #343946;border-radius:4px;overflow:hidden;">
+          <button id="wk-kind-sprue" style="padding:2px 8px;border:none;cursor:pointer;font-size:11px;">🧱 Sprue</button>
+          <button id="wk-kind-reel" style="padding:2px 8px;border:none;cursor:pointer;font-size:11px;">🎬 Reel</button>
+        </div>
+        <button id="wk-follow" title="Auto-follow whichever scene & reel the agent updates" style="padding:2px 8px;border-radius:4px;cursor:pointer;font-size:11px;">🔗 Following Agent</button>
+        <select id="wk-scene-sel" title="Active Scene" style="background:#14171c;color:#d4a14c;border:1px solid #343946;border-radius:4px;padding:2px 6px;font-size:11px;font-weight:600;max-width:190px;"></select>
+        <select id="wk-reel" title="Active Reel" style="background:#14171c;color:#e8e2d5;border:1px solid #343946;border-radius:4px;padding:2px 6px;font-size:11px;max-width:160px;"></select>
+        <span id="wk-activity" style="font-size:11px;color:#9aa3b2;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:260px;"></span>
+        <div style="margin-left:auto;display:flex;gap:5px;align-items:center;">
+          <button id="wk-pin" title="Pin current timecode & shot straight into chat composer (or clipboard)" style="padding:3px 8px;border-radius:4px;border:1px solid #5ea3d0;background:rgba(94,163,208,0.16);color:#9ed0f0;cursor:pointer;font-size:11px;font-weight:600;">📌 Pin @t</button>
+          <button id="wk-angle" title="Capture current Free-Orbit camera angle for the agent" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">📷 Angle</button>
+          <button id="wk-free" style="padding:3px 8px;border-radius:4px;cursor:pointer;font-size:11px;">Free Orbit</button>
+          <button id="wk-director" style="padding:3px 8px;border-radius:4px;cursor:pointer;font-size:11px;">Director Cut</button>
+          <button id="wk-struct-btn" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">Structure ▾</button>
+          <button id="wk-fs" style="padding:3px 7px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">⛶</button>
+        </div>
+      </div>
+
+      <!-- Optional Escalating Compression Advisory Bar (shown only when scene has high mesh count) -->
+      <div id="wk-comp-bar" style="display:none;align-items:center;gap:8px;padding:4px 10px;background:rgba(212,161,76,0.14);border-bottom:1px solid rgba(212,161,76,0.35);font-size:11px;">
+        <span id="wk-comp-text"></span>
+        <button id="wk-comp-apply" style="padding:2px 8px;border-radius:4px;border:1px solid #d4a14c;background:rgba(212,161,76,0.22);color:#d4a14c;cursor:pointer;font-size:11px;font-weight:600;">Compress Static</button>
+        <button id="wk-comp-mute" style="padding:2px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">Mute (finish slow)</button>
+      </div>
+
+      <!-- Main Body: 3D Stage + Optional Structured Logic Sidebar -->
+      <div style="display:flex;flex:1 1 0;min-height:0;overflow:hidden;">
+        <div id="wk-stage" style="position:relative;flex:1 1 0;min-width:0;min-height:0;">
+          <div id="wk-hud" style="position:absolute;top:10px;left:10px;padding:4px 10px;border-radius:999px;background:rgba(20,23,28,0.82);border:1px solid rgba(255,255,255,0.12);font-size:11px;pointer-events:none;">Free Orbit</div>
+          <div id="wk-toast" style="display:none;position:absolute;bottom:12px;left:50%;transform:translateX(-50%);padding:5px 12px;border-radius:999px;background:rgba(20,23,28,0.92);border:1px solid #d4a14c;color:#f3ddb1;font-size:11px;pointer-events:none;"></div>
+        </div>
+        <div id="wk-drawer" style="display:none;width:270px;flex-shrink:0;border-left:1px solid #2b303c;background:#191c22;flex-direction:column;overflow:hidden;">
+          <div style="display:flex;border-bottom:1px solid #2b303c;background:#1f232b;">
+            <button id="wk-tab-actors" style="flex:1;padding:6px 4px;border:none;cursor:pointer;font-size:11px;">Actors</button>
+            <button id="wk-tab-shots" style="flex:1;padding:6px 4px;border:none;cursor:pointer;font-size:11px;">Shots</button>
+            <button id="wk-tab-cues" style="flex:1;padding:6px 4px;border:none;cursor:pointer;font-size:11px;">Cues</button>
+          </div>
+          <div id="wk-drawer-body" style="flex:1 1 0;overflow-y:auto;padding:8px;display:flex;flex-direction:column;gap:5px;"></div>
+        </div>
+      </div>
+
+      <!-- Visual Shot Rail + Transport Bar (hidden in Sprue static mode) -->
+      <div id="wk-transport-wrap" style="display:flex;flex-direction:column;background:#1c1f26;border-top:1px solid #2b303c;">
+        <div id="wk-shot-rail" style="display:none;position:relative;height:20px;margin:5px 12px 0 12px;background:#14171c;border:1px solid #2b303c;border-radius:4px;overflow:hidden;"></div>
+        <div style="display:flex;align-items:center;gap:8px;padding:7px 12px;font-size:12px;">
+          <button id="wk-play" style="padding:4px 10px;border-radius:4px;border:1px solid #d4a14c;background:rgba(212,161,76,0.2);color:#d4a14c;cursor:pointer;">⏸</button>
+          <input id="wk-scrub" type="range" min="0" max="12" step="0.05" value="0" style="flex:1;accent-color:#d4a14c;cursor:pointer;" />
+          <span id="wk-time" style="font-variant-numeric:tabular-nums;min-width:86px;text-align:right;">0.0s / 12.0s</span>
+          <button id="wk-loop" style="padding:3px 8px;border-radius:4px;border:1px solid #d4a14c;background:rgba(212,161,76,0.2);color:#d4a14c;cursor:pointer;font-size:11px;">Loop</button>
+          <button id="wk-tick" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;" title="Toggle Stop-Motion tick">🎞 Smooth</button>
+          <button id="wk-check" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">Check</button>
+          <button id="wk-reset" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">Reset</button>
+        </div>
+      </div>
+    </div>
+  `
+
+  const stageEl = document.getElementById('wk-stage')!
+  const kindSprueBtn = document.getElementById('wk-kind-sprue') as HTMLButtonElement
+  const kindReelBtn = document.getElementById('wk-kind-reel') as HTMLButtonElement
+  const followBtn = document.getElementById('wk-follow') as HTMLButtonElement
+  const sceneSel = document.getElementById('wk-scene-sel') as HTMLSelectElement
+  const reelSel = document.getElementById('wk-reel') as HTMLSelectElement
+  const activityEl = document.getElementById('wk-activity')!
+  const pinBtn = document.getElementById('wk-pin') as HTMLButtonElement
+  const angleBtn = document.getElementById('wk-angle') as HTMLButtonElement
+  const hudEl = document.getElementById('wk-hud')!
+  const toastEl = document.getElementById('wk-toast')!
+  const compBar = document.getElementById('wk-comp-bar')!
+  const compText = document.getElementById('wk-comp-text')!
+  const compApplyBtn = document.getElementById('wk-comp-apply') as HTMLButtonElement
+  const compMuteBtn = document.getElementById('wk-comp-mute') as HTMLButtonElement
+  const drawerEl = document.getElementById('wk-drawer')!
+  const drawerBody = document.getElementById('wk-drawer-body')!
+  const structBtn = document.getElementById('wk-struct-btn') as HTMLButtonElement
+  const tabActors = document.getElementById('wk-tab-actors') as HTMLButtonElement
+  const tabShots = document.getElementById('wk-tab-shots') as HTMLButtonElement
+  const tabCues = document.getElementById('wk-tab-cues') as HTMLButtonElement
+  const transportWrap = document.getElementById('wk-transport-wrap')!
+  const shotRail = document.getElementById('wk-shot-rail')!
+  const playBtn = document.getElementById('wk-play') as HTMLButtonElement
+  const scrubEl = document.getElementById('wk-scrub') as HTMLInputElement
+  const timeEl = document.getElementById('wk-time')!
+  const loopBtn = document.getElementById('wk-loop') as HTMLButtonElement
+  const tickBtn = document.getElementById('wk-tick') as HTMLButtonElement
+  const checkBtn = document.getElementById('wk-check') as HTMLButtonElement
+  const resetBtn = document.getElementById('wk-reset') as HTMLButtonElement
+  const freeBtn = document.getElementById('wk-free') as HTMLButtonElement
+  const dirBtn = document.getElementById('wk-director') as HTMLButtonElement
+  const fsBtn = document.getElementById('wk-fs') as HTMLButtonElement
+
+  let durationS = 12
+  let currentT = 0
+  let currentShotId: string | null = null
+  let playing = viewKind === 'reel'
+  let loop = true
+  let mode: CameraMode = 'free'
+  let loadedStamp = ''
+  let loadedReelKey = ''
+  let loadedStepKey = ''
+  let loadedReelNamesKey = ''
+  let loadedScenesKey = ''
+  let lastPayload: ReelStatePayload | null = null
+  let lastCheck: ReelCheckReport | null = null
+  let drawerOpen = false
+  let drawerTab: 'actors' | 'shots' | 'cues' = 'actors'
+  let pollSeq = 0
+  let toastTimer = 0
+  let snapBusy = false
+
+  const showToast = (msg: string) => {
+    toastEl.textContent = msg
+    toastEl.style.display = 'block'
+    window.clearTimeout(toastTimer)
+    toastTimer = window.setTimeout(() => {
+      toastEl.style.display = 'none'
+    }, 2600)
+  }
+
+  const paintKind = () => {
+    const active = 'background:rgba(212,161,76,0.22);color:#d4a14c;font-weight:600;'
+    const idle = 'background:transparent;color:#9aa3b2;font-weight:400;'
+    kindSprueBtn.style.cssText = `padding:2px 8px;border:none;cursor:pointer;font-size:11px;${viewKind === 'sprue' ? active : idle}`
+    kindReelBtn.style.cssText = `padding:2px 8px;border:none;cursor:pointer;font-size:11px;${viewKind === 'reel' ? active : idle}`
+    reelSel.style.display = viewKind === 'reel' ? 'inline-block' : 'none'
+    dirBtn.style.display = viewKind === 'reel' ? 'inline-block' : 'none'
+    transportWrap.style.display = viewKind === 'reel' ? 'flex' : 'none'
+  }
+
+  const paintFollow = () => {
+    followBtn.textContent = followAgent ? '🔗 Following Agent' : '📌 Pinned'
+    followBtn.style.cssText = followAgent
+      ? 'padding:2px 8px;border-radius:4px;border:1px solid #8bb96e;background:rgba(139,185,110,0.18);color:#b7df9c;cursor:pointer;font-size:11px;font-weight:600;'
+      : 'padding:2px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#9aa3b2;cursor:pointer;font-size:11px;'
+  }
+
+  const paintMode = (m: CameraMode) => {
+    mode = m
+    const activeStyle = 'border:1px solid #d4a14c;background:rgba(212,161,76,0.2);color:#d4a14c;'
+    const idleStyle = 'border:1px solid #343946;background:transparent;color:#e8e2d5;'
+    freeBtn.style.cssText = `padding:3px 8px;border-radius:4px;cursor:pointer;font-size:11px;${m === 'free' ? activeStyle : idleStyle}`
+    dirBtn.style.cssText = `padding:3px 8px;border-radius:4px;cursor:pointer;font-size:11px;${m === 'director' ? activeStyle : idleStyle}`
+  }
+
+  const stage = new ReelStage(stageEl, {
+    onTimeUpdate: (t, shot) => {
+      currentT = t
+      currentShotId = shot
+      scrubEl.value = String(Math.min(durationS, t))
+      timeEl.textContent = `${t.toFixed(1)}s / ${durationS.toFixed(1)}s`
+      if (viewKind === 'sprue') {
+        hudEl.textContent = `🧱 Sprue · ${lastPayload?.scene ?? 'current'}`
+      } else {
+        hudEl.textContent = mode === 'director' ? `🎬 ${shot ?? 'Director Cut'}` : `🌐 Free Orbit · t=${t.toFixed(1)}s`
+      }
+    },
+    onCameraModeChange: paintMode,
+    onPlayingChange: (p) => {
+      playing = p
+      playBtn.textContent = p ? '⏸' : '▶'
+    },
+  })
+
+  const renderShotRail = () => {
+    const r = lastPayload?.reel
+    if (!r || (r.shots.length === 0 && !(lastCheck && lastCheck.findings.length > 0))) {
+      shotRail.style.display = 'none'
+      return
+    }
+    shotRail.style.display = 'block'
+    shotRail.innerHTML = ''
+    const dur = Math.max(0.1, r.durationS)
+    r.shots.forEach((sh, i) => {
+      if (sh.muted) return
+      const [t0, t1] = resolveShotWindow(sh, r)
+      const leftPct = Math.max(0, Math.min(100, (t0 / dur) * 100))
+      const widthPct = Math.max(2, Math.min(100 - leftPct, ((t1 - t0) / dur) * 100))
+      const btn = document.createElement('button')
+      btn.textContent = sh.id
+      btn.title = `${sh.id}: ${sh.move} (${round1(t0)}–${round1(t1)}s)`
+      btn.style.cssText = `position:absolute;top:0;bottom:0;left:${leftPct}%;width:${widthPct}%;border:none;border-right:1px solid #14171c;background:${SHOT_COLORS[i % SHOT_COLORS.length]}33;color:#f0eadc;font-size:10px;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0 4px;`
+      btn.onclick = () => {
+        stage.seek(t0)
+        stage.setCameraMode('director')
+      }
+      shotRail.appendChild(btn)
+    })
+    for (const f of lastCheck?.findings ?? []) {
+      const pct = Math.max(0, Math.min(99, (f.tS / dur) * 100))
+      const pin = document.createElement('button')
+      pin.textContent = f.severity === 'error' ? '✕' : '!'
+      pin.title = `[${f.kind} @ ${f.tS}s] ${f.message}`
+      pin.style.cssText = `position:absolute;top:1px;bottom:1px;left:${pct}%;width:14px;transform:translateX(-50%);border:none;border-radius:3px;background:${f.severity === 'error' ? '#ef4444' : '#eab308'};color:#14171c;font-size:9px;font-weight:700;cursor:pointer;`
+      pin.onclick = () => {
+        stage.seek(f.tS)
+        showToast(`[${f.kind}] ${f.message}`)
+      }
+      shotRail.appendChild(pin)
+    }
+  }
+
+  const renderDrawer = () => {
+    drawerEl.style.display = drawerOpen ? 'flex' : 'none'
+    const tabStyle = (active: boolean) =>
+      `flex:1;padding:6px 4px;border:none;cursor:pointer;font-size:11px;border-bottom:2px solid ${active ? '#d4a14c' : 'transparent'};background:${active ? 'rgba(212,161,76,0.12)' : 'transparent'};color:${active ? '#d4a14c' : '#9aa3b2'};font-weight:${active ? 600 : 400};`
+    tabActors.style.cssText = tabStyle(drawerTab === 'actors')
+    tabShots.style.cssText = tabStyle(drawerTab === 'shots')
+    tabCues.style.cssText = tabStyle(drawerTab === 'cues')
+
+    const actors = lastPayload?.cast?.actors ?? []
+    const shots = lastPayload?.reel.shots ?? []
+    const cues = lastPayload?.reel.cues ?? []
+    tabActors.textContent = `Actors (${actors.length})`
+    tabShots.textContent = `Shots (${shots.length})`
+    tabCues.textContent = `Cues (${cues.length})`
+    if (!drawerOpen) return
+
+    drawerBody.innerHTML = ''
+    if (drawerTab === 'actors') {
+      if (actors.length === 0) {
+        drawerBody.innerHTML = '<div style="opacity:0.6;">No actors loaded yet.</div>'
+        return
+      }
+      for (const a of actors) {
+        const row = document.createElement('button')
+        const minZ = Math.round(a.bboxMm.min[2])
+        const hMm = Math.round(a.sizeMm[2])
+        row.style.cssText = 'text-align:left;padding:5px 7px;border-radius:4px;border:1px solid #2b303c;background:#14171c;color:#e8e2d5;cursor:pointer;font-size:11px;display:flex;flex-direction:column;gap:2px;'
+        row.innerHTML = `<span style="font-weight:600;color:#e8e2d5;overflow:hidden;text-overflow:ellipsis;">${a.name}</span><span style="font-size:10px;color:#9aa3b2;">${a.meshCount} meshes · H=${hMm}mm · minZ=${minZ}mm${a.joints.length ? ` · ${a.joints.length} joints` : ''}</span>`
+        row.onclick = () => {
+          stage.focusActor(a.name)
+          showToast(`Focused ${a.name} (minZ=${minZ}mm)`)
+        }
+        drawerBody.appendChild(row)
+      }
+    } else if (drawerTab === 'shots') {
+      if (shots.length === 0) {
+        drawerBody.innerHTML = '<div style="opacity:0.6;">No camera shots in this reel yet.</div>'
+        return
+      }
+      for (const sh of shots) {
+        const [t0, t1] = resolveShotWindow(sh, lastPayload!.reel)
+        const row = document.createElement('button')
+        row.style.cssText = `text-align:left;padding:5px 7px;border-radius:4px;border:1px solid #2b303c;background:#14171c;color:#e8e2d5;cursor:pointer;font-size:11px;opacity:${sh.muted ? 0.45 : 1};`
+        row.innerHTML = `<div style="font-weight:600;color:#d4a14c;">🎬 ${sh.id} · ${round1(t0)}–${round1(t1)}s</div><div style="font-size:10px;color:#9aa3b2;">${sh.move} · ${sh.framing ?? 'medium'} · ${sh.lensMm ?? 35}mm → ${Array.isArray(sh.subject) ? '[pt]' : sh.subject}</div>`
+        row.onclick = () => {
+          stage.seek(t0)
+          stage.setCameraMode('director')
+        }
+        drawerBody.appendChild(row)
+      }
+    } else {
+      if (cues.length === 0) {
+        drawerBody.innerHTML = '<div style="opacity:0.6;">No motion cues in this reel yet.</div>'
+        return
+      }
+      for (const c of cues) {
+        const row = document.createElement('div')
+        row.style.cssText = `padding:5px 7px;border-radius:4px;border:1px solid #2b303c;background:#14171c;font-size:11px;opacity:${c.muted ? 0.45 : 1};`
+        const tgt = c.verb === 'hand_lock' ? `${c.from ?? ''} ↔ ${Array.isArray(c.to) ? '[pt]' : (c.to ?? '')}` : (c.target ?? c.actor ?? '')
+        row.innerHTML = `<div style="font-weight:600;">${c.id} <span style="color:#d4a14c;">${c.verb}</span></div><div style="font-size:10px;color:#9aa3b2;overflow:hidden;text-overflow:ellipsis;">→ ${tgt}</div>`
+        drawerBody.appendChild(row)
+      }
+    }
+  }
+
+  kindSprueBtn.onclick = () => {
+    viewKind = 'sprue'
+    stage.setPlaying(false)
+    stage.seek(0)
+    stage.setCameraMode('free')
+    paintKind()
+  }
+  kindReelBtn.onclick = () => {
+    viewKind = 'reel'
+    stage.setPlaying(true)
+    paintKind()
+  }
+  followBtn.onclick = () => {
+    followAgent = !followAgent
+    if (followAgent) {
+      pinnedScene = ''
+      pinnedReel = ''
+    } else if (lastPayload) {
+      pinnedScene = lastPayload.scene
+      pinnedReel = lastPayload.reel.name
+    }
+    paintFollow()
+    void poll()
+  }
+  sceneSel.onchange = () => {
+    followAgent = false
+    pinnedScene = sceneSel.value
+    pinnedReel = ''
+    loadedReelKey = ''
+    paintFollow()
+    void poll()
+  }
+  reelSel.onchange = () => {
+    followAgent = false
+    pinnedReel = reelSel.value
+    loadedReelKey = ''
+    paintFollow()
+    void poll()
+  }
+  structBtn.onclick = () => {
+    drawerOpen = !drawerOpen
+    structBtn.textContent = drawerOpen ? 'Structure ▴' : 'Structure ▾'
+    renderDrawer()
+  }
+  tabActors.onclick = () => { drawerTab = 'actors'; renderDrawer() }
+  tabShots.onclick = () => { drawerTab = 'shots'; renderDrawer() }
+  tabCues.onclick = () => { drawerTab = 'cues'; renderDrawer() }
+
+  pinBtn.onclick = () => {
+    const sc = lastPayload?.scene ?? 'current'
+    const rl = lastPayload?.reel.name ?? 'idle'
+    const shotTag = currentShotId ? ` @shot:${currentShotId}` : ''
+    const ref = viewKind === 'sprue'
+      ? `@scene:${sc} `
+      : `@scene:${sc} @reel:${rl} @t:${currentT.toFixed(1)}s${shotTag} `
+    const dest = sendTextToComposerOrClipboard(ref)
+    showToast(dest === 'composer' ? `Inserted ${ref.trim()} into chat` : `Copied ${ref.trim()}`)
+  }
+
+  angleBtn.onclick = () => {
+    const h = stage.getCameraHint()
+    const ref = `@camera(az:${h.azimuthDeg}deg el:${h.elevationDeg}deg lens:${h.lensMm}mm eye:[${h.eyeMm.join(',')}] target:[${h.targetMm.join(',')}]) `
+    const dest = sendTextToComposerOrClipboard(ref)
+    showToast(dest === 'composer' ? 'Inserted camera angle into chat' : 'Copied camera angle to clipboard')
+  }
+
+  compApplyBtn.onclick = async () => {
+    compApplyBtn.disabled = true
+    compApplyBtn.textContent = 'Compressing…'
+    try {
+      const res = await fetch('/api/sprue/compress', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'apply' }),
+      })
+      const j = (await res.json()) as { ok?: boolean; fromMeshes?: number; toMeshes?: number }
+      if (j.ok) {
+        showToast(`Compressed ${j.fromMeshes} → ${j.toMeshes} meshes`)
+        loadedStamp = ''
+        void poll()
+      }
+    } finally {
+      compApplyBtn.disabled = false
+      compApplyBtn.textContent = 'Compress Static'
+    }
+  }
+
+  compMuteBtn.onclick = async () => {
+    await fetch('/api/sprue/compress', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'mute' }),
+    })
+    compBar.style.display = 'none'
+    showToast('Muted slow-scene reminders for this scene')
+  }
+
+  playBtn.onclick = () => stage.setPlaying(!playing)
+  scrubEl.oninput = () => stage.seek(Number(scrubEl.value))
+  loopBtn.onclick = () => {
+    loop = !loop
+    stage.setLoop(loop)
+    loopBtn.style.opacity = loop ? '1' : '0.45'
+  }
+  const tickModes: Array<{ label: string; fps: number | null }> = [
+    { label: 'Smooth', fps: null },
+    { label: '12 fps', fps: 12 },
+    { label: '8 fps', fps: 8 },
+    { label: '6 fps', fps: 6 },
+  ]
+  let tickIdx = 0
+  const paintTick = (fps: number | null = tickModes[tickIdx]!.fps) => {
+    tickBtn.textContent = `🎞 ${fps ? `${fps} fps` : 'Smooth'}`
+    tickBtn.style.cssText = fps
+      ? 'padding:3px 8px;border-radius:4px;border:1px solid #d4a14c;background:rgba(212,161,76,0.2);color:#d4a14c;cursor:pointer;font-size:11px;'
+      : 'padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;'
+  }
+  tickBtn.onclick = () => {
+    tickIdx = (tickIdx + 1) % tickModes.length
+    const nextFps = tickModes[tickIdx]!.fps
+    paintTick(nextFps)
+    stage.setStepFps(nextFps)
+  }
+  checkBtn.onclick = async () => {
+    if (!lastPayload) return
+    const res = await fetch(
+      `/api/reel/check?scene=${encodeURIComponent(lastPayload.scene)}&reel=${encodeURIComponent(lastPayload.activeReel)}`,
+      { cache: 'no-store' },
+    )
+    if (res.ok) {
+      lastCheck = (await res.json()) as ReelCheckReport
+      renderShotRail()
+      showToast(`Check (${lastCheck.elapsedMs}ms): ${lastCheck.errorCount} err, ${lastCheck.warnCount} warn`)
+    }
+  }
+  resetBtn.onclick = () => stage.resetView()
+  freeBtn.onclick = () => stage.setCameraMode('free')
+  dirBtn.onclick = () => stage.setCameraMode('director')
+  fsBtn.onclick = () => {
+    if (!document.fullscreenElement) void document.documentElement.requestFullscreen?.()
+    else void document.exitFullscreen?.()
+  }
+
+  paintKind()
+  paintFollow()
+  paintMode('free')
+
+  const pollSnapshotRelay = async () => {
+    if (snapBusy || !lastPayload?.hasGlb) return
+    try {
+      const res = await fetch('/api/reel/snapshot/pending', { cache: 'no-store' })
+      if (!res.ok) return
+      const data = (await res.json()) as {
+        pending?: { id: string; scene: string; reel: string; plan: any } | null
+      }
+      if (!data.pending || data.pending.scene !== lastPayload.scene) return
+      snapBusy = true
+      const images = stage.renderSnapshotPlan(data.pending.plan)
+      if (images.length > 0) {
+        await fetch('/api/reel/snapshot/submit', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ id: data.pending.id, images }),
+        })
+      }
+    } catch {
+      /* non-fatal: Blender fallback covers */
+    } finally {
+      snapBusy = false
+    }
+  }
+
+  const poll = async () => {
+    const seq = ++pollSeq
+    try {
+      const q = new URLSearchParams({ client: 'live' })
+      if (!followAgent && pinnedScene) q.set('scene', pinnedScene)
+      if (!followAgent && pinnedReel) q.set('reel', pinnedReel)
+      const [reelRes, scenesRes, sprueRes] = await Promise.all([
+        fetch(`/api/reel/state?${q.toString()}`, { cache: 'no-store' }),
+        fetch('/api/sprue/scenes', { cache: 'no-store' }).catch(() => null),
+        fetch('/api/sprue/state', { cache: 'no-store' }).catch(() => null),
+      ])
+      if (!reelRes.ok || seq !== pollSeq) return
+      const payload = (await reelRes.json()) as ReelStatePayload
+      if (!payload.ok || seq !== pollSeq) return
+      lastPayload = payload
+
+      // Populate scene dropdown
+      if (scenesRes && scenesRes.ok) {
+        const scJson = (await scenesRes.json()) as { scenes?: Array<{ id: string; rev: number }> }
+        const scList = scJson.scenes ?? [{ id: payload.scene, rev: 0 }]
+        const scKey = scList.map((x) => `${x.id}:${x.rev}`).join('|')
+        if (scKey !== loadedScenesKey) {
+          sceneSel.innerHTML = scList.map((x) => `<option value="${x.id}">${x.id} (r${x.rev})</option>`).join('')
+          loadedScenesKey = scKey
+        }
+      } else if (!loadedScenesKey) {
+        sceneSel.innerHTML = `<option value="${payload.scene}">${payload.scene}</option>`
+      }
+      sceneSel.value = payload.scene
+      document.title = `${viewKind === 'sprue' ? 'Sprue' : 'The Reel'} — ${payload.scene}${viewKind === 'reel' ? ` (${payload.reel.name})` : ''}`
+
+      // Escalating compression advisory bar (shown only when scene exceeds threshold & not muted)
+      if (sprueRes && sprueRes.ok) {
+        const sp = (await sprueRes.json()) as {
+          partCount?: number
+          compressMuted?: boolean
+          compressionAdvisory?: { tier?: string; meshCount?: number; muted?: boolean }
+        }
+        const adv = sp.compressionAdvisory
+        if (adv && adv.tier && adv.tier !== 'none' && !adv.muted) {
+          compBar.style.display = 'flex'
+          compText.textContent = `⚠ ${adv.meshCount ?? sp.partCount} meshes (${adv.tier}) — viewport may slow`
+        } else {
+          compBar.style.display = 'none'
+        }
+      }
+
+      // Live agent activity indicator
+      if (payload.lastActivity) {
+        const ageS = Math.max(0, Math.round((Date.now() - payload.lastActivity.at) / 1000))
+        const ageStr = ageS < 60 ? `${ageS}s ago` : `${Math.round(ageS / 60)}m ago`
+        activityEl.textContent = `${payload.lastActivity.kind}: ${payload.lastActivity.reel} (${payload.lastActivity.summary} · ${ageStr})`
+      } else if (payload.cast) {
+        activityEl.textContent = `${payload.cast.actors.length} actors · ${payload.cast.totalMeshCount} meshes`
+      }
+
+      const names = [...new Set(['idle', ...payload.reels.map((r) => r.name), payload.reel.name])]
+      const namesKey = names.join('\0')
+      if (namesKey !== loadedReelNamesKey) {
+        reelSel.innerHTML = names.map((n) => `<option value="${n}">${n}</option>`).join('')
+        loadedReelNamesKey = namesKey
+      }
+      reelSel.value = payload.reel.name
+
+      const stampKey = `${payload.scene}:${payload.buildStamp ?? 'none'}`
+      if (payload.hasGlb && stampKey !== loadedStamp) {
+        const glbRes = await fetch(
+          `/api/reel/glb?scene=${encodeURIComponent(payload.scene)}&v=${encodeURIComponent(payload.buildStamp ?? '')}`,
+          { cache: 'no-store' },
+        )
+        if (glbRes.ok && seq === pollSeq) {
+          const buf = await glbRes.arrayBuffer()
+          if (seq !== pollSeq) return
+          await stage.loadGlb(buf)
+          loadedStamp = stampKey
+          if (viewKind === 'sprue') {
+            stage.setPlaying(false)
+            stage.seek(0)
+          }
+        }
+      }
+
+      if (seq !== pollSeq) return
+
+      const r = payload.reel
+      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ''}:${r.bpm ?? ''}:${r.jitterMm ?? ''}:${r.jitterDeg ?? ''}`
+      if (reelKey !== loadedReelKey) {
+        durationS = r.durationS
+        scrubEl.max = String(durationS)
+        stage.setReel(r)
+        if (viewKind === 'sprue') {
+          stage.setPlaying(false)
+          stage.seek(0)
+        }
+        const stepKey = `${r.name}:${r.stepFps ?? ''}`
+        if (stepKey !== loadedStepKey) {
+          loadedStepKey = stepKey
+          const specFps = typeof r.stepFps === 'number' && r.stepFps > 0 ? r.stepFps : null
+          const hit = tickModes.findIndex((m) => m.fps === specFps)
+          tickIdx = hit >= 0 ? hit : 0
+          paintTick(specFps)
+        }
+        loadedReelKey = reelKey
+        renderShotRail()
+        renderDrawer()
+      }
+    } catch {
+      /* retry on next tick */
+    }
+  }
+
+  void poll()
+  window.setInterval(() => void poll(), 1800)
+  window.setInterval(() => void pollSnapshotRelay(), 500)
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', mountStandalonePlayer)
+} else {
+  mountStandalonePlayer()
+}

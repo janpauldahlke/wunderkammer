@@ -237,6 +237,7 @@ function parseGlbSummary(input) {
   const lightDefs = json.extensions?.KHR_lights_punctual?.lights ?? json.lights ?? [];
   const lights = [];
   const joints = [];
+  const anchors = [];
   const meshLocal = meshes.map((mesh) => {
     let box = null;
     for (const prim of mesh.primitives ?? []) {
@@ -318,14 +319,31 @@ function parseGlbSummary(input) {
         const r = j.range ?? j.limits;
         const range = Array.isArray(r) && r.length >= 2 && Number.isFinite(r[0]) && Number.isFinite(r[1]) ? [nz(r[0]), nz(r[1])] : null;
         const axis = typeof j.axis === "string" ? j.axis : Array.isArray(j.axis) && j.axis.length >= 3 ? [nz(j.axis[0]), nz(j.axis[1]), nz(j.axis[2])] : null;
+        const role = typeof j.role === "string" && j.role.trim() ? j.role.trim() : null;
         joints.push({
           name: typeof j.name === "string" && j.name ? j.name : nodeName,
           node: nodeName,
+          ...role ? { role } : {},
           kind: j.kind ?? j.type ?? null,
           axis,
           range,
           follows: typeof j.follows === "string" ? j.follows : null,
           ratio: typeof j.ratio === "number" && Number.isFinite(j.ratio) ? nz(j.ratio) : null,
+          positionMm: posMm
+        });
+      }
+    }
+    if (node.extras?.s3d_anchor || node.mesh === void 0 && typeof node.extras?.role === "string") {
+      const rawAnchors = node.extras.s3d_anchor ? Array.isArray(node.extras.s3d_anchor) ? node.extras.s3d_anchor : [node.extras.s3d_anchor] : [{ name: node.name, role: node.extras.role }];
+      const p = transformPoint(world, [0, 0, 0]);
+      const posMm = [nz(p[0] * 1e3), nz(-p[2] * 1e3), nz(p[1] * 1e3)];
+      const nodeName = node.name || `node_${nodeIndex}`;
+      for (const a of rawAnchors) {
+        if (!a || typeof a !== "object") continue;
+        anchors.push({
+          name: typeof a.name === "string" && a.name.trim() ? a.name.trim() : nodeName,
+          node: nodeName,
+          role: typeof a.role === "string" && a.role.trim() ? a.role.trim() : null,
           positionMm: posMm
         });
       }
@@ -353,7 +371,7 @@ function parseGlbSummary(input) {
     }
     if (occluder) light.occludedBy = occluder;
   }
-  return { parts, lights, joints, totalBboxMm: total };
+  return { parts, lights, joints, ...anchors.length > 0 ? { anchors } : {}, totalBboxMm: total };
 }
 
 // src/core/sidecar.ts
@@ -1047,6 +1065,15 @@ var ProgramStore = class {
   async meta() {
     return this.readMeta();
   }
+  async updateCompressionMeta(patch) {
+    const meta = await this.readMeta();
+    if (typeof patch.compressMuted === "boolean") meta.compressMuted = patch.compressMuted;
+    if (patch.incrementBuildCounter) meta.compressBuildCounter = (meta.compressBuildCounter ?? 0) + 1;
+    if (patch.lastCompression !== void 0) meta.lastCompression = patch.lastCompression;
+    meta.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    await this.writeMeta(meta);
+    return meta;
+  }
   async hasBuild() {
     return this.hasBuildFile("asset.glb");
   }
@@ -1156,7 +1183,7 @@ var PilotError = class extends Error {
     this.name = "PilotError";
   }
 };
-var PILOT_SYSTEM_MESSAGE = "You are a visual QA pilot for parametric CAD renders. Judge geometry, lighting, and anomalies \u2014 not artistic taste. Reply with ONE JSON object only.";
+var PILOT_SYSTEM_MESSAGE = "You are an advisory visual observer for parametric CAD renders. Report concise, grounded observations about geometry, lighting, and anomalies (the human operator in the live 3D viewport is the final gate). Reply with ONE JSON object only.";
 var VERDICT_KINDS = /* @__PURE__ */ new Set(["forward", "reset", "reshot_part"]);
 function manifestLines(req) {
   const lines = [];
@@ -1186,9 +1213,8 @@ function buildPilotMessages(req) {
     ctx || "Judge this build.",
     ...manifestLines(req),
     "Reply with JSON exactly of the form:",
-    '{"verdict":"forward|reset|reshot_part","contextPart":null,"brightness":"ok|blown|dark","colors":"readable|washed|off","anomalies":[],"notes":null}',
-    "verdict=forward when the geometry is sound; reset when fundamentally wrong;",
-    "reshot_part with contextPart set when one sub-assembly needs a re-draft."
+    '{"advisory":"ok|note","verdict":"forward|reset|reshot_part","contextPart":null,"brightness":"ok|blown|dark","colors":"readable|washed|off","anomalies":[],"notes":null}',
+    "Use advisory=ok and verdict=forward whenever the geometry is readable; only list concrete, visually verified anomalies (never invent defects)."
   ].join("\n");
   const content = [{ type: "text", text }];
   for (const url of req.images) {
@@ -1218,17 +1244,28 @@ function extractVerdictJson(raw) {
     throw new PilotError(`pilot JSON is not an object: ${text.slice(0, 160)}`);
   }
   const obj = parsed;
-  const verdict = obj.verdict;
-  if (typeof verdict !== "string" || !VERDICT_KINDS.has(verdict)) {
-    throw new PilotError(`pilot verdict must be one of forward|reset|reshot_part, got ${JSON.stringify(verdict)}`);
+  const rawVerdict = obj.verdict;
+  const rawAdvisory = obj.advisory;
+  let verdict;
+  if (typeof rawVerdict === "string" && VERDICT_KINDS.has(rawVerdict)) {
+    verdict = rawVerdict;
+  } else if (rawAdvisory === "ok") {
+    verdict = "forward";
+  } else if (rawAdvisory === "note") {
+    verdict = "reshot_part";
+  } else {
+    throw new PilotError(`pilot verdict must be one of forward|reset|reshot_part, got ${JSON.stringify(rawVerdict)}`);
   }
   const strOrNull = (v) => typeof v === "string" && v.trim().length > 0 ? v : null;
+  const anomalies = Array.isArray(obj.anomalies) ? obj.anomalies.filter((a) => typeof a === "string") : [];
+  const advisory = rawAdvisory === "ok" || rawAdvisory === "note" ? rawAdvisory : verdict === "forward" && anomalies.length === 0 ? "ok" : "note";
   return {
     verdict,
+    advisory,
     contextPart: strOrNull(obj.contextPart),
     brightness: strOrNull(obj.brightness),
     colors: strOrNull(obj.colors),
-    anomalies: Array.isArray(obj.anomalies) ? obj.anomalies.filter((a) => typeof a === "string") : [],
+    anomalies,
     notes: strOrNull(obj.notes)
   };
 }
@@ -1239,7 +1276,7 @@ async function requestPilotVerdict(cfg, req, fetchImpl = fetch) {
   const body = {
     messages: buildPilotMessages(req),
     ...cfg.model ? { model: cfg.model } : {},
-    max_tokens: cfg.maxTokens ?? 2800,
+    max_tokens: cfg.maxTokens ?? 4096,
     temperature: 0,
     stream: false
   };
@@ -1755,16 +1792,16 @@ function collectCoplanarFaceTriangles(positions, indices, seedTri, opts) {
     const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
     let nx = e1y * e2z - e1z * e2y;
     let ny = e1z * e2x - e1x * e2z;
-    let nz2 = e1x * e2y - e1y * e2x;
-    const len = Math.hypot(nx, ny, nz2);
+    let nz3 = e1x * e2y - e1y * e2x;
+    const len = Math.hypot(nx, ny, nz3);
     if (len > 1e-12) {
       nx /= len;
       ny /= len;
-      nz2 /= len;
+      nz3 /= len;
     }
     normals[t * 3] = nx;
     normals[t * 3 + 1] = ny;
-    normals[t * 3 + 2] = nz2;
+    normals[t * 3 + 2] = nz3;
     for (const [vx, vy, vz] of [
       [ax, ay, az],
       [bx, by, bz],
@@ -2035,8 +2072,738 @@ function getSprueApiRef(topic) {
     reference
   };
 }
+
+// src/core/compress.ts
+var COMPRESS_THRESHOLDS = {
+  mild: 700,
+  moderate: 1200,
+  urgent: 1800
+};
+function evaluateCompressionAdvisory(meshCount, opts) {
+  const muted = Boolean(opts?.muted);
+  const n = Math.max(0, Math.trunc(meshCount));
+  let tier = "none";
+  let cadenceBuilds = null;
+  if (n >= COMPRESS_THRESHOLDS.urgent) {
+    tier = "urgent";
+    cadenceBuilds = 1;
+  } else if (n >= COMPRESS_THRESHOLDS.moderate) {
+    tier = "moderate";
+    cadenceBuilds = 2;
+  } else if (n >= COMPRESS_THRESHOLDS.mild) {
+    tier = "mild";
+    cadenceBuilds = 4;
+  }
+  if (tier === "none") {
+    return { tier, meshCount: n, muted, shouldRemind: false, cadenceBuilds: null, message: null };
+  }
+  const counter = Math.max(1, Math.trunc(opts?.buildCounter ?? 1));
+  const cadence = cadenceBuilds ?? 1;
+  const shouldRemind = !muted && (cadence === 1 || counter % cadence === 0);
+  const message = muted ? null : tier === "urgent" ? `Heavy draw-call load (${n} meshes \u2014 viewport & preview will lag). Offer to run sprue_compress(action="apply") for the user, or sprue_compress(action="mute") if the user prefers to finish sculpting slowly first.` : tier === "moderate" ? `Scene has ${n} meshes \u2014 draw calls may slow the viewport. Ask the user if they want to run sprue_compress(action="apply") now (or mute advisories while finishing).` : `Scene reached ${n} meshes \u2014 if playback slows, offer sprue_compress(action="analyze"|"apply") to the user.`;
+  return { tier, meshCount: n, muted, shouldRemind, cadenceBuilds, message };
+}
+var GLB_MAGIC = 1179937895;
+var CHUNK_JSON = 1313821514;
+var CHUNK_BIN = 5130562;
+var COMP_BYTE = 5120;
+var COMP_UBYTE = 5121;
+var COMP_SHORT = 5122;
+var COMP_USHORT = 5123;
+var COMP_UINT = 5125;
+var COMP_FLOAT = 5126;
+var TYPE_NUM_COMPONENTS = {
+  SCALAR: 1,
+  VEC2: 2,
+  VEC3: 3,
+  VEC4: 4,
+  MAT2: 4,
+  MAT3: 9,
+  MAT4: 16
+};
+function componentByteSize(ct) {
+  switch (ct) {
+    case COMP_BYTE:
+    case COMP_UBYTE:
+      return 1;
+    case COMP_SHORT:
+    case COMP_USHORT:
+      return 2;
+    case COMP_UINT:
+    case COMP_FLOAT:
+      return 4;
+    default:
+      return 4;
+  }
+}
+function nz2(v) {
+  return !Number.isFinite(v) || v === 0 ? 0 : v;
+}
+function identity4() {
+  return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+}
+function mul4(a, b) {
+  const o = new Array(16);
+  for (let c = 0; c < 4; c++) {
+    const b0 = b[c * 4], b1 = b[c * 4 + 1], b2 = b[c * 4 + 2], b3 = b[c * 4 + 3];
+    o[c * 4] = a[0] * b0 + a[4] * b1 + a[8] * b2 + a[12] * b3;
+    o[c * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9] * b2 + a[13] * b3;
+    o[c * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+    o[c * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
+  }
+  return o;
+}
+function trs4(t, r, s) {
+  const tx = t?.[0] ?? 0, ty = t?.[1] ?? 0, tz = t?.[2] ?? 0;
+  const x = r?.[0] ?? 0, y = r?.[1] ?? 0, z = r?.[2] ?? 0, w = r?.[3] ?? 1;
+  const sx = s?.[0] ?? 1, sy = s?.[1] ?? 1, sz = s?.[2] ?? 1;
+  const x2 = x + x, y2 = y + y, z2 = z + z;
+  const xx = x * x2, xy = x * y2, xz = x * z2;
+  const yy = y * y2, yz = y * z2, zz = z * z2;
+  const wx = w * x2, wy = w * y2, wz = w * z2;
+  return [
+    (1 - (yy + zz)) * sx,
+    (xy + wz) * sx,
+    (xz - wy) * sx,
+    0,
+    (xy - wz) * sy,
+    (1 - (xx + zz)) * sy,
+    (yz + wx) * sy,
+    0,
+    (xz + wy) * sz,
+    (yz - wx) * sz,
+    (1 - (xx + yy)) * sz,
+    0,
+    tx,
+    ty,
+    tz,
+    1
+  ];
+}
+function nodeLocalMat(n) {
+  if (Array.isArray(n?.matrix) && n.matrix.length === 16) return n.matrix;
+  return trs4(n?.translation, n?.rotation, n?.scale);
+}
+function det3(m) {
+  const a00 = m[0], a01 = m[4], a02 = m[8];
+  const a10 = m[1], a11 = m[5], a12 = m[9];
+  const a20 = m[2], a21 = m[6], a22 = m[10];
+  return a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20);
+}
+function normalMat3(m) {
+  const a00 = m[0], a01 = m[4], a02 = m[8];
+  const a10 = m[1], a11 = m[5], a12 = m[9];
+  const a20 = m[2], a21 = m[6], a22 = m[10];
+  const c00 = a11 * a22 - a12 * a21;
+  const c01 = -(a10 * a22 - a12 * a20);
+  const c02 = a10 * a21 - a11 * a20;
+  const c10 = -(a01 * a22 - a02 * a21);
+  const c11 = a00 * a22 - a02 * a20;
+  const c12 = -(a00 * a21 - a01 * a20);
+  const c20 = a01 * a12 - a02 * a11;
+  const c21 = -(a00 * a12 - a02 * a10);
+  const c22 = a00 * a11 - a01 * a10;
+  const d = a00 * c00 + a01 * c01 + a02 * c02;
+  if (Math.abs(d) < 1e-12) return [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  const inv = 1 / d;
+  return [
+    c00 * inv,
+    c10 * inv,
+    c20 * inv,
+    c01 * inv,
+    c11 * inv,
+    c21 * inv,
+    c02 * inv,
+    c12 * inv,
+    c22 * inv
+  ];
+}
+function parseGlbChunks(bytes) {
+  if (bytes.byteLength < 20) throw new Error("GLB too short");
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint32(0, true) !== GLB_MAGIC) throw new Error("not a valid GLB file");
+  let offset = 12;
+  let json = null;
+  let bin = new Uint8Array(0);
+  while (offset + 8 <= bytes.byteLength) {
+    const len = view.getUint32(offset, true);
+    const type = view.getUint32(offset + 4, true);
+    offset += 8;
+    const slice = bytes.subarray(offset, offset + len);
+    if (type === CHUNK_JSON) {
+      json = JSON.parse(new TextDecoder().decode(slice));
+    } else if (type === CHUNK_BIN) {
+      bin = slice;
+    }
+    offset += len;
+  }
+  if (!json || typeof json !== "object") throw new Error("GLB missing JSON chunk");
+  return { json, bin };
+}
+function packGlb(json, bin) {
+  const jsonRaw = new TextEncoder().encode(JSON.stringify(json));
+  const jsonPad = (4 - jsonRaw.byteLength % 4) % 4;
+  const jsonLen = jsonRaw.byteLength + jsonPad;
+  const binPad = (4 - bin.byteLength % 4) % 4;
+  const binLen = bin.byteLength + binPad;
+  const totalLen = 12 + 8 + jsonLen + (binLen > 0 ? 8 + binLen : 0);
+  const out = new Uint8Array(totalLen);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, GLB_MAGIC, true);
+  view.setUint32(4, 2, true);
+  view.setUint32(8, totalLen, true);
+  let off = 12;
+  view.setUint32(off, jsonLen, true);
+  view.setUint32(off + 4, CHUNK_JSON, true);
+  off += 8;
+  out.set(jsonRaw, off);
+  for (let i = 0; i < jsonPad; i++) out[off + jsonRaw.byteLength + i] = 32;
+  off += jsonLen;
+  if (binLen > 0) {
+    view.setUint32(off, binLen, true);
+    view.setUint32(off + 4, CHUNK_BIN, true);
+    off += 8;
+    out.set(bin, off);
+  }
+  return out;
+}
+function readAccessorFloats(json, bin, accIdx) {
+  const acc = json.accessors?.[accIdx];
+  if (!acc || acc.sparse) return null;
+  const bv = json.bufferViews?.[acc.bufferView];
+  if (!bv) return null;
+  const numComp = TYPE_NUM_COMPONENTS[acc.type] ?? 0;
+  if (numComp === 0) return null;
+  const compSize = componentByteSize(acc.componentType);
+  const stride = bv.byteStride ?? numComp * compSize;
+  const baseOff = (bv.byteOffset ?? 0) + (acc.byteOffset ?? 0);
+  const count = acc.count ?? 0;
+  const dv = new DataView(bin.buffer, bin.byteOffset, bin.byteLength);
+  const out = new Float32Array(count * numComp);
+  const norm = Boolean(acc.normalized);
+  for (let i = 0; i < count; i++) {
+    const elemBase = baseOff + i * stride;
+    for (let c = 0; c < numComp; c++) {
+      const p = elemBase + c * compSize;
+      let v = 0;
+      switch (acc.componentType) {
+        case COMP_FLOAT:
+          v = dv.getFloat32(p, true);
+          break;
+        case COMP_UBYTE:
+          v = dv.getUint8(p) / (norm ? 255 : 1);
+          break;
+        case COMP_BYTE:
+          v = Math.max(-1, dv.getInt8(p) / (norm ? 127 : 1));
+          break;
+        case COMP_USHORT:
+          v = dv.getUint16(p, true) / (norm ? 65535 : 1);
+          break;
+        case COMP_SHORT:
+          v = Math.max(-1, dv.getInt16(p, true) / (norm ? 32767 : 1));
+          break;
+        case COMP_UINT:
+          v = dv.getUint32(p, true);
+          break;
+      }
+      out[i * numComp + c] = v;
+    }
+  }
+  return { values: out, numComp, count };
+}
+function readIndices(json, bin, accIdx) {
+  const acc = json.accessors?.[accIdx];
+  if (!acc || acc.sparse || acc.type !== "SCALAR") return null;
+  const bv = json.bufferViews?.[acc.bufferView];
+  if (!bv) return null;
+  const compSize = componentByteSize(acc.componentType);
+  const stride = bv.byteStride ?? compSize;
+  const baseOff = (bv.byteOffset ?? 0) + (acc.byteOffset ?? 0);
+  const count = acc.count ?? 0;
+  const dv = new DataView(bin.buffer, bin.byteOffset, bin.byteLength);
+  const out = new Uint32Array(count);
+  for (let i = 0; i < count; i++) {
+    const p = baseOff + i * stride;
+    switch (acc.componentType) {
+      case COMP_UBYTE:
+        out[i] = dv.getUint8(p);
+        break;
+      case COMP_USHORT:
+        out[i] = dv.getUint16(p, true);
+        break;
+      case COMP_UINT:
+        out[i] = dv.getUint32(p, true);
+        break;
+      default:
+        return null;
+    }
+  }
+  return out;
+}
+function collectProtectedAndCandidates(json, protectedNames) {
+  const nodes = Array.isArray(json.nodes) ? json.nodes : [];
+  const sceneIdx = typeof json.scene === "number" ? json.scene : 0;
+  const rootIndices = Array.isArray(json.scenes?.[sceneIdx]?.nodes) ? json.scenes[sceneIdx].nodes : nodes.map((_, i) => i);
+  const protectedNameSet = /* @__PURE__ */ new Set();
+  if (protectedNames) {
+    for (const raw of protectedNames) {
+      const s = raw.trim();
+      if (!s) continue;
+      protectedNameSet.add(s);
+      for (const seg of s.split("/")) {
+        if (seg.trim()) protectedNameSet.add(seg.trim());
+      }
+    }
+  }
+  const parentOf = /* @__PURE__ */ new Map();
+  const worldMats = /* @__PURE__ */ new Map();
+  const directlyProtected = /* @__PURE__ */ new Set();
+  const walk = (idx, parentMat, parentIdx) => {
+    const n = nodes[idx];
+    if (!n) return;
+    if (parentIdx !== null) parentOf.set(idx, parentIdx);
+    const wm = mul4(parentMat, nodeLocalMat(n));
+    worldMats.set(idx, wm);
+    const nm = typeof n.name === "string" ? n.name : "";
+    const hasJoint = Boolean(n.extras?.s3d_joint);
+    const hasAnchor = Boolean(n.extras?.s3d_anchor);
+    const hasLight = Boolean(n.extensions?.KHR_lights_punctual);
+    const hasSkinOrCam = n.skin !== void 0 || n.camera !== void 0;
+    if (hasJoint || hasAnchor || hasLight || hasSkinOrCam || nm && protectedNameSet.has(nm)) {
+      directlyProtected.add(idx);
+    }
+    if (Array.isArray(n.children)) {
+      for (const ch of n.children) walk(ch, wm, idx);
+    }
+  };
+  for (const r of rootIndices) walk(r, identity4(), null);
+  const protectedSet = /* @__PURE__ */ new Set();
+  const markSubtree = (idx) => {
+    if (protectedSet.has(idx)) return;
+    protectedSet.add(idx);
+    const n = nodes[idx];
+    if (Array.isArray(n?.children)) {
+      for (const ch of n.children) markSubtree(ch);
+    }
+  };
+  for (const idx of directlyProtected) {
+    markSubtree(idx);
+    const n = nodes[idx];
+    if (n?.extras?.s3d_joint || n?.extras?.s3d_anchor) {
+      let cur = parentOf.get(idx);
+      while (cur !== void 0) {
+        protectedSet.add(cur);
+        cur = parentOf.get(cur);
+      }
+    }
+  }
+  let totalMeshNodes = 0;
+  let protectedMeshNodes = 0;
+  const candidates = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    if (typeof n?.mesh !== "number") continue;
+    if (!worldMats.has(i)) continue;
+    totalMeshNodes++;
+    if (protectedSet.has(i)) {
+      protectedMeshNodes++;
+      continue;
+    }
+    if (Array.isArray(n.children) && n.children.length > 0) {
+      protectedMeshNodes++;
+      continue;
+    }
+    const mesh = json.meshes?.[n.mesh];
+    const prims = Array.isArray(mesh?.primitives) ? mesh.primitives : [];
+    if (prims.length === 0) {
+      protectedMeshNodes++;
+      continue;
+    }
+    const okPrims = prims.every(
+      (p) => (p.mode === void 0 || p.mode === 4) && typeof p.attributes?.POSITION === "number" && !p.targets
+    );
+    if (!okPrims) {
+      protectedMeshNodes++;
+      continue;
+    }
+    candidates.push({ nodeIdx: i, worldMat: worldMats.get(i), meshIdx: n.mesh });
+  }
+  return { totalMeshNodes, protectedMeshNodes, candidates, protectedSet, parentOf };
+}
+function bucketKey(prim) {
+  const mat = typeof prim.material === "number" ? prim.material : -1;
+  const attrs = prim.attributes ?? {};
+  const hasN = typeof attrs.NORMAL === "number" ? 1 : 0;
+  const hasUV = typeof attrs.TEXCOORD_0 === "number" ? 1 : 0;
+  const hasCol = typeof attrs.COLOR_0 === "number" ? 1 : 0;
+  return `m${mat}_n${hasN}_uv${hasUV}_c${hasCol}`;
+}
+function analyzeGlbCompression(bytes, opts) {
+  const { json } = parseGlbChunks(bytes);
+  const { totalMeshNodes, protectedMeshNodes, candidates } = collectProtectedAndCandidates(json, opts?.protectedNames);
+  const bucketCounts = /* @__PURE__ */ new Map();
+  const nodeBucket = /* @__PURE__ */ new Map();
+  for (const c of candidates) {
+    const prims = json.meshes?.[c.meshIdx]?.primitives ?? [];
+    const keys = /* @__PURE__ */ new Set();
+    for (const p of prims) {
+      const k = bucketKey(p);
+      keys.add(k);
+      bucketCounts.set(k, (bucketCounts.get(k) ?? 0) + 1);
+    }
+    nodeBucket.set(c.nodeIdx, keys);
+  }
+  const activeBuckets = /* @__PURE__ */ new Set();
+  for (const [k, cnt] of bucketCounts) {
+    if (cnt >= 2) activeBuckets.add(k);
+  }
+  let compressibleMeshNodes = 0;
+  for (const c of candidates) {
+    const keys = nodeBucket.get(c.nodeIdx);
+    if (keys && [...keys].every((k) => activeBuckets.has(k))) {
+      compressibleMeshNodes++;
+    }
+  }
+  const mergedBuckets = activeBuckets.size;
+  const estimatedMeshNodesAfter = totalMeshNodes - compressibleMeshNodes + (compressibleMeshNodes > 0 ? mergedBuckets : 0);
+  const meshReduction = Math.max(0, totalMeshNodes - estimatedMeshNodesAfter);
+  const reductionPct = totalMeshNodes > 0 ? Math.round(meshReduction / totalMeshNodes * 100) : 0;
+  return {
+    totalMeshNodes,
+    protectedMeshNodes,
+    compressibleMeshNodes,
+    mergedBuckets,
+    estimatedMeshNodesAfter,
+    meshReduction,
+    reductionPct
+  };
+}
+function compressGlbStaticMeshes(bytes, opts) {
+  const t0 = performance.now();
+  const { json: srcJson, bin: srcBin } = parseGlbChunks(bytes);
+  const json = structuredClone(srcJson);
+  const { totalMeshNodes, protectedMeshNodes, candidates } = collectProtectedAndCandidates(json, opts?.protectedNames);
+  const buckets = /* @__PURE__ */ new Map();
+  for (const c of candidates) {
+    const prims = json.meshes?.[c.meshIdx]?.primitives ?? [];
+    for (const p of prims) {
+      const k = bucketKey(p);
+      let b = buckets.get(k);
+      if (!b) {
+        const attrs = p.attributes ?? {};
+        b = {
+          material: typeof p.material === "number" ? p.material : -1,
+          hasN: typeof attrs.NORMAL === "number",
+          hasUV: typeof attrs.TEXCOORD_0 === "number",
+          hasCol: typeof attrs.COLOR_0 === "number",
+          items: []
+        };
+        buckets.set(k, b);
+      }
+      b.items.push({ nodeIdx: c.nodeIdx, worldMat: c.worldMat, prim: p });
+    }
+  }
+  const eligibleBuckets = /* @__PURE__ */ new Set();
+  for (const [k, b] of buckets) {
+    if (b.items.length >= 2) eligibleBuckets.add(k);
+  }
+  const mergedNodeSet = /* @__PURE__ */ new Set();
+  for (const c of candidates) {
+    const prims = json.meshes?.[c.meshIdx]?.primitives ?? [];
+    if (prims.every((p) => eligibleBuckets.has(bucketKey(p)))) {
+      mergedNodeSet.add(c.nodeIdx);
+    }
+  }
+  if (mergedNodeSet.size === 0) {
+    return {
+      totalMeshNodes,
+      protectedMeshNodes,
+      compressibleMeshNodes: 0,
+      mergedBuckets: 0,
+      estimatedMeshNodesAfter: totalMeshNodes,
+      meshReduction: 0,
+      reductionPct: 0,
+      glb: bytes,
+      changed: false,
+      elapsedMs: Math.round((performance.now() - t0) * 10) / 10
+    };
+  }
+  const extraChunks = [];
+  let binCursor = srcBin.byteLength;
+  const padTo4 = () => {
+    const rem = binCursor % 4;
+    if (rem !== 0) {
+      const pad = 4 - rem;
+      extraChunks.push(new Uint8Array(pad));
+      binCursor += pad;
+    }
+  };
+  const appendBytes = (arr) => {
+    padTo4();
+    const byteOffset = binCursor;
+    extraChunks.push(arr);
+    binCursor += arr.byteLength;
+    return { byteOffset, byteLength: arr.byteLength };
+  };
+  if (!Array.isArray(json.bufferViews)) json.bufferViews = [];
+  if (!Array.isArray(json.accessors)) json.accessors = [];
+  if (!Array.isArray(json.meshes)) json.meshes = [];
+  if (!Array.isArray(json.nodes)) json.nodes = [];
+  const sceneIdx = typeof json.scene === "number" ? json.scene : 0;
+  if (!Array.isArray(json.scenes)) json.scenes = [{ nodes: [] }];
+  if (!Array.isArray(json.scenes[sceneIdx].nodes)) json.scenes[sceneIdx].nodes = [];
+  const newRootNodeIndices = [];
+  let mergedBuckets = 0;
+  for (const [, bucket] of buckets) {
+    const activeItems = bucket.items.filter((it) => mergedNodeSet.has(it.nodeIdx));
+    if (activeItems.length < 2) continue;
+    const posChunks = [];
+    const normChunks = [];
+    const uvChunks = [];
+    const colChunks = [];
+    let colComp = 0;
+    const idxChunks = [];
+    let totalVerts = 0;
+    let totalIndices = 0;
+    let abortedBucket = false;
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    for (const item of activeItems) {
+      const posData = readAccessorFloats(json, srcBin, item.prim.attributes.POSITION);
+      if (!posData || posData.numComp !== 3) {
+        abortedBucket = true;
+        break;
+      }
+      const nVerts = posData.count;
+      const m = item.worldMat;
+      const posOut = new Float32Array(nVerts * 3);
+      for (let v = 0; v < nVerts; v++) {
+        const x = posData.values[v * 3];
+        const y = posData.values[v * 3 + 1];
+        const z = posData.values[v * 3 + 2];
+        const wx = m[0] * x + m[4] * y + m[8] * z + m[12];
+        const wy = m[1] * x + m[5] * y + m[9] * z + m[13];
+        const wz = m[2] * x + m[6] * y + m[10] * z + m[14];
+        posOut[v * 3] = wx;
+        posOut[v * 3 + 1] = wy;
+        posOut[v * 3 + 2] = wz;
+        if (wx < minX) minX = wx;
+        if (wy < minY) minY = wy;
+        if (wz < minZ) minZ = wz;
+        if (wx > maxX) maxX = wx;
+        if (wy > maxY) maxY = wy;
+        if (wz > maxZ) maxZ = wz;
+      }
+      posChunks.push(posOut);
+      if (bucket.hasN) {
+        const normData = readAccessorFloats(json, srcBin, item.prim.attributes.NORMAL);
+        if (!normData || normData.numComp !== 3 || normData.count !== nVerts) {
+          abortedBucket = true;
+          break;
+        }
+        const nm = normalMat3(m);
+        const normOut = new Float32Array(nVerts * 3);
+        for (let v = 0; v < nVerts; v++) {
+          const nx = normData.values[v * 3];
+          const ny = normData.values[v * 3 + 1];
+          const nz0 = normData.values[v * 3 + 2];
+          const wx = nm[0] * nx + nm[3] * ny + nm[6] * nz0;
+          const wy = nm[1] * nx + nm[4] * ny + nm[7] * nz0;
+          const wz = nm[2] * nx + nm[5] * ny + nm[8] * nz0;
+          const len = Math.hypot(wx, wy, wz) || 1;
+          normOut[v * 3] = wx / len;
+          normOut[v * 3 + 1] = wy / len;
+          normOut[v * 3 + 2] = wz / len;
+        }
+        normChunks.push(normOut);
+      }
+      if (bucket.hasUV) {
+        const uvData = readAccessorFloats(json, srcBin, item.prim.attributes.TEXCOORD_0);
+        if (!uvData || uvData.numComp !== 2 || uvData.count !== nVerts) {
+          abortedBucket = true;
+          break;
+        }
+        uvChunks.push(uvData.values);
+      }
+      if (bucket.hasCol) {
+        const colData = readAccessorFloats(json, srcBin, item.prim.attributes.COLOR_0);
+        if (!colData || colData.numComp !== 3 && colData.numComp !== 4 || colData.count !== nVerts) {
+          abortedBucket = true;
+          break;
+        }
+        if (colComp === 0) colComp = colData.numComp;
+        if (colData.numComp !== colComp) {
+          abortedBucket = true;
+          break;
+        }
+        colChunks.push(colData.values);
+      }
+      const flipped = det3(m) < 0;
+      let rawIdx;
+      if (typeof item.prim.indices === "number") {
+        const parsedIdx = readIndices(json, srcBin, item.prim.indices);
+        if (!parsedIdx) {
+          abortedBucket = true;
+          break;
+        }
+        rawIdx = parsedIdx;
+      } else {
+        rawIdx = new Uint32Array(nVerts);
+        for (let k = 0; k < nVerts; k++) rawIdx[k] = k;
+      }
+      const shifted = new Uint32Array(rawIdx.length);
+      if (flipped) {
+        for (let k = 0; k + 2 < rawIdx.length; k += 3) {
+          shifted[k] = rawIdx[k] + totalVerts;
+          shifted[k + 1] = rawIdx[k + 2] + totalVerts;
+          shifted[k + 2] = rawIdx[k + 1] + totalVerts;
+        }
+      } else {
+        for (let k = 0; k < rawIdx.length; k++) shifted[k] = rawIdx[k] + totalVerts;
+      }
+      idxChunks.push(shifted);
+      totalVerts += nVerts;
+      totalIndices += shifted.length;
+    }
+    if (abortedBucket || totalVerts === 0 || totalIndices === 0) {
+      for (const it of activeItems) mergedNodeSet.delete(it.nodeIdx);
+      continue;
+    }
+    const concatF32 = (chunks, totalLen) => {
+      const res = new Float32Array(totalLen);
+      let o = 0;
+      for (const ch of chunks) {
+        res.set(ch, o);
+        o += ch.length;
+      }
+      return res;
+    };
+    const mergedPos = concatF32(posChunks, totalVerts * 3);
+    const posSlice = appendBytes(new Uint8Array(mergedPos.buffer, mergedPos.byteOffset, mergedPos.byteLength));
+    const posBv = json.bufferViews.push({ buffer: 0, byteOffset: posSlice.byteOffset, byteLength: posSlice.byteLength, target: 34962 }) - 1;
+    const posAcc = json.accessors.push({
+      bufferView: posBv,
+      componentType: COMP_FLOAT,
+      count: totalVerts,
+      type: "VEC3",
+      min: [nz2(minX), nz2(minY), nz2(minZ)],
+      max: [nz2(maxX), nz2(maxY), nz2(maxZ)]
+    }) - 1;
+    const attributes = { POSITION: posAcc };
+    if (bucket.hasN) {
+      const mergedNorm = concatF32(normChunks, totalVerts * 3);
+      const normSlice = appendBytes(new Uint8Array(mergedNorm.buffer, mergedNorm.byteOffset, mergedNorm.byteLength));
+      const normBv = json.bufferViews.push({ buffer: 0, byteOffset: normSlice.byteOffset, byteLength: normSlice.byteLength, target: 34962 }) - 1;
+      attributes.NORMAL = json.accessors.push({
+        bufferView: normBv,
+        componentType: COMP_FLOAT,
+        count: totalVerts,
+        type: "VEC3"
+      }) - 1;
+    }
+    if (bucket.hasUV) {
+      const mergedUv = concatF32(uvChunks, totalVerts * 2);
+      const uvSlice = appendBytes(new Uint8Array(mergedUv.buffer, mergedUv.byteOffset, mergedUv.byteLength));
+      const uvBv = json.bufferViews.push({ buffer: 0, byteOffset: uvSlice.byteOffset, byteLength: uvSlice.byteLength, target: 34962 }) - 1;
+      attributes.TEXCOORD_0 = json.accessors.push({
+        bufferView: uvBv,
+        componentType: COMP_FLOAT,
+        count: totalVerts,
+        type: "VEC2"
+      }) - 1;
+    }
+    if (bucket.hasCol && (colComp === 3 || colComp === 4)) {
+      const mergedCol = concatF32(colChunks, totalVerts * colComp);
+      const colSlice = appendBytes(new Uint8Array(mergedCol.buffer, mergedCol.byteOffset, mergedCol.byteLength));
+      const colBv = json.bufferViews.push({ buffer: 0, byteOffset: colSlice.byteOffset, byteLength: colSlice.byteLength, target: 34962 }) - 1;
+      attributes.COLOR_0 = json.accessors.push({
+        bufferView: colBv,
+        componentType: COMP_FLOAT,
+        count: totalVerts,
+        type: colComp === 4 ? "VEC4" : "VEC3"
+      }) - 1;
+    }
+    const mergedIdx = new Uint32Array(totalIndices);
+    let io = 0;
+    for (const ch of idxChunks) {
+      mergedIdx.set(ch, io);
+      io += ch.length;
+    }
+    const idxSlice = appendBytes(new Uint8Array(mergedIdx.buffer, mergedIdx.byteOffset, mergedIdx.byteLength));
+    const idxBv = json.bufferViews.push({ buffer: 0, byteOffset: idxSlice.byteOffset, byteLength: idxSlice.byteLength, target: 34963 }) - 1;
+    const idxAcc = json.accessors.push({
+      bufferView: idxBv,
+      componentType: COMP_UINT,
+      count: totalIndices,
+      type: "SCALAR"
+    }) - 1;
+    const matLabel = bucket.material >= 0 ? `mat_${bucket.material}` : "default";
+    const meshName = `__static_merged_${matLabel}_${mergedBuckets}`;
+    const primObj = {
+      attributes,
+      indices: idxAcc,
+      mode: 4
+    };
+    if (bucket.material >= 0) primObj.material = bucket.material;
+    const meshIdx = json.meshes.push({ name: meshName, primitives: [primObj] }) - 1;
+    const nodeIdx = json.nodes.push({ name: meshName, mesh: meshIdx }) - 1;
+    newRootNodeIndices.push(nodeIdx);
+    mergedBuckets++;
+  }
+  if (mergedBuckets === 0) {
+    return {
+      totalMeshNodes,
+      protectedMeshNodes,
+      compressibleMeshNodes: 0,
+      mergedBuckets: 0,
+      estimatedMeshNodesAfter: totalMeshNodes,
+      meshReduction: 0,
+      reductionPct: 0,
+      glb: bytes,
+      changed: false,
+      elapsedMs: Math.round((performance.now() - t0) * 10) / 10
+    };
+  }
+  for (const n of json.nodes) {
+    if (Array.isArray(n?.children)) {
+      n.children = n.children.filter((ch) => !mergedNodeSet.has(ch));
+      if (n.children.length === 0) delete n.children;
+    }
+  }
+  json.scenes[sceneIdx].nodes = json.scenes[sceneIdx].nodes.filter((r) => !mergedNodeSet.has(r));
+  json.scenes[sceneIdx].nodes.push(...newRootNodeIndices);
+  const finalBin = new Uint8Array(binCursor);
+  finalBin.set(srcBin, 0);
+  let writeOff = srcBin.byteLength;
+  for (const ch of extraChunks) {
+    finalBin.set(ch, writeOff);
+    writeOff += ch.byteLength;
+  }
+  if (!Array.isArray(json.buffers) || json.buffers.length === 0) {
+    json.buffers = [{ byteLength: finalBin.byteLength }];
+  } else {
+    json.buffers[0].byteLength = finalBin.byteLength;
+  }
+  const outGlb = packGlb(json, finalBin);
+  const afterCount = totalMeshNodes - mergedNodeSet.size + mergedBuckets;
+  const meshReduction = Math.max(0, totalMeshNodes - afterCount);
+  const reductionPct = totalMeshNodes > 0 ? Math.round(meshReduction / totalMeshNodes * 100) : 0;
+  return {
+    totalMeshNodes,
+    protectedMeshNodes,
+    compressibleMeshNodes: mergedNodeSet.size,
+    mergedBuckets,
+    estimatedMeshNodesAfter: afterCount,
+    meshReduction,
+    reductionPct,
+    glb: outGlb,
+    changed: true,
+    elapsedMs: Math.round((performance.now() - t0) * 10) / 10
+  };
+}
 export {
   BuildCache,
+  COMPRESS_THRESHOLDS,
   DEFAULT_DRAFT_TEMPERATURE,
   DEFAULT_SYSTEM_MESSAGE,
   DraftError,
@@ -2046,6 +2813,7 @@ export {
   PilotError,
   ProgramStore,
   SPRUE_API_TOPICS,
+  analyzeGlbCompression,
   bboxReadout,
   buildContextEditPrompt,
   buildDraftMessages,
@@ -2054,8 +2822,10 @@ export {
   buildPilotMessages,
   collectCoplanarFaceTriangles,
   compileProgram,
+  compressGlbStaticMeshes,
   createHttpCompilerBackend,
   createLocalPythonBackend,
+  evaluateCompressionAdvisory,
   extractPartSource,
   extractVerdictJson,
   faceAxisLabel,

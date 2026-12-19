@@ -46,6 +46,7 @@ export interface GlbLight {
 export interface GlbJoint {
   name: string
   node: string
+  role?: string | null
   kind: string | null
   axis: [number, number, number] | string | null
   range: [number, number] | null
@@ -55,10 +56,18 @@ export interface GlbJoint {
   positionMm: [number, number, number]
 }
 
+export interface GlbAnchor {
+  name: string
+  node: string
+  role: string | null
+  positionMm: [number, number, number]
+}
+
 export interface GlbSummary {
   parts: GlbPart[]
   lights: GlbLight[]
   joints: GlbJoint[]
+  anchors?: GlbAnchor[]
   totalBboxMm: Bbox | null
 }
 
@@ -77,6 +86,7 @@ interface GltfMesh {
 
 interface GltfJointExtra {
   name?: string
+  role?: string
   kind?: string
   type?: string
   axis?: number[] | string
@@ -84,6 +94,11 @@ interface GltfJointExtra {
   limits?: number[]
   follows?: string
   ratio?: number
+}
+
+interface GltfAnchorExtra {
+  name?: string
+  role?: string
 }
 
 interface GltfNode {
@@ -95,7 +110,11 @@ interface GltfNode {
   rotation?: number[]
   scale?: number[]
   extensions?: { KHR_lights_punctual?: { light?: number } }
-  extras?: { s3d_joint?: GltfJointExtra | GltfJointExtra[] }
+  extras?: {
+    s3d_joint?: GltfJointExtra | GltfJointExtra[]
+    s3d_anchor?: GltfAnchorExtra | GltfAnchorExtra[]
+    role?: string
+  }
 }
 
 interface GltfLightDef {
@@ -266,6 +285,7 @@ export function parseGlbSummary(input: Uint8Array | ArrayBuffer): GlbSummary {
     json.extensions?.KHR_lights_punctual?.lights ?? json.lights ?? []
   const lights: GlbLight[] = []
   const joints: GlbJoint[] = []
+  const anchors: GlbAnchor[] = []
 
   // per-mesh local bbox (metres) from POSITION accessor min/max, unioned over primitives
   const meshLocal: Array<Bbox | null> = meshes.map((mesh) => {
@@ -364,14 +384,35 @@ export function parseGlbSummary(input: Uint8Array | ArrayBuffer): GlbSummary {
             : Array.isArray(j.axis) && j.axis.length >= 3
               ? [nz(j.axis[0]!), nz(j.axis[1]!), nz(j.axis[2]!)]
               : null
+        const role = typeof j.role === 'string' && j.role.trim() ? j.role.trim() : null
         joints.push({
           name: typeof j.name === 'string' && j.name ? j.name : nodeName,
           node: nodeName,
+          ...(role ? { role } : {}),
           kind: j.kind ?? j.type ?? null,
           axis,
           range,
           follows: typeof j.follows === 'string' ? j.follows : null,
           ratio: typeof j.ratio === 'number' && Number.isFinite(j.ratio) ? nz(j.ratio) : null,
+          positionMm: posMm,
+        })
+      }
+    }
+    if (node.extras?.s3d_anchor || (node.mesh === undefined && typeof node.extras?.role === 'string')) {
+      const rawAnchors = node.extras.s3d_anchor
+        ? Array.isArray(node.extras.s3d_anchor)
+          ? node.extras.s3d_anchor
+          : [node.extras.s3d_anchor]
+        : [{ name: node.name, role: node.extras.role }]
+      const p = transformPoint(world, [0, 0, 0])
+      const posMm: [number, number, number] = [nz(p[0] * 1000), nz(-p[2] * 1000), nz(p[1] * 1000)]
+      const nodeName = node.name || `node_${nodeIndex}`
+      for (const a of rawAnchors) {
+        if (!a || typeof a !== 'object') continue
+        anchors.push({
+          name: typeof a.name === 'string' && a.name.trim() ? a.name.trim() : nodeName,
+          node: nodeName,
+          role: typeof a.role === 'string' && a.role.trim() ? a.role.trim() : null,
           positionMm: posMm,
         })
       }
@@ -408,5 +449,5 @@ export function parseGlbSummary(input: Uint8Array | ArrayBuffer): GlbSummary {
     if (occluder) light.occludedBy = occluder
   }
 
-  return { parts, lights, joints, totalBboxMm: total }
+  return { parts, lights, joints, ...(anchors.length > 0 ? { anchors } : {}), totalBboxMm: total }
 }

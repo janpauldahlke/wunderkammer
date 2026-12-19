@@ -1,0 +1,522 @@
+/**
+ * dsh-reel shared types — wire contract between pure-Node core, host tools/routes,
+ * the 'The Reel' right-sidebar tab, and the standalone /api/reel/player cinema view.
+ *
+ * Coordinate convention: all positions, sizes, and bounding boxes in reel JSON
+ * and tool responses are Sand3D z-up millimetres. Angles are degrees; times are seconds.
+ */
+
+export const PLUGIN_NAME = 'dsh-reel'
+export const PLUGIN_VERSION = '0.2.0'
+export const DEFAULT_REEL_NAME = 'idle'
+export const DEFAULT_DURATION_S = 12
+
+export type Vec3 = [number, number, number]
+
+export interface BboxMm {
+  min: Vec3
+  max: Vec3
+}
+
+export type AxisName = 'X' | 'Y' | 'Z'
+
+export type EaseKind = 'linear' | 'in' | 'out' | 'in_out'
+
+export type InterpKind = 'catmull' | 'smoothstep' | 'linear'
+
+export type WaveKind = 'sine' | 'cosine' | 'triangle'
+
+export type WaypointAnchor = 'bottom' | 'center' | 'origin'
+
+/** Absolute waypoint: [tS, xMm, yMm, zMm] or [tS, xMm, yMm, zMm, rzDeg]. */
+export type MoveWaypoint = [number, number, number, number] | [number, number, number, number, number]
+
+/** Joint pose keyframe: [tS, angleDeg]. */
+export type PoseKey = [number, number]
+
+/** Replacement-animation swap keyframe: [tS, variantNameOrIndex]. */
+export type SwapKey = [number, string | number]
+
+export type SwapMode = 'exclusive' | 'cumulative'
+
+export type HandPresetName = 'open' | 'relaxed' | 'cup' | 'hold' | 'fist'
+
+export type HandLockMode =
+  | 'palm_to_palm'
+  | 'palm_to_target'
+  | 'midpoint'
+  | 'follow'
+  | 'position'
+
+/** Whole-body keyframe for pose_frame verb. */
+export interface PoseFrameKeyframe {
+  t?: number
+  beats?: number
+  joints?: Record<string, number>
+  /** Semantic left-hand curl preset ('open'|'relaxed'|'cup'|'hold'|'fist'). */
+  handL?: HandPresetName
+  /** Semantic right-hand curl preset ('open'|'relaxed'|'cup'|'hold'|'fist'). */
+  handR?: HandPresetName
+  ease?: EaseKind
+}
+
+/** Optional partner hand-contact verification / active Arm-IK link on couple / couple_orbit cues. */
+export interface HandLinkSpec {
+  from: string
+  to: string
+  /** Max allowed world-space separation in mm before reel_check warns (default 140). */
+  maxDriftMm?: number
+  /** When true (or when `mode` is set), runs active 2-bone Arm-IK + 3-DOF wrist orientation lock. */
+  active?: boolean
+  mode?: HandLockMode
+  handPose?: HandPresetName
+  partnerHandPose?: HandPresetName
+  blendS?: number
+  offsetMm?: Vec3
+  pole?: Vec3
+}
+
+export type ForwardAxis = '+Y' | '-Y' | '+X' | '-X'
+
+export type ReelCueVerb =
+  | 'spin'
+  | 'bob'
+  | 'orbit'
+  | 'move'
+  | 'turn'
+  | 'pose'
+  | 'pose_frame'
+  | 'couple'
+  | 'couple_orbit'
+  | 'hand_lock'
+  | 'foot_lock'
+  | 'swap'
+  | 'look_at'
+  | 'light_cue'
+  | 'attach'
+
+export interface LightFlickerSpec {
+  amp: number
+  periodS?: number
+  periodBeats?: number
+}
+
+export interface ReelCue {
+  id: string
+  /** Primary target actor/joint/light name (optional on hand_lock when `from` is set). */
+  target?: string
+  verb: ReelCueVerb
+  /** Time window [startS, endS] (defaults to [0, durationS]), or scalar tS for single-instant pose_frame keyframes. */
+  t?: [number, number] | number
+  /** Optional musical beat window [startBeat, endBeat] or scalar beat (converted to seconds when reel.bpm > 0). */
+  beats?: [number, number] | number
+  /** Optional musical period in beats (converted to periodS via reel.bpm for pose wave/pingPong, bob, light flicker). */
+  periodBeats?: number
+  muted?: boolean
+  note?: string
+
+  // spin
+  axis?: AxisName
+  rpm?: number
+  deg?: number
+  /** Optional angular speed in deg/s (alternative to rpm; degPerS = rpm * 6). */
+  degPerS?: number
+  pivot?: 'center' | 'origin' | 'bottom' | Vec3
+  gearRatio?: number
+  follows?: string
+
+  // bob / shared wave timing
+  ampMm?: number
+  periodS?: number
+  pitchDeg?: number
+  rollDeg?: number
+  phase?: number
+
+  // orbit
+  around?: string | Vec3
+  radiusMm?: number
+  turns?: number
+  bankDeg?: number
+  faceMotion?: boolean
+  heightOffsetMm?: number
+  phaseDeg?: number
+
+  // move / hand_lock shared target
+  by?: Vec3
+  /** Target world point [x,y,z] mm (move / hand_lock) OR target node/anchor name (hand_lock). */
+  to?: Vec3 | string
+  toward?: string
+  stopDistanceMm?: number
+  arcMm?: number
+  groundClamp?: boolean
+  /** Pin lowest foot/base strictly to floor Z=groundZ (defaults ON for ground-standing articulated dolls unless airborne=true). */
+  footContact?: boolean
+  /** Opt-out of automatic ground-pinning for deliberate jumps, flying, or swimming cues. */
+  airborne?: boolean
+  /** Counter-rotate hip yaw/roll when pelvis twists/sways so legs stay planted instead of swinging like a pendulum. */
+  pelvisIsolate?: boolean
+  /** Counter-rotate ankles so foot soles remain parallel to the ground plane during knee bends/dips. */
+  flatFeet?: boolean
+  /** Canonical rest facing direction of the doll in Sand3D XY plane (default '+Y'). */
+  forwardAxis?: ForwardAxis
+  /** In-place `turn` target: cardinal ('+Y'|'-Y'|'+X'|'-X'), another actor name, or world [x,y,z] mm. */
+  face?: ForwardAxis | string | Vec3
+  /** Explicit yaw delta/target in degrees for in-place `turn` around the actor's bottom bbox center. */
+  rzDeg?: number
+  /** Snap actor minZ to groundZ during `turn` (default true). */
+  groundSnap?: boolean
+  /** 2-bone Leg-IK stance mode for `foot_lock`: 'both' (default) | 'left' | 'right'. */
+  stance?: 'both' | 'left' | 'right'
+  /** Optional explicit world floor target [x,y,z] mm for left sole on `foot_lock` (defaults to current planted X/Y on groundZ). */
+  footTargetL?: Vec3
+  /** Optional explicit world floor target [x,y,z] mm for right sole on `foot_lock` (defaults to current planted X/Y on groundZ). */
+  footTargetR?: Vec3
+  /** Optional floor height override in mm for `foot_lock` / `turn` (defaults to scene groundZ). */
+  groundZ?: number
+  /** Absolute trajectory waypoints [[t, x, y, z, rz?], ...] in Sand3D world mm. */
+  waypoints?: MoveWaypoint[]
+  /** Reference point for absolute waypoints (default 'bottom' = [centerX, centerY, minZ]). */
+  anchor?: WaypointAnchor
+  /** Spline interpolation for waypoints/keys (default 'catmull' for ≥3 waypoints, 'smoothstep' otherwise). */
+  interp?: InterpKind
+
+  // pose (s3d_joint) & hand_lock
+  joint?: string
+  /** Start angle in deg (pose) OR source hand/grip node name (hand_lock, e.g. 'kai_grip_l'). */
+  from?: number | string
+  toDeg?: number
+  pingPong?: boolean
+  /** Piecewise keyframe array [[tS, deg], ...] — one cue drives a joint for the entire reel. */
+  keys?: PoseKey[]
+  /** Rhythmic oscillation mode ('sine' | 'cosine' | 'triangle') for waltz sway, breathing, footwork. */
+  wave?: WaveKind
+  ampDeg?: number
+  offsetDeg?: number
+  fadeInS?: number
+  fadeOutS?: number
+
+  // pose_frame (whole-body articulated preset)
+  /** Optional alias for target actor name on pose_frame. */
+  actor?: string
+  /** Map of jointName (full or actor-scoped short name) -> angleDeg. */
+  joints?: Record<string, number>
+  /** Semantic left-hand curl preset on single-frame pose_frame ('open'|'relaxed'|'cup'|'hold'|'fist'). */
+  handL?: HandPresetName
+  /** Semantic right-hand curl preset on single-frame pose_frame ('open'|'relaxed'|'cup'|'hold'|'fist'). */
+  handR?: HandPresetName
+  /** Multi-timestamp whole-body keyframe sequence inside a single pose_frame cue. */
+  frames?: PoseFrameKeyframe[]
+
+  // couple / couple_orbit (coupled partner frame)
+  /** Second partner actor name (paired with target). */
+  partner?: string
+  /** Optional [leader, follower] tuple (alternative to target + partner). */
+  actors?: [string, string]
+  /** Fixed world center [x, y, z] for couple spin when waypoints/around are omitted. */
+  center?: Vec3
+  /** Shared rotation rate (rpm) around couple virtual pivot. */
+  spinRpm?: number
+  /** Shared total rotation (deg) around couple virtual pivot over [t0, t1]. */
+  spinDeg?: number
+  spinAxis?: AxisName
+  /** Explicit center-to-center distance between partners in mm (overrides keepOffset). */
+  separationMm?: number
+  /** Ballroom closed-hold right-hip lateral offset in mm (default 0). */
+  lateralOffsetMm?: number
+  /** Vertical lift of partner in mm (parabolic or eased over cue window). */
+  liftMm?: number
+  /** Supported dip pitch angle of partner in degrees. */
+  dipDeg?: number
+  /** Partner pitch angle in degrees (alias for dipDeg). */
+  partnerPitchDeg?: number
+  /** Orient partners to face each other when separationMm is set (default true). */
+  faceEachOther?: boolean
+  /** Allow intentional hand/body contact between coupled partners in reel_check (default true). */
+  allowContact?: boolean
+  /** Optional hand-link nodes verified (or actively Arm-IK locked) by dsh-reel. */
+  handLink?: HandLinkSpec
+
+  // hand_lock (active 2-bone Arm-IK + 3-DOF wrist orientation lock)
+  /** Semantic hand preset applied smoothly during hand_lock ('open'|'relaxed'|'cup'|'hold'|'fist'). */
+  handPose?: HandPresetName
+  /** Optional separate hand preset for partner hand in partner-to-partner hand_lock (defaults to handPose). */
+  partnerHandPose?: HandPresetName
+  /** Smooth ease-in / ease-out blend duration at window edges in seconds (default 0.3). */
+  blendS?: number
+  /** Optional local offset [x, y, z] mm relative to `to` node/anchor on hand_lock. */
+  offsetMm?: Vec3
+  /** Optional world-space elbow pole direction hint [x, y, z] for Arm-IK. */
+  pole?: Vec3
+  /** Max allowed world-space grip separation in mm before reel_check warns on hand_lock (default 80). */
+  maxDriftMm?: number
+
+  // swap (Laika/stop-motion replacement animation — visibility toggle across sibling sub-dolls)
+  /** Ordered list of sibling actor/sub-doll names to cycle or switch between. */
+  variants?: string[]
+  /** swap: 'exclusive'|'cumulative'; hand_lock: 'palm_to_palm'|'palm_to_target'|'midpoint'|'follow'|'position'. */
+  mode?: SwapMode | HandLockMode
+  /** Flipbook rate in swaps/sec (defaults to reel.stepFps ?? 8 when swapKeys omitted). */
+  fps?: number
+  /** Seconds per variant step (alternative to fps). */
+  stepS?: number
+  /** Musical beats per variant step when reel.bpm > 0. */
+  stepBeats?: number
+  /** Loop cycling through variants (default true for 'exclusive', false for 'cumulative'). */
+  loop?: boolean
+  /** Explicit timestamped variant switches [[tS, variantNameOrIndex], ...]. */
+  swapKeys?: SwapKey[]
+
+  // look_at
+  aimAt?: string | Vec3
+
+  // light_cue
+  intensity?: number | [number, number]
+  color?: string | [string, string]
+  flicker?: LightFlickerSpec
+
+  // attach
+  parent?: string
+  keepOffset?: boolean
+
+  // shared easing
+  ease?: EaseKind
+}
+
+export type ShotMoveKind =
+  | 'static'
+  | 'establishing'
+  | 'orbit'
+  | 'dolly_in'
+  | 'dolly_out'
+  | 'crane_up'
+  | 'crane_down'
+  | 'track'
+  | 'flythrough'
+
+export type ShotFramingKind = 'extreme_wide' | 'wide' | 'medium' | 'closeup' | 'detail'
+
+export type ShotAngleKind = 'eye_level' | 'low_hero' | 'high_34' | 'top_down' | 'over_shoulder'
+
+export interface ReelShot {
+  id: string
+  /** Time window [startS, endS] in seconds (optional when `beats` is provided with `reel.bpm`). */
+  t?: [number, number]
+  /** Optional musical beat window [startBeat, endBeat] (converted to seconds when reel.bpm > 0). */
+  beats?: [number, number]
+  move: ShotMoveKind
+  /** Actor name, '__scene__' for whole diorama, or world point [x,y,z] mm. */
+  subject: string | Vec3
+  endSubject?: string | Vec3
+  framing?: ShotFramingKind
+  angle?: ShotAngleKind
+  azimuthDeg?: number
+  azimuthSpanDeg?: [number, number]
+  elevationDeg?: number
+  lensMm?: number
+  ease?: EaseKind
+  waypoints?: Vec3[]
+  /**
+   * Subject framing mode:
+   * - 'core' (default): tracks the stable core anchor (*_pelvis/*_floorpan/*_torso or root origin)
+   *   with locked rest-pose radius so waving arms, kicking legs, or popping car hoods NEVER bounce the camera.
+   * - 'bbox': recomputes center & radius from the live animated subtree AABB every frame.
+   */
+  trackAnchor?: 'core' | 'bbox'
+  muted?: boolean
+  note?: string
+}
+
+export interface ReelSpec {
+  version: 1
+  name: string
+  durationS: number
+  loop: boolean
+  /** Master stop-motion tick rate in fps (e.g. 12 = "on twos", 8, 6). Null/omitted = smooth 60 FPS. */
+  stepFps?: number | null
+  /** Optional master musical tempo (beats per minute) for beat-locked choreography & camera cuts. */
+  bpm?: number | null
+  /** Beats per musical bar (default 4; e.g. 3 for 3/4 waltz). */
+  beatsPerBar?: number | null
+  /** Optional deterministic per-tick stop-motion puppet position tremor in mm (default 0). */
+  jitterMm?: number
+  /** Optional deterministic per-tick stop-motion puppet rotation tremor in deg (default 0). */
+  jitterDeg?: number
+  cues: ReelCue[]
+  shots: ReelShot[]
+  updatedAt: string
+}
+
+export interface CastJoint {
+  name: string
+  node: string
+  /** Full hierarchical path of the joint's GLB node (e.g. 'woman/torso/sh_l'). */
+  nodePath?: string
+  /** Optional semantic IK role from s3d.joint(..., role="arm_l.shoulder" | "leg_l.knee" | ...). */
+  role?: string | null
+  kind: string | null
+  axis: Vec3 | string | null
+  range: [number, number] | null
+  follows: string | null
+  ratio: number | null
+  positionMm: Vec3
+}
+
+export interface CastAnchor {
+  name: string
+  nodePath: string
+  rootPath: string
+  /** Optional semantic anchor role from s3d.anchor(..., role="hand_l.grip" | "foot_l.sole" | ...). */
+  role: string | null
+  positionMm: Vec3
+  /** Optional rest palm/contact normal in Sand3D z-up coordinates. */
+  normal?: Vec3 | null
+}
+
+export interface CastLight {
+  name: string
+  type: string | null
+  powerLm: number | null
+  intensityCd: number | null
+  colorHex: string | null
+  positionMm: Vec3
+  occludedBy?: string | null
+}
+
+export interface CastActor {
+  /** Hierarchical path or top-level GLB node name (e.g. 'orr_celestial_orrery_2' or 'orr_celestial_orrery_2/oc_gear_main'). */
+  name: string
+  /** Leaf/node name in glTF. */
+  nodeName: string
+  /** Number of descendant mesh parts collapsed into this actor. */
+  meshCount: number
+  /** Number of direct child sub-dolls available via expand. */
+  childCount: number
+  bboxMm: BboxMm
+  centerMm: Vec3
+  sizeMm: Vec3
+  originMm: Vec3
+  joints: string[]
+}
+
+export interface CastSheet {
+  scene: string
+  totalBboxMm: BboxMm | null
+  totalMeshCount: number
+  expanded?: string
+  actors: CastActor[]
+  lights: CastLight[]
+  joints: CastJoint[]
+  /** Explicit IK/contact anchors (e.g. grip_l/r, sole_l/r, s3d_anchor extras) when present. */
+  anchors?: CastAnchor[]
+}
+
+export type LintSeverity = 'error' | 'warn'
+
+export interface LintFinding {
+  severity: LintSeverity
+  kind:
+    | 'collision'
+    | 'ground_clamp'
+    | 'foot_contact'
+    | 'hand_drift'
+    | 'camera_occlusion'
+    | 'framing'
+    | 'missing_target'
+    | 'timing'
+  id: string
+  tS: number
+  message: string
+  fix: string
+}
+
+export interface ReelCheckReport {
+  ok: boolean
+  scene: string
+  reel: string
+  durationS: number
+  sampleHz: number
+  samples: number
+  elapsedMs: number
+  errorCount: number
+  warnCount: number
+  findings: LintFinding[]
+}
+
+export interface ReelPilotVerdict {
+  verdict: 'forward' | 'revise' | 'reset'
+  /** Non-blocking advisory signal ('ok' | 'note'): reel_check is the hard gate; human operator is the visual gate. */
+  advisory?: 'ok' | 'note'
+  poses?: string | null
+  handContact?: string | null
+  silhouette?: string | null
+  framing?: string | null
+  anomalies?: string[]
+  notes?: string | null
+}
+
+export interface ReelPreviewReport {
+  ok: boolean
+  scene: string
+  reel: string
+  times: number[]
+  /** 'browser_webgl' (zero disk writes, <400ms, 1:1 viewport parity) | 'blender' (fixed overwrite slots). */
+  source?: 'browser_webgl' | 'blender'
+  /** True when VLM call was skipped by the 1-shot advisory budget on an unchanged reel. */
+  skipped?: boolean
+  advisoryOnly?: boolean
+  diskBytesAdded?: number
+  operatorGateHint?: string
+  frames?: string[]
+  contactSheet?: string | null
+  pilot?: ReelPilotVerdict | null
+  pilotError?: string | null
+  usage?: unknown
+  error?: string
+  stage?: string
+}
+
+export type CameraMode = 'free' | 'director'
+
+export interface ReelActivityStamp {
+  at: number
+  kind: 'direct' | 'camera' | 'clone' | 'save' | 'delete' | 'active'
+  scene: string
+  reel: string
+  summary: string
+}
+
+export interface ReelStatePayload {
+  ok: boolean
+  scene: string
+  hasGlb: boolean
+  buildStamp: string | null
+  activeReel: string
+  reels: Array<{
+    name: string
+    durationS: number
+    loop: boolean
+    cueCount: number
+    shotCount: number
+    updatedAt: string
+  }>
+  reel: ReelSpec
+  cast: CastSheet | null
+  lastActivity?: ReelActivityStamp | null
+  error?: string
+}
+
+/** Normalize -0 → +0 and clamp non-finite NaN/Infinity → 0 so every serialized number passes lossless-JSON checks. */
+export function nz(v: number): number {
+  if (!Number.isFinite(v) || v === 0) return 0
+  return v
+}
+
+export function round1(v: number): number {
+  if (!Number.isFinite(v)) return 0
+  return nz(Math.round(v * 10) / 10)
+}
+
+export function round3(v: number): number {
+  if (!Number.isFinite(v)) return 0
+  return nz(Math.round(v * 1000) / 1000)
+}

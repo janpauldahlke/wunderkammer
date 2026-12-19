@@ -74,10 +74,18 @@ interface SprueState {
   buildKind: 'glb' | 'stl' | null
   /** (mtimeMs:size) of the active build asset — changes on import without a rev bump (H5). */
   buildStamp?: string | null
+  partCount?: number
   parts: SpruePart[]
   totalBboxMm: Bbox | null
   programChars: number
   partsDefined: string[]
+  compressMuted?: boolean
+  compressionAdvisory?: {
+    tier: 'none' | 'mild' | 'moderate' | 'urgent'
+    meshCount: number
+    muted: boolean
+    message: string | null
+  }
   provider: { baseUrl: string; model: string } | null
 }
 
@@ -769,6 +777,15 @@ export function SpruePane(): React.JSX.Element {
         >
           Clean Cache
         </button>
+        <button
+          style={btnStyle}
+          onClick={() => {
+            window.open('/api/reel/player?mode=sprue&follow=1', 'wunderkammer-reel-player', 'width=1200,height=760')
+          }}
+          title="Open dedicated Live Director & Sprue/Reel Watch Window (auto-follows agent)"
+        >
+          ↗ Watch
+        </button>
 
         {/* Live Wright SceneBrief / Posture pill (Plan | Build | Review + Pinned lock) */}
         {wright && (
@@ -840,6 +857,73 @@ export function SpruePane(): React.JSX.Element {
           </div>
         )}
       </div>
+
+      {/* Escalating Compression Advisory Strip (never auto-runs; user can compress in 1 click or mute to finish slowly) */}
+      {state?.compressionAdvisory && state.compressionAdvisory.tier !== 'none' && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            padding: '4px 8px',
+            borderBottom: C.border,
+            background: state.compressionAdvisory.muted ? 'transparent' : 'rgba(212, 161, 76, 0.12)',
+            fontSize: 11,
+            flexWrap: 'wrap',
+          }}
+        >
+          <span style={{ color: state.compressionAdvisory.muted ? C.textSecondary : 'inherit' }}>
+            {state.compressionAdvisory.muted
+              ? `${state.compressionAdvisory.meshCount} meshes (slow mode muted)`
+              : `⚠ ${state.compressionAdvisory.meshCount} meshes (${state.compressionAdvisory.tier}) — viewport may slow`}
+          </span>
+          <button
+            style={{ ...btnStyle, marginLeft: 'auto', fontSize: 10, padding: '2px 7px' }}
+            disabled={busy !== null}
+            onClick={() =>
+              void runAction(
+                'build',
+                async () => {
+                  const res = await fetch('/api/sprue/compress', {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({ action: 'apply' }),
+                  })
+                  return (await res.json()) as { ok?: boolean; error?: string; fromMeshes?: number; toMeshes?: number; elapsedMs?: number }
+                },
+                (r) => {
+                  const x = r as { fromMeshes?: number; toMeshes?: number; elapsedMs?: number }
+                  return `compressed static meshes: ${x.fromMeshes ?? '?'} → ${x.toMeshes ?? '?'} (${x.elapsedMs ?? 0} ms; program.py untouched)`
+                },
+              )
+            }
+            title="Deterministically merge static non-animated meshes by material (joints & reel actors stay untouched)"
+          >
+            Compress Static
+          </button>
+          <button
+            style={{ ...btnStyle, fontSize: 10, padding: '2px 7px' }}
+            disabled={busy !== null}
+            onClick={() =>
+              void runAction(
+                'scene',
+                async () => {
+                  const res = await fetch('/api/sprue/compress', {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({ action: state.compressionAdvisory?.muted ? 'unmute' : 'mute' }),
+                  })
+                  return (await res.json()) as { ok?: boolean; error?: string; note?: string }
+                },
+                (r) => (r as { note?: string }).note ?? 'updated compression reminder setting',
+              )
+            }
+            title="Toggle slow-scene compression reminders for this scene"
+          >
+            {state.compressionAdvisory.muted ? 'Unmute' : 'Mute (finish slow)'}
+          </button>
+        </div>
+      )}
 
       {/* toolbar: opt-in Dust prompt bar (shown only when draftProvider is configured) */}
       {state?.provider && (

@@ -1,0 +1,700 @@
+/**
+ * ReelPane — dedicated 'The Reel' right-sidebar tab for Wunderkammer Studio.
+ *
+ * Features:
+ * - Header: active scene badge, Reel switcher (idle / trailer / + New),
+ *   Free Orbit | Director Cut toggle, and ↗ Pop out side window button.
+ * - Live 60 FPS Three.js ReelStage viewport.
+ * - Slim transport bar: Play/Pause, timecode, scrubber, Loop, speed, shot pills.
+ * - Collapsible Cues & Shots drawer (mute / delete) + 1-click 10 ms Check linter.
+ */
+import * as React from 'react'
+import {
+  round1,
+  type CameraMode,
+  type ReelCheckReport,
+  type ReelSpec,
+  type ReelStatePayload,
+} from '../shared/types.ts'
+import { resolveShotWindow } from '../core/camera.ts'
+import { ReelStage } from './stage.ts'
+
+function insertReelNoteIntoComposer(text: string): boolean {
+  try {
+    const el = document.querySelector<HTMLElement>('[data-composer-input]')
+    if (el) {
+      el.focus()
+      if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
+        const start = el.selectionStart ?? el.value.length
+        const end = el.selectionEnd ?? el.value.length
+        el.value = el.value.slice(0, start) + text + el.value.slice(end)
+        el.selectionStart = el.selectionEnd = start + text.length
+        el.dispatchEvent(new Event('input', { bubbles: true }))
+        return true
+      }
+      if (typeof document.execCommand === 'function' && document.execCommand('insertText', false, text)) {
+        return true
+      }
+    }
+  } catch {
+    /* fallback to clipboard */
+  }
+  void navigator.clipboard?.writeText(text).catch(() => undefined)
+  return false
+}
+
+const SPEEDS = [0.5, 1, 2] as const
+const TICK_MODES: Array<{ label: string; fps: number | null }> = [
+  { label: 'Smooth', fps: null },
+  { label: '12 fps', fps: 12 },
+  { label: '8 fps', fps: 8 },
+  { label: '6 fps', fps: 6 },
+]
+
+const s: Record<string, React.CSSProperties> = {
+  root: {
+    display: 'flex',
+    flexDirection: 'column',
+    height: '100%',
+    width: '100%',
+    background: 'var(--dsw-alias-bg-base, #17181c)',
+    color: 'var(--dsw-alias-text-primary, #e8e2d5)',
+    fontSize: 12,
+    overflow: 'hidden',
+  },
+  header: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 6,
+    padding: '6px 8px',
+    borderBottom: '1px solid var(--dsw-alias-border-subtle, #2a2d36)',
+    background: 'var(--dsw-alias-bg-surface, #202229)',
+    flexWrap: 'wrap',
+  },
+  badge: {
+    fontSize: 11,
+    padding: '2px 6px',
+    borderRadius: 4,
+    background: 'rgba(212, 161, 76, 0.16)',
+    color: 'var(--dsw-accent, #d4a14c)',
+    fontWeight: 600,
+    maxWidth: 120,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  select: {
+    fontSize: 11,
+    padding: '2px 6px',
+    borderRadius: 4,
+    border: '1px solid var(--dsw-alias-border-subtle, #343844)',
+    background: 'var(--dsw-alias-bg-base, #17181c)',
+    color: 'inherit',
+  },
+  btn: {
+    fontSize: 11,
+    padding: '3px 7px',
+    borderRadius: 4,
+    border: '1px solid var(--dsw-alias-border-subtle, #343844)',
+    background: 'transparent',
+    color: 'inherit',
+    cursor: 'pointer',
+  },
+  btnActive: {
+    fontSize: 11,
+    padding: '3px 7px',
+    borderRadius: 4,
+    border: '1px solid var(--dsw-accent, #d4a14c)',
+    background: 'rgba(212, 161, 76, 0.2)',
+    color: 'var(--dsw-accent, #d4a14c)',
+    cursor: 'pointer',
+    fontWeight: 600,
+  },
+  stageWrap: {
+    position: 'relative',
+    flex: '1 1 0',
+    minHeight: 200,
+    background: '#14171c',
+    overflow: 'hidden',
+  },
+  hudPill: {
+    position: 'absolute',
+    top: 8,
+    left: 8,
+    padding: '3px 8px',
+    borderRadius: 999,
+    background: 'rgba(20, 23, 28, 0.78)',
+    border: '1px solid rgba(255,255,255,0.12)',
+    fontSize: 11,
+    pointerEvents: 'none',
+    color: '#e8e2d5',
+  },
+  emptyOverlay: {
+    position: 'absolute',
+    inset: 0,
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    color: '#9aa3b2',
+    textAlign: 'center',
+    padding: 16,
+    pointerEvents: 'none',
+  },
+  transport: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 5,
+    padding: '6px 8px',
+    borderTop: '1px solid var(--dsw-alias-border-subtle, #2a2d36)',
+    background: 'var(--dsw-alias-bg-surface, #202229)',
+  },
+  transportRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 6,
+  },
+  scrubber: {
+    flex: 1,
+    accentColor: '#d4a14c',
+    cursor: 'pointer',
+  },
+  timecode: {
+    fontVariantNumeric: 'tabular-nums',
+    fontSize: 11,
+    minWidth: 74,
+    textAlign: 'right',
+    opacity: 0.85,
+  },
+  shotStrip: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 4,
+    overflowX: 'auto',
+    paddingBottom: 2,
+  },
+  drawer: {
+    maxHeight: 190,
+    overflowY: 'auto',
+    borderTop: '1px solid var(--dsw-alias-border-subtle, #2a2d36)',
+    padding: '6px 8px',
+    background: 'var(--dsw-alias-bg-base, #17181c)',
+  },
+  rowItem: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 6,
+    padding: '3px 4px',
+    borderBottom: '1px solid rgba(255,255,255,0.05)',
+    fontSize: 11,
+  },
+}
+
+export function ReelPane(): React.JSX.Element {
+  const stageContainerRef = React.useRef<HTMLDivElement | null>(null)
+  const stageRef = React.useRef<ReelStage | null>(null)
+  const loadedStampRef = React.useRef<string>('')
+  const loadedReelKeyRef = React.useRef<string>('')
+  const loadedStepKeyRef = React.useRef<string>('')
+  const fetchSeqRef = React.useRef<number>(0)
+
+  const [state, setState] = React.useState<ReelStatePayload | null>(null)
+  const [playing, setPlaying] = React.useState(true)
+  const [loop, setLoop] = React.useState(true)
+  const [speedIdx, setSpeedIdx] = React.useState(1)
+  const [tickModeIdx, setTickModeIdx] = React.useState(0)
+  const [tickOverride, setTickOverride] = React.useState<number | null | undefined>(undefined)
+  const [cameraMode, setCameraMode] = React.useState<CameraMode>('free')
+  const [timeS, setTimeS] = React.useState(0)
+  const [activeShotId, setActiveShotId] = React.useState<string | null>(null)
+  const [drawerOpen, setDrawerOpen] = React.useState(false)
+  const [checkReport, setCheckReport] = React.useState<ReelCheckReport | null>(null)
+  const [statusMsg, setStatusMsg] = React.useState<string>('')
+
+  // Mount Three.js ReelStage once
+  React.useEffect(() => {
+    const el = stageContainerRef.current
+    if (!el) return
+    const stage = new ReelStage(el, {
+      onTimeUpdate: (t, shot) => {
+        setTimeS(t)
+        setActiveShotId(shot)
+      },
+      onCameraModeChange: (m) => setCameraMode(m),
+      onPlayingChange: (p) => setPlaying(p),
+    })
+    stageRef.current = stage
+    return () => {
+      stage.dispose()
+      stageRef.current = null
+    }
+  }, [])
+
+  const fetchState = React.useCallback(async () => {
+    const seq = ++fetchSeqRef.current
+    try {
+      const res = await fetch('/api/reel/state?client=live', { cache: 'no-store' })
+      if (!res.ok || seq !== fetchSeqRef.current) return
+      const payload = (await res.json()) as ReelStatePayload
+      if (!payload.ok || seq !== fetchSeqRef.current) return
+      setState(payload)
+
+      const stage = stageRef.current
+      if (!stage) return
+
+      // Reload GLB only when scene or buildStamp changed
+      const stampKey = `${payload.scene}:${payload.buildStamp ?? 'none'}`
+      if (payload.hasGlb && stampKey !== loadedStampRef.current) {
+        const glbRes = await fetch(
+          `/api/reel/glb?scene=${encodeURIComponent(payload.scene)}&v=${encodeURIComponent(payload.buildStamp ?? '')}`,
+          { cache: 'no-store' },
+        )
+        if (glbRes.ok && seq === fetchSeqRef.current) {
+          const buf = await glbRes.arrayBuffer()
+          if (seq !== fetchSeqRef.current) return
+          await stage.loadGlb(buf)
+          loadedStampRef.current = stampKey
+        }
+      }
+
+      if (seq !== fetchSeqRef.current) return
+
+      // Recompile AnimationClip only when reel changed
+      const r = payload.reel
+      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ''}:${r.bpm ?? ''}:${r.jitterMm ?? ''}:${r.jitterDeg ?? ''}`
+      if (reelKey !== loadedReelKeyRef.current) {
+        stage.setReel(r)
+        setLoop(r.loop)
+        const stepKey = `${r.name}:${r.stepFps ?? ''}`
+        if (stepKey !== loadedStepKeyRef.current) {
+          loadedStepKeyRef.current = stepKey
+          setTickOverride(undefined)
+          const specFps = typeof r.stepFps === 'number' && r.stepFps > 0 ? r.stepFps : null
+          const hit = TICK_MODES.findIndex((m) => m.fps === specFps)
+          setTickModeIdx(hit >= 0 ? hit : 0)
+        }
+        loadedReelKeyRef.current = reelKey
+      }
+    } catch {
+      /* ignore transient poll error */
+    }
+  }, [])
+
+  React.useEffect(() => {
+    void fetchState()
+    const timer = window.setInterval(() => void fetchState(), 2000)
+    const snapTimer = window.setInterval(async () => {
+      const stage = stageRef.current
+      if (!stage || !loadedStampRef.current) return
+      try {
+        const res = await fetch('/api/reel/snapshot/pending', { cache: 'no-store' })
+        if (!res.ok) return
+        const data = (await res.json()) as { pending?: { id: string; scene: string; plan: any } | null }
+        if (!data.pending || !loadedStampRef.current.startsWith(`${data.pending.scene}:`)) return
+        const images = stage.renderSnapshotPlan(data.pending.plan)
+        if (images.length > 0) {
+          await fetch('/api/reel/snapshot/submit', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ id: data.pending.id, images }),
+          })
+        }
+      } catch {
+        /* non-fatal */
+      }
+    }, 600)
+    const onFocus = () => void fetchState()
+    window.addEventListener('focus', onFocus)
+    return () => {
+      window.clearInterval(timer)
+      window.clearInterval(snapTimer)
+      window.removeEventListener('focus', onFocus)
+    }
+  }, [fetchState])
+
+  const persistSpec = async (next: ReelSpec) => {
+    if (!state) return
+    const res = await fetch('/api/reel/save', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ scene: state.scene, spec: next }),
+    })
+    if (res.ok) {
+      loadedReelKeyRef.current = ''
+      await fetchState()
+    }
+  }
+
+  const switchReel = async (reelName: string) => {
+    if (!state) return
+    await fetch('/api/reel/active', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ scene: state.scene, reel: reelName }),
+    })
+    loadedReelKeyRef.current = ''
+    await fetchState()
+  }
+
+  const createNewReel = async () => {
+    if (!state) return
+    const raw = window.prompt('New reel name (e.g. idle, trailer, turntable):', 'trailer')
+    if (!raw || !raw.trim()) return
+    const name = raw.trim().replace(/[^A-Za-z0-9._-]/g, '_')
+    await persistSpec({
+      version: 1,
+      name,
+      durationS: 12,
+      loop: name === 'idle',
+      cues: [],
+      shots: [],
+      updatedAt: new Date().toISOString(),
+    })
+  }
+
+  const runCheck = async () => {
+    if (!state) return
+    setStatusMsg('Checking…')
+    try {
+      const res = await fetch(
+        `/api/reel/check?scene=${encodeURIComponent(state.scene)}&reel=${encodeURIComponent(state.activeReel)}`,
+        { cache: 'no-store' },
+      )
+      if (res.ok) {
+        const rep = (await res.json()) as ReelCheckReport
+        setCheckReport(rep)
+        setDrawerOpen(true)
+        setStatusMsg(`${rep.elapsedMs}ms · ${rep.errorCount} err, ${rep.warnCount} warn`)
+      }
+    } catch {
+      setStatusMsg('Check failed')
+    }
+  }
+
+  const openPopout = () => {
+    const q = new URLSearchParams({ follow: '1', mode: 'reel' })
+    if (state?.scene) q.set('scene', state.scene)
+    if (state?.activeReel) q.set('reel', state.activeReel)
+    window.open(`/api/reel/player?${q.toString()}`, 'wunderkammer-reel-player', 'width=1200,height=760')
+  }
+
+  const reel = state?.reel
+  const durationS = reel?.durationS ?? 12
+  const effectiveStepFps =
+    tickOverride !== undefined
+      ? tickOverride
+      : typeof reel?.stepFps === 'number' && reel.stepFps > 0
+        ? reel.stepFps
+        : null
+  const reelNames = React.useMemo(() => {
+    const set = new Set<string>(['idle'])
+    for (const r of state?.reels ?? []) set.add(r.name)
+    if (state?.activeReel) set.add(state.activeReel)
+    return [...set]
+  }, [state])
+
+  return (
+    <div style={s.root}>
+      {/* Header */}
+      <div style={s.header}>
+        <span style={s.badge} title={state?.scene ?? 'current'}>
+          {state?.scene ?? 'current'}
+        </span>
+        <select
+          style={s.select}
+          value={state?.activeReel ?? 'idle'}
+          onChange={(e) => void switchReel(e.target.value)}
+          title="Active reel"
+        >
+          {reelNames.map((rn) => (
+            <option key={rn} value={rn}>
+              {rn}
+            </option>
+          ))}
+        </select>
+        <button type="button" style={s.btn} onClick={() => void createNewReel()} title="Create named reel">
+          +
+        </button>
+
+        <div style={{ marginLeft: 'auto', display: 'flex', gap: 4 }}>
+          <button
+            type="button"
+            style={cameraMode === 'free' ? s.btnActive : s.btn}
+            onClick={() => stageRef.current?.setCameraMode('free')}
+            title="Orbit / WASD freely while diorama plays"
+          >
+            Free Orbit
+          </button>
+          <button
+            type="button"
+            style={cameraMode === 'director' ? s.btnActive : s.btn}
+            onClick={() => stageRef.current?.setCameraMode('director')}
+            title="Follow scripted reel_camera shots"
+          >
+            Director Cut
+          </button>
+          <button type="button" style={s.btn} onClick={openPopout} title="Open standalone side cinema player">
+            ↗ Pop out
+          </button>
+        </div>
+      </div>
+
+      {/* Live 3D Stage */}
+      <div style={s.stageWrap}>
+        <div ref={stageContainerRef} style={{ width: '100%', height: '100%' }} />
+        <div style={s.hudPill}>
+          {cameraMode === 'director' ? `🎬 ${activeShotId ?? 'Director Cut'}` : '🌐 Free Orbit'}
+          {effectiveStepFps ? ` · 🎞 ${effectiveStepFps} fps` : ''}
+          {reel?.bpm ? ` · ♩ ${reel.bpm} bpm` : ''}
+          {reel ? ` · ${reel.cues.length} cues · ${reel.shots.length} shots` : ''}
+        </div>
+        {!state?.hasGlb && (
+          <div style={s.emptyOverlay}>
+            <div style={{ fontWeight: 600, color: '#e8e2d5' }}>The Reel — Cinema Stage</div>
+            <div>Build a scene in The Sprue first, then direct it with reel_direct / reel_camera.</div>
+          </div>
+        )}
+      </div>
+
+      {/* Transport Bar */}
+      <div style={s.transport}>
+        <div style={s.transportRow}>
+          <button
+            type="button"
+            style={s.btnActive}
+            onClick={() => stageRef.current?.setPlaying(!playing)}
+            title="Play / Pause (Space)"
+          >
+            {playing ? '⏸' : '▶'}
+          </button>
+          <input
+            type="range"
+            min={0}
+            max={durationS}
+            step={0.05}
+            value={Math.min(durationS, timeS)}
+            onChange={(e) => stageRef.current?.seek(Number(e.target.value))}
+            style={s.scrubber}
+          />
+          <span style={s.timecode}>
+            {timeS.toFixed(1)}s / {durationS.toFixed(1)}s
+          </span>
+        </div>
+
+        <div style={s.transportRow}>
+          <button
+            type="button"
+            style={loop ? s.btnActive : s.btn}
+            onClick={() => {
+              const next = !loop
+              setLoop(next)
+              stageRef.current?.setLoop(next)
+            }}
+          >
+            Loop
+          </button>
+          <button
+            type="button"
+            style={s.btn}
+            onClick={() => {
+              const nextIdx = (speedIdx + 1) % SPEEDS.length
+              setSpeedIdx(nextIdx)
+              stageRef.current?.setSpeed(SPEEDS[nextIdx]!)
+            }}
+          >
+            {SPEEDS[speedIdx]}×
+          </button>
+          <button
+            type="button"
+            style={effectiveStepFps ? s.btnActive : s.btn}
+            onClick={() => {
+              const nextIdx = (tickModeIdx + 1) % TICK_MODES.length
+              const nextFps = TICK_MODES[nextIdx]!.fps
+              setTickModeIdx(nextIdx)
+              setTickOverride(nextFps)
+              stageRef.current?.setStepFps(nextFps)
+            }}
+            title="Toggle Stop-Motion master tick (Smooth 60 FPS / 12 fps on twos / 8 fps / 6 fps)"
+          >
+            🎞 {effectiveStepFps ? `${effectiveStepFps} fps` : 'Smooth'}
+          </button>
+          <button type="button" style={s.btn} onClick={() => stageRef.current?.resetView()}>
+            Reset
+          </button>
+          <button type="button" style={s.btn} onClick={() => void runCheck()}>
+            Check
+          </button>
+          <button
+            type="button"
+            style={s.btn}
+            title="Insert current timecode & shot reference directly into chat composer"
+            onClick={() => {
+              const sc = state?.scene ?? 'current'
+              const rl = state?.activeReel ?? 'idle'
+              const sh = activeShotId ? ` @shot:${activeShotId}` : ''
+              const ref = `@scene:${sc} @reel:${rl} @t:${timeS.toFixed(1)}s${sh} `
+              insertReelNoteIntoComposer(ref)
+              setStatusMsg(`Pinned ${ref.trim()}`)
+            }}
+          >
+            📌 Pin @t
+          </button>
+          <button
+            type="button"
+            style={s.btn}
+            title="Insert current Free-Orbit camera angle into chat composer"
+            onClick={() => {
+              const h = stageRef.current?.getCameraHint()
+              if (!h) return
+              const ref = `@camera(az:${h.azimuthDeg}deg el:${h.elevationDeg}deg lens:${h.lensMm}mm eye:[${h.eyeMm.join(',')}] target:[${h.targetMm.join(',')}]) `
+              insertReelNoteIntoComposer(ref)
+              setStatusMsg(`Captured angle az=${h.azimuthDeg}° el=${h.elevationDeg}°`)
+            }}
+          >
+            📷 Angle
+          </button>
+          <button
+            type="button"
+            onClick={() => setDrawerOpen((v) => !v)}
+            style={{ ...(drawerOpen ? s.btnActive : s.btn), marginLeft: 'auto' }}
+          >
+            Cues ({(reel?.cues.length ?? 0) + (reel?.shots.length ?? 0)})
+          </button>
+        </div>
+
+        {reel && reel.shots.length > 0 && (
+          <div style={s.shotStrip}>
+            {reel.shots.map((sh) => {
+              const [t0, t1] = resolveShotWindow(sh, reel)
+              const beatSuffix = Array.isArray(sh.beats) && sh.beats.length >= 2 ? `, beats ${sh.beats[0]}–${sh.beats[1]}` : ''
+              return (
+                <button
+                  key={sh.id}
+                  type="button"
+                  style={activeShotId === sh.id ? s.btnActive : s.btn}
+                  onClick={() => {
+                    stageRef.current?.seek(t0)
+                    stageRef.current?.setCameraMode('director')
+                  }}
+                  title={`${sh.move} on ${Array.isArray(sh.subject) ? 'point' : sh.subject} (${round1(t0)}–${round1(t1)}s${beatSuffix})`}
+                >
+                  {sh.id}
+                </button>
+              )
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Collapsible Cues, Shots & Lint Drawer */}
+      {drawerOpen && reel && (
+        <div style={s.drawer}>
+          {statusMsg && (
+            <div style={{ fontSize: 11, color: '#d4a14c', marginBottom: 4 }}>{statusMsg}</div>
+          )}
+          {checkReport && checkReport.findings.length > 0 && (
+            <div style={{ marginBottom: 6 }}>
+              {checkReport.findings.map((f, idx) => (
+                <div
+                  key={`${f.id}-${idx}`}
+                  style={{
+                    fontSize: 11,
+                    padding: '3px 6px',
+                    marginBottom: 3,
+                    borderRadius: 4,
+                    background: f.severity === 'error' ? 'rgba(239,68,68,0.18)' : 'rgba(234,179,8,0.16)',
+                  }}
+                >
+                  <strong>[{f.kind}]</strong> {f.message} — <em>{f.fix}</em>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {reel.cues.length === 0 && reel.shots.length === 0 && (
+            <div style={{ opacity: 0.65 }}>No cues or shots in "{reel.name}" yet.</div>
+          )}
+
+          {reel.cues.map((c) => (
+            <div key={c.id} style={{ ...s.rowItem, opacity: c.muted ? 0.45 : 1 }}>
+              <span>
+                <strong>{c.id}</strong> · {c.verb} →{' '}
+                <code>
+                  {c.verb === 'hand_lock'
+                    ? `${typeof c.from === 'string' ? c.from : (c.target ?? '')} ↔ ${Array.isArray(c.to) ? `[${c.to.join(',')}]` : (c.to ?? '')}`
+                    : (c.target ?? c.actor ?? '')}
+                </code>
+              </span>
+              <span style={{ display: 'flex', gap: 4 }}>
+                <button
+                  type="button"
+                  style={s.btn}
+                  onClick={() =>
+                    void persistSpec({
+                      ...reel,
+                      cues: reel.cues.map((x) => (x.id === c.id ? { ...x, muted: !x.muted } : x)),
+                    })
+                  }
+                >
+                  {c.muted ? 'Unmute' : 'Mute'}
+                </button>
+                <button
+                  type="button"
+                  style={s.btn}
+                  onClick={() =>
+                    void persistSpec({
+                      ...reel,
+                      cues: reel.cues.filter((x) => x.id !== c.id),
+                    })
+                  }
+                >
+                  ✕
+                </button>
+              </span>
+            </div>
+          ))}
+
+          {reel.shots.map((sh) => {
+            const [t0, t1] = resolveShotWindow(sh, reel)
+            const beatSuffix = Array.isArray(sh.beats) && sh.beats.length >= 2 ? ` · b${sh.beats[0]}–${sh.beats[1]}` : ''
+            return (
+              <div key={sh.id} style={{ ...s.rowItem, opacity: sh.muted ? 0.45 : 1 }}>
+                <span>
+                  🎬 <strong>{sh.id}</strong> · {sh.move} [{round1(t0)}–{round1(t1)}s{beatSuffix}]
+                </span>
+                <span style={{ display: 'flex', gap: 4 }}>
+                  <button
+                    type="button"
+                    style={s.btn}
+                    onClick={() =>
+                      void persistSpec({
+                        ...reel,
+                        shots: reel.shots.map((x) => (x.id === sh.id ? { ...x, muted: !x.muted } : x)),
+                      })
+                    }
+                  >
+                    {sh.muted ? 'Unmute' : 'Mute'}
+                  </button>
+                  <button
+                    type="button"
+                    style={s.btn}
+                    onClick={() =>
+                      void persistSpec({
+                        ...reel,
+                        shots: reel.shots.filter((x) => x.id !== sh.id),
+                      })
+                    }
+                  >
+                    ✕
+                  </button>
+                </span>
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+}

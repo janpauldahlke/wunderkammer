@@ -160,9 +160,9 @@ export function resolveSprueConfig(
       ...(pilotModel !== undefined ? { model: pilotModel } : {}),
       ...(pilotApiKey !== undefined ? { apiKey: pilotApiKey } : {}),
       maxTokens: intInRange(
-        num(rawPilot.maxTokens) ?? num(env.SPRUE_PILOT_MAX_TOKENS) ?? 2_800,
+        num(rawPilot.maxTokens) ?? num(env.SPRUE_PILOT_MAX_TOKENS) ?? 4_096,
         256,
-        8_192,
+        16_384,
         'pilotProvider.maxTokens',
       ),
       maxShots: intInRange(

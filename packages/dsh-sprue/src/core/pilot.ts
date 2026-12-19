@@ -15,7 +15,7 @@ export interface PilotProviderConfig {
   /** Optional model id; the server default applies when omitted. */
   model?: string
   apiKey?: string
-  /** Verdict completion cap — reasoning models need headroom (default 2800). */
+  /** Verdict completion cap — reasoning models need headroom (default 4096). */
   maxTokens?: number
   /** Max verdict shots per revision before the model must change (default 3). */
   maxShots?: number
@@ -25,7 +25,9 @@ export type PilotVerdictKind = 'forward' | 'reset' | 'reshot_part'
 
 export interface PilotVerdict {
   verdict: PilotVerdictKind
-  /** GLB node / def name to re-draft when verdict === 'reshot_part'. */
+  /** Non-blocking advisory signal ('ok' | 'note'): human operator in the live viewport is the visual gate. */
+  advisory?: 'ok' | 'note'
+  /** GLB node / def name to inspect when advisory === 'note'. */
   contextPart?: string | null
   brightness?: string | null
   colors?: string | null
@@ -79,9 +81,9 @@ export class PilotError extends Error {
   }
 }
 
-/** Fixed verdict contract — overriding it would break parsing. */
+/** Fixed advisory contract — overriding it would break parsing. */
 export const PILOT_SYSTEM_MESSAGE =
-  'You are a visual QA pilot for parametric CAD renders. Judge geometry, lighting, and anomalies — not artistic taste. Reply with ONE JSON object only.'
+  'You are an advisory visual observer for parametric CAD renders. Report concise, grounded observations about geometry, lighting, and anomalies (the human operator in the live 3D viewport is the final gate). Reply with ONE JSON object only.'
 
 const VERDICT_KINDS = new Set<string>(['forward', 'reset', 'reshot_part'])
 
@@ -127,9 +129,8 @@ export function buildPilotMessages(req: PilotRequest): Array<{ role: string; con
     ctx || 'Judge this build.',
     ...manifestLines(req),
     'Reply with JSON exactly of the form:',
-    '{"verdict":"forward|reset|reshot_part","contextPart":null,"brightness":"ok|blown|dark","colors":"readable|washed|off","anomalies":[],"notes":null}',
-    'verdict=forward when the geometry is sound; reset when fundamentally wrong;',
-    'reshot_part with contextPart set when one sub-assembly needs a re-draft.',
+    '{"advisory":"ok|note","verdict":"forward|reset|reshot_part","contextPart":null,"brightness":"ok|blown|dark","colors":"readable|washed|off","anomalies":[],"notes":null}',
+    'Use advisory=ok and verdict=forward whenever the geometry is readable; only list concrete, visually verified anomalies (never invent defects).',
   ].join('\n')
   const content: unknown[] = [{ type: 'text', text }]
   for (const url of req.images) {
@@ -165,17 +166,33 @@ export function extractVerdictJson(raw: string): PilotVerdict {
     throw new PilotError(`pilot JSON is not an object: ${text.slice(0, 160)}`)
   }
   const obj = parsed as Record<string, unknown>
-  const verdict = obj.verdict
-  if (typeof verdict !== 'string' || !VERDICT_KINDS.has(verdict)) {
-    throw new PilotError(`pilot verdict must be one of forward|reset|reshot_part, got ${JSON.stringify(verdict)}`)
+  const rawVerdict = obj.verdict
+  const rawAdvisory = obj.advisory
+  let verdict: PilotVerdictKind
+  if (typeof rawVerdict === 'string' && VERDICT_KINDS.has(rawVerdict)) {
+    verdict = rawVerdict as PilotVerdictKind
+  } else if (rawAdvisory === 'ok') {
+    verdict = 'forward'
+  } else if (rawAdvisory === 'note') {
+    verdict = 'reshot_part'
+  } else {
+    throw new PilotError(`pilot verdict must be one of forward|reset|reshot_part, got ${JSON.stringify(rawVerdict)}`)
   }
   const strOrNull = (v: unknown): string | null => (typeof v === 'string' && v.trim().length > 0 ? v : null)
+  const anomalies = Array.isArray(obj.anomalies) ? obj.anomalies.filter((a): a is string => typeof a === 'string') : []
+  const advisory: 'ok' | 'note' =
+    rawAdvisory === 'ok' || rawAdvisory === 'note'
+      ? rawAdvisory
+      : verdict === 'forward' && anomalies.length === 0
+        ? 'ok'
+        : 'note'
   return {
-    verdict: verdict as PilotVerdictKind,
+    verdict,
+    advisory,
     contextPart: strOrNull(obj.contextPart),
     brightness: strOrNull(obj.brightness),
     colors: strOrNull(obj.colors),
-    anomalies: Array.isArray(obj.anomalies) ? obj.anomalies.filter((a): a is string => typeof a === 'string') : [],
+    anomalies,
     notes: strOrNull(obj.notes),
   }
 }
@@ -196,7 +213,7 @@ export async function requestPilotVerdict(
   const body = {
     messages: buildPilotMessages(req),
     ...(cfg.model ? { model: cfg.model } : {}),
-    max_tokens: cfg.maxTokens ?? 2_800,
+    max_tokens: cfg.maxTokens ?? 4_096,
     temperature: 0,
     stream: false,
   }

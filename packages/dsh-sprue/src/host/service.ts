@@ -13,16 +13,19 @@
  * - Storage: only under cfg.storeDir (sprue's own namespace).
  */
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  analyzeGlbCompression,
   buildContextEditPrompt,
   buildDustHeader,
   buildPartLocationHints,
   BuildCache,
+  compressGlbStaticMeshes,
   createHttpCompilerBackend,
   createLocalPythonBackend,
+  evaluateCompressionAdvisory,
   generateDraft,
   listParts,
   parseGlbSummary,
@@ -35,6 +38,7 @@ import {
   spliceContextDraft,
   type Bbox,
   type CompilerBackend,
+  type CompressionAdvisory,
   type DraftProviderConfig,
   type GlbJoint,
   type GlbLight,
@@ -104,6 +108,8 @@ export interface BuildOutput {
   buildMs?: number
   /** Non-blocking Russian-Doll soft structural lint advisories (Pre-GNF Bridge). */
   warnings?: string[]
+  /** Escalating draw-call compression advisory (never auto-triggers; silent when muted). */
+  compressionAdvisory?: CompressionAdvisory
   /** Present when parallel Best-of-N drafting (shots > 1) ran. */
   shotsAttempted?: number
   shotsSucceeded?: number
@@ -415,6 +421,10 @@ export class SprueService {
     const activeAsset = hasGlb ? 'asset.glb' : hasStl ? 'asset.stl' : null
     const activeStat = activeAsset ? await store.statBuildFile(activeAsset) : null
     const buildStamp = activeStat ? `${activeStat.mtimeMs}:${activeStat.size}` : null
+    const compressionAdvisory = evaluateCompressionAdvisory(parts.length, {
+      muted: meta.compressMuted,
+      buildCounter: meta.compressBuildCounter ?? 1,
+    })
     return {
       activeScene: this.modelId,
       rev: meta.rev,
@@ -430,6 +440,9 @@ export class SprueService {
       programChars: program?.source.length ?? 0,
       partsDefined,
       partHints,
+      compressionAdvisory,
+      compressMuted: Boolean(meta.compressMuted),
+      lastCompression: meta.lastCompression ?? null,
       workflow: SPRUE_WORKFLOW_HINT,
       provider: this.cfg.provider
         ? {
@@ -599,6 +612,9 @@ export class SprueService {
       buildKind,
       shotsUsed: this.pilotShots.count,
       maxShots,
+      advisoryOnly: true,
+      operatorGateHint:
+        'Advisory visual observation only — numeric bboxes & the human operator in the live viewport are the primary gate. Present the live stage to the operator instead of looping on VLM calls.',
       ...result.verdict,
       ...extras,
       usage: result.usage,
@@ -897,6 +913,14 @@ export class SprueService {
     await store.writeBuildFile('asset.glb', glb)
     await store.removeBuildFile('asset.stl') // a glb build supersedes an imported stl
     const warnings = lintRussianDollStructure(current.source, parts)
+    const updatedMeta = await store.updateCompressionMeta({
+      incrementBuildCounter: true,
+      lastCompression: null,
+    })
+    const compressionAdvisory = evaluateCompressionAdvisory(parts.length, {
+      muted: updatedMeta.compressMuted,
+      buildCounter: updatedMeta.compressBuildCounter,
+    })
     return {
       ok: true,
       activeScene: this.modelId,
@@ -905,7 +929,141 @@ export class SprueService {
       totalBboxMm,
       buildMs,
       ...(warnings.length > 0 ? { warnings } : {}),
+      ...(compressionAdvisory.shouldRemind ? { compressionAdvisory } : {}),
     }
+  }
+
+  /** Scan all `reels/*.json` in a scene directory so deterministic compression NEVER merges reel-animated targets. */
+  private async collectReelProtectedNames(sceneDir: string): Promise<Set<string>> {
+    const names = new Set<string>()
+    const reelsDir = join(sceneDir, 'reels')
+    if (!existsSync(reelsDir)) return names
+    try {
+      const files = await readdir(reelsDir)
+      for (const f of files) {
+        if (!f.endsWith('.json') || f === 'active.json') continue
+        try {
+          const raw = JSON.parse(await readFile(join(reelsDir, f), 'utf8')) as any
+          const add = (v: unknown) => {
+            if (typeof v === 'string' && v.trim() && v !== '__scene__') names.add(v.trim())
+          }
+          if (Array.isArray(raw?.cues)) {
+            for (const c of raw.cues) {
+              add(c?.target)
+              add(c?.around)
+              add(c?.aimAt)
+              add(c?.parent)
+              add(c?.partner)
+              add(c?.handLink?.from)
+              add(c?.handLink?.to)
+              if (Array.isArray(c?.variants)) {
+                for (const v of c.variants) add(v)
+              }
+            }
+          }
+          if (Array.isArray(raw?.shots)) {
+            for (const s of raw.shots) {
+              add(s?.subject)
+              add(s?.endSubject)
+            }
+          }
+        } catch {
+          /* ignore unreadable reel json */
+        }
+      }
+    } catch {
+      /* ignore missing reels dir */
+    }
+    return names
+  }
+
+  /**
+   * Deterministic static-mesh GLB compression (`sprue_compress`):
+   * - `analyze`: dry-run mesh reduction estimate (zero writes)
+   * - `apply`: merges static non-jointed, non-reel-animated leaf meshes per material (<50 ms)
+   * - `mute` / `unmute`: toggle per-scene slow-viewport compression reminders so user can finish sculpting slowly
+   */
+  async compress(input: {
+    action: 'analyze' | 'apply' | 'mute' | 'unmute'
+    keepNames?: string[]
+    expectedScene?: string
+  }): Promise<Record<string, unknown>> {
+    return this.withWriteLock(async () => {
+      const store = await this.ensure()
+      const mismatch = this.checkExpectedScene(input.expectedScene)
+      if (mismatch) return mismatch as unknown as Record<string, unknown>
+
+      if (input.action === 'mute' || input.action === 'unmute') {
+        const muted = input.action === 'mute'
+        await store.updateCompressionMeta({ compressMuted: muted })
+        return {
+          ok: true,
+          action: input.action,
+          activeScene: this.modelId,
+          compressMuted: muted,
+          note: muted
+            ? `Compression advisories muted for "${this.modelId}" — you can work slowly while finishing this scene.`
+            : `Compression advisories re-enabled for "${this.modelId}".`,
+        }
+      }
+
+      const glb = await store.readBuild()
+      if (!glb) {
+        return { ok: false, activeScene: this.modelId, stage: 'store', error: 'no compiled asset.glb to compress yet' }
+      }
+      const protectedNames = await this.collectReelProtectedNames(store.dir)
+      if (Array.isArray(input.keepNames)) {
+        for (const n of input.keepNames) {
+          if (typeof n === 'string' && n.trim()) protectedNames.add(n.trim())
+        }
+      }
+      const meta = await store.meta()
+
+      if (input.action === 'analyze') {
+        const report = analyzeGlbCompression(glb, { protectedNames })
+        const advisory = evaluateCompressionAdvisory(report.totalMeshNodes, {
+          muted: meta.compressMuted,
+          buildCounter: meta.compressBuildCounter ?? 1,
+        })
+        return {
+          ok: true,
+          action: 'analyze',
+          activeScene: this.modelId,
+          ...report,
+          protectedReelNames: [...protectedNames].slice(0, 40),
+          compressMuted: Boolean(meta.compressMuted),
+          advisory,
+        }
+      }
+
+      const res = compressGlbStaticMeshes(glb, { protectedNames })
+      if (res.changed) {
+        await store.writeBuildFile('asset.glb', res.glb)
+        this.glbSummaryCache = null
+        await store.updateCompressionMeta({
+          lastCompression: {
+            at: new Date().toISOString(),
+            fromMeshes: res.totalMeshNodes,
+            toMeshes: res.estimatedMeshNodesAfter,
+            mergedBuckets: res.mergedBuckets,
+          },
+        })
+      }
+      return {
+        ok: true,
+        action: 'apply',
+        activeScene: this.modelId,
+        changed: res.changed,
+        elapsedMs: res.elapsedMs,
+        fromMeshes: res.totalMeshNodes,
+        toMeshes: res.estimatedMeshNodesAfter,
+        protectedMeshNodes: res.protectedMeshNodes,
+        mergedBuckets: res.mergedBuckets,
+        meshReduction: res.meshReduction,
+        reductionPct: res.reductionPct,
+        programUntouched: true,
+      }
+    })
   }
 
   // ----------------------------------------------------------- read / patch
@@ -1235,6 +1393,25 @@ export class SprueService {
       const rev = await target.saveProgram(current.source, note ?? `saved from ${fromScene}`)
       const hasGlb = await target.linkBuildFileFrom(curStore, 'asset.glb')
       const hasStl = !hasGlb ? await target.linkBuildFileFrom(curStore, 'asset.stl') : false
+      // Copy named reel timelines (`reels/*.json` + `active.json`) so scene snapshots never drop choreography.
+      let reelsCopied = 0
+      const srcReelsDir = join(curStore.dir, 'reels')
+      if (existsSync(srcReelsDir)) {
+        try {
+          const entries = await readdir(srcReelsDir, { withFileTypes: true })
+          const jsonFiles = entries.filter((e) => e.isFile() && e.name.endsWith('.json'))
+          if (jsonFiles.length > 0) {
+            const dstReelsDir = join(target.dir, 'reels')
+            await mkdir(dstReelsDir, { recursive: true })
+            for (const f of jsonFiles) {
+              await copyFile(join(srcReelsDir, f.name), join(dstReelsDir, f.name))
+              if (f.name !== 'active.json') reelsCopied++
+            }
+          }
+        } catch {
+          /* non-fatal: CAD snapshot still succeeded */
+        }
+      }
       const switched = opts?.switchTo === true
       if (switched) {
         this.modelId = id
@@ -1251,6 +1428,7 @@ export class SprueService {
         switched,
         rev,
         hasBuild: Boolean(hasGlb || hasStl),
+        reelsCopied,
       }
     })
   }

@@ -1,0 +1,766 @@
+/**
+ * dsh-reel host face — Cordis plugin providing:
+ * - `ctx.provide('reel', service)`
+ * - 7 closed-schema agent tools (reel_api, reel_cast, reel_direct, reel_camera, reel_check, reel_clone, reel_preview)
+ * - HTTP API + zero-chrome standalone cinema player at `/api/reel/player`
+ */
+import { readFile } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import {
+  PLUGIN_NAME,
+  PLUGIN_VERSION,
+  REEL_API_TOPICS,
+  type PreviewCameraOption,
+  type ReelCue,
+  type ReelShot,
+  type ReelSpec,
+} from '../core/index.ts'
+import { ReelService, type ReelServiceConfig, type SpruePeerLike } from './service.ts'
+
+export { ReelService } from './service.ts'
+export type { ReelRenderFn, ReelRenderReceipt, ReelServiceConfig, SpruePeerLike } from './service.ts'
+export const name = PLUGIN_NAME
+export const inject: string[] = []
+
+type Json = Record<string, unknown>
+
+function msg(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+function renderJson(_args: unknown, value: unknown) {
+  return [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }]
+}
+
+function sendJson(res: any, status: number, value: unknown): void {
+  const body = JSON.stringify(value)
+  res.statusCode = status
+  res.setHeader('cache-control', 'no-store')
+  res.setHeader('content-type', 'application/json; charset=utf-8')
+  res.setHeader('content-length', Buffer.byteLength(body))
+  res.end(body)
+}
+
+function readJsonBody(req: any, limit = 512 * 1024): Promise<Json> {
+  return new Promise((resolveBody, reject) => {
+    const chunks: Buffer[] = []
+    let size = 0
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length
+      if (size > limit) {
+        reject(new Error(`body exceeds ${limit} bytes`))
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      if (chunks.length === 0) return resolveBody({})
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        resolveBody(parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Json) : {})
+      } catch {
+        reject(new Error('invalid JSON body'))
+      }
+    })
+    req.on('error', reject)
+  })
+}
+
+function queryParams(req: any): URLSearchParams {
+  const raw = typeof req?.url === 'string' ? req.url : ''
+  const idx = raw.indexOf('?')
+  return new URLSearchParams(idx >= 0 ? raw.slice(idx + 1) : '')
+}
+
+function strOpt(v: unknown): string | undefined {
+  return typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined
+}
+
+function numOpt(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) ? v : undefined
+}
+
+function numArrayOpt(v: unknown): number[] | undefined {
+  if (!Array.isArray(v)) return undefined
+  const nums = v.filter((x): x is number => typeof x === 'number' && Number.isFinite(x))
+  return nums.length > 0 ? nums : undefined
+}
+
+function cameraOpt(v: unknown): PreviewCameraOption | undefined {
+  if (v === 'director' || v === 'auto') return v
+  if (v && typeof v === 'object' && !Array.isArray(v)) {
+    return v as PreviewCameraOption
+  }
+  return undefined
+}
+
+function withOptionalService<T>(
+  ctx: any,
+  key: 'tools' | 'webServer' | 'sprue',
+  isValid: (v: unknown) => v is T,
+  fn: (innerCtx: any, svc: T) => void,
+): void {
+  const read = (c: any): T | undefined => {
+    try {
+      const svc = c?.[key]
+      return isValid(svc) ? svc : undefined
+    } catch {
+      return undefined
+    }
+  }
+  if (typeof ctx.inject === 'function') {
+    ctx.inject([key], (innerCtx: any) => {
+      const svc = read(innerCtx)
+      if (svc) fn(innerCtx, svc)
+    })
+  } else {
+    const svc = read(ctx)
+    if (svc) fn(ctx, svc)
+  }
+}
+
+const STANDALONE_PLAYER_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Wunderkammer — The Reel</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body, #app { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #14171c; color: #e8e2d5; font-family: system-ui, -apple-system, sans-serif; }
+  </style>
+</head>
+<body>
+  <div id="app"></div>
+  <script src="/api/reel/player.js"></script>
+</body>
+</html>
+`
+
+function buildToolDefs(service: ReelService) {
+  const wrap = async (run: () => Promise<unknown>) => {
+    try {
+      return await run()
+    } catch (err) {
+      return { ok: false, error: msg(err) }
+    }
+  }
+
+  return [
+    {
+      name: 'reel_api',
+      description:
+        'Read-only dsh-reel API reference (mirroring sprue_api). Call BEFORE authoring cues to get exact verb schemas, Sand3D z-up mm units, additive vs. absolute waypoints semantics, pose keys/waves, whole-body pose_frame presets, couple_orbit partner frames, reel_camera conventions, reel_clone, and reel_preview.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          topic: {
+            type: 'string',
+            enum: [...REEL_API_TOPICS],
+            description: 'Optional topic filter (default "all").',
+          },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: renderJson,
+      },
+      execute: (args: Json) => wrap(async () => service.api(strOpt(args.topic))),
+    },
+    {
+      name: 'reel_cast',
+      description:
+        'Return the compact Director\'s Cast Sheet (<600 tokens) for the active (or named) scene\'s immutable asset.glb: top-level actors, world bboxes (z-up mm), pivots, s3d_joint names/roles/axes/ranges, IK/contact anchors (grip/sole), and lights. Pass `expand` to inspect sub-dolls inside one hero actor.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          scene: { type: 'string', description: 'Optional scene name (defaults to active scene).' },
+          expand: {
+            type: 'string',
+            description: 'Optional actor name/path to expand into its direct sub-dolls (e.g. "orr_celestial_orrery_2").',
+          },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: renderJson,
+      },
+      execute: (args: Json) =>
+        wrap(async () => {
+          const sheet = await service.cast(strOpt(args.scene), strOpt(args.expand))
+          return { ok: true, ...sheet }
+        }),
+    },
+    {
+      name: 'reel_direct',
+      description:
+        'Choreograph actors and lights on a named reel (default "idle"; e.g. "idle" for ambient loops, "trailer" for directed cuts) without rebuilding CAD. Call reel_api() for exact schemas. Supports: move (additive by/to OR absolute waypoints [[t,x,y,z,rz?],...] + footContact), spin, bob, orbit, pose (keys [[t,deg],...] & wave sine/cosine/triangle), pose_frame (whole-body keyframes + handL/handR presets), hand_lock (2-bone Arm-IK + 3-DOF wrist lock), couple_orbit (coupled partner frame + active/passive handLink), swap, look_at, light_cue, attach. Pass cloneFrom to copy cues from another reel first.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          scene: { type: 'string', description: 'Optional scene name (defaults to active scene).' },
+          reel: { type: 'string', description: 'Named reel (defaults to active reel, e.g. "idle" or "trailer").' },
+          cloneFrom: { type: 'string', description: 'Optional source reel to clone cues & duration from before patching.' },
+          durationS: { type: 'number', description: 'Reel duration in seconds (default 12).' },
+          loop: { type: 'boolean', description: 'Loop playback continuously (default true).' },
+          stepFps: { type: 'number', description: 'Master stop-motion tick rate in fps (e.g. 12 = "on twos", 8, 6; 0 = smooth 60 FPS).' },
+          bpm: { type: 'number', description: 'Optional musical tempo (beats per minute) for beat-locked timing (beats / periodBeats / stepBeats).' },
+          beatsPerBar: { type: 'integer', description: 'Optional beats per bar (default 4; e.g. 3 for 3/4 waltz).' },
+          jitterMm: { type: 'number', description: 'Optional deterministic per-tick stop-motion puppet position tremor in mm (e.g. 1.2).' },
+          jitterDeg: { type: 'number', description: 'Optional deterministic per-tick stop-motion puppet angle tremor in deg (e.g. 0.4).' },
+          mode: { type: 'string', enum: ['merge', 'replace'], description: 'Merge cues by id (default) or replace all cues.' },
+          removeIds: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional cue ids to remove when mode="merge".',
+          },
+          cues: {
+            type: 'array',
+            description: 'Array of choreography cues (each needs id, target, verb). Call reel_api() for exact fields.',
+            items: { type: 'object', additionalProperties: true },
+          },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: renderJson,
+      },
+      execute: (args: Json) =>
+        wrap(() =>
+          service.direct({
+            scene: strOpt(args.scene),
+            reel: strOpt(args.reel),
+            cloneFrom: strOpt(args.cloneFrom),
+            durationS: numOpt(args.durationS),
+            loop: typeof args.loop === 'boolean' ? args.loop : undefined,
+            stepFps: args.stepFps === null ? null : numOpt(args.stepFps),
+            bpm: args.bpm === null ? null : numOpt(args.bpm),
+            beatsPerBar: args.beatsPerBar === null ? null : numOpt(args.beatsPerBar),
+            jitterMm: numOpt(args.jitterMm),
+            jitterDeg: numOpt(args.jitterDeg),
+            mode: args.mode === 'replace' ? 'replace' : 'merge',
+            removeIds: Array.isArray(args.removeIds) ? (args.removeIds as string[]) : undefined,
+            cues: Array.isArray(args.cues) ? (args.cues as ReelCue[]) : undefined,
+          }),
+        ),
+    },
+    {
+      name: 'reel_camera',
+      description:
+        'Author subject-relative camera shots for Director Cut mode on a named reel. Specify subject (actor name, "__scene__", or [x,y,z] mm), move (static|establishing|orbit|dolly_in|dolly_out|crane_up|crane_down|track|flythrough), framing (extreme_wide|wide|medium|closeup|detail), angle (eye_level|low_hero|high_34|top_down|over_shoulder), azimuthDeg, elevationDeg, and lensMm.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          scene: { type: 'string', description: 'Optional scene name (defaults to active scene).' },
+          reel: { type: 'string', description: 'Named reel (defaults to active reel, e.g. "trailer").' },
+          durationS: { type: 'number', description: 'Optional reel duration override in seconds.' },
+          mode: { type: 'string', enum: ['merge', 'replace'], description: 'Merge shots by id (default) or replace all shots.' },
+          removeIds: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional shot ids to remove when mode="merge".',
+          },
+          shots: {
+            type: 'array',
+            description: 'Array of camera shots (each needs id, t: [startS, endS], move, subject).',
+            items: { type: 'object', additionalProperties: true },
+          },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: renderJson,
+      },
+      execute: (args: Json) =>
+        wrap(() =>
+          service.camera({
+            scene: strOpt(args.scene),
+            reel: strOpt(args.reel),
+            durationS: numOpt(args.durationS),
+            mode: args.mode === 'replace' ? 'replace' : 'merge',
+            removeIds: Array.isArray(args.removeIds) ? (args.removeIds as string[]) : undefined,
+            shots: Array.isArray(args.shots) ? (args.shots as ReelShot[]) : undefined,
+          }),
+        ),
+    },
+    {
+      name: 'reel_check',
+      description:
+        'Deterministic ~10 ms FK-aware kinematic linter (10 Hz). Propagates parent transforms down s3d_joint skeletons, skips intra-character sibling-joint collisions, and checks missing targets, groundClamp drops, foot_contact float, hand_drift on couple_orbit, inter-character/static collisions, camera occlusions, and framing coverage.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          scene: { type: 'string', description: 'Optional scene name (defaults to active scene).' },
+          reel: { type: 'string', description: 'Optional reel name (defaults to active reel).' },
+          sampleHz: { type: 'number', description: 'Sampling rate in Hz (default 10, range 2..20).' },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: renderJson,
+      },
+      execute: (args: Json) =>
+        wrap(() => service.check(strOpt(args.scene), strOpt(args.reel), numOpt(args.sampleHz) ?? 10)),
+    },
+    {
+      name: 'reel_clone',
+      description:
+        'Clone choreography cues (and optionally camera shots) from one named reel to another in a single call (e.g. copy "trailer" choreography onto "idle" with includeShots: false and loop: true without resending cues).',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          scene: { type: 'string', description: 'Optional scene name (defaults to active scene).' },
+          from: { type: 'string', description: 'Source reel name (e.g. "trailer").' },
+          to: { type: 'string', description: 'Target reel name (e.g. "idle").' },
+          includeCues: { type: 'boolean', description: 'Copy cues from source reel (default true).' },
+          includeShots: { type: 'boolean', description: 'Copy camera shots from source reel (default true).' },
+          loop: { type: 'boolean', description: 'Optional loop override on the cloned reel.' },
+          durationS: { type: 'number', description: 'Optional duration override on the cloned reel.' },
+          overwrite: { type: 'boolean', description: 'Overwrite target reel if it already exists (default true).' },
+        },
+        required: ['from', 'to'],
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: renderJson,
+      },
+      execute: (args: Json) =>
+        wrap(() =>
+          service.clone({
+            scene: strOpt(args.scene),
+            from: strOpt(args.from) ?? '',
+            to: strOpt(args.to) ?? '',
+            includeCues: typeof args.includeCues === 'boolean' ? args.includeCues : undefined,
+            includeShots: typeof args.includeShots === 'boolean' ? args.includeShots : undefined,
+            loop: typeof args.loop === 'boolean' ? args.loop : undefined,
+            durationS: numOpt(args.durationS),
+            overwrite: typeof args.overwrite === 'boolean' ? args.overwrite : undefined,
+          }),
+        ),
+    },
+    {
+      name: 'reel_preview',
+      description:
+        'Optional 1-shot advisory visual sanity check (at most 1 call per reel mutation — reel_check is the hard gate and the human operator in the live 60 FPS stage is the visual gate). Uses the open browser Three.js WebGL stage when available (<400 ms, 1:1 parity, 0 bytes disk growth) and falls back to headless Blender.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          scene: { type: 'string', description: 'Optional scene name (defaults to active scene).' },
+          reel: { type: 'string', description: 'Optional reel name (defaults to active reel).' },
+          times: {
+            type: 'array',
+            items: { type: 'number' },
+            description: 'Up to 6 timestamps in seconds to render (default: 4 evenly spread timestamps).',
+          },
+          camera: {
+            description: 'Camera mode: "director" (default when shots exist), "auto" (studio 3/4 framing), or { azimuthDeg, elevationDeg, subject?, lensMm? }.',
+            oneOf: [
+              { type: 'string', enum: ['director', 'auto'] },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  azimuthDeg: { type: 'number' },
+                  elevationDeg: { type: 'number' },
+                  subject: { type: 'string' },
+                  lensMm: { type: 'number' },
+                  framingFactor: { type: 'number' },
+                },
+              },
+            ],
+          },
+          size: { type: 'integer', description: 'Per-frame render resolution in px (256..1024, default 512).' },
+          pilot: { type: 'boolean', description: 'Send rendered frames to pilotProvider VLM for advisory observations (default true).' },
+          focus: { type: 'string', description: 'Optional observation focus hint for the VLM.' },
+          source: {
+            type: 'string',
+            enum: ['auto', 'browser', 'blender'],
+            description: 'Snapshot source: "auto" (default: live browser WebGL canvas if open, else Blender), "browser", or "blender".',
+          },
+          force: { type: 'boolean', description: 'Bypass 1-shot advisory cap on an unchanged reel (use only if explicitly requested).' },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: renderJson,
+      },
+      execute: (args: Json) =>
+        wrap(() =>
+          service.preview({
+            scene: strOpt(args.scene),
+            reel: strOpt(args.reel),
+            times: numArrayOpt(args.times),
+            camera: cameraOpt(args.camera),
+            size: numOpt(args.size),
+            pilot: typeof args.pilot === 'boolean' ? args.pilot : undefined,
+            focus: strOpt(args.focus),
+            source:
+              args.source === 'browser' || args.source === 'blender' || args.source === 'auto'
+                ? args.source
+                : undefined,
+            force: typeof args.force === 'boolean' ? args.force : undefined,
+          }),
+        ),
+    },
+  ]
+}
+
+export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
+  const storeDir = resolve(
+    typeof rawConfig?.storeDir === 'string' && rawConfig.storeDir.trim()
+      ? rawConfig.storeDir.trim()
+      : process.env.SPRUE_STORE_DIR?.trim() || join(process.cwd(), '.dsh', 'sprue'),
+  )
+  const svcCfg: ReelServiceConfig = {
+    storeDir,
+    ...(typeof rawConfig?.pythonBin === 'string' && rawConfig.pythonBin.trim()
+      ? { pythonBin: rawConfig.pythonBin.trim() }
+      : {}),
+    ...(typeof rawConfig?.renderScriptPath === 'string' && rawConfig.renderScriptPath.trim()
+      ? { renderScriptPath: rawConfig.renderScriptPath.trim() }
+      : {}),
+    ...(rawConfig?.pilot && typeof rawConfig.pilot === 'object'
+      ? { pilot: rawConfig.pilot as ReelServiceConfig['pilot'] }
+      : {}),
+    ...(typeof rawConfig?.renderFramesFn === 'function'
+      ? { renderFramesFn: rawConfig.renderFramesFn as ReelServiceConfig['renderFramesFn'] }
+      : {}),
+    ...(typeof rawConfig?.fetchImpl === 'function'
+      ? { fetchImpl: rawConfig.fetchImpl as typeof fetch }
+      : {}),
+  }
+  const service = new ReelService(svcCfg)
+
+  if (typeof ctx.provide === 'function') {
+    try {
+      ctx.provide('reel', service)
+    } catch {
+      /* ignore duplicate provide in test harnesses */
+    }
+  }
+
+  // Attach dsh-sprue peer when present so activeScene, storeDir, pythonBin & pilot stay 100% synced
+  withOptionalService<SpruePeerLike>(
+    ctx,
+    'sprue',
+    (v): v is SpruePeerLike => Boolean(v && typeof v === 'object'),
+    (innerCtx, sprueSvc) => {
+      service.attachSpruePeer(sprueSvc)
+      if (typeof innerCtx.effect === 'function') {
+        innerCtx.effect(() => () => service.attachSpruePeer(null))
+      }
+    },
+  )
+
+  // Register 7 closed-schema agent tools
+  withOptionalService<{ register: (def: any) => () => void }>(
+    ctx,
+    'tools',
+    (v): v is { register: (def: any) => () => void } => Boolean(v && typeof (v as any).register === 'function'),
+    (innerCtx, tools) => {
+      const defs = buildToolDefs(service)
+      const disposers = defs.map((def) => tools.register(def))
+      if (typeof innerCtx.effect === 'function') {
+        innerCtx.effect(() => () => {
+          for (const d of disposers) {
+            try {
+              d()
+            } catch {
+              /* ignore */
+            }
+          }
+        })
+      }
+    },
+  )
+
+  // Register HTTP routes + standalone pop-out player
+  const pkgRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+  const playerJsPath = join(pkgRoot, 'lib', 'player.js')
+
+  withOptionalService<{ register: (route: any) => () => void }>(
+    ctx,
+    'webServer',
+    (v): v is { register: (route: any) => () => void } => Boolean(v && typeof (v as any).register === 'function'),
+    (innerCtx, webServer) => {
+      const routes: Array<{ path: string; handler: (req: any, res: any) => Promise<void> }> = [
+        {
+          path: '/api/reel/health',
+          handler: async (_req, res) => {
+            sendJson(res, 200, { ok: true, plugin: PLUGIN_NAME, version: PLUGIN_VERSION })
+          },
+        },
+        {
+          path: '/api/reel/api',
+          handler: async (req, res) => {
+            const q = queryParams(req)
+            sendJson(res, 200, service.api(q.get('topic') ?? undefined))
+          },
+        },
+        {
+          path: '/api/reel/state',
+          handler: async (req, res) => {
+            try {
+              const q = queryParams(req)
+              if (q.get('client') === 'live') {
+                service.markBrowserHeartbeat(q.get('scene'))
+              }
+              const payload = await service.state(q.get('scene') ?? undefined, q.get('reel') ?? undefined)
+              sendJson(res, 200, payload)
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/snapshot/pending',
+          handler: async (_req, res) => {
+            const pending = service.getPendingSnapshot()
+            sendJson(res, 200, { ok: true, pending })
+          },
+        },
+        {
+          path: '/api/reel/snapshot/submit',
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req, 6 * 1024 * 1024)
+              const id = strOpt(body.id)
+              const images = Array.isArray(body.images) ? (body.images as string[]) : []
+              if (!id) return sendJson(res, 400, { ok: false, error: 'missing snapshot id' })
+              const accepted = service.submitBrowserSnapshot(id, images)
+              sendJson(res, 200, { ok: true, accepted })
+            } catch (err) {
+              sendJson(res, 400, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/list',
+          handler: async (req, res) => {
+            try {
+              const q = queryParams(req)
+              const payload = await service.listReels(q.get('scene') ?? undefined)
+              sendJson(res, 200, { ok: true, ...payload })
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/active',
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req)
+              const reel = strOpt(body.reel)
+              if (!reel) return sendJson(res, 400, { ok: false, error: 'missing reel name' })
+              const out = await service.setActiveReel(reel, strOpt(body.scene))
+              sendJson(res, 200, { ok: true, ...out })
+            } catch (err) {
+              sendJson(res, 400, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/save',
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req)
+              const spec = body.spec as ReelSpec | undefined
+              if (!spec || typeof spec !== 'object') {
+                return sendJson(res, 400, { ok: false, error: 'missing spec' })
+              }
+              const out = await service.saveReel(spec, strOpt(body.scene))
+              sendJson(res, 200, { ok: true, ...out })
+            } catch (err) {
+              sendJson(res, 400, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/direct',
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req)
+              const out = await service.direct({
+                scene: strOpt(body.scene),
+                reel: strOpt(body.reel),
+                cloneFrom: strOpt(body.cloneFrom),
+                durationS: numOpt(body.durationS),
+                loop: typeof body.loop === 'boolean' ? body.loop : undefined,
+                stepFps: body.stepFps === null ? null : numOpt(body.stepFps),
+                bpm: body.bpm === null ? null : numOpt(body.bpm),
+                beatsPerBar: body.beatsPerBar === null ? null : numOpt(body.beatsPerBar),
+                jitterMm: numOpt(body.jitterMm),
+                jitterDeg: numOpt(body.jitterDeg),
+                mode: body.mode === 'replace' ? 'replace' : 'merge',
+                removeIds: Array.isArray(body.removeIds) ? (body.removeIds as string[]) : undefined,
+                cues: Array.isArray(body.cues) ? (body.cues as ReelCue[]) : undefined,
+              })
+              sendJson(res, 200, out)
+            } catch (err) {
+              sendJson(res, 400, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/clone',
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req)
+              const from = strOpt(body.from)
+              const to = strOpt(body.to)
+              if (!from || !to) return sendJson(res, 400, { ok: false, error: 'missing from or to reel name' })
+              const out = await service.clone({
+                scene: strOpt(body.scene),
+                from,
+                to,
+                includeCues: typeof body.includeCues === 'boolean' ? body.includeCues : undefined,
+                includeShots: typeof body.includeShots === 'boolean' ? body.includeShots : undefined,
+                loop: typeof body.loop === 'boolean' ? body.loop : undefined,
+                durationS: numOpt(body.durationS),
+                overwrite: typeof body.overwrite === 'boolean' ? body.overwrite : undefined,
+              })
+              sendJson(res, 200, out)
+            } catch (err) {
+              sendJson(res, 400, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/camera',
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req)
+              const out = await service.camera({
+                scene: strOpt(body.scene),
+                reel: strOpt(body.reel),
+                durationS: numOpt(body.durationS),
+                mode: body.mode === 'replace' ? 'replace' : 'merge',
+                removeIds: Array.isArray(body.removeIds) ? (body.removeIds as string[]) : undefined,
+                shots: Array.isArray(body.shots) ? (body.shots as ReelShot[]) : undefined,
+              })
+              sendJson(res, 200, out)
+            } catch (err) {
+              sendJson(res, 400, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/delete',
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req)
+              const reel = strOpt(body.reel)
+              if (!reel) return sendJson(res, 400, { ok: false, error: 'missing reel name' })
+              const out = await service.deleteReel(reel, strOpt(body.scene))
+              sendJson(res, 200, { ok: true, ...out })
+            } catch (err) {
+              sendJson(res, 400, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/check',
+          handler: async (req, res) => {
+            try {
+              const q = queryParams(req)
+              const hzRaw = q.get('sampleHz')
+              const hz = hzRaw ? Number(hzRaw) : 10
+              const report = await service.check(
+                q.get('scene') ?? undefined,
+                q.get('reel') ?? undefined,
+                Number.isFinite(hz) ? hz : 10,
+              )
+              sendJson(res, 200, report)
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/preview',
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req)
+              const out = await service.preview({
+                scene: strOpt(body.scene),
+                reel: strOpt(body.reel),
+                times: numArrayOpt(body.times),
+                camera: cameraOpt(body.camera),
+                size: numOpt(body.size),
+                pilot: typeof body.pilot === 'boolean' ? body.pilot : undefined,
+                focus: strOpt(body.focus),
+              })
+              sendJson(res, out.ok ? 200 : 400, out)
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/glb',
+          handler: async (req, res) => {
+            try {
+              const q = queryParams(req)
+              const glb = await service.readGlb(q.get('scene') ?? undefined)
+              if (!glb) return sendJson(res, 404, { ok: false, error: 'no compiled asset.glb for scene' })
+              res.statusCode = 200
+              res.setHeader('cache-control', 'no-store')
+              res.setHeader('content-type', 'model/gltf-binary')
+              res.setHeader('content-length', glb.bytes.byteLength)
+              res.end(glb.bytes)
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/player',
+          handler: async (_req, res) => {
+            res.statusCode = 200
+            res.setHeader('cache-control', 'no-store')
+            res.setHeader('content-type', 'text/html; charset=utf-8')
+            res.setHeader('content-length', Buffer.byteLength(STANDALONE_PLAYER_HTML))
+            res.end(STANDALONE_PLAYER_HTML)
+          },
+        },
+        {
+          path: '/api/reel/player.js',
+          handler: async (_req, res) => {
+            try {
+              const js = await readFile(playerJsPath)
+              res.statusCode = 200
+              res.setHeader('cache-control', 'no-store')
+              res.setHeader('content-type', 'application/javascript; charset=utf-8')
+              res.setHeader('content-length', js.byteLength)
+              res.end(js)
+            } catch (err) {
+              sendJson(res, 404, { ok: false, error: `player bundle missing: ${msg(err)}` })
+            }
+          },
+        },
+      ]
+
+      const disposers = routes.map((r) => webServer.register({ kind: 'exact', path: r.path, handler: r.handler }))
+      if (typeof innerCtx.effect === 'function') {
+        innerCtx.effect(() => () => {
+          for (const d of disposers) {
+            try {
+              d()
+            } catch {
+              /* ignore */
+            }
+          }
+        })
+      }
+    },
+  )
+}

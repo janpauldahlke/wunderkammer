@@ -199,3 +199,42 @@ test('Sprint C: parses node.extras.s3d_joint into joints[] with world mm anchor'
   assert.deepEqual(j.range, [-120, 120])
   assert.deepEqual(j.positionMm, [165, 0, 410])
 })
+
+test('parses s3d_joint.role and s3d_anchor extras for shared IK contract', () => {
+  const s = parseGlbSummary(tinyGlb({
+    asset: { version: '2.0' }, scene: 0, scenes: [{ nodes: [0] }],
+    nodes: [
+      {
+        name: 'wri_l_yaw',
+        translation: [-0.19, 0.88, 0.26],
+        children: [1],
+        extras: {
+          s3d_joint: {
+            name: 'kai_wri_l_yaw',
+            role: 'arm_l.wrist_yaw',
+            kind: 'revolute',
+            axis: '+Z',
+            range: [-95, 95],
+          },
+        },
+      },
+      {
+        name: 'kai_grip_l',
+        translation: [0, -0.075, -0.014],
+        extras: {
+          s3d_anchor: {
+            name: 'kai_grip_l',
+            role: 'hand_l.grip',
+          },
+        },
+      },
+    ],
+    ...MESH0,
+  }))
+  assert.equal(s.joints.length, 1)
+  assert.equal(s.joints[0].role, 'arm_l.wrist_yaw')
+  assert.equal(s.anchors?.length, 1)
+  assert.equal(s.anchors[0].name, 'kai_grip_l')
+  assert.equal(s.anchors[0].role, 'hand_l.grip')
+  assert.deepEqual(s.anchors[0].positionMm, [-190, -246, 805])
+})
