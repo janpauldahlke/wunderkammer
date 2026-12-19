@@ -600,3 +600,41 @@ export function spliceContextDraft(currentSource: string, defName: string, draft
   }
   return draftedProgram
 }
+
+/**
+ * Non-blocking Russian-Doll soft structural lint (Pre-GNF Bridge).
+ * Returns concise advisory strings when a program drifts from modular
+ * Russian-Doll hygiene:
+ * - shadowed duplicate top-level `def <name>` blocks
+ * - flat monolith (>40 compiled parts inside a single `def`)
+ * - excessive `.00N` auto-suffixed duplicate GLB node names (>=6)
+ */
+export function lintRussianDollStructure(
+  source: string,
+  parts?: ReadonlyArray<{ name: string }>,
+): string[] {
+  const warnings: string[] = []
+  const spans = partSpans(source)
+  const counts = new Map<string, number>()
+  for (const s of spans) counts.set(s.name, (counts.get(s.name) ?? 0) + 1)
+  const dupDefs = Array.from(counts.entries())
+    .filter(([, n]) => n > 1)
+    .map(([name, n]) => `${name} (x${n})`)
+  if (dupDefs.length > 0) {
+    warnings.push(`duplicate top-level def(s): ${dupDefs.join(', ')} — remove shadowed copies`)
+  }
+  if (parts && parts.length > 40 && spans.length <= 1) {
+    warnings.push(
+      `flat monolith: ${parts.length} parts in ${spans.length} def — split into Russian-Doll sub-assembly defs returning s3d.group(...)`,
+    )
+  }
+  if (parts && parts.length > 0) {
+    const suffixed = parts.filter((p) => /\.\d{3}$/.test(p.name))
+    if (suffixed.length >= 6) {
+      warnings.push(
+        `${suffixed.length} auto-suffixed duplicate node names (.001/.002/…) — give distinct part names for clean @part targeting`,
+      )
+    }
+  }
+  return warnings
+}

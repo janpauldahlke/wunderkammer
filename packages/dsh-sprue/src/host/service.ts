@@ -36,8 +36,10 @@ import {
   type Bbox,
   type CompilerBackend,
   type DraftProviderConfig,
+  type GlbJoint,
   type GlbLight,
   type GlbPart,
+  lintRussianDollStructure,
   type PilotVerdict,
   type SpawnFn,
 } from '../core/index.ts'
@@ -100,6 +102,8 @@ export interface BuildOutput {
   parts?: GlbPart[]
   totalBboxMm?: Bbox | null
   buildMs?: number
+  /** Non-blocking Russian-Doll soft structural lint advisories (Pre-GNF Bridge). */
+  warnings?: string[]
   /** Present when parallel Best-of-N drafting (shots > 1) ran. */
   shotsAttempted?: number
   shotsSucceeded?: number
@@ -199,7 +203,7 @@ export class SprueService {
   /** Content-addressed build cache: sha256(source) → compiled result (in-memory LRU). */
   private readonly buildCache = new BuildCache()
   /** Hot cache for state(): the parsed asset.glb summary, keyed (mtimeMs:size). */
-  private glbSummaryCache: { key: string; parts: GlbPart[]; lights: GlbLight[]; totalBboxMm: Bbox | null } | null = null
+  private glbSummaryCache: { key: string; parts: GlbPart[]; lights: GlbLight[]; joints: GlbJoint[]; totalBboxMm: Bbox | null } | null = null
   /** Hot cache for state(): partHints + partsDefined, keyed by (programKey:glbKey). */
   private partHintsCache: { key: string; partsDefined: string[]; partHints: Record<string, unknown> } | null = null
   /** Per-service promise-queue write mutex (M4): serializes store mutations. */
@@ -350,6 +354,7 @@ export class SprueService {
     const hasStl = !hasGlb && (await store.hasBuildFile('asset.stl'))
     let parts: GlbPart[] = []
     let lights: GlbLight[] = []
+    let joints: GlbJoint[] = []
     let totalBboxMm: Bbox | null = null
     let glbKey: string | null = null
     if (hasGlb) {
@@ -362,6 +367,7 @@ export class SprueService {
       if (cacheKey !== null && this.glbSummaryCache !== null && this.glbSummaryCache.key === cacheKey) {
         parts = this.glbSummaryCache.parts
         lights = this.glbSummaryCache.lights
+        joints = this.glbSummaryCache.joints
         totalBboxMm = this.glbSummaryCache.totalBboxMm
       } else {
         const glb = await store.readBuildFile('asset.glb')
@@ -370,8 +376,9 @@ export class SprueService {
             const summary = (this.deps.parseGlbSummary ?? parseGlbSummary)(glb)
             parts = summary.parts
             lights = summary.lights ?? []
+            joints = summary.joints ?? []
             totalBboxMm = summary.totalBboxMm
-            if (cacheKey !== null) this.glbSummaryCache = { key: cacheKey, parts, lights, totalBboxMm }
+            if (cacheKey !== null) this.glbSummaryCache = { key: cacheKey, parts, lights, joints, totalBboxMm }
           } catch (err) {
             this.deps.observer?.record('state.glb', err)
           }
@@ -418,6 +425,7 @@ export class SprueService {
       partCount: parts.length,
       parts,
       lights,
+      joints,
       totalBboxMm,
       programChars: program?.source.length ?? 0,
       partsDefined,
@@ -888,7 +896,16 @@ export class SprueService {
     }
     await store.writeBuildFile('asset.glb', glb)
     await store.removeBuildFile('asset.stl') // a glb build supersedes an imported stl
-    return { ok: true, activeScene: this.modelId, rev, parts, totalBboxMm, buildMs }
+    const warnings = lintRussianDollStructure(current.source, parts)
+    return {
+      ok: true,
+      activeScene: this.modelId,
+      rev,
+      parts,
+      totalBboxMm,
+      buildMs,
+      ...(warnings.length > 0 ? { warnings } : {}),
+    }
   }
 
   // ----------------------------------------------------------- read / patch

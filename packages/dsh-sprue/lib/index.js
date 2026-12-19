@@ -533,6 +533,7 @@ function parseGlbSummary(input) {
   const nodes = json.nodes ?? [];
   const lightDefs = json.extensions?.KHR_lights_punctual?.lights ?? json.lights ?? [];
   const lights = [];
+  const joints = [];
   const meshLocal = meshes.map((mesh) => {
     let box = null;
     for (const prim of mesh.primitives ?? []) {
@@ -604,6 +605,28 @@ function parseGlbSummary(input) {
         positionMm: [nz(p[0] * 1e3), nz(-p[2] * 1e3), nz(p[1] * 1e3)]
       });
     }
+    if (node.extras?.s3d_joint) {
+      const rawJoints = Array.isArray(node.extras.s3d_joint) ? node.extras.s3d_joint : [node.extras.s3d_joint];
+      const p = transformPoint(world, [0, 0, 0]);
+      const posMm = [nz(p[0] * 1e3), nz(-p[2] * 1e3), nz(p[1] * 1e3)];
+      const nodeName = node.name || `node_${nodeIndex}`;
+      for (const j of rawJoints) {
+        if (!j || typeof j !== "object") continue;
+        const r = j.range ?? j.limits;
+        const range = Array.isArray(r) && r.length >= 2 && Number.isFinite(r[0]) && Number.isFinite(r[1]) ? [nz(r[0]), nz(r[1])] : null;
+        const axis = typeof j.axis === "string" ? j.axis : Array.isArray(j.axis) && j.axis.length >= 3 ? [nz(j.axis[0]), nz(j.axis[1]), nz(j.axis[2])] : null;
+        joints.push({
+          name: typeof j.name === "string" && j.name ? j.name : nodeName,
+          node: nodeName,
+          kind: j.kind ?? j.type ?? null,
+          axis,
+          range,
+          follows: typeof j.follows === "string" ? j.follows : null,
+          ratio: typeof j.ratio === "number" && Number.isFinite(j.ratio) ? nz(j.ratio) : null,
+          positionMm: posMm
+        });
+      }
+    }
     for (const child of node.children ?? []) visit(child, world);
   };
   for (const root of sceneRoots) visit(root, identity());
@@ -627,7 +650,7 @@ function parseGlbSummary(input) {
     }
     if (occluder) light.occludedBy = occluder;
   }
-  return { parts, lights, totalBboxMm: total };
+  return { parts, lights, joints, totalBboxMm: total };
 }
 
 // src/core/sidecar.ts
@@ -1954,6 +1977,30 @@ function spliceContextDraft(currentSource, defName, draftedProgram) {
   }
   return draftedProgram;
 }
+function lintRussianDollStructure(source, parts) {
+  const warnings = [];
+  const spans = partSpans(source);
+  const counts = /* @__PURE__ */ new Map();
+  for (const s of spans) counts.set(s.name, (counts.get(s.name) ?? 0) + 1);
+  const dupDefs = Array.from(counts.entries()).filter(([, n]) => n > 1).map(([name2, n]) => `${name2} (x${n})`);
+  if (dupDefs.length > 0) {
+    warnings.push(`duplicate top-level def(s): ${dupDefs.join(", ")} \u2014 remove shadowed copies`);
+  }
+  if (parts && parts.length > 40 && spans.length <= 1) {
+    warnings.push(
+      `flat monolith: ${parts.length} parts in ${spans.length} def \u2014 split into Russian-Doll sub-assembly defs returning s3d.group(...)`
+    );
+  }
+  if (parts && parts.length > 0) {
+    const suffixed = parts.filter((p) => /\.\d{3}$/.test(p.name));
+    if (suffixed.length >= 6) {
+      warnings.push(
+        `${suffixed.length} auto-suffixed duplicate node names (.001/.002/\u2026) \u2014 give distinct part names for clean @part targeting`
+      );
+    }
+  }
+  return warnings;
+}
 
 // src/core/build-cache.ts
 import { createHash } from "node:crypto";
@@ -2195,6 +2242,7 @@ var SprueService = class {
     const hasStl = !hasGlb && await store.hasBuildFile("asset.stl");
     let parts = [];
     let lights = [];
+    let joints = [];
     let totalBboxMm = null;
     let glbKey = null;
     if (hasGlb) {
@@ -2204,6 +2252,7 @@ var SprueService = class {
       if (cacheKey !== null && this.glbSummaryCache !== null && this.glbSummaryCache.key === cacheKey) {
         parts = this.glbSummaryCache.parts;
         lights = this.glbSummaryCache.lights;
+        joints = this.glbSummaryCache.joints;
         totalBboxMm = this.glbSummaryCache.totalBboxMm;
       } else {
         const glb = await store.readBuildFile("asset.glb");
@@ -2212,8 +2261,9 @@ var SprueService = class {
             const summary = (this.deps.parseGlbSummary ?? parseGlbSummary)(glb);
             parts = summary.parts;
             lights = summary.lights ?? [];
+            joints = summary.joints ?? [];
             totalBboxMm = summary.totalBboxMm;
-            if (cacheKey !== null) this.glbSummaryCache = { key: cacheKey, parts, lights, totalBboxMm };
+            if (cacheKey !== null) this.glbSummaryCache = { key: cacheKey, parts, lights, joints, totalBboxMm };
           } catch (err) {
             this.deps.observer?.record("state.glb", err);
           }
@@ -2254,6 +2304,7 @@ var SprueService = class {
       partCount: parts.length,
       parts,
       lights,
+      joints,
       totalBboxMm,
       programChars: program?.source.length ?? 0,
       partsDefined,
@@ -2668,7 +2719,16 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
     }
     await store.writeBuildFile("asset.glb", glb);
     await store.removeBuildFile("asset.stl");
-    return { ok: true, activeScene: this.modelId, rev, parts, totalBboxMm, buildMs };
+    const warnings = lintRussianDollStructure(current.source, parts);
+    return {
+      ok: true,
+      activeScene: this.modelId,
+      rev,
+      parts,
+      totalBboxMm,
+      buildMs,
+      ...warnings.length > 0 ? { warnings } : {}
+    };
   }
   // ----------------------------------------------------------- read / patch
   async readPart(part) {

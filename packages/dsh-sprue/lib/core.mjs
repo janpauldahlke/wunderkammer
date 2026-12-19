@@ -236,6 +236,7 @@ function parseGlbSummary(input) {
   const nodes = json.nodes ?? [];
   const lightDefs = json.extensions?.KHR_lights_punctual?.lights ?? json.lights ?? [];
   const lights = [];
+  const joints = [];
   const meshLocal = meshes.map((mesh) => {
     let box = null;
     for (const prim of mesh.primitives ?? []) {
@@ -307,6 +308,28 @@ function parseGlbSummary(input) {
         positionMm: [nz(p[0] * 1e3), nz(-p[2] * 1e3), nz(p[1] * 1e3)]
       });
     }
+    if (node.extras?.s3d_joint) {
+      const rawJoints = Array.isArray(node.extras.s3d_joint) ? node.extras.s3d_joint : [node.extras.s3d_joint];
+      const p = transformPoint(world, [0, 0, 0]);
+      const posMm = [nz(p[0] * 1e3), nz(-p[2] * 1e3), nz(p[1] * 1e3)];
+      const nodeName = node.name || `node_${nodeIndex}`;
+      for (const j of rawJoints) {
+        if (!j || typeof j !== "object") continue;
+        const r = j.range ?? j.limits;
+        const range = Array.isArray(r) && r.length >= 2 && Number.isFinite(r[0]) && Number.isFinite(r[1]) ? [nz(r[0]), nz(r[1])] : null;
+        const axis = typeof j.axis === "string" ? j.axis : Array.isArray(j.axis) && j.axis.length >= 3 ? [nz(j.axis[0]), nz(j.axis[1]), nz(j.axis[2])] : null;
+        joints.push({
+          name: typeof j.name === "string" && j.name ? j.name : nodeName,
+          node: nodeName,
+          kind: j.kind ?? j.type ?? null,
+          axis,
+          range,
+          follows: typeof j.follows === "string" ? j.follows : null,
+          ratio: typeof j.ratio === "number" && Number.isFinite(j.ratio) ? nz(j.ratio) : null,
+          positionMm: posMm
+        });
+      }
+    }
     for (const child of node.children ?? []) visit(child, world);
   };
   for (const root of sceneRoots) visit(root, identity());
@@ -330,7 +353,7 @@ function parseGlbSummary(input) {
     }
     if (occluder) light.occludedBy = occluder;
   }
-  return { parts, lights, totalBboxMm: total };
+  return { parts, lights, joints, totalBboxMm: total };
 }
 
 // src/core/sidecar.ts
@@ -1657,6 +1680,30 @@ function spliceContextDraft(currentSource, defName, draftedProgram) {
   }
   return draftedProgram;
 }
+function lintRussianDollStructure(source, parts) {
+  const warnings = [];
+  const spans = partSpans(source);
+  const counts = /* @__PURE__ */ new Map();
+  for (const s of spans) counts.set(s.name, (counts.get(s.name) ?? 0) + 1);
+  const dupDefs = Array.from(counts.entries()).filter(([, n]) => n > 1).map(([name, n]) => `${name} (x${n})`);
+  if (dupDefs.length > 0) {
+    warnings.push(`duplicate top-level def(s): ${dupDefs.join(", ")} \u2014 remove shadowed copies`);
+  }
+  if (parts && parts.length > 40 && spans.length <= 1) {
+    warnings.push(
+      `flat monolith: ${parts.length} parts in ${spans.length} def \u2014 split into Russian-Doll sub-assembly defs returning s3d.group(...)`
+    );
+  }
+  if (parts && parts.length > 0) {
+    const suffixed = parts.filter((p) => /\.\d{3}$/.test(p.name));
+    if (suffixed.length >= 6) {
+      warnings.push(
+        `${suffixed.length} auto-suffixed duplicate node names (.001/.002/\u2026) \u2014 give distinct part names for clean @part targeting`
+      );
+    }
+  }
+  return warnings;
+}
 
 // src/core/reference.ts
 function toSand3d(v) {
@@ -2018,6 +2065,7 @@ export {
   generateDraft,
   getSprueApiRef,
   guardProgram,
+  lintRussianDollStructure,
   listParts,
   looksLikeSand3d,
   normalizeGltfDirectionalIntensity,

@@ -7,6 +7,7 @@
  */
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { BUILTIN_PATTERN_MAP, BUILTIN_PATTERNS } from './patterns.ts'
 
 export interface KitboxBboxMm {
   min: [number, number, number]
@@ -172,10 +173,16 @@ export class KitboxStore {
     })
   }
 
-  async list(tag?: string): Promise<KitboxAssetMeta[]> {
+  async list(tag?: string, opts?: { includePatterns?: boolean }): Promise<KitboxAssetMeta[]> {
     const idx = await this.readIndex()
     const cleanTag = tag?.trim().toLowerCase()
-    return Object.values(idx.assets)
+    const merged = new Map<string, KitboxAssetMeta>()
+    const wantPatterns = cleanTag === 'pattern' || opts?.includePatterns === true
+    if (wantPatterns) {
+      for (const p of BUILTIN_PATTERNS) merged.set(p.meta.slug, p.meta)
+    }
+    for (const a of Object.values(idx.assets)) merged.set(a.slug, a)
+    return Array.from(merged.values())
       .filter((a) => (!cleanTag ? true : a.tags.includes(cleanTag)))
       .sort((a, b) => a.slug.localeCompare(b.slug))
   }
@@ -184,13 +191,16 @@ export class KitboxStore {
     const slug = normalizeSlug(slugRaw)
     const idx = await this.readIndex()
     const meta = idx.assets[slug]
-    if (!meta) return null
-    try {
-      const source = await readFile(this.assetPath(slug), 'utf8')
-      return { meta, source }
-    } catch {
-      return null
+    if (meta) {
+      try {
+        const source = await readFile(this.assetPath(slug), 'utf8')
+        return { meta, source }
+      } catch {
+        return null
+      }
     }
+    const builtin = BUILTIN_PATTERN_MAP.get(slug)
+    return builtin ? { meta: builtin.meta, source: builtin.source } : null
   }
 
   async fork(input: {
@@ -205,11 +215,13 @@ export class KitboxStore {
       const fromSlug = normalizeSlug(input.fromSlug)
       const toSlug = normalizeSlug(input.toSlug)
       const idx = await this.readIndex()
-      const baseMeta = idx.assets[fromSlug]
+      const baseMeta = idx.assets[fromSlug] ?? BUILTIN_PATTERN_MAP.get(fromSlug)?.meta
       if (!baseMeta) {
         throw new Error(`kitbox: source asset "${fromSlug}" not found`)
       }
-      let source = await readFile(this.assetPath(fromSlug), 'utf8')
+      let source = idx.assets[fromSlug]
+        ? await readFile(this.assetPath(fromSlug), 'utf8')
+        : BUILTIN_PATTERN_MAP.get(fromSlug)!.source
       let replacementsApplied = 0
       for (const rep of input.replacements ?? []) {
         if (!rep.find) continue

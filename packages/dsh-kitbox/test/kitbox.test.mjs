@@ -59,6 +59,31 @@ test('resolveEntryDef skips parameterized helpers and prefers zero-arg scene()/r
   assert.equal(saved.entryDef, 'scene')
 })
 
+test('Sprint C: curated built-in meta-patterns are discoverable via tag="pattern", get, and fork', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kitbox-pat-'))
+  dirs.push(dir)
+  const store = new KitboxStore(dir)
+  // Vault stays clean by default
+  assert.equal((await store.list()).length, 0)
+  // Curated starter patterns appear on tag="pattern"
+  const pats = await store.list('pattern')
+  assert.ok(pats.length >= 4)
+  assert.ok(pats.some((p) => p.slug === 'pattern_terrain_ridged'))
+  assert.ok(pats.some((p) => p.slug === 'pattern_water_surface'))
+  assert.ok(pats.some((p) => p.slug === 'pattern_russian_doll_building'))
+  assert.ok(pats.some((p) => p.slug === 'pattern_fk_figure_rig'))
+  // Direct get + fork from built-in pattern works without polluting disk until forked
+  const water = await store.get('pattern_water_surface')
+  assert.ok(water && water.source.includes('w1(x, y, z)'))
+  const forked = await store.fork({
+    fromSlug: 'pattern_water_surface',
+    toSlug: 'harbor_sea',
+    replacements: [{ find: '#1b5e7a', replace: '#0d4a6b' }],
+  })
+  assert.equal(forked.meta.slug, 'harbor_sea')
+  assert.ok(forked.source.includes('#0d4a6b'))
+})
+
 test('dsh-kitbox host registers 7 tools + 3 routes, stashes from sprue peer, forks variants, and loads back onto sprue', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'kitbox-host-'))
   dirs.push(dir)
