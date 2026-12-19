@@ -1,0 +1,287 @@
+/**
+ * Subject-relative cinematographer — compiles high-level ReelShot specs
+ * (framing, angle, lensMm, move) into exact Sand3D z-up mm camera poses with
+ * smart auto-clearance around solid actor bboxes.
+ */
+import {
+  nz,
+  type BboxMm,
+  type ReelShot,
+  type ReelSpec,
+  type ShotAngleKind,
+  type ShotFramingKind,
+  type Vec3,
+} from '../shared/types.ts'
+import type { ParsedGlbHierarchy } from './cast.ts'
+import { applyEase, type ReelFrame } from './kinematics.ts'
+
+export interface CameraPose {
+  shotId: string | null
+  eyeMm: Vec3
+  targetMm: Vec3
+  fovDeg: number
+  lensMm: number
+  subjectRadiusMm: number
+  nudged: boolean
+}
+
+const FRAMING_FACTOR: Record<ShotFramingKind, number> = {
+  extreme_wide: 3.3,
+  wide: 2.35,
+  medium: 1.65,
+  closeup: 1.08,
+  detail: 0.68,
+}
+
+const ANGLE_ELEVATION_DEG: Record<ShotAngleKind, number> = {
+  eye_level: 9,
+  low_hero: -5,
+  high_34: 32,
+  top_down: 74,
+  over_shoulder: 14,
+}
+
+/** 35mm full-frame vertical FOV (24 mm sensor height). */
+export function lensMmToFovDeg(lensMm = 35): number {
+  const f = Math.max(12, Math.min(200, lensMm))
+  return (2 * Math.atan(24 / (2 * f)) * 180) / Math.PI
+}
+
+function bboxRadius(b: BboxMm): number {
+  const dx = b.max[0] - b.min[0]
+  const dy = b.max[1] - b.min[1]
+  const dz = b.max[2] - b.min[2]
+  return Math.max(10, 0.5 * Math.hypot(dx, dy, dz))
+}
+
+function bboxCenter(b: BboxMm): Vec3 {
+  return [
+    nz((b.min[0] + b.max[0]) / 2),
+    nz((b.min[1] + b.max[1]) / 2),
+    nz((b.min[2] + b.max[2]) / 2),
+  ]
+}
+
+function resolveSubject(
+  subject: string | Vec3 | undefined,
+  hierarchy: ParsedGlbHierarchy,
+  frame: ReelFrame,
+): { center: Vec3; radius: number; actorPath: string | null } {
+  if (Array.isArray(subject) && subject.length === 3) {
+    const fallbackR = hierarchy.totalBboxMm ? bboxRadius(hierarchy.totalBboxMm) * 0.25 : 500
+    return { center: [nz(subject[0]), nz(subject[1]), nz(subject[2])], radius: fallbackR, actorPath: null }
+  }
+  if (typeof subject === 'string' && subject !== '__scene__') {
+    const node = hierarchy.byName.get(subject)
+    if (node) {
+      const pose = frame.actors.get(node.path)
+      const box = pose ? pose.worldBboxMm : node.bboxMm
+      return { center: bboxCenter(box), radius: bboxRadius(box), actorPath: node.path }
+    }
+  }
+  if (hierarchy.totalBboxMm) {
+    return {
+      center: bboxCenter(hierarchy.totalBboxMm),
+      radius: bboxRadius(hierarchy.totalBboxMm),
+      actorPath: null,
+    }
+  }
+  return { center: [0, 0, 0], radius: 500, actorPath: null }
+}
+
+function lerp3(a: Vec3, b: Vec3, u: number): Vec3 {
+  return [
+    nz(a[0] + (b[0] - a[0]) * u),
+    nz(a[1] + (b[1] - a[1]) * u),
+    nz(a[2] + (b[2] - a[2]) * u),
+  ]
+}
+
+function sphericalEye(target: Vec3, dist: number, azimuthDeg: number, elevationDeg: number): Vec3 {
+  const az = (azimuthDeg * Math.PI) / 180
+  const el = (elevationDeg * Math.PI) / 180
+  const horiz = dist * Math.cos(el)
+  return [
+    nz(target[0] + horiz * Math.cos(az)),
+    nz(target[1] + horiz * Math.sin(az)),
+    nz(target[2] + dist * Math.sin(el)),
+  ]
+}
+
+function pointInsideExpandedBox(p: Vec3, b: BboxMm, margin: number): boolean {
+  return (
+    p[0] >= b.min[0] - margin && p[0] <= b.max[0] + margin &&
+    p[1] >= b.min[1] - margin && p[1] <= b.max[1] + margin &&
+    p[2] >= b.min[2] - margin && p[2] <= b.max[2] + margin
+  )
+}
+
+function applyAutoClearance(
+  eye: Vec3,
+  target: Vec3,
+  frame: ReelFrame,
+  groundZ: number,
+  subjectPath: string | null,
+): { eye: Vec3; nudged: boolean } {
+  let out: Vec3 = [...eye]
+  let nudged = false
+  const minClearZ = groundZ + 25
+  if (out[2] < minClearZ) {
+    out[2] = nz(minClearZ)
+    nudged = true
+  }
+  for (const [path, pose] of frame.actors) {
+    if (path === subjectPath) continue
+    const b = pose.worldBboxMm
+    const margin = Math.min(200, Math.max(20, bboxRadius(b) * 0.08))
+    if (pointInsideExpandedBox(out, b, margin)) {
+      const dx = out[0] - target[0]
+      const dy = out[1] - target[1]
+      const dz = out[2] - target[2]
+      const d = Math.max(1, Math.hypot(dx, dy, dz))
+      const push = bboxRadius(b) + margin
+      out = [
+        nz(out[0] + (dx / d) * push),
+        nz(out[1] + (dy / d) * push),
+        nz(Math.max(minClearZ, out[2] + Math.max(0, dz / d) * push + margin)),
+      ]
+      nudged = true
+    }
+  }
+  return { eye: out, nudged }
+}
+
+/** Find the active unmuted shot at time `tS` (or null if none). */
+export function findActiveShot(spec: ReelSpec, tS: number): ReelShot | null {
+  const unmuted = spec.shots.filter((s) => !s.muted)
+  if (unmuted.length === 0) return null
+  for (const shot of unmuted) {
+    const t0 = shot.t?.[0] ?? 0
+    const t1 = shot.t?.[1] ?? spec.durationS
+    if (tS >= t0 && tS <= t1) return shot
+  }
+  // Fallback: last shot before tS, else first shot
+  let fallback = unmuted[0]!
+  for (const shot of unmuted) {
+    if ((shot.t?.[0] ?? 0) <= tS) fallback = shot
+  }
+  return fallback
+}
+
+/**
+ * Evaluate the camera pose in Sand3D z-up mm at time `tS`.
+ */
+export function evaluateCameraAt(
+  spec: ReelSpec,
+  hierarchy: ParsedGlbHierarchy,
+  frame: ReelFrame,
+  tS: number,
+): CameraPose {
+  const shot = findActiveShot(spec, tS)
+  const groundZ = hierarchy.totalBboxMm?.min[2] ?? 0
+
+  if (!shot) {
+    const sceneSub = resolveSubject('__scene__', hierarchy, frame)
+    const lensMm = 35
+    const fovDeg = lensMmToFovDeg(lensMm)
+    const dist = (sceneSub.radius * 2.2) / Math.sin((fovDeg * Math.PI) / 360)
+    const eye = sphericalEye(sceneSub.center, dist, 40, 26)
+    return {
+      shotId: null,
+      eyeMm: eye,
+      targetMm: sceneSub.center,
+      fovDeg,
+      lensMm,
+      subjectRadiusMm: sceneSub.radius,
+      nudged: false,
+    }
+  }
+
+  const t0 = shot.t?.[0] ?? 0
+  const t1 = Math.max(t0 + 1e-4, shot.t?.[1] ?? spec.durationS)
+  const rawU = Math.max(0, Math.min(1, (tS - t0) / (t1 - t0)))
+  const u = applyEase(rawU, shot.ease ?? 'in_out')
+
+  const startSub = resolveSubject(shot.subject, hierarchy, frame)
+  const endSub = shot.endSubject !== undefined ? resolveSubject(shot.endSubject, hierarchy, frame) : startSub
+
+  const target = lerp3(startSub.center, endSub.center, u)
+  const radius = startSub.radius + (endSub.radius - startSub.radius) * u
+
+  const lensMm = shot.lensMm ?? 35
+  const fovDeg = lensMmToFovDeg(lensMm)
+  const halfFovRad = (fovDeg * Math.PI) / 360
+  const framingFactor = FRAMING_FACTOR[shot.framing ?? 'medium'] ?? 1.65
+  const baseDist = (radius * framingFactor) / Math.max(0.1, Math.sin(halfFovRad))
+
+  const baseAz = shot.azimuthDeg ?? 35
+  const baseEl = shot.elevationDeg ?? ANGLE_ELEVATION_DEG[shot.angle ?? 'eye_level'] ?? 12
+
+  let eye: Vec3
+  switch (shot.move) {
+    case 'static':
+    case 'track': {
+      eye = sphericalEye(target, baseDist, baseAz, baseEl)
+      break
+    }
+    case 'establishing': {
+      const span = shot.azimuthSpanDeg ?? [baseAz - 15, baseAz + 15]
+      const az = span[0] + (span[1] - span[0]) * u
+      eye = sphericalEye(target, baseDist * (1.15 - 0.1 * u), az, baseEl + 8)
+      break
+    }
+    case 'orbit': {
+      const span = shot.azimuthSpanDeg ?? [baseAz - 45, baseAz + 45]
+      const az = span[0] + (span[1] - span[0]) * u
+      eye = sphericalEye(target, baseDist, az, baseEl)
+      break
+    }
+    case 'dolly_in': {
+      const d = baseDist * (1.35 - 0.55 * u)
+      eye = sphericalEye(target, d, baseAz, baseEl)
+      break
+    }
+    case 'dolly_out': {
+      const d = baseDist * (0.85 + 0.65 * u)
+      eye = sphericalEye(target, d, baseAz, baseEl)
+      break
+    }
+    case 'crane_up': {
+      const el = baseEl - 8 + 32 * u
+      const az = baseAz + 14 * u
+      eye = sphericalEye(target, baseDist * (0.95 + 0.2 * u), az, el)
+      break
+    }
+    case 'crane_down': {
+      const el = baseEl + 28 - 28 * u
+      const az = baseAz - 10 * u
+      eye = sphericalEye(target, baseDist * (1.15 - 0.2 * u), az, el)
+      break
+    }
+    case 'flythrough': {
+      const pts = shot.waypoints && shot.waypoints.length >= 2 ? shot.waypoints : null
+      if (pts) {
+        const scaled = u * (pts.length - 1)
+        const idx = Math.min(pts.length - 2, Math.floor(scaled))
+        const frac = scaled - idx
+        eye = lerp3(pts[idx]!, pts[idx + 1]!, frac)
+      } else {
+        eye = sphericalEye(target, baseDist * (1.2 - 0.4 * u), baseAz + 30 * u, baseEl)
+      }
+      break
+    }
+    default:
+      eye = sphericalEye(target, baseDist, baseAz, baseEl)
+  }
+
+  const cleared = applyAutoClearance(eye, target, frame, groundZ, startSub.actorPath)
+  return {
+    shotId: shot.id,
+    eyeMm: cleared.eye,
+    targetMm: target,
+    fovDeg,
+    lensMm,
+    subjectRadiusMm: radius,
+    nudged: cleared.nudged,
+  }
+}

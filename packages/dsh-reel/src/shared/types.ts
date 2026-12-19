@@ -1,0 +1,250 @@
+/**
+ * dsh-reel shared types — wire contract between pure-Node core, host tools/routes,
+ * the 'The Reel' right-sidebar tab, and the standalone /api/reel/player cinema view.
+ *
+ * Coordinate convention: all positions, sizes, and bounding boxes in reel JSON
+ * and tool responses are Sand3D z-up millimetres. Angles are degrees; times are seconds.
+ */
+
+export const PLUGIN_NAME = 'dsh-reel'
+export const PLUGIN_VERSION = '0.1.0'
+export const DEFAULT_REEL_NAME = 'idle'
+export const DEFAULT_DURATION_S = 12
+
+export type Vec3 = [number, number, number]
+
+export interface BboxMm {
+  min: Vec3
+  max: Vec3
+}
+
+export type AxisName = 'X' | 'Y' | 'Z'
+
+export type EaseKind = 'linear' | 'in' | 'out' | 'in_out'
+
+export type ReelCueVerb =
+  | 'spin'
+  | 'bob'
+  | 'orbit'
+  | 'move'
+  | 'pose'
+  | 'look_at'
+  | 'light_cue'
+  | 'attach'
+
+export interface LightFlickerSpec {
+  amp: number
+  periodS: number
+}
+
+export interface ReelCue {
+  id: string
+  target: string
+  verb: ReelCueVerb
+  /** Time window [startS, endS]; defaults to [0, durationS]. */
+  t?: [number, number]
+  muted?: boolean
+  note?: string
+
+  // spin
+  axis?: AxisName
+  rpm?: number
+  deg?: number
+  pivot?: 'center' | 'origin' | 'bottom' | Vec3
+  gearRatio?: number
+  follows?: string
+
+  // bob
+  ampMm?: number
+  periodS?: number
+  pitchDeg?: number
+  rollDeg?: number
+  phase?: number
+
+  // orbit
+  around?: string | Vec3
+  radiusMm?: number
+  turns?: number
+  bankDeg?: number
+  faceMotion?: boolean
+  heightOffsetMm?: number
+  phaseDeg?: number
+
+  // move
+  by?: Vec3
+  to?: Vec3
+  toward?: string
+  stopDistanceMm?: number
+  arcMm?: number
+  groundClamp?: boolean
+
+  // pose (s3d_joint)
+  joint?: string
+  from?: number
+  toDeg?: number
+  pingPong?: boolean
+
+  // look_at
+  aimAt?: string | Vec3
+
+  // light_cue
+  intensity?: number | [number, number]
+  color?: string | [string, string]
+  flicker?: LightFlickerSpec
+
+  // attach
+  parent?: string
+  keepOffset?: boolean
+
+  // shared easing
+  ease?: EaseKind
+}
+
+export type ShotMoveKind =
+  | 'static'
+  | 'establishing'
+  | 'orbit'
+  | 'dolly_in'
+  | 'dolly_out'
+  | 'crane_up'
+  | 'crane_down'
+  | 'track'
+  | 'flythrough'
+
+export type ShotFramingKind = 'extreme_wide' | 'wide' | 'medium' | 'closeup' | 'detail'
+
+export type ShotAngleKind = 'eye_level' | 'low_hero' | 'high_34' | 'top_down' | 'over_shoulder'
+
+export interface ReelShot {
+  id: string
+  t: [number, number]
+  move: ShotMoveKind
+  /** Actor name, '__scene__' for whole diorama, or world point [x,y,z] mm. */
+  subject: string | Vec3
+  endSubject?: string | Vec3
+  framing?: ShotFramingKind
+  angle?: ShotAngleKind
+  azimuthDeg?: number
+  azimuthSpanDeg?: [number, number]
+  elevationDeg?: number
+  lensMm?: number
+  ease?: EaseKind
+  waypoints?: Vec3[]
+  muted?: boolean
+  note?: string
+}
+
+export interface ReelSpec {
+  version: 1
+  name: string
+  durationS: number
+  loop: boolean
+  cues: ReelCue[]
+  shots: ReelShot[]
+  updatedAt: string
+}
+
+export interface CastJoint {
+  name: string
+  node: string
+  kind: string | null
+  axis: Vec3 | string | null
+  range: [number, number] | null
+  follows: string | null
+  ratio: number | null
+  positionMm: Vec3
+}
+
+export interface CastLight {
+  name: string
+  type: string | null
+  powerLm: number | null
+  intensityCd: number | null
+  colorHex: string | null
+  positionMm: Vec3
+  occludedBy?: string | null
+}
+
+export interface CastActor {
+  /** Hierarchical path or top-level GLB node name (e.g. 'orr_celestial_orrery_2' or 'orr_celestial_orrery_2/oc_gear_main'). */
+  name: string
+  /** Leaf/node name in glTF. */
+  nodeName: string
+  /** Number of descendant mesh parts collapsed into this actor. */
+  meshCount: number
+  /** Number of direct child sub-dolls available via expand. */
+  childCount: number
+  bboxMm: BboxMm
+  centerMm: Vec3
+  sizeMm: Vec3
+  originMm: Vec3
+  joints: string[]
+}
+
+export interface CastSheet {
+  scene: string
+  totalBboxMm: BboxMm | null
+  totalMeshCount: number
+  expanded?: string
+  actors: CastActor[]
+  lights: CastLight[]
+  joints: CastJoint[]
+}
+
+export type LintSeverity = 'error' | 'warn'
+
+export interface LintFinding {
+  severity: LintSeverity
+  kind: 'collision' | 'ground_clamp' | 'camera_occlusion' | 'framing' | 'missing_target' | 'timing'
+  id: string
+  tS: number
+  message: string
+  fix: string
+}
+
+export interface ReelCheckReport {
+  ok: boolean
+  scene: string
+  reel: string
+  durationS: number
+  sampleHz: number
+  samples: number
+  elapsedMs: number
+  errorCount: number
+  warnCount: number
+  findings: LintFinding[]
+}
+
+export type CameraMode = 'free' | 'director'
+
+export interface ReelStatePayload {
+  ok: boolean
+  scene: string
+  hasGlb: boolean
+  buildStamp: string | null
+  activeReel: string
+  reels: Array<{
+    name: string
+    durationS: number
+    loop: boolean
+    cueCount: number
+    shotCount: number
+    updatedAt: string
+  }>
+  reel: ReelSpec
+  cast: CastSheet | null
+  error?: string
+}
+
+/** Normalize -0 → +0 so every serialized number passes lossless-JSON checks. */
+export function nz(v: number): number {
+  return v === 0 ? 0 : v
+}
+
+export function round1(v: number): number {
+  return nz(Math.round(v * 10) / 10)
+}
+
+export function round3(v: number): number {
+  return nz(Math.round(v * 1000) / 1000)
+}

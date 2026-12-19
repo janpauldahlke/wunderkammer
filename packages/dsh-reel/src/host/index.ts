@@ -1,0 +1,514 @@
+/**
+ * dsh-reel host face — Cordis plugin providing:
+ * - `ctx.provide('reel', service)`
+ * - 4 closed-schema agent tools (reel_cast, reel_direct, reel_camera, reel_check)
+ * - HTTP API + zero-chrome standalone cinema player at `/api/reel/player`
+ */
+import { readFile } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import {
+  PLUGIN_NAME,
+  PLUGIN_VERSION,
+  type ReelCue,
+  type ReelShot,
+  type ReelSpec,
+} from '../core/index.ts'
+import { ReelService, type SpruePeerLike } from './service.ts'
+
+export { ReelService } from './service.ts'
+export const name = PLUGIN_NAME
+export const inject: string[] = []
+
+type Json = Record<string, unknown>
+
+function msg(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+function renderJson(_args: unknown, value: unknown) {
+  return [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }]
+}
+
+function sendJson(res: any, status: number, value: unknown): void {
+  const body = JSON.stringify(value)
+  res.statusCode = status
+  res.setHeader('cache-control', 'no-store')
+  res.setHeader('content-type', 'application/json; charset=utf-8')
+  res.setHeader('content-length', Buffer.byteLength(body))
+  res.end(body)
+}
+
+function readJsonBody(req: any, limit = 512 * 1024): Promise<Json> {
+  return new Promise((resolveBody, reject) => {
+    const chunks: Buffer[] = []
+    let size = 0
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length
+      if (size > limit) {
+        reject(new Error(`body exceeds ${limit} bytes`))
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      if (chunks.length === 0) return resolveBody({})
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        resolveBody(parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Json) : {})
+      } catch {
+        reject(new Error('invalid JSON body'))
+      }
+    })
+    req.on('error', reject)
+  })
+}
+
+function queryParams(req: any): URLSearchParams {
+  const raw = typeof req?.url === 'string' ? req.url : ''
+  const idx = raw.indexOf('?')
+  return new URLSearchParams(idx >= 0 ? raw.slice(idx + 1) : '')
+}
+
+function strOpt(v: unknown): string | undefined {
+  return typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined
+}
+
+function numOpt(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) ? v : undefined
+}
+
+function withOptionalService<T>(
+  ctx: any,
+  key: 'tools' | 'webServer' | 'sprue',
+  isValid: (v: unknown) => v is T,
+  fn: (innerCtx: any, svc: T) => void,
+): void {
+  const read = (c: any): T | undefined => {
+    try {
+      const svc = c?.[key]
+      return isValid(svc) ? svc : undefined
+    } catch {
+      return undefined
+    }
+  }
+  if (typeof ctx.inject === 'function') {
+    ctx.inject([key], (innerCtx: any) => {
+      const svc = read(innerCtx)
+      if (svc) fn(innerCtx, svc)
+    })
+  } else {
+    const svc = read(ctx)
+    if (svc) fn(ctx, svc)
+  }
+}
+
+const STANDALONE_PLAYER_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Wunderkammer — The Reel</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body, #app { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #14171c; color: #e8e2d5; font-family: system-ui, -apple-system, sans-serif; }
+  </style>
+</head>
+<body>
+  <div id="app"></div>
+  <script src="/api/reel/player.js"></script>
+</body>
+</html>
+`
+
+function buildToolDefs(service: ReelService) {
+  const wrap = async (run: () => Promise<unknown>) => {
+    try {
+      return await run()
+    } catch (err) {
+      return { ok: false, error: msg(err) }
+    }
+  }
+
+  return [
+    {
+      name: 'reel_cast',
+      description:
+        'Return the compact Director\'s Cast Sheet (<600 tokens) for the active (or named) scene\'s immutable asset.glb: top-level actors, world bboxes (z-up mm), pivots, s3d_joint ranges, and lights. Pass `expand` to inspect sub-dolls inside one hero actor.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          scene: { type: 'string', description: 'Optional scene name (defaults to active scene).' },
+          expand: {
+            type: 'string',
+            description: 'Optional actor name/path to expand into its direct sub-dolls (e.g. "orr_celestial_orrery_2").',
+          },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: renderJson,
+      },
+      execute: (args: Json) =>
+        wrap(async () => {
+          const sheet = await service.cast(strOpt(args.scene), strOpt(args.expand))
+          return { ok: true, ...sheet }
+        }),
+    },
+    {
+      name: 'reel_direct',
+      description:
+        'Choreograph actors and lights on a named reel (default "idle"; e.g. "idle" for ambient snowglobe loops, "trailer" for directed cuts) without rebuilding CAD. Zero trig/quaternions — use verbs: spin, bob, orbit, move, pose (s3d_joint), look_at, light_cue, attach. Cues patch by stable `id` (mode="merge" default, or "replace").',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          scene: { type: 'string', description: 'Optional scene name (defaults to active scene).' },
+          reel: { type: 'string', description: 'Named reel (defaults to active reel, e.g. "idle" or "trailer").' },
+          durationS: { type: 'number', description: 'Reel duration in seconds (default 12).' },
+          loop: { type: 'boolean', description: 'Loop playback continuously (default true).' },
+          mode: { type: 'string', enum: ['merge', 'replace'], description: 'Merge cues by id (default) or replace all cues.' },
+          removeIds: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional cue ids to remove when mode="merge".',
+          },
+          cues: {
+            type: 'array',
+            description: 'Array of choreography cues (each needs id, target, verb).',
+            items: { type: 'object', additionalProperties: true },
+          },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: renderJson,
+      },
+      execute: (args: Json) =>
+        wrap(() =>
+          service.direct({
+            scene: strOpt(args.scene),
+            reel: strOpt(args.reel),
+            durationS: numOpt(args.durationS),
+            loop: typeof args.loop === 'boolean' ? args.loop : undefined,
+            mode: args.mode === 'replace' ? 'replace' : 'merge',
+            removeIds: Array.isArray(args.removeIds) ? (args.removeIds as string[]) : undefined,
+            cues: Array.isArray(args.cues) ? (args.cues as ReelCue[]) : undefined,
+          }),
+        ),
+    },
+    {
+      name: 'reel_camera',
+      description:
+        'Author subject-relative camera shots for Director Cut mode on a named reel. Specify subject (actor name or "__scene__"), move (static|establishing|orbit|dolly_in|dolly_out|crane_up|crane_down|track|flythrough), framing (extreme_wide|wide|medium|closeup|detail), angle (eye_level|low_hero|high_34|top_down|over_shoulder), and lensMm. Harness computes exact collision-cleared rails.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          scene: { type: 'string', description: 'Optional scene name (defaults to active scene).' },
+          reel: { type: 'string', description: 'Named reel (defaults to active reel, e.g. "trailer").' },
+          durationS: { type: 'number', description: 'Optional reel duration override in seconds.' },
+          mode: { type: 'string', enum: ['merge', 'replace'], description: 'Merge shots by id (default) or replace all shots.' },
+          removeIds: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional shot ids to remove when mode="merge".',
+          },
+          shots: {
+            type: 'array',
+            description: 'Array of camera shots (each needs id, t: [startS, endS], move, subject).',
+            items: { type: 'object', additionalProperties: true },
+          },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: renderJson,
+      },
+      execute: (args: Json) =>
+        wrap(() =>
+          service.camera({
+            scene: strOpt(args.scene),
+            reel: strOpt(args.reel),
+            durationS: numOpt(args.durationS),
+            mode: args.mode === 'replace' ? 'replace' : 'merge',
+            removeIds: Array.isArray(args.removeIds) ? (args.removeIds as string[]) : undefined,
+            shots: Array.isArray(args.shots) ? (args.shots as ReelShot[]) : undefined,
+          }),
+        ),
+    },
+    {
+      name: 'reel_check',
+      description:
+        'Deterministic ~10 ms kinematic linter (10 Hz) verifying missing targets, groundClamp drops, actor-vs-static/actor AABB collisions, camera sightline occlusions, and framing coverage — returns 1-line actionable fixes before any render.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          scene: { type: 'string', description: 'Optional scene name (defaults to active scene).' },
+          reel: { type: 'string', description: 'Optional reel name (defaults to active reel).' },
+          sampleHz: { type: 'number', description: 'Sampling rate in Hz (default 10, range 2..20).' },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: renderJson,
+      },
+      execute: (args: Json) =>
+        wrap(() => service.check(strOpt(args.scene), strOpt(args.reel), numOpt(args.sampleHz) ?? 10)),
+    },
+  ]
+}
+
+export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
+  const storeDir = resolve(
+    typeof rawConfig?.storeDir === 'string' && rawConfig.storeDir.trim()
+      ? rawConfig.storeDir.trim()
+      : process.env.SPRUE_STORE_DIR?.trim() || join(process.cwd(), '.dsh', 'sprue'),
+  )
+  const service = new ReelService({ storeDir })
+
+  if (typeof ctx.provide === 'function') {
+    try {
+      ctx.provide('reel', service)
+    } catch {
+      /* ignore duplicate provide in test harnesses */
+    }
+  }
+
+  // Attach dsh-sprue peer when present so activeScene & storeDir stay 100% synced
+  withOptionalService<SpruePeerLike>(
+    ctx,
+    'sprue',
+    (v): v is SpruePeerLike => Boolean(v && typeof v === 'object'),
+    (innerCtx, sprueSvc) => {
+      service.attachSpruePeer(sprueSvc)
+      if (typeof innerCtx.effect === 'function') {
+        innerCtx.effect(() => () => service.attachSpruePeer(null))
+      }
+    },
+  )
+
+  // Register 4 closed-schema agent tools
+  withOptionalService<{ register: (def: any) => () => void }>(
+    ctx,
+    'tools',
+    (v): v is { register: (def: any) => () => void } => Boolean(v && typeof (v as any).register === 'function'),
+    (innerCtx, tools) => {
+      const defs = buildToolDefs(service)
+      const disposers = defs.map((def) => tools.register(def))
+      if (typeof innerCtx.effect === 'function') {
+        innerCtx.effect(() => () => {
+          for (const d of disposers) {
+            try {
+              d()
+            } catch {
+              /* ignore */
+            }
+          }
+        })
+      }
+    },
+  )
+
+  // Register HTTP routes + standalone pop-out player
+  const pkgRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+  const playerJsPath = join(pkgRoot, 'lib', 'player.js')
+
+  withOptionalService<{ register: (route: any) => () => void }>(
+    ctx,
+    'webServer',
+    (v): v is { register: (route: any) => () => void } => Boolean(v && typeof (v as any).register === 'function'),
+    (innerCtx, webServer) => {
+      const routes: Array<{ path: string; handler: (req: any, res: any) => Promise<void> }> = [
+        {
+          path: '/api/reel/health',
+          handler: async (_req, res) => {
+            sendJson(res, 200, { ok: true, plugin: PLUGIN_NAME, version: PLUGIN_VERSION })
+          },
+        },
+        {
+          path: '/api/reel/state',
+          handler: async (req, res) => {
+            try {
+              const q = queryParams(req)
+              const payload = await service.state(q.get('scene') ?? undefined, q.get('reel') ?? undefined)
+              sendJson(res, 200, payload)
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/list',
+          handler: async (req, res) => {
+            try {
+              const q = queryParams(req)
+              const payload = await service.listReels(q.get('scene') ?? undefined)
+              sendJson(res, 200, { ok: true, ...payload })
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/active',
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req)
+              const reel = strOpt(body.reel)
+              if (!reel) return sendJson(res, 400, { ok: false, error: 'missing reel name' })
+              const out = await service.setActiveReel(reel, strOpt(body.scene))
+              sendJson(res, 200, { ok: true, ...out })
+            } catch (err) {
+              sendJson(res, 400, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/save',
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req)
+              const spec = body.spec as ReelSpec | undefined
+              if (!spec || typeof spec !== 'object') {
+                return sendJson(res, 400, { ok: false, error: 'missing spec' })
+              }
+              const out = await service.saveReel(spec, strOpt(body.scene))
+              sendJson(res, 200, { ok: true, ...out })
+            } catch (err) {
+              sendJson(res, 400, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/direct',
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req)
+              const out = await service.direct({
+                scene: strOpt(body.scene),
+                reel: strOpt(body.reel),
+                durationS: numOpt(body.durationS),
+                loop: typeof body.loop === 'boolean' ? body.loop : undefined,
+                mode: body.mode === 'replace' ? 'replace' : 'merge',
+                removeIds: Array.isArray(body.removeIds) ? (body.removeIds as string[]) : undefined,
+                cues: Array.isArray(body.cues) ? (body.cues as ReelCue[]) : undefined,
+              })
+              sendJson(res, 200, out)
+            } catch (err) {
+              sendJson(res, 400, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/camera',
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req)
+              const out = await service.camera({
+                scene: strOpt(body.scene),
+                reel: strOpt(body.reel),
+                durationS: numOpt(body.durationS),
+                mode: body.mode === 'replace' ? 'replace' : 'merge',
+                removeIds: Array.isArray(body.removeIds) ? (body.removeIds as string[]) : undefined,
+                shots: Array.isArray(body.shots) ? (body.shots as ReelShot[]) : undefined,
+              })
+              sendJson(res, 200, out)
+            } catch (err) {
+              sendJson(res, 400, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/delete',
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req)
+              const reel = strOpt(body.reel)
+              if (!reel) return sendJson(res, 400, { ok: false, error: 'missing reel name' })
+              const out = await service.deleteReel(reel, strOpt(body.scene))
+              sendJson(res, 200, { ok: true, ...out })
+            } catch (err) {
+              sendJson(res, 400, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/check',
+          handler: async (req, res) => {
+            try {
+              const q = queryParams(req)
+              const hzRaw = q.get('sampleHz')
+              const hz = hzRaw ? Number(hzRaw) : 10
+              const report = await service.check(
+                q.get('scene') ?? undefined,
+                q.get('reel') ?? undefined,
+                Number.isFinite(hz) ? hz : 10,
+              )
+              sendJson(res, 200, report)
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/glb',
+          handler: async (req, res) => {
+            try {
+              const q = queryParams(req)
+              const glb = await service.readGlb(q.get('scene') ?? undefined)
+              if (!glb) return sendJson(res, 404, { ok: false, error: 'no compiled asset.glb for scene' })
+              res.statusCode = 200
+              res.setHeader('cache-control', 'no-store')
+              res.setHeader('content-type', 'model/gltf-binary')
+              res.setHeader('content-length', glb.bytes.byteLength)
+              res.end(glb.bytes)
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/player',
+          handler: async (_req, res) => {
+            res.statusCode = 200
+            res.setHeader('cache-control', 'no-store')
+            res.setHeader('content-type', 'text/html; charset=utf-8')
+            res.setHeader('content-length', Buffer.byteLength(STANDALONE_PLAYER_HTML))
+            res.end(STANDALONE_PLAYER_HTML)
+          },
+        },
+        {
+          path: '/api/reel/player.js',
+          handler: async (_req, res) => {
+            try {
+              const js = await readFile(playerJsPath)
+              res.statusCode = 200
+              res.setHeader('cache-control', 'no-store')
+              res.setHeader('content-type', 'application/javascript; charset=utf-8')
+              res.setHeader('content-length', js.byteLength)
+              res.end(js)
+            } catch (err) {
+              sendJson(res, 404, { ok: false, error: `player bundle missing: ${msg(err)}` })
+            }
+          },
+        },
+      ]
+
+      const disposers = routes.map((r) => webServer.register({ kind: 'exact', path: r.path, handler: r.handler }))
+      if (typeof innerCtx.effect === 'function') {
+        innerCtx.effect(() => () => {
+          for (const d of disposers) {
+            try {
+              d()
+            } catch {
+              /* ignore */
+            }
+          }
+        })
+      }
+    },
+  )
+}

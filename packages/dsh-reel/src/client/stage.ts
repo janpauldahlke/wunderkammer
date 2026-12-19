@@ -1,0 +1,629 @@
+/**
+ * ReelStage — imperative Three.js live diorama & cinematography player.
+ *
+ * Visual parity with SprueViewer (ACESFilmic, RoomEnvironment IBL, PCFSoftShadowMap,
+ * normalized GLB lights, adaptive decade floor grid, WASD/Orbit) plus:
+ * - Zero-bloat in-memory THREE.AnimationClip compilation (<5 ms) + __pivot auto-wrappers
+ * - THREE.AnimationMixer 60 FPS playback with play/pause/scrub/loop/speed
+ * - Free Orbit (default) <-> Director Cut camera mode with smooth user-takeover handoff
+ */
+import * as THREE from 'three'
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
+import { parseGlbHierarchy, type ParsedGlbHierarchy } from '../core/cast.ts'
+import { evaluateCameraAt } from '../core/camera.ts'
+import { evaluateReelAt, sand3dToGltfVec3 } from '../core/kinematics.ts'
+import type { CameraMode, ReelSpec } from '../shared/types.ts'
+
+const STAGE_BG = 0x14171c
+const GRID_MINOR = 0x262c38
+const GRID_MAJOR = 0x3a4150
+const MM_PER_M = 1000
+const CLIP_SAMPLE_HZ = 24
+
+export interface ReelStageCallbacks {
+  onTimeUpdate?: (tS: number, activeShotId: string | null) => void
+  onCameraModeChange?: (mode: CameraMode) => void
+  onPlayingChange?: (playing: boolean) => void
+}
+
+interface PivotEntry {
+  wrapper: THREE.Group
+  restPos: THREE.Vector3
+  restQuat: THREE.Quaternion
+}
+
+interface SceneLightEntry {
+  light: THREE.Light
+  baseIntensity: number
+  baseColor: THREE.Color
+}
+
+function stageGridMetrics(maxDimMm: number): { size: number; divisions: number } {
+  const target = Math.max(100, maxDimMm * 2.4)
+  const exp = Math.floor(Math.log10(target / 20))
+  const cell = Math.max(10, Math.pow(10, exp))
+  const divisions = Math.max(10, Math.min(100, Math.ceil(target / cell / 2) * 2))
+  return { size: divisions * cell, divisions }
+}
+
+function eulerSand3dDegToThreeQuat(rotDeg: [number, number, number]): THREE.Quaternion {
+  // Sand3D (X, Y, Z) -> glTF/Three (X, Z, -Y)
+  const rad = Math.PI / 180
+  const qx = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), rotDeg[0] * rad)
+  const qy = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, -1), rotDeg[1] * rad)
+  const qz = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), rotDeg[2] * rad)
+  return qz.multiply(qy).multiply(qx)
+}
+
+export class ReelStage {
+  private container: HTMLElement
+  private callbacks: ReelStageCallbacks
+  private renderer: THREE.WebGLRenderer
+  private scene: THREE.Scene
+  private camera: THREE.PerspectiveCamera
+  private controls: OrbitControls
+  private modelRoot: THREE.Group
+  private grid: THREE.GridHelper | null = null
+  private envTarget: THREE.WebGLRenderTarget | null = null
+  private studioHemi: THREE.HemisphereLight
+  private studioKey: THREE.DirectionalLight
+  private studioRim: THREE.DirectionalLight
+  private studioAmbient: THREE.AmbientLight
+
+  private hierarchy: ParsedGlbHierarchy | null = null
+  private spec: ReelSpec | null = null
+  private nodeByName = new Map<string, THREE.Object3D>()
+  private pivots = new Map<string, PivotEntry>()
+  private lightsByName = new Map<string, SceneLightEntry>()
+
+  private mixer: THREE.AnimationMixer | null = null
+  private activeAction: THREE.AnimationAction | null = null
+  private playing = true
+  private loop = true
+  private speed = 1
+  private currentTimeS = 0
+  private cameraMode: CameraMode = 'free'
+  private lastShotId: string | null = null
+  private hasFramed = false
+  private lastBbox: THREE.Box3 | null = null
+
+  private rafId = 0
+  private lastFrameMs = 0
+  private lastHudEmitMs = 0
+  private disposed = false
+  private resizeObserver: ResizeObserver | null = null
+  private pressedKeys = new Set<string>()
+  private onKeyDown: (ev: KeyboardEvent) => void
+  private onKeyUp: (ev: KeyboardEvent) => void
+  private onWindowBlur: () => void
+  private onWheel: (ev: WheelEvent) => void
+  private onControlsStart = (): void => {
+    if (this.cameraMode === 'director') {
+      this.cameraMode = 'free'
+      this.callbacks.onCameraModeChange?.('free')
+    }
+  }
+
+  constructor(container: HTMLElement, callbacks: ReelStageCallbacks = {}) {
+    this.container = container
+    this.callbacks = callbacks
+
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: 'high-performance' })
+    this.renderer.setPixelRatio(Math.min(globalThis.devicePixelRatio ?? 1, 2))
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping
+    this.renderer.toneMappingExposure = 1.0
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace
+    this.renderer.shadowMap.enabled = true
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap
+    this.renderer.domElement.style.display = 'block'
+    this.renderer.domElement.style.width = '100%'
+    this.renderer.domElement.style.height = '100%'
+    this.renderer.domElement.style.outline = 'none'
+    this.renderer.domElement.tabIndex = 0
+    container.appendChild(this.renderer.domElement)
+
+    this.scene = new THREE.Scene()
+    this.scene.background = new THREE.Color(STAGE_BG)
+
+    try {
+      const pmrem = new THREE.PMREMGenerator(this.renderer)
+      this.envTarget = pmrem.fromScene(new RoomEnvironment(), 0.04)
+      this.scene.environment = this.envTarget.texture
+      this.scene.environmentIntensity = 0.5
+      pmrem.dispose()
+    } catch {
+      /* safe fallback */
+    }
+
+    this.camera = new THREE.PerspectiveCamera(45, 1, 1, 100_000)
+    this.camera.position.set(1200, 900, 1200)
+
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement)
+    this.controls.enableDamping = true
+    this.controls.dampingFactor = 0.16
+    this.controls.rotateSpeed = 1.1
+    this.controls.enableZoom = false
+    this.controls.addEventListener('start', this.onControlsStart)
+
+    this.studioHemi = new THREE.HemisphereLight(0xdce8ff, 0x262932, 0.85)
+    this.studioKey = new THREE.DirectionalLight(0xfff6ea, 1.35)
+    this.studioKey.position.set(2000, 3200, 1800)
+    this.studioKey.castShadow = true
+    this.studioKey.shadow.mapSize.set(2048, 2048)
+    this.studioKey.shadow.bias = -0.0005
+    this.studioRim = new THREE.DirectionalLight(0x9ec0ff, 0.45)
+    this.studioRim.position.set(-2000, 1400, -1800)
+    this.studioAmbient = new THREE.AmbientLight(0xffffff, 0.22)
+    this.scene.add(this.studioHemi, this.studioKey, this.studioRim, this.studioAmbient)
+
+    this.modelRoot = new THREE.Group()
+    this.modelRoot.name = '__reel_model_root'
+    this.scene.add(this.modelRoot)
+
+    this.onWheel = (ev: WheelEvent) => {
+      ev.preventDefault()
+      if (this.cameraMode === 'director') {
+        this.cameraMode = 'free'
+        this.callbacks.onCameraModeChange?.('free')
+      }
+      const modeScale = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? 120 : 1
+      const notches = Math.max(-4, Math.min(4, (ev.deltaY * modeScale) / 100))
+      const factor = Math.pow(1.09, notches)
+      const offset = this.camera.position.clone().sub(this.controls.target)
+      const nextLen = Math.max(this.controls.minDistance, Math.min(this.controls.maxDistance, offset.length() * factor))
+      offset.setLength(nextLen)
+      this.camera.position.copy(this.controls.target).add(offset)
+      this.controls.update()
+    }
+    this.renderer.domElement.addEventListener('wheel', this.onWheel, { passive: false })
+
+    this.onKeyDown = (ev: KeyboardEvent) => {
+      const k = ev.key.toLowerCase()
+      if (['w', 'a', 's', 'd', 'q', 'e', 'shift'].includes(k)) {
+        this.pressedKeys.add(k)
+        if (this.cameraMode === 'director') {
+          this.cameraMode = 'free'
+          this.callbacks.onCameraModeChange?.('free')
+        }
+      } else if (ev.code === 'Space' && document.activeElement === this.renderer.domElement) {
+        ev.preventDefault()
+        this.setPlaying(!this.playing)
+      }
+    }
+    this.onKeyUp = (ev: KeyboardEvent) => {
+      this.pressedKeys.delete(ev.key.toLowerCase())
+    }
+    this.onWindowBlur = () => {
+      this.pressedKeys.clear()
+    }
+    this.renderer.domElement.addEventListener('keydown', this.onKeyDown)
+    this.renderer.domElement.addEventListener('keyup', this.onKeyUp)
+    window.addEventListener('blur', this.onWindowBlur)
+
+    this.resize()
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => this.resize())
+      this.resizeObserver.observe(container)
+    }
+
+    this.lastFrameMs = performance.now()
+    this.tick()
+  }
+
+  private resize(): void {
+    const w = Math.max(1, this.container.clientWidth)
+    const h = Math.max(1, this.container.clientHeight)
+    this.renderer.setSize(w, h, false)
+    this.camera.aspect = w / h
+    this.camera.updateProjectionMatrix()
+  }
+
+  async loadGlb(buffer: ArrayBuffer): Promise<void> {
+    if (this.disposed) return
+    this.hierarchy = parseGlbHierarchy(buffer)
+
+    const loader = new GLTFLoader()
+    const gltf = await new Promise<{ scene: THREE.Group }>((resolveGltf, rejectGltf) => {
+      loader.parse(buffer.slice(0), '', resolveGltf, rejectGltf)
+    })
+    if (this.disposed) return
+
+    this.clearModel()
+
+    const root = gltf.scene
+    root.scale.setScalar(MM_PER_M)
+    this.modelRoot.add(root)
+    this.modelRoot.updateMatrixWorld(true)
+
+    // Index named nodes & normalize GLB punctual lights for the mm stage
+    let hasSceneLights = false
+    const walk = (obj: THREE.Object3D, parentPath: string) => {
+      const n = obj.name?.trim() || ''
+      const path = n ? (parentPath ? `${parentPath}/${n}` : n) : parentPath
+      if (n) {
+        if (!this.nodeByName.has(path)) this.nodeByName.set(path, obj)
+        if (!this.nodeByName.has(n)) this.nodeByName.set(n, obj)
+      }
+      if ((obj as THREE.Mesh).isMesh) {
+        const mesh = obj as THREE.Mesh
+        mesh.castShadow = true
+        mesh.receiveShadow = true
+      }
+      if ((obj as THREE.Light).isLight) {
+        hasSceneLights = true
+        const light = obj as THREE.Light
+        if ((light as THREE.PointLight).isPointLight || (light as THREE.SpotLight).isSpotLight) {
+          light.intensity *= MM_PER_M * MM_PER_M * 0.001
+        } else if ((light as THREE.DirectionalLight).isDirectionalLight) {
+          light.intensity = Math.min(4, light.intensity * 0.35)
+        }
+        const lightKey = n || light.name || `light_${this.lightsByName.size}`
+        this.lightsByName.set(lightKey, {
+          light,
+          baseIntensity: light.intensity,
+          baseColor: light.color.clone(),
+        })
+      }
+      for (const child of obj.children) walk(child, path)
+    }
+    walk(root, '')
+
+    // Tone down studio rig when scene brings its own punctual lights
+    const rigScale = hasSceneLights ? 0.32 : 1.0
+    this.studioHemi.intensity = 0.85 * rigScale
+    this.studioKey.intensity = 1.35 * rigScale
+    this.studioRim.intensity = 0.45 * rigScale
+    this.studioAmbient.intensity = 0.22 * rigScale
+
+    // Compute stage bbox, adaptive decade floor grid, and shadow frustum
+    const box = new THREE.Box3().setFromObject(this.modelRoot)
+    if (!box.isEmpty()) {
+      this.lastBbox = box
+      const size = box.getSize(new THREE.Vector3())
+      const center = box.getCenter(new THREE.Vector3())
+      const maxDim = Math.max(size.x, size.y, size.z, 100)
+
+      const gm = stageGridMetrics(maxDim)
+      this.grid = new THREE.GridHelper(gm.size, gm.divisions, GRID_MAJOR, GRID_MINOR)
+      this.grid.position.set(center.x, box.min.y, center.z)
+      this.scene.add(this.grid)
+
+      // Fit directional shadow frustum to scene
+      const r = maxDim * 0.85
+      this.studioKey.position.set(center.x + maxDim * 1.1, center.y + maxDim * 1.6, center.z + maxDim * 0.9)
+      this.studioKey.target.position.copy(center)
+      this.studioKey.target.updateMatrixWorld()
+      const cam = this.studioKey.shadow.camera
+      cam.left = -r
+      cam.right = r
+      cam.top = r
+      cam.bottom = -r
+      cam.near = Math.max(1, maxDim * 0.05)
+      cam.far = maxDim * 6
+      cam.updateProjectionMatrix()
+
+      if (!this.hasFramed) {
+        this.resetView()
+        this.hasFramed = true
+      }
+    }
+
+    if (this.spec) {
+      this.compileReel(this.spec)
+    }
+  }
+
+  private clearModel(): void {
+    if (this.mixer) {
+      this.mixer.stopAllAction()
+      this.mixer = null
+      this.activeAction = null
+    }
+    this.nodeByName.clear()
+    this.pivots.clear()
+    this.lightsByName.clear()
+    if (this.grid) {
+      this.scene.remove(this.grid)
+      this.grid.dispose()
+      this.grid = null
+    }
+    while (this.modelRoot.children.length > 0) {
+      const child = this.modelRoot.children[0]!
+      this.modelRoot.remove(child)
+    }
+  }
+
+  /**
+   * Ensure a `__pivot_<name>` wrapper sits around `target` at its rest pivotMm
+   * (in glTF stage mm) so rotations spin cleanly around the part's center/joint.
+   */
+  private ensurePivotWrapper(actorPath: string, pivotMmSand3d: [number, number, number]): PivotEntry | null {
+    const existing = this.pivots.get(actorPath)
+    if (existing) return existing
+
+    const nodeName = actorPath.includes('/') ? actorPath.slice(actorPath.lastIndexOf('/') + 1) : actorPath
+    const targetObj = this.nodeByName.get(actorPath) ?? this.nodeByName.get(nodeName)
+    if (!targetObj || !targetObj.parent) return null
+
+    const parent = targetObj.parent
+    parent.updateMatrixWorld(true)
+    const pivotStage = new THREE.Vector3(...sand3dToGltfVec3(pivotMmSand3d))
+    const pivotLocalInParent = parent.worldToLocal(pivotStage.clone())
+
+    const wrapper = new THREE.Group()
+    wrapper.name = `__pivot_${actorPath.replace(/[^A-Za-z0-9_]/g, '_')}`
+    wrapper.position.copy(pivotLocalInParent)
+    parent.add(wrapper)
+    wrapper.updateMatrixWorld(true)
+    wrapper.attach(targetObj)
+
+    const entry: PivotEntry = {
+      wrapper,
+      restPos: wrapper.position.clone(),
+      restQuat: wrapper.quaternion.clone(),
+    }
+    this.pivots.set(actorPath, entry)
+    return entry
+  }
+
+  setReel(spec: ReelSpec): void {
+    this.spec = spec
+    this.loop = spec.loop
+    if (this.hierarchy && this.modelRoot.children.length > 0) {
+      this.compileReel(spec)
+    }
+  }
+
+  /**
+   * Compile declarative ReelSpec into an in-memory THREE.AnimationClip (<5 ms)
+   * and attach it to THREE.AnimationMixer.
+   */
+  private compileReel(spec: ReelSpec): void {
+    if (!this.hierarchy) return
+    const durationS = Math.max(0.1, spec.durationS)
+    const sampleCount = Math.min(480, Math.max(2, Math.ceil(durationS * CLIP_SAMPLE_HZ) + 1))
+
+    // Reset any previously animated pivots back to rest pose
+    for (const p of this.pivots.values()) {
+      p.wrapper.position.copy(p.restPos)
+      p.wrapper.quaternion.copy(p.restQuat)
+    }
+
+    // Collect animated actor paths from unmuted non-light cues
+    const animatedPaths = new Set<string>()
+    for (const cue of spec.cues) {
+      if (cue.muted || cue.verb === 'light_cue') continue
+      const node = this.hierarchy.byName.get(cue.target)
+      if (node) animatedPaths.add(node.path)
+    }
+
+    const times: number[] = []
+    for (let i = 0; i < sampleCount; i++) {
+      times.push((durationS * i) / (sampleCount - 1))
+    }
+
+    const posBuffers = new Map<string, number[]>()
+    const quatBuffers = new Map<string, number[]>()
+    const pivotByPath = new Map<string, PivotEntry>()
+
+    // Evaluate once at t=0 to establish pivots
+    const frame0 = evaluateReelAt(spec, this.hierarchy, 0)
+    for (const path of animatedPaths) {
+      const pose0 = frame0.actors.get(path)
+      const node = this.hierarchy.byName.get(path)
+      if (!node) continue
+      const pivot = this.ensurePivotWrapper(path, pose0?.pivotMm ?? node.centerMm)
+      if (pivot) {
+        pivotByPath.set(path, pivot)
+        posBuffers.set(path, [])
+        quatBuffers.set(path, [])
+      }
+    }
+
+    // Sample transforms into flat keyframe track arrays
+    for (let i = 0; i < sampleCount; i++) {
+      const frame = evaluateReelAt(spec, this.hierarchy, times[i]!)
+      for (const [path, pivot] of pivotByPath) {
+        const pose = frame.actors.get(path)
+        const offsetGltf = pose ? sand3dToGltfVec3(pose.offsetMm) : [0, 0, 0]
+        const parentScale = pivot.wrapper.parent
+          ? pivot.wrapper.parent.getWorldScale(new THREE.Vector3())
+          : new THREE.Vector3(1, 1, 1)
+        const sx = Math.abs(parentScale.x) > 1e-6 ? parentScale.x : 1
+        const sy = Math.abs(parentScale.y) > 1e-6 ? parentScale.y : 1
+        const sz = Math.abs(parentScale.z) > 1e-6 ? parentScale.z : 1
+        posBuffers.get(path)!.push(
+          pivot.restPos.x + offsetGltf[0]! / sx,
+          pivot.restPos.y + offsetGltf[1]! / sy,
+          pivot.restPos.z + offsetGltf[2]! / sz,
+        )
+        const qDelta = pose ? eulerSand3dDegToThreeQuat(pose.rotationDeg) : new THREE.Quaternion()
+        const q = pivot.restQuat.clone().multiply(qDelta)
+        quatBuffers.get(path)!.push(q.x, q.y, q.z, q.w)
+      }
+    }
+
+    const tracks: THREE.KeyframeTrack[] = []
+    for (const [path, pivot] of pivotByPath) {
+      const wName = pivot.wrapper.name
+      tracks.push(new THREE.VectorKeyframeTrack(`${wName}.position`, times, posBuffers.get(path)!))
+      tracks.push(new THREE.QuaternionKeyframeTrack(`${wName}.quaternion`, times, quatBuffers.get(path)!))
+    }
+
+    if (this.mixer) {
+      this.mixer.stopAllAction()
+    }
+    this.mixer = new THREE.AnimationMixer(this.modelRoot)
+    const clip = new THREE.AnimationClip(`reel_${spec.name}`, durationS, tracks)
+    this.activeAction = this.mixer.clipAction(clip)
+    this.activeAction.setLoop(this.loop ? THREE.LoopRepeat : THREE.LoopOnce, Infinity)
+    this.activeAction.clampWhenFinished = !this.loop
+    this.activeAction.play()
+
+    this.currentTimeS = Math.min(this.currentTimeS, durationS)
+    this.mixer.setTime(this.currentTimeS)
+    this.applyDynamicFrame(this.currentTimeS)
+  }
+
+  private applyDynamicFrame(tS: number): void {
+    if (!this.spec || !this.hierarchy) return
+    const frame = evaluateReelAt(this.spec, this.hierarchy, tS)
+
+    // Apply light_cue intensity & color overrides
+    for (const [name, entry] of this.lightsByName) {
+      const lp = frame.lights.get(name)
+      if (lp) {
+        entry.light.intensity = entry.baseIntensity * lp.intensityScale
+        if (lp.colorHex) entry.light.color.set(lp.colorHex)
+        else entry.light.color.copy(entry.baseColor)
+      } else {
+        entry.light.intensity = entry.baseIntensity
+        entry.light.color.copy(entry.baseColor)
+      }
+    }
+
+    // Apply Director Cut camera rail when active
+    if (this.cameraMode === 'director') {
+      const camPose = evaluateCameraAt(this.spec, this.hierarchy, frame, tS)
+      const eyeGltf = sand3dToGltfVec3(camPose.eyeMm)
+      const targetGltf = sand3dToGltfVec3(camPose.targetMm)
+      this.camera.position.set(eyeGltf[0], eyeGltf[1], eyeGltf[2])
+      this.controls.target.set(targetGltf[0], targetGltf[1], targetGltf[2])
+      if (Math.abs(this.camera.fov - camPose.fovDeg) > 0.1) {
+        this.camera.fov = camPose.fovDeg
+        this.camera.updateProjectionMatrix()
+      }
+      this.camera.lookAt(this.controls.target)
+      this.lastShotId = camPose.shotId
+    } else {
+      const camPose = evaluateCameraAt(this.spec, this.hierarchy, frame, tS)
+      this.lastShotId = camPose.shotId
+    }
+  }
+
+  private applyKeyboardFly(dtS: number): void {
+    if (this.pressedKeys.size === 0 || this.cameraMode !== 'free') return
+    const dist = this.camera.position.distanceTo(this.controls.target)
+    const speedMmPerS = Math.max(200, dist * 0.75) * (this.pressedKeys.has('shift') ? 2.5 : 1)
+    const step = speedMmPerS * dtS
+    const fwd = new THREE.Vector3()
+    this.camera.getWorldDirection(fwd)
+    const right = new THREE.Vector3().crossVectors(fwd, this.camera.up).normalize()
+    const move = new THREE.Vector3()
+    if (this.pressedKeys.has('w')) move.addScaledVector(fwd, step)
+    if (this.pressedKeys.has('s')) move.addScaledVector(fwd, -step)
+    if (this.pressedKeys.has('d')) move.addScaledVector(right, step)
+    if (this.pressedKeys.has('a')) move.addScaledVector(right, -step)
+    if (this.pressedKeys.has('e')) move.y += step
+    if (this.pressedKeys.has('q')) move.y -= step
+    if (move.lengthSq() > 0) {
+      this.camera.position.add(move)
+      this.controls.target.add(move)
+    }
+  }
+
+  private tick = (): void => {
+    if (this.disposed) return
+    this.rafId = requestAnimationFrame(this.tick)
+    const now = performance.now()
+    const dtS = Math.min(0.1, (now - this.lastFrameMs) / 1000)
+    this.lastFrameMs = now
+
+    if (this.spec && this.playing) {
+      const durationS = Math.max(0.1, this.spec.durationS)
+      let nextT = this.currentTimeS + dtS * this.speed
+      if (this.loop) {
+        nextT = ((nextT % durationS) + durationS) % durationS
+      } else if (nextT >= durationS) {
+        nextT = durationS
+        this.playing = false
+        this.callbacks.onPlayingChange?.(false)
+      }
+      this.currentTimeS = nextT
+      if (this.mixer) this.mixer.setTime(this.currentTimeS)
+      this.applyDynamicFrame(this.currentTimeS)
+    }
+
+    if (this.cameraMode === 'free') {
+      this.applyKeyboardFly(dtS)
+      this.controls.update()
+    }
+
+    this.renderer.render(this.scene, this.camera)
+
+    if (now - this.lastHudEmitMs > 60) {
+      this.lastHudEmitMs = now
+      this.callbacks.onTimeUpdate?.(this.currentTimeS, this.lastShotId)
+    }
+  }
+
+  setPlaying(playing: boolean): void {
+    this.playing = playing
+    this.callbacks.onPlayingChange?.(playing)
+  }
+
+  seek(tS: number): void {
+    const durationS = Math.max(0.1, this.spec?.durationS ?? 12)
+    this.currentTimeS = Math.max(0, Math.min(durationS, tS))
+    if (this.mixer) this.mixer.setTime(this.currentTimeS)
+    this.applyDynamicFrame(this.currentTimeS)
+    this.callbacks.onTimeUpdate?.(this.currentTimeS, this.lastShotId)
+  }
+
+  setLoop(loop: boolean): void {
+    this.loop = loop
+    if (this.activeAction) {
+      this.activeAction.setLoop(loop ? THREE.LoopRepeat : THREE.LoopOnce, Infinity)
+      this.activeAction.clampWhenFinished = !loop
+    }
+  }
+
+  setSpeed(speed: number): void {
+    this.speed = Math.max(0.1, Math.min(4, speed))
+  }
+
+  setCameraMode(mode: CameraMode): void {
+    this.cameraMode = mode
+    this.callbacks.onCameraModeChange?.(mode)
+    this.applyDynamicFrame(this.currentTimeS)
+  }
+
+  resetView(): void {
+    if (!this.lastBbox || this.lastBbox.isEmpty()) return
+    const center = this.lastBbox.getCenter(new THREE.Vector3())
+    const size = this.lastBbox.getSize(new THREE.Vector3())
+    const maxDim = Math.max(size.x, size.y, size.z, 100)
+    const dist = maxDim * 1.9
+    this.camera.near = Math.max(0.5, maxDim * 0.002)
+    this.camera.far = Math.max(50_000, maxDim * 30)
+    this.camera.fov = 45
+    this.camera.updateProjectionMatrix()
+    this.camera.position.set(center.x + dist * 0.72, center.y + dist * 0.55, center.z + dist * 0.72)
+    this.controls.target.copy(center)
+    this.controls.minDistance = Math.max(5, maxDim * 0.05)
+    this.controls.maxDistance = maxDim * 12
+    this.controls.update()
+    if (this.cameraMode !== 'free') {
+      this.cameraMode = 'free'
+      this.callbacks.onCameraModeChange?.('free')
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true
+    cancelAnimationFrame(this.rafId)
+    this.resizeObserver?.disconnect()
+    this.controls.removeEventListener('start', this.onControlsStart)
+    this.controls.dispose()
+    this.renderer.domElement.removeEventListener('wheel', this.onWheel)
+    this.renderer.domElement.removeEventListener('keydown', this.onKeyDown)
+    this.renderer.domElement.removeEventListener('keyup', this.onKeyUp)
+    window.removeEventListener('blur', this.onWindowBlur)
+    this.clearModel()
+    this.envTarget?.dispose()
+    this.renderer.dispose()
+    this.renderer.domElement.remove()
+  }
+}

@@ -1,0 +1,78 @@
+{
+  "name": "dsh-reel",
+  "version": "0.1.0",
+  "description": "Live diorama choreography & cinematography layer for Wunderkammer Studio: declarative reel.json, Three.js AnimationMixer playback, Free Orbit / Director Cut player, and 10 ms collision & sightline linting.",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./core": "./lib/core.mjs",
+    "./client": "./lib/client.js",
+    "./player": "./lib/player.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node build.mjs && tsc --noEmit",
+    "prepare": "node build.mjs",
+    "test": "node build.mjs && node --test \"test/**/*.test.mjs\""
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "dsh",
+    "cordis",
+    "3d-animation",
+    "three-js",
+    "diorama",
+    "cinematography",
+    "wunderkammer"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "slots",
+        "sidebarRight",
+        "sidebarRightTabs"
+      ]
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/three": "^0.187.0",
+    "dsh-build-tools": "workspace:*",
+    "esbuild": "^0.25.12",
+    "three": "^0.187.0",
+    "typescript": "^5.9.3"
+  },
+  "author": {
+    "name": "Jan (HagbardCeline)",
+    "email": "janpauldahlke@gmail.com"
+  },
+  "license": "AGPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/janpauldahlke/wunderkammer.git",
+    "directory": "packages/dsh-reel"
+  },
+  "homepage": "https://github.com/janpauldahlke/wunderkammer/tree/main/packages/dsh-reel#readme",
+  "bugs": {
+    "url": "https://github.com/janpauldahlke/wunderkammer/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
