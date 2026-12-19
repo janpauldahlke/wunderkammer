@@ -2,7 +2,8 @@
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 var SLUG_RE = /^[a-z][a-z0-9_-]{0,63}$/;
-var DEF_RE = /^def\s+([A-Za-z_]\w*)\s*\(/gm;
+var DEF_SIG_RE = /^def\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?:->[^:]+)?:/gm;
+var PREFERRED_ROOTS = /* @__PURE__ */ new Set(["scene", "main", "root"]);
 var tmpSeq = 0;
 async function atomicWrite(path, content) {
   const tmp = `${path}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
@@ -21,14 +22,38 @@ function normalizeSlug(raw) {
   }
   return s;
 }
+function isCallableZeroArg(rawParams) {
+  const cleaned = rawParams.replace(/#[^\n]*/g, "").trim();
+  if (!cleaned) return true;
+  for (const part of cleaned.split(",")) {
+    const p = part.trim();
+    if (!p || p === "/" || p === "*" || p.startsWith("*")) continue;
+    if (!p.includes("=")) return false;
+  }
+  return true;
+}
 function extractTopLevelDefs(source) {
   const defs = [];
-  DEF_RE.lastIndex = 0;
+  DEF_SIG_RE.lastIndex = 0;
   let m;
-  while ((m = DEF_RE.exec(source)) !== null) {
+  while ((m = DEF_SIG_RE.exec(source)) !== null) {
     defs.push(m[1]);
   }
   return defs;
+}
+function resolveEntryDef(source) {
+  const all = [];
+  DEF_SIG_RE.lastIndex = 0;
+  let m;
+  while ((m = DEF_SIG_RE.exec(source)) !== null) {
+    all.push({ name: m[1], zeroArg: isCallableZeroArg(m[2] ?? "") });
+  }
+  if (all.length === 0) return null;
+  const preferred = all.find((d) => d.zeroArg && PREFERRED_ROOTS.has(d.name));
+  if (preferred) return preferred.name;
+  const zeroArg = all.find((d) => d.zeroArg);
+  if (zeroArg) return zeroArg.name;
+  return all[0].name;
 }
 var KitboxStore = class {
   rootDir;
@@ -78,7 +103,7 @@ var KitboxStore = class {
       const idx = await this.readIndex();
       const meta = {
         slug,
-        entryDef: defs[0],
+        entryDef: resolveEntryDef(source) ?? defs[0],
         defs,
         tags: (input.tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean),
         ...input.notes ? { notes: input.notes.trim() } : {},
@@ -139,7 +164,7 @@ var KitboxStore = class {
       const nextBbox = input.bboxMm !== void 0 ? input.bboxMm : baseMeta.bboxMm;
       const meta = {
         slug: toSlug,
-        entryDef: defs[0],
+        entryDef: resolveEntryDef(source) ?? defs[0],
         defs,
         tags: nextTags,
         ...nextNotes ? { notes: nextNotes } : {},
@@ -167,6 +192,7 @@ var KitboxStore = class {
 export {
   KitboxStore,
   extractTopLevelDefs,
-  normalizeSlug
+  normalizeSlug,
+  resolveEntryDef
 };
 //# sourceMappingURL=core.mjs.map

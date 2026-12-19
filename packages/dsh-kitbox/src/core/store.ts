@@ -30,7 +30,8 @@ export interface KitboxIndex {
 }
 
 const SLUG_RE = /^[a-z][a-z0-9_-]{0,63}$/
-const DEF_RE = /^def\s+([A-Za-z_]\w*)\s*\(/gm
+const DEF_SIG_RE = /^def\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?:->[^:]+)?:/gm
+const PREFERRED_ROOTS = new Set(['scene', 'main', 'root'])
 
 let tmpSeq = 0
 
@@ -53,14 +54,46 @@ export function normalizeSlug(raw: string): string {
   return s
 }
 
+/** True when a Python parameter list can be invoked with 0 positional arguments. */
+function isCallableZeroArg(rawParams: string): boolean {
+  const cleaned = rawParams.replace(/#[^\n]*/g, '').trim()
+  if (!cleaned) return true
+  for (const part of cleaned.split(',')) {
+    const p = part.trim()
+    if (!p || p === '/' || p === '*' || p.startsWith('*')) continue
+    if (!p.includes('=')) return false
+  }
+  return true
+}
+
 export function extractTopLevelDefs(source: string): string[] {
   const defs: string[] = []
-  DEF_RE.lastIndex = 0
+  DEF_SIG_RE.lastIndex = 0
   let m: RegExpExecArray | null
-  while ((m = DEF_RE.exec(source)) !== null) {
+  while ((m = DEF_SIG_RE.exec(source)) !== null) {
     defs.push(m[1]!)
   }
   return defs
+}
+
+/**
+ * Resolve the zero-arg root entry def of a Sand3D asset (mirrors runner.py):
+ * prefer zero-arg `scene` / `main` / `root`, else first zero-arg top-level def
+ * (never a parameterized helper like `def J(v):` or `def mat_porc(ob):`), else defs[0].
+ */
+export function resolveEntryDef(source: string): string | null {
+  const all: Array<{ name: string; zeroArg: boolean }> = []
+  DEF_SIG_RE.lastIndex = 0
+  let m: RegExpExecArray | null
+  while ((m = DEF_SIG_RE.exec(source)) !== null) {
+    all.push({ name: m[1]!, zeroArg: isCallableZeroArg(m[2] ?? '') })
+  }
+  if (all.length === 0) return null
+  const preferred = all.find((d) => d.zeroArg && PREFERRED_ROOTS.has(d.name))
+  if (preferred) return preferred.name
+  const zeroArg = all.find((d) => d.zeroArg)
+  if (zeroArg) return zeroArg.name
+  return all[0]!.name
 }
 
 export class KitboxStore {
@@ -125,7 +158,7 @@ export class KitboxStore {
       const idx = await this.readIndex()
       const meta: KitboxAssetMeta = {
         slug,
-        entryDef: defs[0]!,
+        entryDef: resolveEntryDef(source) ?? defs[0]!,
         defs,
         tags: (input.tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean),
         ...(input.notes ? { notes: input.notes.trim() } : {}),
@@ -201,7 +234,7 @@ export class KitboxStore {
       const nextBbox = input.bboxMm !== undefined ? input.bboxMm : baseMeta.bboxMm
       const meta: KitboxAssetMeta = {
         slug: toSlug,
-        entryDef: defs[0]!,
+        entryDef: resolveEntryDef(source) ?? defs[0]!,
         defs,
         tags: nextTags,
         ...(nextNotes ? { notes: nextNotes } : {}),

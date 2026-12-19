@@ -67,7 +67,7 @@ export function createLocalPythonBackend(cfg: LocalPythonBackendConfig): Compile
     },
     renderViews(inputPath, outDir, opts) {
       return renderGlbViews(inputPath, outDir, {
-        ...toSidecar(opts?.timeoutMs ?? Math.max(cfg.timeoutMs, 120_000)),
+        ...toSidecar(opts?.timeoutMs ?? Math.max(cfg.timeoutMs, 180_000)),
         ...(opts?.size !== undefined ? { size: opts.size } : {}),
       })
     },
@@ -210,7 +210,7 @@ export function createHttpCompilerBackend(cfg: HttpCompilerBackendConfig): Compi
     },
 
     async renderViews(inputPath, outDir, opts) {
-      const timeoutMs = opts?.timeoutMs ?? Math.max(cfg.timeoutMs, 120_000)
+      const timeoutMs = opts?.timeoutMs ?? Math.max(cfg.timeoutMs, 180_000)
       try {
         const raw = await readFile(inputPath)
         const kind = extname(inputPath).toLowerCase() === '.stl' ? 'stl' : 'glb'

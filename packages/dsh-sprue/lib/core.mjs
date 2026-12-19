@@ -528,7 +528,7 @@ function createLocalPythonBackend(cfg) {
     },
     renderViews(inputPath, outDir, opts) {
       return renderGlbViews(inputPath, outDir, {
-        ...toSidecar(opts?.timeoutMs ?? Math.max(cfg.timeoutMs, 12e4)),
+        ...toSidecar(opts?.timeoutMs ?? Math.max(cfg.timeoutMs, 18e4)),
         ...opts?.size !== void 0 ? { size: opts.size } : {}
       });
     },
@@ -648,7 +648,7 @@ function createHttpCompilerBackend(cfg) {
       }
     },
     async renderViews(inputPath, outDir, opts) {
-      const timeoutMs = opts?.timeoutMs ?? Math.max(cfg.timeoutMs, 12e4);
+      const timeoutMs = opts?.timeoutMs ?? Math.max(cfg.timeoutMs, 18e4);
       try {
         const raw = await readFile2(inputPath);
         const kind = extname(inputPath).toLowerCase() === ".stl" ? "stl" : "glb";
@@ -1852,7 +1852,7 @@ var SECTIONS = {
 - Shines along its own -Z; orient with at(..., rx=..., ry=..., rz=...). Hang inside group/assembly like a part.
 - kind='point' \u2014 uses lm= (lumens, default 800; 250 small lamp). Do NOT pass lux=.
 - kind='spot'  \u2014 uses lm= (default 800), angle= (cone degrees 1..179, default 45), blend= (0..1, default 0.15).
-- kind='sun'   \u2014 uses lux= (default 100_000 noon; NOT lm=!), angle= (0.53 default, 0 sharp). Only rotation matters.
+- kind='sun'   \u2014 uses lux= (studio scenes: 1.5..4.0; outdoor bright: 4..8; sand3d default 100_000 is raw physical noon lux \u2014 NEVER use 100_000 in studio scenes or it clips to white! NEVER pass lm=), angle= (0.53 default, 0 sharp). Only rotation matters.
 - kind='ambient' \u2014 uses lux= (default 10_000); exported in USD, omitted in GLB.
 - shadow=False makes a fill light.`,
   joints: `## Joints & Posing (Articulated Assemblies)
@@ -1888,7 +1888,7 @@ def terrain():
 \`\`\``,
   water: `## Water Meta-Pattern (s3d.waves + Transmission/Absorption)
 - waves(wavelength, direction=None, centers=None, sharpness=0, spread=0, decay=None, phase=0, seed=0)
-  - Returns a bounded height-field callable in local XY (values in [-1, 1]); direction/phase/spread in degrees, sharpness in [0, 1].
+  - Returns a bounded height-field callable \`w(x, y, z)\` (3 positional args!) in local mm (values in [-1, 1]); direction/phase/spread in degrees, sharpness in [0, 1].
 - Starter snippet (water sheet with directional swell):
 \`\`\`python
 def water():
@@ -1896,7 +1896,7 @@ def water():
     w1 = s3d.waves(wavelength=9_000, direction=25, sharpness=0.35, spread=18, seed=3)
     w2 = s3d.waves(wavelength=3_200, direction=-40, sharpness=0.2, spread=25, seed=7)
     def swell(x, y, z):
-        return np.clip(0.7 * w1(x, y) + 0.3 * w2(x, y), -1.0, 1.0)
+        return np.clip(0.7 * w1(x, y, z) + 0.3 * w2(x, y, z), -1.0, 1.0)
     s3d.displace(sheet, amount=350, size=3_000, noise=swell, direction="+Z", faces="top", step=2_500)
     s3d.material(sheet, "water", color="#1b5e7a", roughness=0.08, opacity=0.85, transmission=0.75, ior=1.333, absorb="#0f3d52", absorb_distance=3_000)
     return s3d.group("water_group", sheet)

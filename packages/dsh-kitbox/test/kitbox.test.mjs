@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-const { KitboxStore, normalizeSlug } = await import(new URL('../lib/core.mjs', import.meta.url).href)
+const { KitboxStore, normalizeSlug, resolveEntryDef } = await import(new URL('../lib/core.mjs', import.meta.url).href)
 const hostMod = await import(new URL('../lib/index.js', import.meta.url).href)
 
 const dirs = []
@@ -33,6 +33,30 @@ test('KitboxStore save/list/get/remove lifecycle and slug validation', async () 
   assert.equal(await store.remove('lamp_post_'), true)
   assert.equal((await store.list()).length, 0)
   assert.throws(() => normalizeSlug('123bad'), /invalid asset slug/)
+})
+
+test('resolveEntryDef skips parameterized helpers and prefers zero-arg scene()/root', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kitbox-root-'))
+  dirs.push(dir)
+  const store = new KitboxStore(dir)
+  const src = [
+    'import sand3d as s3d',
+    '',
+    'def J(v):',
+    '    return v * 2',
+    '',
+    'def mat_porc(ob, color="#eee"):',
+    '    return s3d.material(ob, "ceramic", color=color)',
+    '',
+    'def scene():',
+    '    b = s3d.box("body", J(50), 100, 100)',
+    '    mat_porc(b)',
+    '    return s3d.group("fig", b)',
+    '',
+  ].join('\n')
+  assert.equal(resolveEntryDef(src), 'scene')
+  const saved = await store.save({ slug: 'human_v3_bigtoe', source: src })
+  assert.equal(saved.entryDef, 'scene')
 })
 
 test('dsh-kitbox host registers 7 tools + 3 routes, stashes from sprue peer, forks variants, and loads back onto sprue', async () => {

@@ -46,8 +46,20 @@ export interface ComposeSceneInput {
   sun?: SunSpec | null
 }
 
-const DEF_RE = /^def\s+([A-Za-z_]\w*)\s*\(/gm
+const DEF_RE = /^def\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?:->[^:]+)?:/gm
+const PREFERRED_ROOTS = new Set(['scene', 'main', 'root'])
 const TOP_CONST_RE = /^([A-Za-z_]\w*)\s*=(?!=)/gm
+
+function isCallableZeroArg(rawParams: string): boolean {
+  const cleaned = rawParams.replace(/#[^\n]*/g, '').trim()
+  if (!cleaned) return true
+  for (const part of cleaned.split(',')) {
+    const p = part.trim()
+    if (!p || p === '/' || p === '*' || p.startsWith('*')) continue
+    if (!p.includes('=')) return false
+  }
+  return true
+}
 const SKIP_CONST_NAMES = new Set(['s3d', 'np', 'math', 'random', 'sand3d', 'numpy'])
 const IMPORT_LINE_RE = /^(?:import\s+\S.*|from\s+\S+\s+import\s+.*)$/gm
 const SAFE_EXTRA_IMPORT_RE =
@@ -84,7 +96,7 @@ export function normalizeAssetFacets(source: string): string {
 export function namespaceAssetSource(
   slug: string,
   source: string,
-): { prefix: string; entryFn: string; defs: string[]; imports: string[]; body: string } {
+): { prefix: string; entryFn: string; defs: string[]; zeroArgDefs: string[]; imports: string[]; body: string } {
   const prefix = sanitizePrefix(slug)
   const imports: string[] = []
   const strippedRaw = source.replace(IMPORT_LINE_RE, (line) => {
@@ -96,14 +108,19 @@ export function namespaceAssetSource(
   })
   const stripped = normalizeAssetFacets(strippedRaw).trim()
   const defs: string[] = []
+  const zeroArgDefs: string[] = []
   DEF_RE.lastIndex = 0
   let m: RegExpExecArray | null
   while ((m = DEF_RE.exec(stripped)) !== null) {
-    if (!defs.includes(m[1]!)) defs.push(m[1]!)
+    const dname = m[1]!
+    if (!defs.includes(dname)) defs.push(dname)
+    if (isCallableZeroArg(m[2] ?? '') && !zeroArgDefs.includes(dname)) zeroArgDefs.push(dname)
   }
   if (defs.length === 0) {
     throw new Error(`plinth: asset "${slug}" defines no top-level functions`)
   }
+  const resolvedRoot =
+    zeroArgDefs.find((d) => PREFERRED_ROOTS.has(d)) ?? zeroArgDefs[0] ?? defs[0]!
   const renameMap = new Map<string, string>(defs.map((d) => [d, `${prefix}__${d}`]))
   TOP_CONST_RE.lastIndex = 0
   while ((m = TOP_CONST_RE.exec(stripped)) !== null) {
@@ -178,8 +195,9 @@ export function namespaceAssetSource(
 
   return {
     prefix,
-    entryFn: `${prefix}__${defs[0]!}`,
+    entryFn: `${prefix}__${resolvedRoot}`,
     defs,
+    zeroArgDefs,
     imports,
     body: out.trim(),
   }
@@ -201,7 +219,10 @@ export function composeSceneProgram(input: ComposeSceneInput): {
     for (const imp of ns.imports) {
       if (!extraImports.includes(imp)) extraImports.push(imp)
     }
-    const entryFn = `${ns.prefix}__${a.entryDef || ns.defs[0]!}`
+    // Honor explicit entryDef only when it is callable with 0 args (heals legacy
+    // Kitbox assets whose stored entryDef pointed at a parameterized helper def).
+    const useExplicit = a.entryDef && ns.zeroArgDefs.includes(a.entryDef)
+    const entryFn = useExplicit ? `${ns.prefix}__${a.entryDef}` : ns.entryFn
     assetMap.set(a.slug, { entryFn, body: ns.body })
   }
 

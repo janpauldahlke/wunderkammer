@@ -448,7 +448,7 @@ export class SprueService {
     const buildKind = hasGlb ? 'glb' : 'stl'
     const inputPath = join(store.buildDir, `asset.${buildKind}`)
     const views = await this.compiler.renderViews(inputPath, store.stillsDir, {
-      timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 120_000),
+      timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 180_000),
     })
     if (!views.ok) {
       return { ok: false, rev: meta.rev, stage: views.stage ?? 'render', error: views.error ?? 'preview render failed' }
@@ -513,7 +513,7 @@ export class SprueService {
     const buildKind = hasGlb ? 'glb' : 'stl'
     const inputPath = join(store.buildDir, `asset.${buildKind}`)
     const views = await this.compiler.renderViews(inputPath, store.stillsDir, {
-      timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 120_000),
+      timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 180_000),
     })
     if (!views.ok) {
       return { ok: false, rev: meta.rev, stage: views.stage ?? 'render', error: views.error ?? 'pilot render failed' }
@@ -1282,7 +1282,7 @@ export class SprueService {
     let renderError: string | undefined
     try {
       const views = await this.compiler.renderViews(join(store.buildDir, `asset.${ext}`), store.stillsDir, {
-        timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 120_000),
+        timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 180_000),
       })
       if (views.ok) stills = views.views ?? []
       else renderError = views.error ?? `render failed (${views.stage})`
@@ -1338,7 +1338,7 @@ export class SprueService {
     }
     if (format === 'png') {
       const views = await this.compiler.renderViews(inputPath, this.cfg.exportDir, {
-        timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 120_000),
+        timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 180_000),
       })
       if (!views.ok) return { ok: false, stage: views.stage, error: views.error ?? 'render failed' }
       return { ok: true, format, paths: views.views ?? [] }
@@ -1391,7 +1391,7 @@ export class SprueService {
       }
       if (format === 'png') {
         const views = await this.compiler.renderViews(inputPath, tmpDir, {
-          timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 120_000),
+          timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 180_000),
         })
         if (!views.ok || !views.views?.[0]) {
           return { ok: false, stage: views.stage ?? 'render', error: views.error ?? 'render failed' }
