@@ -39,6 +39,8 @@ export interface GlbLight {
   shadow: boolean | null
   /** World position, sand3d convention (mm, z-up). */
   positionMm: [number, number, number]
+  /** Non-null when a point/spot light lies strictly inside a part's world bbox (F2 occlusion warning). */
+  occludedBy?: string | null
 }
 
 export interface GlbSummary {
@@ -323,6 +325,30 @@ export function parseGlbSummary(input: Uint8Array | ArrayBuffer): GlbSummary {
 
   let total: Bbox | null = null
   for (const part of parts) total = total ? unionBbox(total, part.bboxMm) : part.bboxMm
+
+  // F2 occluded-light containment check: flag point/spot lights trapped strictly inside a mesh bbox
+  const EPS = 1.0
+  for (const light of lights) {
+    if (light.type === 'directional') continue
+    const [lx, ly, lz] = light.positionMm
+    let occluder: string | null = null
+    let bestVol = Infinity
+    for (const part of parts) {
+      const { min, max } = part.bboxMm
+      if (
+        lx > min[0] + EPS && lx < max[0] - EPS &&
+        ly > min[1] + EPS && ly < max[1] - EPS &&
+        lz > min[2] + EPS && lz < max[2] - EPS
+      ) {
+        const vol = (max[0] - min[0]) * (max[1] - min[1]) * (max[2] - min[2])
+        if (vol < bestVol) {
+          bestVol = vol
+          occluder = part.name
+        }
+      }
+    }
+    if (occluder) light.occludedBy = occluder
+  }
 
   return { parts, lights, totalBboxMm: total }
 }

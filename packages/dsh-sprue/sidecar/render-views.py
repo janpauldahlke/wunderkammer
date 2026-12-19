@@ -23,6 +23,7 @@ def main(argv):
     ap.add_argument("input", type=pathlib.Path)
     ap.add_argument("--out-dir", type=pathlib.Path, required=True)
     ap.add_argument("--size", type=int, default=512)
+    ap.add_argument("--lighting", choices=("auto", "studio"), default="auto")
     args = ap.parse_args(argv)
 
     if not args.input.exists():
@@ -65,22 +66,41 @@ def main(argv):
     diag = mathutils.Vector([maxs[i] - mins[i] for i in range(3)]).length
     radius = diag * 1.6 + 1e-6
 
-    # white world + sun (Dust images are flattened onto white anyway)
+    # Lighting parity (F1a): honor imported GLB punctual lights in `auto` mode
+    # instead of unconditionally stacking a fixed Sun(3.0) over them.
+    imported_lights = [ob for ob in bpy.data.objects if ob.type == "LIGHT"]
+    has_scene_sun = any(ob.data.type == "SUN" for ob in imported_lights)
+    has_scene_lights = len(imported_lights) > 0
+
+    if args.lighting == "studio":
+        for ob in imported_lights:
+            ob.hide_render = True
+        has_scene_sun = False
+        has_scene_lights = False
+    else:
+        # Clamp raw physical noon lux (e.g. 100_000) to Blender studio-safe range
+        for ob in imported_lights:
+            if ob.data.type == "SUN" and ob.data.energy > 6.0:
+                ob.data.energy = min(5.0, 3.0 + math.log10(ob.data.energy / 6.0 + 1.0) * 0.6)
+
     if scene.world is None:
         scene.world = bpy.data.worlds.new("World")
     world = scene.world
-    if world.node_tree is None:
-        world.use_nodes = True
     bg = world.node_tree.nodes.get("Background") if world.node_tree is not None else None
     if bg is not None:
-        bg.inputs[0].default_value = (1.0, 1.0, 1.0, 1.0)
-        bg.inputs[1].default_value = 1.0
+        if has_scene_lights:
+            bg.inputs[0].default_value = (0.72, 0.76, 0.82, 1.0)
+            bg.inputs[1].default_value = 0.45
+        else:
+            bg.inputs[0].default_value = (0.88, 0.90, 0.93, 1.0)
+            bg.inputs[1].default_value = 0.75
 
-    sun_data = bpy.data.lights.new("Sun", type="SUN")
-    sun_data.energy = 3.0
-    sun = bpy.data.objects.new("Sun", sun_data)
-    scene.collection.objects.link(sun)
-    sun.rotation_euler = (math.radians(50.0), 0.0, math.radians(30.0))
+    if not has_scene_sun:
+        sun_data = bpy.data.lights.new("StudioSun", type="SUN")
+        sun_data.energy = 1.2 if has_scene_lights else 2.5
+        sun = bpy.data.objects.new("StudioSun", sun_data)
+        scene.collection.objects.link(sun)
+        sun.rotation_euler = (math.radians(50.0), 0.0, math.radians(30.0))
 
     scene.render.engine = "BLENDER_EEVEE"  # 5.2 id; BLENDER_EEVEE_NEXT does not exist
     scene.render.resolution_x = args.size

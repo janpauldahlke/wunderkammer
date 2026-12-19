@@ -609,6 +609,24 @@ function parseGlbSummary(input) {
   for (const root of sceneRoots) visit(root, identity());
   let total = null;
   for (const part of parts) total = total ? unionBbox(total, part.bboxMm) : part.bboxMm;
+  const EPS = 1;
+  for (const light of lights) {
+    if (light.type === "directional") continue;
+    const [lx, ly, lz] = light.positionMm;
+    let occluder = null;
+    let bestVol = Infinity;
+    for (const part of parts) {
+      const { min, max } = part.bboxMm;
+      if (lx > min[0] + EPS && lx < max[0] - EPS && ly > min[1] + EPS && ly < max[1] - EPS && lz > min[2] + EPS && lz < max[2] - EPS) {
+        const vol = (max[0] - min[0]) * (max[1] - min[1]) * (max[2] - min[2]);
+        if (vol < bestVol) {
+          bestVol = vol;
+          occluder = part.name;
+        }
+      }
+    }
+    if (occluder) light.occludedBy = occluder;
+  }
   return { parts, lights, totalBboxMm: total };
 }
 

@@ -312,6 +312,24 @@ function parseGlbSummary(input) {
   for (const root of sceneRoots) visit(root, identity());
   let total = null;
   for (const part of parts) total = total ? unionBbox(total, part.bboxMm) : part.bboxMm;
+  const EPS = 1;
+  for (const light of lights) {
+    if (light.type === "directional") continue;
+    const [lx, ly, lz] = light.positionMm;
+    let occluder = null;
+    let bestVol = Infinity;
+    for (const part of parts) {
+      const { min, max } = part.bboxMm;
+      if (lx > min[0] + EPS && lx < max[0] - EPS && ly > min[1] + EPS && ly < max[1] - EPS && lz > min[2] + EPS && lz < max[2] - EPS) {
+        const vol = (max[0] - min[0]) * (max[1] - min[1]) * (max[2] - min[2]);
+        if (vol < bestVol) {
+          bestVol = vol;
+          occluder = part.name;
+        }
+      }
+    }
+    if (occluder) light.occludedBy = occluder;
+  }
   return { parts, lights, totalBboxMm: total };
 }
 
@@ -1753,6 +1771,25 @@ function stageGridMetrics(size) {
   const divisions = Math.round(extent / cell);
   return { size: extent, divisions, cell };
 }
+function normalizeGltfDirectionalIntensity(rawLux) {
+  if (!Number.isFinite(rawLux) || rawLux <= 0) return 0;
+  if (rawLux <= 6) return Math.min(rawLux, 4.5);
+  return Math.min(5, 3 + Math.log10(rawLux / 6 + 1) * 0.6);
+}
+function normalizeGltfPointIntensityForMmStage(rawCandela) {
+  if (!Number.isFinite(rawCandela) || rawCandela <= 0) return 0;
+  return rawCandela * MM_PER_M * MM_PER_M;
+}
+function stageShadowFrustum(size) {
+  const diag = Math.max(Math.hypot(size[0], size[1], size[2]), 10);
+  return {
+    halfExtent: Math.max(diag * 0.65, 25),
+    near: Math.max(diag * 0.05, 1),
+    far: Math.max(diag * 4.5, 200),
+    bias: -3e-4,
+    normalBias: Math.max(diag * 15e-4, 0.2)
+  };
+}
 
 // src/core/build-cache.ts
 import { createHash } from "node:crypto";
@@ -1956,6 +1993,8 @@ export {
   guardProgram,
   listParts,
   looksLikeSand3d,
+  normalizeGltfDirectionalIntensity,
+  normalizeGltfPointIntensityForMmStage,
   parseGlbSummary,
   partSpans,
   patchPartSource,
@@ -1968,6 +2007,7 @@ export {
   spliceContextDraft,
   stageFrameMetrics,
   stageGridMetrics,
+  stageShadowFrustum,
   stripCodeFences,
   toSand3d
 };

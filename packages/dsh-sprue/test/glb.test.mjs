@@ -150,3 +150,23 @@ test('lights: root-level `lights` (spec placement) also parses; missing extras s
   assert.equal(L.colorHex, null)
   assert.equal(L.shadow, null)
 })
+
+test('F2: point light strictly inside a mesh bbox is flagged via occludedBy', () => {
+  const s = parseGlbSummary(tinyGlb({
+    asset: { version: '2.0' }, scene: 0, scenes: [{ nodes: [0, 1] }],
+    nodes: [
+      { name: 'sun_sphere', mesh: 0 },
+      // glTF (0.05, 0.05, -0.05) m → sand3d mm (50, 50, 50), inside [0..100, 0..100, 0..100]
+      { name: 'trapped_lamp', translation: [0.05, 0.05, -0.05], extensions: { KHR_lights_punctual: { light: 0 } } },
+    ],
+    meshes: [{ name: 'm0', primitives: [{ attributes: { POSITION: 0 } }] }],
+    accessors: [{ min: [0, 0, -0.1], max: [0.1, 0.1, 0] }],
+    extensions: {
+      KHR_lights_punctual: {
+        lights: [{ name: 'trapped_lamp', type: 'point', intensity: 50 }],
+      },
+    },
+  }))
+  assert.equal(s.lights.length, 1)
+  assert.equal(s.lights[0].occludedBy, 'sun_sphere')
+})

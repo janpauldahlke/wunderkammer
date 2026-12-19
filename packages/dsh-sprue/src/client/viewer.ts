@@ -12,10 +12,20 @@
  */
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { STLLoader } from 'three/addons/loaders/STLLoader.js'
 import { collectCoplanarFaceTriangles } from '../core/reference.ts'
-import { MM_PER_M, stageFrameMetrics, stageGridMetrics } from '../core/stage.ts'
+import {
+  MM_PER_M,
+  normalizeGltfDirectionalIntensity,
+  normalizeGltfPointIntensityForMmStage,
+  stageFrameMetrics,
+  stageGridMetrics,
+  stageShadowFrustum,
+} from '../core/stage.ts'
+
+export type ViewerLightingMode = 'auto' | 'studio' | 'scene'
 
 export interface ViewerPick {
   partName: string | null
@@ -41,6 +51,17 @@ export class SprueViewer {
   private raycaster = new THREE.Raycaster()
   private modelRoot: THREE.Group
   private grid: THREE.GridHelper | null = null
+  private shadowFloor: THREE.Mesh | null = null
+  private envTarget: THREE.WebGLRenderTarget | null = null
+  private studioHemi: THREE.HemisphereLight
+  private studioKey: THREE.DirectionalLight
+  private studioRim: THREE.DirectionalLight
+  private studioAmbient: THREE.AmbientLight
+  private sceneLights: THREE.Light[] = []
+  private lightingMode: ViewerLightingMode = 'auto'
+  private shadowsEnabled = true
+  private exposureEv = 0
+  private lastBbox: THREE.Box3 | null = null
   private rafId = 0
   // Render-on-demand (M6.3): the rAF chain runs only while the user is
   // interacting or the damping tail is still settling; otherwise the viewer
@@ -100,6 +121,11 @@ export class SprueViewer {
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: 'high-performance' })
     this.renderer.setPixelRatio(Math.min(globalThis.devicePixelRatio ?? 1, 2))
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping
+    this.renderer.toneMappingExposure = 1.0
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace
+    this.renderer.shadowMap.enabled = true
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap
     this.renderer.domElement.style.display = 'block'
     this.renderer.domElement.style.width = '100%'
     this.renderer.domElement.style.height = '100%'
@@ -109,6 +135,18 @@ export class SprueViewer {
 
     this.scene = new THREE.Scene()
     this.scene.background = new THREE.Color(STAGE_BG)
+
+    // Neutral studio IBL (RoomEnvironment via PMREM): gives metallic presets
+    // crisp reflections and fixes pitch-black KHR_materials_transmission (water/glass).
+    try {
+      const pmrem = new THREE.PMREMGenerator(this.renderer)
+      this.envTarget = pmrem.fromScene(new RoomEnvironment(), 0.04)
+      this.scene.environment = this.envTarget.texture
+      this.scene.environmentIntensity = 0.5
+      pmrem.dispose()
+    } catch {
+      /* fallback safely if PMREM is unavailable */
+    }
 
     this.camera = new THREE.PerspectiveCamera(45, 1, 0.1, 20_000)
     this.camera.position.set(120, 90, 120)
@@ -130,12 +168,18 @@ export class SprueViewer {
     this.onWheel = (ev: WheelEvent) => this.handleWheel(ev)
     this.renderer.domElement.addEventListener('wheel', this.onWheel, { passive: false })
 
-    // Lights: hemisphere fill + key directional + soft ambient.
-    const hemi = new THREE.HemisphereLight(0xbfd4ff, 0x30281e, 0.85)
-    const key = new THREE.DirectionalLight(0xffffff, 1.4)
-    key.position.set(1, 2, 1.2)
-    const ambient = new THREE.AmbientLight(0xffffff, 0.25)
-    this.scene.add(hemi, key, ambient)
+    // Studio 3-point rig (hemi sky/ground + shadow-casting key + cool rim + soft ambient).
+    // Automatically yields to authored GLB KHR_lights_punctual in 'auto' mode so lights
+    // never double-stack or clip surfaces to white.
+    this.studioHemi = new THREE.HemisphereLight(0xdbe8ff, 0x3a3228, 0.65)
+    this.studioKey = new THREE.DirectionalLight(0xfff8ee, 1.65)
+    this.studioKey.position.set(1, 2, 1.2)
+    this.studioKey.castShadow = true
+    this.studioKey.shadow.mapSize.set(2048, 2048)
+    this.studioRim = new THREE.DirectionalLight(0xa8c8ff, 0.45)
+    this.studioRim.position.set(-1.4, 0.9, -1.2)
+    this.studioAmbient = new THREE.AmbientLight(0xffffff, 0.14)
+    this.scene.add(this.studioHemi, this.studioKey, this.studioKey.target, this.studioRim, this.studioAmbient)
 
     this.modelRoot = new THREE.Group()
     this.scene.add(this.modelRoot)
@@ -374,11 +418,28 @@ export class SprueViewer {
 
   private setModel(root: THREE.Object3D, kind: 'glb' | 'stl'): void {
     this.clearModel()
+    this.sceneLights = []
     // M2: snapshot each material's authored emissive (e.g. sun sphere) and
     // decouple shared GLTF materials so hover/selection never bleeds or wipes
-    // authored glow on clear.
+    // authored glow on clear. Also collect authored GLB punctual lights and
+    // enable shadows on opaque meshes.
     const seenMats = new Set<THREE.Material>()
     root.traverse((obj) => {
+      const l = obj as THREE.Light
+      if (l.isLight) {
+        if (l.userData.__rawIntensity === undefined) {
+          l.userData.__rawIntensity = l.intensity
+        }
+        const raw = Number(l.userData.__rawIntensity) || 0
+        if ((l as THREE.DirectionalLight).isDirectionalLight) {
+          l.intensity = normalizeGltfDirectionalIntensity(raw)
+        } else if ((l as THREE.PointLight).isPointLight || (l as THREE.SpotLight).isSpotLight) {
+          ;(l as THREE.PointLight).decay = 2
+          l.intensity = normalizeGltfPointIntensityForMmStage(raw)
+        }
+        this.sceneLights.push(l)
+        return
+      }
       const m = obj as THREE.Mesh
       if (!m.isMesh || !m.material) return
       const isolate = (mat: THREE.Material): THREE.Material => {
@@ -391,11 +452,19 @@ export class SprueViewer {
         return own
       }
       m.material = Array.isArray(m.material) ? m.material.map(isolate) : isolate(m.material)
+      const firstMat = Array.isArray(m.material) ? m.material[0] : m.material
+      const phys = firstMat as THREE.MeshPhysicalMaterial | undefined
+      const isTransparent = Boolean(firstMat?.transparent || (phys && phys.transmission > 0.15))
+      m.castShadow = !isTransparent
+      m.receiveShadow = true
     })
     this.modelRoot.add(root)
     const bbox = new THREE.Box3().setFromObject(this.modelRoot)
     if (bbox.isEmpty()) return
+    this.lastBbox = bbox.clone()
     this.buildGrid(bbox)
+    this.buildShadowFloor(bbox)
+    this.applyLighting()
     // Camera preservation (M6.3): auto-frame only the first model load or a
     // glb↔stl switch; revision rebuilds (rev 1 → rev 2) keep the user's
     // zoomed-in inspection angle. 'Reset View' re-frames explicitly.
@@ -404,6 +473,162 @@ export class SprueViewer {
       this.hasFramed = true
     }
     this.modelKind = kind
+    this.requestRender()
+  }
+
+  private removeShadowFloor(): void {
+    if (!this.shadowFloor) return
+    this.scene.remove(this.shadowFloor)
+    this.shadowFloor.geometry.dispose()
+    ;(this.shadowFloor.material as THREE.Material).dispose()
+    this.shadowFloor = null
+  }
+
+  /** Subtle ground shadow receiver sitting at bbox.min.y for grounded contact shadows. */
+  private buildShadowFloor(bbox: THREE.Box3): void {
+    this.removeShadowFloor()
+    const size3 = new THREE.Vector3()
+    const center = new THREE.Vector3()
+    bbox.getSize(size3)
+    bbox.getCenter(center)
+    const g = stageGridMetrics([size3.x, size3.y, size3.z])
+    const geo = new THREE.PlaneGeometry(g.size, g.size)
+    geo.rotateX(-Math.PI / 2)
+    const mat = new THREE.ShadowMaterial({ opacity: 0.28, depthWrite: false })
+    const floor = new THREE.Mesh(geo, mat)
+    floor.position.set(center.x, bbox.min.y + 0.05, center.z)
+    floor.receiveShadow = true
+    floor.raycast = () => undefined // never intercept surface picks or hover
+    this.scene.add(floor)
+    this.shadowFloor = floor
+  }
+
+  /** Configure studio vs authored GLB lights, IBL fill, and bbox-fitted shadow frustums. */
+  private applyLighting(): void {
+    const hasSceneLights = this.sceneLights.length > 0
+    const hasSceneDir = this.sceneLights.some((l) => (l as THREE.DirectionalLight).isDirectionalLight)
+    const useSceneLights = hasSceneLights && this.lightingMode !== 'studio'
+    const useStudioRig = !useSceneLights || this.lightingMode === 'studio'
+
+    for (const l of this.sceneLights) {
+      l.visible = useSceneLights
+      l.castShadow = false
+    }
+
+    if (useStudioRig) {
+      this.studioKey.visible = true
+      this.studioKey.intensity = 1.65
+      this.studioKey.castShadow = this.shadowsEnabled
+      this.studioHemi.visible = true
+      this.studioHemi.intensity = 0.65
+      this.studioRim.visible = true
+      this.studioRim.intensity = 0.45
+      this.studioAmbient.visible = true
+      this.studioAmbient.intensity = 0.14
+      this.scene.environmentIntensity = 0.55
+    } else if (this.lightingMode === 'scene') {
+      this.studioKey.visible = false
+      this.studioKey.castShadow = false
+      this.studioHemi.visible = true
+      this.studioHemi.intensity = 0.18
+      this.studioRim.visible = false
+      this.studioAmbient.visible = false
+      this.scene.environmentIntensity = 0.3
+    } else {
+      // 'auto' with authored GLB lights: honor scene lights, add only gentle fill
+      // (and a soft shadow-casting fill key only if the scene has point lights but no sun).
+      this.studioKey.visible = !hasSceneDir
+      this.studioKey.intensity = hasSceneDir ? 0 : 0.75
+      this.studioKey.castShadow = !hasSceneDir && this.shadowsEnabled
+      this.studioHemi.visible = true
+      this.studioHemi.intensity = 0.32
+      this.studioRim.visible = true
+      this.studioRim.intensity = 0.22
+      this.studioAmbient.visible = true
+      this.studioAmbient.intensity = 0.08
+      this.scene.environmentIntensity = 0.42
+    }
+
+    this.renderer.shadowMap.enabled = this.shadowsEnabled
+    this.renderer.toneMappingExposure = Math.pow(2, this.exposureEv)
+    if (this.shadowFloor) this.shadowFloor.visible = this.shadowsEnabled
+
+    if (this.lastBbox) {
+      const size3 = new THREE.Vector3()
+      const center = new THREE.Vector3()
+      this.lastBbox.getSize(size3)
+      this.lastBbox.getCenter(center)
+      const diag = Math.max(size3.length(), 10)
+      const sf = stageShadowFrustum([size3.x, size3.y, size3.z])
+
+      // Fit studioKey shadow camera around model bbox
+      const keyDir = new THREE.Vector3(0.65, 1.35, 0.8).normalize()
+      this.studioKey.position.copy(center).addScaledVector(keyDir, diag * 1.8)
+      this.studioKey.target.position.copy(center)
+      this.studioKey.target.updateMatrixWorld()
+      const cam = this.studioKey.shadow.camera
+      cam.left = -sf.halfExtent
+      cam.right = sf.halfExtent
+      cam.top = sf.halfExtent
+      cam.bottom = -sf.halfExtent
+      cam.near = sf.near
+      cam.far = sf.far
+      cam.updateProjectionMatrix()
+      this.studioKey.shadow.bias = sf.bias
+      this.studioKey.shadow.normalBias = sf.normalBias
+
+      // Fit strongest authored directional light for crisp scene-authored shadows
+      if (useSceneLights && hasSceneDir && this.shadowsEnabled) {
+        let strongest: THREE.DirectionalLight | null = null
+        for (const l of this.sceneLights) {
+          const d = l as THREE.DirectionalLight
+          if (d.isDirectionalLight && (!strongest || d.intensity > strongest.intensity)) strongest = d
+        }
+        if (strongest) {
+          strongest.updateWorldMatrix(true, false)
+          const dir = new THREE.Vector3(0, 0, -1)
+            .transformDirection(strongest.matrixWorld)
+            .normalize()
+          const worldPos = center.clone().addScaledVector(dir, -diag * 1.8)
+          if (strongest.parent) {
+            strongest.position.copy(strongest.parent.worldToLocal(worldPos.clone()))
+            strongest.target.position.copy(strongest.parent.worldToLocal(center.clone()))
+            if (!strongest.target.parent) strongest.parent.add(strongest.target)
+            strongest.target.updateMatrixWorld()
+          }
+          strongest.castShadow = true
+          strongest.shadow.mapSize.set(2048, 2048)
+          const scam = strongest.shadow.camera
+          scam.left = -sf.halfExtent
+          scam.right = sf.halfExtent
+          scam.top = sf.halfExtent
+          scam.bottom = -sf.halfExtent
+          scam.near = sf.near
+          scam.far = sf.far
+          scam.updateProjectionMatrix()
+          strongest.shadow.bias = sf.bias
+          strongest.shadow.normalBias = sf.normalBias
+        }
+      }
+    }
+    this.renderer.shadowMap.needsUpdate = true
+  }
+
+  setLightingMode(mode: ViewerLightingMode): void {
+    this.lightingMode = mode
+    this.applyLighting()
+    this.requestRender()
+  }
+
+  setShadows(enabled: boolean): void {
+    this.shadowsEnabled = enabled
+    this.applyLighting()
+    this.requestRender()
+  }
+
+  setExposureEv(ev: number): void {
+    this.exposureEv = Math.max(-2.5, Math.min(2.5, ev))
+    this.renderer.toneMappingExposure = Math.pow(2, this.exposureEv)
     this.requestRender()
   }
 
@@ -532,7 +757,10 @@ export class SprueViewer {
   clearStage(): void {
     if (this.disposed) return
     this.clearModel()
+    this.sceneLights = []
+    this.lastBbox = null
     this.removeGrid()
+    this.removeShadowFloor()
     this.hasFramed = false
     this.modelKind = null
     this.requestRender()
@@ -767,6 +995,9 @@ export class SprueViewer {
     this.clearModel()
     this.hoverOverlayMat.dispose()
     this.removeGrid()
+    this.removeShadowFloor()
+    this.envTarget?.dispose()
+    this.envTarget = null
     this.renderer.dispose()
     this.renderer.domElement.remove()
   }

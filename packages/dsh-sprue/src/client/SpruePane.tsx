@@ -13,7 +13,7 @@
  *   the React tree.
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { SprueViewer, type ViewerPick } from './viewer.ts'
+import { SprueViewer, type ViewerLightingMode, type ViewerPick } from './viewer.ts'
 import { bboxReadout, formatPartReference } from '../core/reference.ts'
 
 // ------------------------------------------------------------------- types
@@ -182,6 +182,9 @@ export function SpruePane(): React.JSX.Element {
   const [error, setError] = useState<string | null>(null)
   const [prompt, setPrompt] = useState('')
   const [wireframe, setWireframe] = useState(false)
+  const [lightMode, setLightMode] = useState<ViewerLightingMode>('auto')
+  const [shadows, setShadows] = useState(true)
+  const [exposureEv, setExposureEv] = useState(0)
   // Mirror wireframe into a ref so refreshGlb/poll keep stable identities —
   // toggling wireframe must not tear down and restart the poll interval.
   const wireframeRef = useRef(wireframe)
@@ -907,6 +910,60 @@ export function SpruePane(): React.JSX.Element {
         <button style={{ ...btnStyle, background: wireframe ? 'rgba(128,128,128,0.25)' : 'transparent' }} onClick={toggleWireframe}>
           Wireframe
         </button>
+        <button
+          style={btnStyle}
+          onClick={() => {
+            const next: ViewerLightingMode = lightMode === 'auto' ? 'studio' : lightMode === 'studio' ? 'scene' : 'auto'
+            setLightMode(next)
+            viewerRef.current?.setLightingMode(next)
+          }}
+          title="Lighting rig: Auto (honor GLB lights + soft IBL fill) · Studio (calibrated 3-point rig) · Scene (authored GLB lights only)"
+        >
+          Light: {lightMode}
+        </button>
+        <button
+          style={{ ...btnStyle, background: shadows ? C.activeBg : 'transparent' }}
+          onClick={() => {
+            const next = !shadows
+            setShadows(next)
+            viewerRef.current?.setShadows(next)
+          }}
+          title="Toggle soft shadow maps & ground contact shadow"
+        >
+          Shadows
+        </button>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 1 }} title="Viewer exposure (EV)">
+          <button
+            style={{ ...btnStyle, padding: '2px 5px' }}
+            onClick={() => {
+              const next = Math.max(-2.5, +(exposureEv - 0.25).toFixed(2))
+              setExposureEv(next)
+              viewerRef.current?.setExposureEv(next)
+            }}
+          >
+            −
+          </button>
+          <button
+            style={{ ...btnStyle, padding: '2px 5px', fontFamily: 'monospace' }}
+            onClick={() => {
+              setExposureEv(0)
+              viewerRef.current?.setExposureEv(0)
+            }}
+            title="Click to reset exposure to 0.0 EV"
+          >
+            {exposureEv >= 0 ? `+${exposureEv.toFixed(1)}` : exposureEv.toFixed(1)} EV
+          </button>
+          <button
+            style={{ ...btnStyle, padding: '2px 5px' }}
+            onClick={() => {
+              const next = Math.min(2.5, +(exposureEv + 0.25).toFixed(2))
+              setExposureEv(next)
+              viewerRef.current?.setExposureEv(next)
+            }}
+          >
+            +
+          </button>
+        </div>
         <button
           style={btnStyle}
           onClick={() => viewerRef.current?.resetView()}
