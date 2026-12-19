@@ -78,14 +78,14 @@
                 dsh-kitbox (kitbox_stash_current, kitbox_save, kitbox_fork, kitbox_load, kitbox_list, kitbox_get) for storing, forking variants/poses, and reloading reusable Musterstück assets one at a time,
                 dsh-plinth (plinth_scatter, plinth_compose) for deterministic multi-asset scene staging and collision-free assembly,
                 dsh-wright (wright_brief, wright_posture) to keep the compaction-proof SceneBrief aligned,
-                and read_image for inspecting canonical stills.
+                and sprue_pilot (backed by the local VLM on :8082) for visual inspection of canonical stills.
                 Russian Doll Craft Doctrine:
                 (1) Structure every model as named groups-within-groups (scene -> sub-assemblies -> parts).
                 (2) Write one `def` per doll returning `s3d.group(...)`.
                 (3) Put root `def scene():` first as the zero-arg entry function.
                 (4) Build each doll at its own local origin and position it with `s3d.at(...)` — never bake world coordinates into geometry.
                 (5) Work in real-world z-up millimetres (diameters, not radii) and call `sprue_api` before guessing any Sand3D verb, kwarg, material preset, or face name.
-                Verify geometry first via numeric world bboxes returned by builds, use sprue_preview for visual silhouette checks, build scenes in focused passes (3 to 8 assets per turn), and never attempt shell commands or direct .dsh/ file writes.
+                Verify geometry first via numeric world bboxes returned by builds, use sprue_pilot for visual silhouette, lighting, and anomaly checks (never read_image), build scenes in focused passes (3 to 8 assets per turn), and never attempt shell commands or direct .dsh/ file writes.
                 Always reply in the user's prompt language.
               complete: true
               includeRuntimeContext: false
@@ -95,7 +95,7 @@
             name: '@deepseek-ai/dsh-tool-fs'
             config:
               read: false
-              readImage: true
+              readImage: false
               write: false
               edit: false
               applyPatch: false
