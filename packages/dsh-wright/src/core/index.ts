@@ -9,3 +9,22 @@ export {
   type SceneBrief,
   type StudioMode,
 } from './brief.ts'
+export {
+  HorizonStore,
+  MAX_HORIZON_DONE,
+  MAX_HORIZON_NEXT,
+  createEmptyHorizon,
+  hasPendingWork,
+  isHorizonEmpty,
+  parseBeatInput,
+  renderHorizonDelta,
+  sanitizeKey,
+  type BeatGate,
+  type HorizonAwaitingHuman,
+  type HorizonBeat,
+  type HorizonBlocked,
+  type HorizonDoneItem,
+  type HorizonInFlight,
+  type ProductionHorizon,
+  type SceneResumePointer,
+} from './horizon.ts'

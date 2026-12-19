@@ -39530,6 +39530,13 @@ void main() {
         <button id="wk-comp-mute" style="padding:2px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">Mute (finish slow)</button>
       </div>
 
+      <!-- Optional Production Horizon Strip (shown only when active chat has horizon or scene has resumable beats) -->
+      <div id="wk-horizon-bar" style="display:none;align-items:center;gap:8px;padding:4px 10px;background:#191c22;border-bottom:1px solid #2b303c;font-size:11px;">
+        <span id="wk-horizon-text" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
+        <button id="wk-horizon-approve" style="display:none;margin-left:auto;padding:2px 8px;border-radius:4px;border:1px solid #d4a14c;background:rgba(212,161,76,0.22);color:#d4a14c;cursor:pointer;font-size:11px;font-weight:600;">\u2713 Approve Dailies</button>
+        <button id="wk-horizon-resume" style="display:none;margin-left:auto;padding:2px 8px;border-radius:4px;border:1px solid #5ea3d0;background:rgba(94,163,208,0.16);color:#9ed0f0;cursor:pointer;font-size:11px;font-weight:600;">Resume Horizon</button>
+      </div>
+
       <!-- Main Body: 3D Stage + Optional Structured Logic Sidebar -->
       <div style="display:flex;flex:1 1 0;min-height:0;overflow:hidden;">
         <div id="wk-stage" style="position:relative;flex:1 1 0;min-width:0;min-height:0;">
@@ -39576,6 +39583,12 @@ void main() {
     const compText = document.getElementById("wk-comp-text");
     const compApplyBtn = document.getElementById("wk-comp-apply");
     const compMuteBtn = document.getElementById("wk-comp-mute");
+    const horizonBar = document.getElementById("wk-horizon-bar");
+    const horizonText = document.getElementById("wk-horizon-text");
+    const horizonApproveBtn = document.getElementById("wk-horizon-approve");
+    const horizonResumeBtn = document.getElementById("wk-horizon-resume");
+    let lastWrightSessionId = null;
+    let lastWrightResumeScene = null;
     const drawerEl = document.getElementById("wk-drawer");
     const drawerBody = document.getElementById("wk-drawer-body");
     const structBtn = document.getElementById("wk-struct-btn");
@@ -39855,6 +39868,47 @@ void main() {
       compBar.style.display = "none";
       showToast("Muted slow-scene reminders for this scene");
     };
+    horizonApproveBtn.onclick = async () => {
+      horizonApproveBtn.disabled = true;
+      try {
+        const res = await fetch("/api/wright/horizon/approve", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ sessionId: lastWrightSessionId ?? void 0 })
+        });
+        const data = await res.json();
+        if (data.ok) {
+          showToast("Dailies gate approved");
+          void poll();
+        } else {
+          showToast(data.error ?? "Approve failed");
+        }
+      } finally {
+        horizonApproveBtn.disabled = false;
+      }
+    };
+    horizonResumeBtn.onclick = async () => {
+      horizonResumeBtn.disabled = true;
+      try {
+        const res = await fetch("/api/wright/horizon/resume", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            sessionId: lastWrightSessionId ?? void 0,
+            scene: lastWrightResumeScene ?? lastPayload?.scene ?? void 0
+          })
+        });
+        const data = await res.json();
+        if (data.ok) {
+          showToast("Resumed scene horizon into active chat");
+          void poll();
+        } else {
+          showToast(data.error ?? "Resume failed");
+        }
+      } finally {
+        horizonResumeBtn.disabled = false;
+      }
+    };
     playBtn.onclick = () => stage.setPlaying(!playing);
     scrubEl.oninput = () => stage.seek(Number(scrubEl.value));
     loopBtn.onclick = () => {
@@ -39928,10 +39982,11 @@ void main() {
         const q = new URLSearchParams({ client: "live" });
         if (!followAgent && pinnedScene) q.set("scene", pinnedScene);
         if (!followAgent && pinnedReel) q.set("reel", pinnedReel);
-        const [reelRes, scenesRes, sprueRes] = await Promise.all([
+        const [reelRes, scenesRes, sprueRes, wrightRes] = await Promise.all([
           fetch(`/api/reel/state?${q.toString()}`, { cache: "no-store" }),
           fetch("/api/sprue/scenes", { cache: "no-store" }).catch(() => null),
-          fetch("/api/sprue/state", { cache: "no-store" }).catch(() => null)
+          fetch("/api/sprue/state", { cache: "no-store" }).catch(() => null),
+          fetch("/api/wright/state", { cache: "no-store" }).catch(() => null)
         ]);
         if (!reelRes.ok || seq !== pollSeq) return;
         const payload = await reelRes.json();
@@ -39958,6 +40013,44 @@ void main() {
             compText.textContent = `\u26A0 ${adv.meshCount ?? sp.partCount} meshes (${adv.tier}) \u2014 viewport may slow`;
           } else {
             compBar.style.display = "none";
+          }
+        }
+        if (wrightRes && wrightRes.ok) {
+          const wr = await wrightRes.json();
+          lastWrightSessionId = wr.activeSessionId ?? null;
+          lastWrightResumeScene = wr.sceneResume?.sceneId ?? null;
+          if (wr.ok && wr.horizon) {
+            const h = wr.horizon;
+            const phasePrefix = h.phase ? `${h.phase} \xB7 ` : "";
+            const mismatch = h.linkedScene && h.linkedScene !== payload.scene ? ` (horizon: ${h.linkedScene})` : "";
+            horizonBar.style.display = "flex";
+            horizonResumeBtn.style.display = "none";
+            if (h.awaitingHuman) {
+              horizonBar.style.background = "rgba(212,161,76,0.16)";
+              horizonText.textContent = `${phasePrefix}\u23F8 Dailies Gate: ${h.awaitingHuman.summary}${mismatch}`;
+              horizonApproveBtn.style.display = "inline-block";
+            } else if (h.blocked) {
+              horizonBar.style.background = "rgba(220,80,80,0.16)";
+              horizonText.textContent = `${phasePrefix}\u26D4 Blocked: ${h.blocked.reason}${mismatch}`;
+              horizonApproveBtn.style.display = "none";
+            } else if (h.inFlight) {
+              horizonBar.style.background = "#191c22";
+              const nextN = h.next?.length ? ` \xB7 Next ${h.next.length}` : "";
+              horizonText.textContent = `${phasePrefix}\u25B6 [${h.inFlight.gate}] ${h.inFlight.summary}${nextN}${mismatch}`;
+              horizonApproveBtn.style.display = "none";
+            } else {
+              horizonBar.style.background = "#191c22";
+              horizonText.textContent = `${phasePrefix}Horizon \xB7 ${h.next?.length ?? 0} queued${mismatch}`;
+              horizonApproveBtn.style.display = "none";
+            }
+          } else if (wr.ok && wr.sceneResume) {
+            horizonBar.style.display = "flex";
+            horizonBar.style.background = "#191c22";
+            horizonText.textContent = `Resume "${wr.sceneResume.sceneId}" horizon (${wr.sceneResume.pendingCount} beat${wr.sceneResume.pendingCount === 1 ? "" : "s"})`;
+            horizonApproveBtn.style.display = "none";
+            horizonResumeBtn.style.display = "inline-block";
+          } else {
+            horizonBar.style.display = "none";
           }
         }
         if (payload.lastActivity) {

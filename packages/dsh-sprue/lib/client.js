@@ -36287,7 +36287,14 @@ function SpruePane() {
       if (!res.ok) return;
       const data = await res.json();
       if (data.ok && data.brief) {
-        const next = { brief: data.brief, activeScene: data.activeScene ?? null, compass: data.compass };
+        const next = {
+          brief: data.brief,
+          activeScene: data.activeScene ?? null,
+          activeSessionId: data.activeSessionId ?? null,
+          compass: data.compass,
+          horizon: data.horizon ?? null,
+          sceneResume: data.sceneResume ?? null
+        };
         setWright((prev) => prev !== null && JSON.stringify(prev) === JSON.stringify(next) ? prev : next);
       }
     } catch {
@@ -36367,7 +36374,12 @@ function SpruePane() {
         if (data.ok === false) {
           setError(data.error ?? "failed to update posture");
         } else if (data.brief) {
-          setWright({ brief: data.brief, activeScene: data.activeScene ?? null, compass: data.compass });
+          setWright((prev) => ({
+            ...prev,
+            brief: data.brief,
+            activeScene: data.activeScene ?? null,
+            compass: data.compass
+          }));
           setStatus(`posture: ${data.brief.mode}${data.brief.lockedBy === "human" ? " (pinned)" : " (auto)"}`);
         }
       } catch (err) {
@@ -36377,6 +36389,35 @@ function SpruePane() {
       }
     },
     []
+  );
+  const doHorizonAction = (0, import_react.useCallback)(
+    async (action) => {
+      setBusy("wright");
+      setError(null);
+      try {
+        const path = action === "approve" ? "/api/wright/horizon/approve" : "/api/wright/horizon/resume";
+        const res = await fetch(path, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            sessionId: wright?.activeSessionId ?? void 0,
+            scene: wright?.sceneResume?.sceneId ?? state?.activeScene ?? void 0
+          })
+        });
+        const data = await res.json();
+        if (data.ok === false) {
+          setError(data.error ?? `horizon ${action} failed`);
+        } else {
+          setStatus(action === "approve" ? "dailies gate approved" : "resumed scene horizon into active chat");
+          await fetchWright();
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusy(null);
+      }
+    },
+    [fetchWright, state?.activeScene, wright?.activeSessionId, wright?.sceneResume?.sceneId]
   );
   const doSceneAction = (0, import_react.useCallback)(
     async (action, scene) => {
@@ -36621,6 +36662,86 @@ function SpruePane() {
                 }
               )
             ]
+          }
+        ),
+        (wright?.horizon || wright?.sceneResume) && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          "div",
+          {
+            style: {
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              padding: "4px 8px",
+              borderBottom: C.border,
+              background: wright.horizon?.awaitingHuman ? "rgba(212, 161, 76, 0.14)" : wright.horizon?.blocked ? "rgba(220, 80, 80, 0.12)" : "transparent",
+              fontSize: 11,
+              flexWrap: "wrap"
+            },
+            children: wright.horizon ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+              wright.horizon.phase && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { style: { fontWeight: 600, opacity: 0.85 }, children: wright.horizon.phase }),
+              wright.horizon.awaitingHuman ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
+                "\u23F8 Dailies: ",
+                wright.horizon.awaitingHuman.summary
+              ] }) : wright.horizon.blocked ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
+                "\u26D4 Blocked: ",
+                wright.horizon.blocked.reason
+              ] }) : wright.horizon.inFlight ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
+                "\u25B6 [",
+                wright.horizon.inFlight.gate,
+                "] ",
+                wright.horizon.inFlight.summary
+              ] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { style: { color: C.textSecondary }, children: [
+                "Horizon idle",
+                wright.horizon.next.length > 0 ? ` \xB7 ${wright.horizon.next.length} queued` : ""
+              ] }),
+              wright.horizon.next.length > 0 && wright.horizon.inFlight && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { style: { color: C.textSecondary }, children: [
+                "\xB7 Next: ",
+                wright.horizon.next.length
+              ] }),
+              wright.horizon.linkedScene && state?.activeScene && wright.horizon.linkedScene !== state.activeScene && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+                "span",
+                {
+                  style: { color: C.textSecondary, fontSize: 10 },
+                  title: `Horizon linked to "${wright.horizon.linkedScene}" while stage shows "${state.activeScene}"`,
+                  children: [
+                    "(horizon: ",
+                    wright.horizon.linkedScene,
+                    ")"
+                  ]
+                }
+              ),
+              wright.horizon.awaitingHuman && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                "button",
+                {
+                  style: { ...btnStyle, marginLeft: "auto", fontSize: 10, padding: "2px 7px" },
+                  disabled: busy !== null,
+                  onClick: () => void doHorizonAction("approve"),
+                  title: "Approve this dailies beat so the agent may proceed to the next beat",
+                  children: "\u2713 Approve Dailies"
+                }
+              )
+            ] }) : wright.sceneResume && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { style: { color: C.textSecondary }, children: [
+                'Resume "',
+                wright.sceneResume.sceneId,
+                '" horizon (',
+                wright.sceneResume.pendingCount,
+                " beat",
+                wright.sceneResume.pendingCount === 1 ? "" : "s",
+                wright.sceneResume.awaitingHuman ? " \xB7 dailies" : "",
+                ")?"
+              ] }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                "button",
+                {
+                  style: { ...btnStyle, marginLeft: "auto", fontSize: 10, padding: "2px 7px" },
+                  disabled: busy !== null,
+                  onClick: () => void doHorizonAction("resume"),
+                  title: "Adopt unfinished beats from this scene's last chat into the active chat",
+                  children: "Resume"
+                }
+              )
+            ] })
           }
         ),
         state?.compressionAdvisory && state.compressionAdvisory.tier !== "none" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(

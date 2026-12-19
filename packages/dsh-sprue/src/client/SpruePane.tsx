@@ -55,6 +55,27 @@ interface KitboxAsset {
 
 type StudioMode = 'plan' | 'build' | 'review'
 
+interface WrightHorizon {
+  sessionId: string
+  rev: number
+  phase: string
+  linkedScene: string | null
+  inFlight: { id: string; summary: string; gate: 'auto' | 'dailies'; since: string } | null
+  next: Array<{ id: string; summary: string; gate: 'auto' | 'dailies' }>
+  awaitingHuman: { beatId: string; summary: string; receipt?: string; since: string } | null
+  blocked: { reason: string; since: string } | null
+}
+
+interface WrightSceneResume {
+  sceneId: string
+  lastSessionId: string
+  phase: string
+  inFlightSummary: string | null
+  nextCount: number
+  pendingCount: number
+  awaitingHuman: boolean
+}
+
 interface WrightState {
   brief: {
     mode: StudioMode
@@ -63,7 +84,10 @@ interface WrightState {
     scale?: string
   }
   activeScene?: string | null
+  activeSessionId?: string | null
   compass?: string
+  horizon?: WrightHorizon | null
+  sceneResume?: WrightSceneResume | null
 }
 
 interface SprueState {
@@ -508,9 +532,24 @@ export function SpruePane(): React.JSX.Element {
     try {
       const res = await fetch('/api/wright/state', { cache: 'no-store' })
       if (!res.ok) return
-      const data = (await res.json()) as { ok?: boolean; brief?: WrightState['brief']; activeScene?: string | null; compass?: string }
+      const data = (await res.json()) as {
+        ok?: boolean
+        brief?: WrightState['brief']
+        activeScene?: string | null
+        activeSessionId?: string | null
+        compass?: string
+        horizon?: WrightHorizon | null
+        sceneResume?: WrightSceneResume | null
+      }
       if (data.ok && data.brief) {
-        const next: WrightState = { brief: data.brief, activeScene: data.activeScene ?? null, compass: data.compass }
+        const next: WrightState = {
+          brief: data.brief,
+          activeScene: data.activeScene ?? null,
+          activeSessionId: data.activeSessionId ?? null,
+          compass: data.compass,
+          horizon: data.horizon ?? null,
+          sceneResume: data.sceneResume ?? null,
+        }
         setWright((prev) => (prev !== null && JSON.stringify(prev) === JSON.stringify(next) ? prev : next))
       }
     } catch {
@@ -603,7 +642,12 @@ export function SpruePane(): React.JSX.Element {
         if (data.ok === false) {
           setError(data.error ?? 'failed to update posture')
         } else if (data.brief) {
-          setWright({ brief: data.brief, activeScene: data.activeScene ?? null, compass: data.compass })
+          setWright((prev) => ({
+            ...prev,
+            brief: data.brief!,
+            activeScene: data.activeScene ?? null,
+            compass: data.compass,
+          }))
           setStatus(`posture: ${data.brief.mode}${data.brief.lockedBy === 'human' ? ' (pinned)' : ' (auto)'}`)
         }
       } catch (err) {
@@ -613,6 +657,36 @@ export function SpruePane(): React.JSX.Element {
       }
     },
     [],
+  )
+
+  const doHorizonAction = useCallback(
+    async (action: 'approve' | 'resume') => {
+      setBusy('wright')
+      setError(null)
+      try {
+        const path = action === 'approve' ? '/api/wright/horizon/approve' : '/api/wright/horizon/resume'
+        const res = await fetch(path, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: wright?.activeSessionId ?? undefined,
+            scene: wright?.sceneResume?.sceneId ?? state?.activeScene ?? undefined,
+          }),
+        })
+        const data = (await res.json()) as { ok?: boolean; error?: string }
+        if (data.ok === false) {
+          setError(data.error ?? `horizon ${action} failed`)
+        } else {
+          setStatus(action === 'approve' ? 'dailies gate approved' : 'resumed scene horizon into active chat')
+          await fetchWright()
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err))
+      } finally {
+        setBusy(null)
+      }
+    },
+    [fetchWright, state?.activeScene, wright?.activeSessionId, wright?.sceneResume?.sceneId],
   )
 
   const doSceneAction = useCallback(
@@ -857,6 +931,88 @@ export function SpruePane(): React.JSX.Element {
           </div>
         )}
       </div>
+
+      {/* Compact Production Horizon Strip (shown only when chat has active horizon or scene has resumable beats) */}
+      {(wright?.horizon || wright?.sceneResume) && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            padding: '4px 8px',
+            borderBottom: C.border,
+            background: wright.horizon?.awaitingHuman
+              ? 'rgba(212, 161, 76, 0.14)'
+              : wright.horizon?.blocked
+                ? 'rgba(220, 80, 80, 0.12)'
+                : 'transparent',
+            fontSize: 11,
+            flexWrap: 'wrap',
+          }}
+        >
+          {wright.horizon ? (
+            <>
+              {wright.horizon.phase && (
+                <span style={{ fontWeight: 600, opacity: 0.85 }}>{wright.horizon.phase}</span>
+              )}
+              {wright.horizon.awaitingHuman ? (
+                <span>⏸ Dailies: {wright.horizon.awaitingHuman.summary}</span>
+              ) : wright.horizon.blocked ? (
+                <span>⛔ Blocked: {wright.horizon.blocked.reason}</span>
+              ) : wright.horizon.inFlight ? (
+                <span>
+                  ▶ [{wright.horizon.inFlight.gate}] {wright.horizon.inFlight.summary}
+                </span>
+              ) : (
+                <span style={{ color: C.textSecondary }}>
+                  Horizon idle{wright.horizon.next.length > 0 ? ` · ${wright.horizon.next.length} queued` : ''}
+                </span>
+              )}
+              {wright.horizon.next.length > 0 && wright.horizon.inFlight && (
+                <span style={{ color: C.textSecondary }}>
+                  · Next: {wright.horizon.next.length}
+                </span>
+              )}
+              {wright.horizon.linkedScene && state?.activeScene && wright.horizon.linkedScene !== state.activeScene && (
+                <span
+                  style={{ color: C.textSecondary, fontSize: 10 }}
+                  title={`Horizon linked to "${wright.horizon.linkedScene}" while stage shows "${state.activeScene}"`}
+                >
+                  (horizon: {wright.horizon.linkedScene})
+                </span>
+              )}
+              {wright.horizon.awaitingHuman && (
+                <button
+                  style={{ ...btnStyle, marginLeft: 'auto', fontSize: 10, padding: '2px 7px' }}
+                  disabled={busy !== null}
+                  onClick={() => void doHorizonAction('approve')}
+                  title="Approve this dailies beat so the agent may proceed to the next beat"
+                >
+                  ✓ Approve Dailies
+                </button>
+              )}
+            </>
+          ) : (
+            wright.sceneResume && (
+              <>
+                <span style={{ color: C.textSecondary }}>
+                  Resume "{wright.sceneResume.sceneId}" horizon ({wright.sceneResume.pendingCount} beat
+                  {wright.sceneResume.pendingCount === 1 ? '' : 's'}
+                  {wright.sceneResume.awaitingHuman ? ' · dailies' : ''})?
+                </span>
+                <button
+                  style={{ ...btnStyle, marginLeft: 'auto', fontSize: 10, padding: '2px 7px' }}
+                  disabled={busy !== null}
+                  onClick={() => void doHorizonAction('resume')}
+                  title="Adopt unfinished beats from this scene's last chat into the active chat"
+                >
+                  Resume
+                </button>
+              </>
+            )
+          )}
+        </div>
+      )}
 
       {/* Escalating Compression Advisory Strip (never auto-runs; user can compress in 1 click or mute to finish slowly) */}
       {state?.compressionAdvisory && state.compressionAdvisory.tier !== 'none' && (
