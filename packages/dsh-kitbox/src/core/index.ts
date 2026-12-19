@@ -3,6 +3,7 @@ export {
   extractTopLevelDefs,
   normalizeSlug,
   resolveEntryDef,
+  validateKitboxSource,
   type KitboxAssetMeta,
   type KitboxBboxMm,
   type KitboxIndex,

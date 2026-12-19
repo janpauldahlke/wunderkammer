@@ -390,6 +390,7 @@ export {
   KitboxStore,
   extractTopLevelDefs,
   normalizeSlug,
-  resolveEntryDef
+  resolveEntryDef,
+  validateKitboxSource
 };
 //# sourceMappingURL=core.mjs.map

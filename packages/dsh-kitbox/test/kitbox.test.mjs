@@ -208,3 +208,73 @@ test('kitbox_save rejects banned imports and gives actionable def <slug>(): cont
   assert.equal(rawRes.ok, false)
   assert.match(rawRes.error, /frozen imported mesh/i)
 })
+
+test('kitbox_save(source=...) runs headless sprue.compileCheck gate before saving and stamps real bboxMm', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kitbox-compile-gate-'))
+  dirs.push(dir)
+  const tools = []
+  let compileCalls = 0
+  hostMod.apply(
+    {
+      provide: () => {},
+      effect: (fn) => fn(),
+      tools: { register: (t) => { tools.push(t); return () => {} } },
+      webServer: { register: () => () => {} },
+      sprue: {
+        load: async () => ({ ok: false, error: 'empty' }),
+        state: async () => ({ hasBuild: false, totalBboxMm: null }),
+        compileCheck: async (src) => {
+          compileCalls++
+          if (src.includes('bad_kwarg')) {
+            return { ok: false, stage: 'exec', error: 'TypeError: unexpected keyword argument bad_kwarg', line: 4, def: 'lantern', buildMs: 42 }
+          }
+          return {
+            ok: true,
+            partCount: 3,
+            totalBboxMm: { min: [-120, -120, 0], max: [120, 120, 380] },
+            buildMs: 55,
+          }
+        },
+      },
+    },
+    { storeDir: dir },
+  )
+
+  const save = tools.find((t) => t.name === 'kitbox_save')
+  const get = tools.find((t) => t.name === 'kitbox_get')
+
+  // 1. Static guard short-circuits before compileCheck is called
+  const bannedRes = await save.execute({
+    slug: 'evil_lamp',
+    source: 'import os\ndef evil_lamp():\n    return None\n',
+  })
+  assert.equal(bannedRes.ok, false)
+  assert.match(bannedRes.error, /forbidden module "os"/)
+  assert.equal(compileCalls, 0)
+
+  // 2. Broken Sand3D fails compile gate and is NOT persisted to Kitbox
+  const badRes = await save.execute({
+    slug: 'lantern',
+    source: 'import sand3d as s3d\ndef lantern():\n    return s3d.box("body", 240, 240, 380, bad_kwarg=1)\n',
+  })
+  assert.equal(badRes.ok, false)
+  assert.equal(badRes.compiled, false)
+  assert.equal(badRes.line, 4)
+  assert.equal(badRes.def, 'lantern')
+  assert.match(badRes.error, /bad_kwarg/)
+  assert.equal(compileCalls, 1)
+  const missing = await get.execute({ slug: 'lantern' })
+  assert.equal(missing.ok, false)
+
+  // 3. Valid Sand3D passes compile gate and persists real bboxMm
+  const okRes = await save.execute({
+    slug: 'lantern',
+    source: 'import sand3d as s3d\ndef lantern():\n    return s3d.box("body", 240, 240, 380)\n',
+    tags: ['street'],
+  })
+  assert.equal(okRes.ok, true)
+  assert.equal(okRes.compiled, true)
+  assert.equal(okRes.partCount, 3)
+  assert.deepEqual(okRes.asset.bboxMm, { min: [-120, -120, 0], max: [120, 120, 380] })
+  assert.equal(compileCalls, 2)
+})

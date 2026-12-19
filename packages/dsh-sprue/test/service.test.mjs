@@ -966,3 +966,58 @@ test('Sprint C: save_as hardlinks GLB, storageStats reports bytes, sweepBuildCac
   assert.ok(existsSync(join(cfg.storeDir, 'snap_v1', 'program.py')), 'program.py preserved')
   assert.ok(existsSync(join(cfg.storeDir, 'snap_v1', 'revs', 'rev-001.py')), 'revs preserved')
 })
+
+test('compileCheck validates Sand3D headlessly without mutating live stage and reuses buildCache', async () => {
+  const cfg = makeCfg()
+  let compileCount = 0
+  const compiler = {
+    kind: 'local-python',
+    compile: async (src) => {
+      compileCount++
+      if (src.includes('BROKEN')) {
+        return {
+          receipt: { ok: false, stage: 'exec', error: 'NameError: BROKEN', line: 3, def: 'lamp', ms: { total: 19 } },
+          glb: null,
+          parts: [],
+          totalBboxMm: null,
+        }
+      }
+      return {
+        receipt: { ok: true, stage: 'done', ms: { total: 33 } },
+        glb: new Uint8Array(FIXTURE_GLB),
+        parts: [{ name: 'lamp', bboxMm: { min: [-50, -50, 0], max: [50, 50, 200] } }],
+        totalBboxMm: { min: [-50, -50, 0], max: [50, 50, 200] },
+      }
+    },
+    renderViews: async () => ({ ok: true, views: [] }),
+    exportMesh: async () => ({ ok: true }),
+    health: async () => ({ kind: 'local-python', available: true }),
+  }
+  const svc = new SprueService(cfg, { compiler })
+
+  // Failure returns structured error without touching live stage
+  const bad = await svc.compileCheck('import sand3d as s3d\ndef lamp():\n    return BROKEN\n')
+  assert.equal(bad.ok, false)
+  assert.equal(bad.stage, 'exec')
+  assert.equal(bad.line, 3)
+  assert.equal(bad.def, 'lamp')
+  assert.match(bad.error, /BROKEN/)
+
+  // Success returns real bboxMm + partCount and populates buildCache (second call is 0 ms cache hit)
+  const goodSrc = 'import sand3d as s3d\ndef lamp():\n    return s3d.box("lamp", 100, 100, 200)\n'
+  const ok1 = await svc.compileCheck(goodSrc)
+  assert.equal(ok1.ok, true)
+  assert.equal(ok1.partCount, 1)
+  assert.deepEqual(ok1.totalBboxMm, { min: [-50, -50, 0], max: [50, 50, 200] })
+  assert.equal(compileCount, 2)
+
+  const ok2 = await svc.compileCheck(goodSrc)
+  assert.equal(ok2.ok, true)
+  assert.equal(ok2.buildMs, 0)
+  assert.equal(compileCount, 2)
+
+  // Live stage remains completely untouched (no program.py / no build)
+  const st = await svc.state()
+  assert.equal(st.hasBuild, false)
+  assert.equal(st.rev, 0)
+})

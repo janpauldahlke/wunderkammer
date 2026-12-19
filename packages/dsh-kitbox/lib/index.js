@@ -511,11 +511,47 @@ function apply(ctx, rawConfig) {
       execute: (args) => guard("kitbox_save", async () => {
         const explicitSource = typeof args.source === "string" && args.source.trim().length > 0 ? args.source : null;
         if (explicitSource) {
+          const slug = normalizeSlug(String(args.slug ?? ""));
+          validateKitboxSource(slug, explicitSource);
+          if (!resolveEntryDef(explicitSource)) {
+            throw new Error(
+              `kitbox: asset "${slug}" has no top-level def \u2014 wrap the Sand3D geometry in a zero-arg \`def ${slug}():\` (or \`def scene():\`) returning \`s3d.group(...)\``
+            );
+          }
+          let compiled = false;
+          let bboxMm = null;
+          let partCount;
+          let buildMs;
+          let warnings;
+          if (spruePeer && typeof spruePeer.compileCheck === "function") {
+            const check = await spruePeer.compileCheck(explicitSource);
+            if (!check?.ok) {
+              return {
+                ok: false,
+                compiled: false,
+                stage: check?.stage ?? "compile",
+                error: check?.error ?? "Sand3D compile check failed \u2014 fix the script and retry kitbox_save",
+                ...check?.line !== void 0 ? { line: check.line } : {},
+                ...check?.def !== void 0 ? { def: check.def } : {},
+                ...check?.buildMs !== void 0 ? { buildMs: check.buildMs } : {}
+              };
+            }
+            compiled = true;
+            bboxMm = check.totalBboxMm ?? null;
+            partCount = check.partCount;
+            buildMs = check.buildMs;
+            warnings = check.warnings;
+          }
           return {
             ok: true,
+            compiled,
+            ...partCount !== void 0 ? { partCount } : {},
+            ...buildMs !== void 0 ? { buildMs } : {},
+            ...warnings && warnings.length > 0 ? { warnings } : {},
             asset: await store.save({
-              slug: String(args.slug ?? ""),
+              slug,
               source: explicitSource,
+              ...compiled ? { bboxMm } : {},
               ...Array.isArray(args.tags) ? { tags: args.tags.map(String) } : {},
               ...typeof args.notes === "string" ? { notes: args.notes } : {}
             })

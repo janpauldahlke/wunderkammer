@@ -3448,6 +3448,51 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
     };
   }
   // ----------------------------------------------------------------- build
+  /**
+   * Headless Sand3D compile check for `dsh-kitbox` (`kitbox_save(source=...)`).
+   * Compiles in an isolated temp dir (or remote HTTP compiler) WITHOUT acquiring
+   * the stage write lock or touching `program.py`, `rev`, or `asset.glb`, so
+   * parallel subagents can self-verify Sand3D syntax + real `bboxMm` concurrently.
+   */
+  async compileCheck(source) {
+    const key = programKey(source);
+    const cached = this.buildCache.get(key);
+    let parts;
+    let totalBboxMm;
+    let buildMs;
+    if (cached) {
+      parts = cached.parts;
+      totalBboxMm = cached.totalBboxMm;
+      buildMs = 0;
+    } else {
+      const t0 = Date.now();
+      const result = await this.compiler.compile(source);
+      if (!result.receipt.ok) {
+        return {
+          ok: false,
+          stage: result.receipt.stage,
+          error: result.receipt.error,
+          ...result.receipt.line !== void 0 ? { line: result.receipt.line } : {},
+          ...result.receipt.def !== void 0 ? { def: result.receipt.def } : {},
+          buildMs: result.receipt.ms?.total ?? Date.now() - t0
+        };
+      }
+      parts = result.parts;
+      totalBboxMm = result.totalBboxMm;
+      buildMs = result.receipt.ms?.total ?? Date.now() - t0;
+      if (result.glb) {
+        this.buildCache.set(key, { glb: result.glb, parts, totalBboxMm });
+      }
+    }
+    const warnings = lintRussianDollStructure(source, parts);
+    return {
+      ok: true,
+      partCount: parts.length,
+      totalBboxMm,
+      buildMs,
+      ...warnings.length > 0 ? { warnings } : {}
+    };
+  }
   async build() {
     return this.withWriteLock(async () => {
       const store = await this.ensure();
