@@ -929,3 +929,40 @@ test('L1+L2: empty load() message is accurate and remove() resets pilotShots', a
   assert.equal(empty.ok, false)
   assert.match(empty.error, /no program yet/)
 })
+
+test('Sprint C: save_as hardlinks GLB, storageStats reports bytes, sweepBuildCache is lossless', async () => {
+  const cfg = makeCfg()
+  const { spawnFn } = makeSpawn()
+  const svc = new SprueService(cfg, { spawnFn, fetchImpl: makeFetch(PROGRAM) })
+  await svc.generate({ prompt: 'base' })
+  const snap = await svc.saveSceneAs('snap_v1', 'checkpoint')
+  assert.equal(snap.ok, true)
+  assert.equal(snap.hasBuild, true)
+
+  // Hardlink dedup: same inode for active and snapshot build/asset.glb
+  const { statSync, existsSync } = await import('node:fs')
+  const activeGlb = join(cfg.storeDir, 'current', 'build', 'asset.glb')
+  const snapGlb = join(cfg.storeDir, 'snap_v1', 'build', 'asset.glb')
+  assert.equal(statSync(activeGlb).ino, statSync(snapGlb).ino, 'save_as should hardlink asset.glb')
+
+  // Storage telemetry
+  const stats = await svc.storageStats()
+  assert.equal(stats.sceneCount, 2)
+  assert.ok(stats.buildBytes > 0)
+  assert.ok(stats.sourceBytes > 0)
+
+  // Lossless sweep: clears inactive snap_v1 build/, preserves active scene & snap_v1 program.py/revs/
+  const dry = await svc.sweepBuildCache({ olderThanDays: 0, dryRun: true })
+  assert.equal(dry.ok, true)
+  assert.equal(dry.sweptScenes, 1)
+  assert.ok(existsSync(snapGlb), 'dryRun must not delete files')
+
+  const swept = await svc.sweepBuildCache({ olderThanDays: 0 })
+  assert.equal(swept.ok, true)
+  assert.equal(swept.sweptScenes, 1)
+  assert.ok(swept.freedBytes > 0)
+  assert.ok(existsSync(activeGlb), 'active scene GLB must never be swept')
+  assert.ok(!existsSync(snapGlb), 'inactive scene GLB should be swept')
+  assert.ok(existsSync(join(cfg.storeDir, 'snap_v1', 'program.py')), 'program.py preserved')
+  assert.ok(existsSync(join(cfg.storeDir, 'snap_v1', 'revs', 'rev-001.py')), 'revs preserved')
+})

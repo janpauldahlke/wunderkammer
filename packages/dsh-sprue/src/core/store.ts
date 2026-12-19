@@ -10,7 +10,7 @@
  * pointer via the stacks — never via `rev - 1` file arithmetic, which
  * ping-ponged between the last two states on repeated undo.
  */
-import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { link, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 let tmpSeq = 0
@@ -214,6 +214,34 @@ export class ProgramStore {
     const path = join(this.dir, 'build', name)
     await atomicWriteFile(path, data)
     return path
+  }
+
+  /**
+   * Hardlink a build asset from another scene store (zero extra disk bytes on
+   * `save_as` snapshots); falls back to copy if cross-device. Returns true when
+   * the asset existed and was linked/copied.
+   */
+  async linkBuildFileFrom(sourceStore: ProgramStore, name: string): Promise<boolean> {
+    const src = join(sourceStore.dir, 'build', name)
+    try {
+      await stat(src)
+    } catch {
+      return false
+    }
+    await mkdir(join(this.dir, 'build'), { recursive: true })
+    const dst = join(this.dir, 'build', name)
+    const tmp = `${dst}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`
+    try {
+      await link(src, tmp)
+      await rename(tmp, dst)
+      return true
+    } catch {
+      await rm(tmp, { force: true }).catch(() => undefined)
+      const data = await sourceStore.readBuildFile(name)
+      if (!data) return false
+      await this.writeBuildFile(name, data)
+      return true
+    }
   }
 
   async readBuild(): Promise<Uint8Array | null> {

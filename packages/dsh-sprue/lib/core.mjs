@@ -797,7 +797,7 @@ function createHttpCompilerBackend(cfg) {
 }
 
 // src/core/store.ts
-import { mkdir as mkdir2, readFile as readFile3, readdir, rename, rm as rm2, stat, writeFile as writeFile3 } from "node:fs/promises";
+import { link, mkdir as mkdir2, readFile as readFile3, readdir, rename, rm as rm2, stat, writeFile as writeFile3 } from "node:fs/promises";
 import { join as join3 } from "node:path";
 var tmpSeq = 0;
 async function atomicWriteFile(path, data) {
@@ -958,6 +958,33 @@ var ProgramStore = class {
     const path = join3(this.dir, "build", name);
     await atomicWriteFile(path, data);
     return path;
+  }
+  /**
+   * Hardlink a build asset from another scene store (zero extra disk bytes on
+   * `save_as` snapshots); falls back to copy if cross-device. Returns true when
+   * the asset existed and was linked/copied.
+   */
+  async linkBuildFileFrom(sourceStore, name) {
+    const src = join3(sourceStore.dir, "build", name);
+    try {
+      await stat(src);
+    } catch {
+      return false;
+    }
+    await mkdir2(join3(this.dir, "build"), { recursive: true });
+    const dst = join3(this.dir, "build", name);
+    const tmp = `${dst}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
+    try {
+      await link(src, tmp);
+      await rename(tmp, dst);
+      return true;
+    } catch {
+      await rm2(tmp, { force: true }).catch(() => void 0);
+      const data = await sourceStore.readBuildFile(name);
+      if (!data) return false;
+      await this.writeBuildFile(name, data);
+      return true;
+    }
   }
   async readBuild() {
     return this.readBuildFile("asset.glb");

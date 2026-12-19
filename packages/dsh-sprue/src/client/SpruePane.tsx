@@ -747,6 +747,28 @@ export function SpruePane(): React.JSX.Element {
         >
           Clear
         </button>
+        <button
+          style={btnStyle}
+          disabled={busy !== null}
+          onClick={() => {
+            void runAction(
+              'scene',
+              async () => {
+                const res = await fetch('/api/sprue/scene', {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({ action: 'sweep_cache', olderThanDays: 0 }),
+                })
+                return (await res.json()) as { ok?: boolean; error?: string; sweptScenes?: number; freedMb?: number }
+              },
+              (r) =>
+                `cache swept: ${(r as { sweptScenes?: number }).sweptScenes ?? 0} inactive scenes · ${(r as { freedMb?: number }).freedMb ?? 0} MB freed (program.py & revs preserved)`,
+            )
+          }}
+          title="Lossless .dsh cache cleanup: remove regenerable GLB/stills from inactive scenes (preserves all program.py & revs/)"
+        >
+          Clean Cache
+        </button>
 
         {/* Live Wright SceneBrief / Posture pill (Plan | Build | Review + Pinned lock) */}
         {wright && (

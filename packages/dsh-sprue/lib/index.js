@@ -1094,7 +1094,7 @@ function createHttpCompilerBackend(cfg) {
 }
 
 // src/core/store.ts
-import { mkdir as mkdir2, readFile as readFile3, readdir, rename, rm as rm2, stat, writeFile as writeFile3 } from "node:fs/promises";
+import { link, mkdir as mkdir2, readFile as readFile3, readdir, rename, rm as rm2, stat, writeFile as writeFile3 } from "node:fs/promises";
 import { join as join4 } from "node:path";
 var tmpSeq = 0;
 async function atomicWriteFile(path, data) {
@@ -1255,6 +1255,33 @@ var ProgramStore = class {
     const path = join4(this.dir, "build", name2);
     await atomicWriteFile(path, data);
     return path;
+  }
+  /**
+   * Hardlink a build asset from another scene store (zero extra disk bytes on
+   * `save_as` snapshots); falls back to copy if cross-device. Returns true when
+   * the asset existed and was linked/copied.
+   */
+  async linkBuildFileFrom(sourceStore, name2) {
+    const src = join4(sourceStore.dir, "build", name2);
+    try {
+      await stat(src);
+    } catch {
+      return false;
+    }
+    await mkdir2(join4(this.dir, "build"), { recursive: true });
+    const dst = join4(this.dir, "build", name2);
+    const tmp = `${dst}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
+    try {
+      await link(src, tmp);
+      await rename(tmp, dst);
+      return true;
+    } catch {
+      await rm2(tmp, { force: true }).catch(() => void 0);
+      const data = await sourceStore.readBuildFile(name2);
+      if (!data) return false;
+      await this.writeBuildFile(name2, data);
+      return true;
+    }
   }
   async readBuild() {
     return this.readBuildFile("asset.glb");
@@ -2132,12 +2159,14 @@ var SprueService = class {
       }
     }
     const compilerHealth = await this.compiler.health({ probe: opts?.probeProviders });
+    const storage = await this.storageStats().catch(() => null);
     return {
       ok: true,
       plugin: PLUGIN_NAME,
       version: PLUGIN_VERSION,
       activeScene: this.modelId,
       store: storeInfo,
+      ...storage ? { storage } : {},
       compiler: compilerHealth,
       sidecar: {
         pythonBin: this.cfg.pythonBin,
@@ -2936,10 +2965,8 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
         return { ok: false, activeScene: this.modelId, stage: "store", error: msg(err) };
       }
       const rev = await target.saveProgram(current.source, note ?? `saved from ${fromScene}`);
-      const glb = await curStore.readBuildFile("asset.glb");
-      if (glb) await target.writeBuildFile("asset.glb", glb);
-      const stl = !glb ? await curStore.readBuildFile("asset.stl") : null;
-      if (stl) await target.writeBuildFile("asset.stl", stl);
+      const hasGlb = await target.linkBuildFileFrom(curStore, "asset.glb");
+      const hasStl = !hasGlb ? await target.linkBuildFileFrom(curStore, "asset.stl") : false;
       const switched = opts?.switchTo === true;
       if (switched) {
         this.modelId = id;
@@ -2955,7 +2982,146 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
         activeScene: this.modelId,
         switched,
         rev,
-        hasBuild: Boolean(glb || stl)
+        hasBuild: Boolean(hasGlb || hasStl)
+      };
+    });
+  }
+  /**
+   * Storage telemetry for `<storeDir>`: reports scene count, total bytes,
+   * regenerable cache bytes (GLB/STL builds + PNG stills), source bytes
+   * (`program.py` + `revs/`), and the 5 largest scenes.
+   */
+  async storageStats() {
+    let entries;
+    try {
+      entries = await readdir2(this.cfg.storeDir, { withFileTypes: true });
+    } catch {
+      return { sceneCount: 0, totalBytes: 0, buildBytes: 0, stillsBytes: 0, sourceBytes: 0, topScenes: [] };
+    }
+    let sceneCount = 0;
+    let totalBytes = 0;
+    let buildBytes = 0;
+    let stillsBytes = 0;
+    let sourceBytes = 0;
+    const perScene = [];
+    const sumDir = async (dir) => {
+      let acc = 0;
+      try {
+        const items = await readdir2(dir, { withFileTypes: true });
+        for (const it of items) {
+          if (!it.isFile()) continue;
+          try {
+            acc += (await stat2(join5(dir, it.name))).size;
+          } catch {
+          }
+        }
+      } catch {
+      }
+      return acc;
+    };
+    for (const ent of entries) {
+      if (!ent.isDirectory() || ent.name.startsWith(".")) continue;
+      sceneCount++;
+      const dir = join5(this.cfg.storeDir, ent.name);
+      const b = await sumDir(join5(dir, "build"));
+      const s = await sumDir(join5(dir, "stills"));
+      const r = await sumDir(join5(dir, "revs"));
+      let rootSz = 0;
+      for (const f of ["program.py", "meta.json"]) {
+        try {
+          rootSz += (await stat2(join5(dir, f))).size;
+        } catch {
+        }
+      }
+      const tot = b + s + r + rootSz;
+      buildBytes += b;
+      stillsBytes += s;
+      sourceBytes += r + rootSz;
+      totalBytes += tot;
+      perScene.push({ id: ent.name, totalBytes: tot, buildBytes: b });
+    }
+    perScene.sort((a, b) => b.totalBytes - a.totalBytes);
+    return {
+      sceneCount,
+      totalBytes,
+      buildBytes,
+      stillsBytes,
+      sourceBytes,
+      topScenes: perScene.slice(0, 5)
+    };
+  }
+  /**
+   * Lossless `.dsh` leaf cache hygiene: removes regenerable `build/*.glb`,
+   * `build/*.stl`, and `stills/*.png` from INACTIVE scenes older than
+   * `olderThanDays` (default 3; pass 0 for all inactive scenes) while
+   * preserving 100% of `program.py`, `revs/`, and `meta.json`.
+   */
+  async sweepBuildCache(opts) {
+    return this.withWriteLock(async () => {
+      await this.ensure();
+      const olderThanDays = typeof opts?.olderThanDays === "number" && Number.isFinite(opts.olderThanDays) && opts.olderThanDays >= 0 ? opts.olderThanDays : 3;
+      const dryRun = opts?.dryRun === true;
+      const cutoffMs = Date.now() - olderThanDays * 864e5;
+      let entries;
+      try {
+        entries = await readdir2(this.cfg.storeDir, { withFileTypes: true });
+      } catch {
+        return { ok: true, activeScene: this.modelId, sweptScenes: 0, freedBytes: 0, dryRun };
+      }
+      let sweptScenes = 0;
+      let freedBytes = 0;
+      const sweptIds = [];
+      for (const ent of entries) {
+        if (!ent.isDirectory() || ent.name.startsWith(".") || ent.name === this.modelId) continue;
+        const dir = join5(this.cfg.storeDir, ent.name);
+        let updatedMs = 0;
+        try {
+          const meta = JSON.parse(await readFile4(join5(dir, "meta.json"), "utf8"));
+          const parsed = Date.parse(meta.updatedAt ?? "");
+          updatedMs = Number.isFinite(parsed) ? parsed : (await stat2(dir)).mtimeMs;
+        } catch {
+          try {
+            updatedMs = (await stat2(dir)).mtimeMs;
+          } catch {
+            continue;
+          }
+        }
+        if (olderThanDays > 0 && updatedMs > cutoffMs) continue;
+        let sceneFreed = 0;
+        for (const sub of ["build", "stills"]) {
+          const subDir = join5(dir, sub);
+          let files;
+          try {
+            files = await readdir2(subDir, { withFileTypes: true });
+          } catch {
+            continue;
+          }
+          for (const f of files) {
+            if (!f.isFile()) continue;
+            const p = join5(subDir, f.name);
+            try {
+              const sz = (await stat2(p)).size;
+              if (!dryRun) await rm3(p, { force: true });
+              sceneFreed += sz;
+            } catch {
+            }
+          }
+        }
+        if (sceneFreed > 0) {
+          sweptScenes++;
+          freedBytes += sceneFreed;
+          sweptIds.push(ent.name);
+        }
+      }
+      return {
+        ok: true,
+        activeScene: this.modelId,
+        olderThanDays,
+        dryRun,
+        sweptScenes,
+        freedBytes,
+        freedMb: +(freedBytes / (1024 * 1024)).toFixed(2),
+        sweptIds: sweptIds.slice(0, 20)
       };
     });
   }
@@ -3343,14 +3509,14 @@ function buildToolDefs(service, observer) {
     // ── Catalog 2: [sprue · store] — Store & IO (scene lifecycle, persistence & disk exchange) ──
     {
       name: "sprue_scene",
-      description: "[sprue \xB7 store] Manage named workbench scenes: list all scenes, create a fresh empty scene (new), switch to another scene (switch), snapshot the current scene under a new name (save_as \u2014 snapshots and STAYS on the active scene by default; set switchTo=true to switch), or clear the active stage (clear). Shared with the human UI scene switcher.",
+      description: "[sprue \xB7 store] Manage named workbench scenes: list all scenes, create a fresh empty scene (new), switch to another scene (switch), snapshot the current scene under a new name (save_as \u2014 snapshots and STAYS on the active scene by default; set switchTo=true to switch), clear the active stage (clear), or sweep regenerable build/stills caches from inactive scenes (sweep_cache \u2014 lossless, preserves all program.py and revs/). Shared with the human UI scene switcher.",
       parameters: {
         type: "object",
         additionalProperties: false,
         properties: {
           action: {
             type: "string",
-            enum: ["list", "new", "switch", "save_as", "clear"],
+            enum: ["list", "new", "switch", "save_as", "clear", "sweep_cache"],
             description: "Scene operation to perform."
           },
           scene: {
@@ -3368,6 +3534,14 @@ function buildToolDefs(service, observer) {
           expectedScene: {
             type: "string",
             description: "Optional active-scene guard for clear/save_as; refuses if active scene changed."
+          },
+          olderThanDays: {
+            type: "number",
+            description: "For sweep_cache: prune inactive scene build/stills older than N days (default 3; 0 = all inactive scenes)."
+          },
+          dryRun: {
+            type: "boolean",
+            description: "For sweep_cache: preview bytes to be freed without deleting."
           }
         },
         required: ["action"]
@@ -3379,6 +3553,12 @@ function buildToolDefs(service, observer) {
         const expectedScene = strOpt(args.expectedScene);
         if (action === "list") return service.listScenes();
         if (action === "clear") return service.clearScene({ expectedScene });
+        if (action === "sweep_cache") {
+          return service.sweepBuildCache({
+            olderThanDays: typeof args.olderThanDays === "number" ? args.olderThanDays : void 0,
+            dryRun: args.dryRun === true
+          });
+        }
         if (!scene) return { ok: false, stage: "store", error: `scene slug is required for action "${action}"` };
         if (action === "new") return service.newScene(scene);
         if (action === "switch") return service.switchScene(scene);
@@ -3680,6 +3860,11 @@ function buildRouteDefs(service, cfg, observer) {
         let out;
         if (action === "clear") {
           out = await service.clearScene({ expectedScene });
+        } else if (action === "sweep_cache") {
+          out = await service.sweepBuildCache({
+            olderThanDays: typeof body.olderThanDays === "number" ? body.olderThanDays : void 0,
+            dryRun: body.dryRun === true
+          });
         } else if (!scene) {
           out = { ok: false, stage: "store", error: "scene slug is required" };
         } else if (action === "new") {

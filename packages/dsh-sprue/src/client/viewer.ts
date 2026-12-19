@@ -62,6 +62,9 @@ export class SprueViewer {
   private shadowsEnabled = true
   private exposureEv = 0
   private lastBbox: THREE.Box3 | null = null
+  private totalTris = 0
+  private baseDpr = 1
+  private interactiveDprActive = false
   private rafId = 0
   // Render-on-demand (M6.3): the rAF chain runs only while the user is
   // interacting or the damping tail is still settling; otherwise the viewer
@@ -93,9 +96,13 @@ export class SprueViewer {
   // ~0.1% per event = "dead zoom" on large scenes) and subtle (5%/notch).
   // We drive the dolly ourselves with a device-normalized step instead.
   private onWheel: (ev: WheelEvent) => void
-  // M8a hover state: subtle part emissive + crease-clamped coplanar face overlay
+  // M8a hover state: O(1) lazy material clone on only the active hovered/selected
+  // mesh so shared GLTF materials stay shared across 1,000+ part scenes.
   private selectedMesh: THREE.Mesh | null = null
   private hoveredMesh: THREE.Mesh | null = null
+  private activeEmissiveMeshes = new Set<THREE.Mesh>()
+  private origMaterials = new WeakMap<THREE.Mesh, THREE.Material | THREE.Material[]>()
+  private clonedEmissiveMats = new WeakMap<THREE.Mesh, THREE.Material | THREE.Material[]>()
   private baseEmissive = new WeakMap<THREE.Material, number>()
   private hoverOverlay: THREE.Mesh | null = null
   private hoverOverlayMat: THREE.MeshBasicMaterial
@@ -120,7 +127,8 @@ export class SprueViewer {
     this.onPick = onPick ?? null
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: 'high-performance' })
-    this.renderer.setPixelRatio(Math.min(globalThis.devicePixelRatio ?? 1, 2))
+    this.baseDpr = Math.min(globalThis.devicePixelRatio ?? 1, 2)
+    this.renderer.setPixelRatio(this.baseDpr)
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping
     this.renderer.toneMappingExposure = 1.0
     this.renderer.outputColorSpace = THREE.SRGBColorSpace
@@ -247,6 +255,16 @@ export class SprueViewer {
     this.lastLoopTime = now
     const keyMoved = this.applyKeyboardMove(dt)
     const moved = this.controls.update() || keyMoved
+    // Dynamic interaction DPR: keep 1M-3.5M tri scenes fluid while orbiting/flying,
+    // then snap back to crisp baseDpr on the settled frame.
+    const wantFastDpr = (this.interacting || this.pressedKeys.size > 0) && this.totalTris > 250_000
+    if (wantFastDpr && !this.interactiveDprActive) {
+      this.interactiveDprActive = true
+      this.renderer.setPixelRatio(this.totalTris > 1_000_000 ? 0.75 : 1.0)
+    } else if (!wantFastDpr && this.interactiveDprActive && !moved) {
+      this.interactiveDprActive = false
+      this.renderer.setPixelRatio(this.baseDpr)
+    }
     this.renderer.render(this.scene, this.camera)
     if (moved) {
       this.idleFrames = 0
@@ -255,6 +273,11 @@ export class SprueViewer {
     }
     this.idleFrames += 1
     if (!this.interacting && this.pressedKeys.size === 0 && this.idleFrames > 4) {
+      if (this.interactiveDprActive) {
+        this.interactiveDprActive = false
+        this.renderer.setPixelRatio(this.baseDpr)
+        this.renderer.render(this.scene, this.camera)
+      }
       this.loopActive = false
       return
     }
@@ -419,11 +442,11 @@ export class SprueViewer {
   private setModel(root: THREE.Object3D, kind: 'glb' | 'stl'): void {
     this.clearModel()
     this.sceneLights = []
-    // M2: snapshot each material's authored emissive (e.g. sun sphere) and
-    // decouple shared GLTF materials so hover/selection never bleeds or wipes
-    // authored glow on clear. Also collect authored GLB punctual lights and
-    // enable shadows on opaque meshes.
-    const seenMats = new Set<THREE.Material>()
+    this.totalTris = 0
+    // Keep shared GLTF materials intact (never clone per-mesh on load — cloning
+    // turns 4 shared materials into 889+ shader state switches on large scenes).
+    // Snapshot authored emissives once; hover/selection lazily clones only the
+    // single active mesh on demand.
     root.traverse((obj) => {
       const l = obj as THREE.Light
       if (l.isLight) {
@@ -442,17 +465,18 @@ export class SprueViewer {
       }
       const m = obj as THREE.Mesh
       if (!m.isMesh || !m.material) return
-      const isolate = (mat: THREE.Material): THREE.Material => {
-        const own = seenMats.has(mat) ? mat.clone() : mat
-        seenMats.add(own)
-        const std = own as THREE.MeshStandardMaterial
-        if (std.emissive && !this.baseEmissive.has(own)) {
-          this.baseEmissive.set(own, std.emissive.getHex())
+      const idx = m.geometry?.getIndex()
+      const pos = m.geometry?.getAttribute('position')
+      if (idx) this.totalTris += Math.floor(idx.count / 3)
+      else if (pos) this.totalTris += Math.floor(pos.count / 3)
+      const mats = Array.isArray(m.material) ? m.material : [m.material]
+      for (const mat of mats) {
+        const std = mat as THREE.MeshStandardMaterial
+        if (std.emissive && !this.baseEmissive.has(mat)) {
+          this.baseEmissive.set(mat, std.emissive.getHex())
         }
-        return own
       }
-      m.material = Array.isArray(m.material) ? m.material.map(isolate) : isolate(m.material)
-      const firstMat = Array.isArray(m.material) ? m.material[0] : m.material
+      const firstMat = mats[0]
       const phys = firstMat as THREE.MeshPhysicalMaterial | undefined
       const isTransparent = Boolean(firstMat?.transparent || (phys && phys.transmission > 0.15))
       m.castShadow = !isTransparent
@@ -635,14 +659,22 @@ export class SprueViewer {
   private clearModel(): void {
     this.clearHover()
     this.selectedMesh = null
+    this.restoreActiveEmissives()
+    const disposedMats = new Set<THREE.Material>()
     this.modelRoot.traverse((obj) => {
       const mesh = obj as THREE.Mesh
       if (mesh.geometry) mesh.geometry.dispose()
       const mat = mesh.material as THREE.Material | THREE.Material[] | undefined
-      if (Array.isArray(mat)) mat.forEach((m) => m.dispose())
-      else if (mat) mat.dispose()
+      const list = Array.isArray(mat) ? mat : mat ? [mat] : []
+      for (const m of list) {
+        if (!disposedMats.has(m)) {
+          disposedMats.add(m)
+          m.dispose()
+        }
+      }
     })
     this.modelRoot.clear()
+    this.totalTris = 0
   }
 
   /** Remove the floor grid (if any) and free its GPU resources. */
@@ -811,7 +843,16 @@ export class SprueViewer {
   // ------------------------------------------------------- M8a hover overlay
 
   private scheduleHover(ev: PointerEvent): void {
-    if (this.disposed || this.interacting || this.pressedKeys.size > 0 || this.modelRoot.children.length === 0) return
+    // Skip continuous pointermove raycasting on mega-scenes (>600k tris); click picking still works.
+    if (
+      this.disposed ||
+      this.interacting ||
+      this.pressedKeys.size > 0 ||
+      this.modelRoot.children.length === 0 ||
+      this.totalTris > 600_000
+    ) {
+      return
+    }
     this.pendingHoverEv = ev
     if (this.hoverRafId) return
     this.hoverRafId = requestAnimationFrame(() => {
@@ -914,24 +955,45 @@ export class SprueViewer {
     return null
   }
 
-  private applyEmissive(): void {
-    this.modelRoot.traverse((obj) => {
-      const m = obj as THREE.Mesh
-      if (!m.isMesh) return
-      const mats = Array.isArray(m.material) ? m.material : [m.material]
-      const override =
-        this.selectedMesh && m === this.selectedMesh
-          ? HIGHLIGHT_EMISSIVE
-          : this.hoveredMesh && m === this.hoveredMesh
-            ? HOVER_EMISSIVE
-            : null
-      for (const mat of mats) {
-        const std = mat as THREE.MeshStandardMaterial
-        if (std.emissive) {
-          std.emissive.setHex(override !== null ? override : (this.baseEmissive.get(mat) ?? 0x000000))
-        }
+  private restoreActiveEmissives(): void {
+    for (const m of this.activeEmissiveMeshes) {
+      const orig = this.origMaterials.get(m)
+      if (orig) m.material = orig
+      const cloned = this.clonedEmissiveMats.get(m)
+      if (cloned) {
+        const list = Array.isArray(cloned) ? cloned : [cloned]
+        for (const c of list) c.dispose()
+        this.clonedEmissiveMats.delete(m)
       }
-    })
+    }
+    this.activeEmissiveMeshes.clear()
+  }
+
+  /** O(1) hover/selection emissive: touches only the 1–2 active meshes instead of walking the full scene. */
+  private applyEmissive(): void {
+    this.restoreActiveEmissives()
+    const targets: Array<{ mesh: THREE.Mesh; hex: number }> = []
+    if (this.hoveredMesh && this.hoveredMesh !== this.selectedMesh) {
+      targets.push({ mesh: this.hoveredMesh, hex: HOVER_EMISSIVE })
+    }
+    if (this.selectedMesh) {
+      targets.push({ mesh: this.selectedMesh, hex: HIGHLIGHT_EMISSIVE })
+    }
+    for (const { mesh, hex } of targets) {
+      if (!mesh.material) continue
+      if (!this.origMaterials.has(mesh)) this.origMaterials.set(mesh, mesh.material)
+      const orig = this.origMaterials.get(mesh)!
+      const cloneOne = (mat: THREE.Material): THREE.Material => {
+        const c = mat.clone()
+        const std = c as THREE.MeshStandardMaterial
+        if (std.emissive) std.emissive.setHex(hex)
+        return c
+      }
+      const next = Array.isArray(orig) ? orig.map(cloneOne) : cloneOne(orig)
+      this.clonedEmissiveMats.set(mesh, next)
+      mesh.material = next
+      this.activeEmissiveMeshes.add(mesh)
+    }
   }
 
   /** Emissive-highlight the selected mesh (or clear when null). */

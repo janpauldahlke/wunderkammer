@@ -35039,6 +35039,9 @@ var SprueViewer = class _SprueViewer {
   shadowsEnabled = true;
   exposureEv = 0;
   lastBbox = null;
+  totalTris = 0;
+  baseDpr = 1;
+  interactiveDprActive = false;
   rafId = 0;
   // Render-on-demand (M6.3): the rAF chain runs only while the user is
   // interacting or the damping tail is still settling; otherwise the viewer
@@ -35070,9 +35073,13 @@ var SprueViewer = class _SprueViewer {
   // ~0.1% per event = "dead zoom" on large scenes) and subtle (5%/notch).
   // We drive the dolly ourselves with a device-normalized step instead.
   onWheel;
-  // M8a hover state: subtle part emissive + crease-clamped coplanar face overlay
+  // M8a hover state: O(1) lazy material clone on only the active hovered/selected
+  // mesh so shared GLTF materials stay shared across 1,000+ part scenes.
   selectedMesh = null;
   hoveredMesh = null;
+  activeEmissiveMeshes = /* @__PURE__ */ new Set();
+  origMaterials = /* @__PURE__ */ new WeakMap();
+  clonedEmissiveMats = /* @__PURE__ */ new WeakMap();
   baseEmissive = /* @__PURE__ */ new WeakMap();
   hoverOverlay = null;
   hoverOverlayMat;
@@ -35095,7 +35102,8 @@ var SprueViewer = class _SprueViewer {
     this.container = container;
     this.onPick = onPick ?? null;
     this.renderer = new WebGLRenderer({ antialias: true, alpha: false, powerPreference: "high-performance" });
-    this.renderer.setPixelRatio(Math.min(globalThis.devicePixelRatio ?? 1, 2));
+    this.baseDpr = Math.min(globalThis.devicePixelRatio ?? 1, 2);
+    this.renderer.setPixelRatio(this.baseDpr);
     this.renderer.toneMapping = ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1;
     this.renderer.outputColorSpace = SRGBColorSpace;
@@ -35198,6 +35206,14 @@ var SprueViewer = class _SprueViewer {
     this.lastLoopTime = now;
     const keyMoved = this.applyKeyboardMove(dt);
     const moved = this.controls.update() || keyMoved;
+    const wantFastDpr = (this.interacting || this.pressedKeys.size > 0) && this.totalTris > 25e4;
+    if (wantFastDpr && !this.interactiveDprActive) {
+      this.interactiveDprActive = true;
+      this.renderer.setPixelRatio(this.totalTris > 1e6 ? 0.75 : 1);
+    } else if (!wantFastDpr && this.interactiveDprActive && !moved) {
+      this.interactiveDprActive = false;
+      this.renderer.setPixelRatio(this.baseDpr);
+    }
     this.renderer.render(this.scene, this.camera);
     if (moved) {
       this.idleFrames = 0;
@@ -35206,6 +35222,11 @@ var SprueViewer = class _SprueViewer {
     }
     this.idleFrames += 1;
     if (!this.interacting && this.pressedKeys.size === 0 && this.idleFrames > 4) {
+      if (this.interactiveDprActive) {
+        this.interactiveDprActive = false;
+        this.renderer.setPixelRatio(this.baseDpr);
+        this.renderer.render(this.scene, this.camera);
+      }
       this.loopActive = false;
       return;
     }
@@ -35353,7 +35374,7 @@ var SprueViewer = class _SprueViewer {
   setModel(root, kind) {
     this.clearModel();
     this.sceneLights = [];
-    const seenMats = /* @__PURE__ */ new Set();
+    this.totalTris = 0;
     root.traverse((obj) => {
       const l = obj;
       if (l.isLight) {
@@ -35373,17 +35394,18 @@ var SprueViewer = class _SprueViewer {
       }
       const m = obj;
       if (!m.isMesh || !m.material) return;
-      const isolate = (mat) => {
-        const own = seenMats.has(mat) ? mat.clone() : mat;
-        seenMats.add(own);
-        const std = own;
-        if (std.emissive && !this.baseEmissive.has(own)) {
-          this.baseEmissive.set(own, std.emissive.getHex());
+      const idx = m.geometry?.getIndex();
+      const pos = m.geometry?.getAttribute("position");
+      if (idx) this.totalTris += Math.floor(idx.count / 3);
+      else if (pos) this.totalTris += Math.floor(pos.count / 3);
+      const mats = Array.isArray(m.material) ? m.material : [m.material];
+      for (const mat of mats) {
+        const std = mat;
+        if (std.emissive && !this.baseEmissive.has(mat)) {
+          this.baseEmissive.set(mat, std.emissive.getHex());
         }
-        return own;
-      };
-      m.material = Array.isArray(m.material) ? m.material.map(isolate) : isolate(m.material);
-      const firstMat = Array.isArray(m.material) ? m.material[0] : m.material;
+      }
+      const firstMat = mats[0];
       const phys = firstMat;
       const isTransparent = Boolean(firstMat?.transparent || phys && phys.transmission > 0.15);
       m.castShadow = !isTransparent;
@@ -35544,14 +35566,22 @@ var SprueViewer = class _SprueViewer {
   clearModel() {
     this.clearHover();
     this.selectedMesh = null;
+    this.restoreActiveEmissives();
+    const disposedMats = /* @__PURE__ */ new Set();
     this.modelRoot.traverse((obj) => {
       const mesh = obj;
       if (mesh.geometry) mesh.geometry.dispose();
       const mat = mesh.material;
-      if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
-      else if (mat) mat.dispose();
+      const list = Array.isArray(mat) ? mat : mat ? [mat] : [];
+      for (const m of list) {
+        if (!disposedMats.has(m)) {
+          disposedMats.add(m);
+          m.dispose();
+        }
+      }
     });
     this.modelRoot.clear();
+    this.totalTris = 0;
   }
   /** Remove the floor grid (if any) and free its GPU resources. */
   removeGrid() {
@@ -35702,7 +35732,9 @@ var SprueViewer = class _SprueViewer {
   }
   // ------------------------------------------------------- M8a hover overlay
   scheduleHover(ev) {
-    if (this.disposed || this.interacting || this.pressedKeys.size > 0 || this.modelRoot.children.length === 0) return;
+    if (this.disposed || this.interacting || this.pressedKeys.size > 0 || this.modelRoot.children.length === 0 || this.totalTris > 6e5) {
+      return;
+    }
     this.pendingHoverEv = ev;
     if (this.hoverRafId) return;
     this.hoverRafId = requestAnimationFrame(() => {
@@ -35797,19 +35829,44 @@ var SprueViewer = class _SprueViewer {
     }
     return null;
   }
-  applyEmissive() {
-    this.modelRoot.traverse((obj) => {
-      const m = obj;
-      if (!m.isMesh) return;
-      const mats = Array.isArray(m.material) ? m.material : [m.material];
-      const override = this.selectedMesh && m === this.selectedMesh ? HIGHLIGHT_EMISSIVE : this.hoveredMesh && m === this.hoveredMesh ? HOVER_EMISSIVE : null;
-      for (const mat of mats) {
-        const std = mat;
-        if (std.emissive) {
-          std.emissive.setHex(override !== null ? override : this.baseEmissive.get(mat) ?? 0);
-        }
+  restoreActiveEmissives() {
+    for (const m of this.activeEmissiveMeshes) {
+      const orig = this.origMaterials.get(m);
+      if (orig) m.material = orig;
+      const cloned = this.clonedEmissiveMats.get(m);
+      if (cloned) {
+        const list = Array.isArray(cloned) ? cloned : [cloned];
+        for (const c of list) c.dispose();
+        this.clonedEmissiveMats.delete(m);
       }
-    });
+    }
+    this.activeEmissiveMeshes.clear();
+  }
+  /** O(1) hover/selection emissive: touches only the 1–2 active meshes instead of walking the full scene. */
+  applyEmissive() {
+    this.restoreActiveEmissives();
+    const targets = [];
+    if (this.hoveredMesh && this.hoveredMesh !== this.selectedMesh) {
+      targets.push({ mesh: this.hoveredMesh, hex: HOVER_EMISSIVE });
+    }
+    if (this.selectedMesh) {
+      targets.push({ mesh: this.selectedMesh, hex: HIGHLIGHT_EMISSIVE });
+    }
+    for (const { mesh, hex } of targets) {
+      if (!mesh.material) continue;
+      if (!this.origMaterials.has(mesh)) this.origMaterials.set(mesh, mesh.material);
+      const orig = this.origMaterials.get(mesh);
+      const cloneOne = (mat) => {
+        const c = mat.clone();
+        const std = c;
+        if (std.emissive) std.emissive.setHex(hex);
+        return c;
+      };
+      const next = Array.isArray(orig) ? orig.map(cloneOne) : cloneOne(orig);
+      this.clonedEmissiveMats.set(mesh, next);
+      mesh.material = next;
+      this.activeEmissiveMeshes.add(mesh);
+    }
   }
   /** Emissive-highlight the selected mesh (or clear when null). */
   highlight(mesh) {
@@ -36459,6 +36516,29 @@ function SpruePane() {
                   },
                   title: "Clear the active scene stage",
                   children: "Clear"
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                "button",
+                {
+                  style: btnStyle,
+                  disabled: busy !== null,
+                  onClick: () => {
+                    void runAction(
+                      "scene",
+                      async () => {
+                        const res = await fetch("/api/sprue/scene", {
+                          method: "POST",
+                          headers: { "content-type": "application/json" },
+                          body: JSON.stringify({ action: "sweep_cache", olderThanDays: 0 })
+                        });
+                        return await res.json();
+                      },
+                      (r) => `cache swept: ${r.sweptScenes ?? 0} inactive scenes \xB7 ${r.freedMb ?? 0} MB freed (program.py & revs preserved)`
+                    );
+                  },
+                  title: "Lossless .dsh cache cleanup: remove regenerable GLB/stills from inactive scenes (preserves all program.py & revs/)",
+                  children: "Clean Cache"
                 }
               ),
               wright && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
