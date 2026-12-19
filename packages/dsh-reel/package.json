@@ -1,7 +1,7 @@
 {
   "name": "dsh-reel",
-  "version": "0.1.0",
-  "description": "Live diorama choreography & cinematography layer for Wunderkammer Studio: declarative reel.json, Three.js AnimationMixer playback, Free Orbit / Director Cut player, and 10 ms collision & sightline linting.",
+  "version": "0.2.0",
+  "description": "Live diorama choreography & cinematography layer for Wunderkammer Studio: declarative reel.json, keyframe tracks, coupled partner frames, FK linting, Three.js AnimationMixer playback, and headless Blender contact-sheet + VLM preview.",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -13,6 +13,7 @@
   },
   "files": [
     "lib",
+    "sidecar",
     "cordis.patch.yml",
     "README.md",
     "LICENSE"

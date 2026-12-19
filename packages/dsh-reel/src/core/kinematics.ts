@@ -1,38 +1,75 @@
 /**
  * Pure deterministic kinematics for dsh-reel (Sand3D z-up millimetres).
  *
- * Shared by both the 10 ms Node linter (reel_check) and the browser Three.js
- * player (ReelStage) so collision checks and 60 FPS playback agree 1:1.
+ * Shared by the 10 ms Node linter (reel_check), the headless Blender preview
+ * renderer (reel_preview), and the browser Three.js player (ReelStage) so
+ * collision checks, contact sheets, and 60 FPS playback agree 1:1.
+ *
+ * v0.2 upgrades:
+ * - Full top-down Forward Kinematics (FK) 4x4 matrix propagation from root actors
+ *   down through s3d_joint child chains (zero ghost collisions at rest poses).
+ * - Absolute spline `move.waypoints` ([[t, x, y, z, rz?], ...], Catmull-Rom / smoothstep / linear).
+ * - `pose` keyframe arrays (`keys: [[t, deg], ...]`) & rhythmic `wave` oscillation (sine/cosine/triangle).
+ * - Whole-body `pose_frame` presets (`frames` array or grouped scalar/window cues).
+ * - Coupled partner frame (`couple_orbit` / `couple`) with shared moving/spinning virtual pivot,
+ *   supported lifts/dips, and hand-link metadata.
+ * - Full rigid `attach` (translation + rotation around parent pivot).
+ * - Ground-clamp & active `footContact` floor-pinning across articulated subtrees.
  */
 import {
   nz,
   type AxisName,
   type BboxMm,
+  type CastJoint,
   type EaseKind,
+  type HandLinkSpec,
+  type InterpKind,
+  type MoveWaypoint,
+  type PoseKey,
   type ReelCue,
   type ReelSpec,
   type Vec3,
+  type WaveKind,
+  type WaypointAnchor,
 } from '../shared/types.ts'
 import type { ParsedActorNode, ParsedGlbHierarchy } from './cast.ts'
 
+export type Mat4 = number[]
+
 export interface ActorPose {
   name: string
-  /** Translation offset in Sand3D z-up mm relative to rest pose. */
+  /** Top-level root actor path (for intra-character collision skipping). */
+  rootPath: string
+  /** Local translation offset in Sand3D z-up mm relative to rest pose. */
   offsetMm: Vec3
-  /** Euler rotation in degrees around [X, Y, Z] (Sand3D z-up) about pivotMm. */
+  /** Local Euler rotation in degrees around [X, Y, Z] (Sand3D z-up) about pivotMm. */
   rotationDeg: Vec3
-  /** Pivot point in Sand3D world mm (rest pose). */
+  /** Local pivot point in Sand3D rest world mm. */
   pivotMm: Vec3
-  /** Evaluated world bbox in Sand3D mm. */
+  /** Propagated 4x4 FK world delta matrix in Sand3D mm (column-major). */
+  worldMatrix: Mat4
+  /** Evaluated FK world origin in Sand3D mm. */
+  worldOriginMm: Vec3
+  /** Evaluated FK world bbox in Sand3D mm (union of descendants for parent nodes). */
   worldBboxMm: BboxMm
-  /** Evaluated world center in Sand3D mm. */
+  /** Evaluated FK world bbox of THIS node's own mesh only (null for pure group nodes). */
+  directWorldBboxMm: BboxMm | null
+  /** Evaluated FK world center in Sand3D mm. */
   worldCenterMm: Vec3
-  /** True if any active cue moved or rotated this actor at time tS. */
+  /** True if this node or any ancestor moved/rotated at time tS. */
   moved: boolean
-  /** True if any active move cue requested groundClamp. */
+  /** True if THIS node itself had a local transform applied (for Three.js/Blender track emission). */
+  localMoved: boolean
+  /** True if any active cue requested groundClamp on this actor. */
   groundClamped: boolean
-  /** Parent actor name if currently locked by an active `attach` cue. */
+  /** True if any active cue requested strict footContact pinning on this actor. */
+  footContact: boolean
+  /** True if actor has deliberate vertical arc/lift at tS (suppresses foot-float pull-down/warn). */
+  hasVerticalLift: boolean
+  /** Parent actor path if currently locked by an active `attach` cue. */
   attachedTo: string | null
+  /** Partner root paths coupled with allowContact !== false at tS. */
+  coupledWith: string[]
 }
 
 export interface LightPose {
@@ -43,10 +80,24 @@ export interface LightPose {
   colorHex: string | null
 }
 
+export interface ActiveHandLink {
+  cueId: string
+  fromPath: string
+  toPath: string
+  maxDriftMm: number
+}
+
 export interface ReelFrame {
   tS: number
   actors: Map<string, ActorPose>
   lights: Map<string, LightPose>
+  handLinks: ActiveHandLink[]
+}
+
+const FOOT_NAME_RE = /(?:^|[_/-])(foot|feet|shoe|boot|sole|heel|toe)(?:$|[_/-]|[lr0-9])/i
+
+export function isFootNodeName(nodeName: string): boolean {
+  return FOOT_NAME_RE.test(nodeName)
 }
 
 export function applyEase(u: number, ease: EaseKind = 'in_out'): number {
@@ -74,6 +125,114 @@ export function sand3dAxisToGltf(axis: AxisName): Vec3 {
   if (axis === 'X') return [1, 0, 0]
   if (axis === 'Y') return [0, 0, -1]
   return [0, 1, 0] // Sand3D +Z = glTF +Y
+}
+
+// ------------------------------------------------------------------ 4x4 Math
+
+export function matIdentity(): Mat4 {
+  return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+}
+
+export function matMul(a: Mat4, b: Mat4): Mat4 {
+  const out = new Array<number>(16)
+  for (let c = 0; c < 4; c++) {
+    for (let r = 0; r < 4; r++) {
+      let sum = 0
+      for (let k = 0; k < 4; k++) sum += a[k * 4 + r]! * b[c * 4 + k]!
+      out[c * 4 + r] = nz(sum)
+    }
+  }
+  return out
+}
+
+function matTranslate(tx: number, ty: number, tz: number): Mat4 {
+  return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, nz(tx), nz(ty), nz(tz), 1]
+}
+
+function matRotateEulerDeg(rotDeg: Vec3): Mat4 {
+  const rx = rotDeg[0]
+  const ry = rotDeg[1]
+  const rz = rotDeg[2]
+  if (rx === 0 && ry === 0 && rz === 0) return matIdentity()
+  const rad = Math.PI / 180
+  let m = matIdentity()
+  // Order: Rz * Ry * Rx (applied to column vector: X first, then Y, then Z)
+  if (rz !== 0) {
+    const a = rz * rad
+    const c = Math.cos(a)
+    const s = Math.sin(a)
+    m = matMul(m, [c, s, 0, 0, -s, c, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
+  }
+  if (ry !== 0) {
+    const a = ry * rad
+    const c = Math.cos(a)
+    const s = Math.sin(a)
+    m = matMul(m, [c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, 0, 0, 0, 1])
+  }
+  if (rx !== 0) {
+    const a = rx * rad
+    const c = Math.cos(a)
+    const s = Math.sin(a)
+    m = matMul(m, [1, 0, 0, 0, 0, c, s, 0, 0, -s, c, 0, 0, 0, 0, 1])
+  }
+  return m
+}
+
+export function makeLocalTransformMatrix(pivot: Vec3, rotDeg: Vec3, offset: Vec3): Mat4 {
+  const hasRot = rotDeg[0] !== 0 || rotDeg[1] !== 0 || rotDeg[2] !== 0
+  const hasOff = offset[0] !== 0 || offset[1] !== 0 || offset[2] !== 0
+  if (!hasRot && !hasOff) return matIdentity()
+  if (!hasRot) return matTranslate(offset[0], offset[1], offset[2])
+  const r = matRotateEulerDeg(rotDeg)
+  // M = T(offset + pivot) * R * T(-pivot)
+  const tp = matTranslate(offset[0] + pivot[0], offset[1] + pivot[1], offset[2] + pivot[2])
+  const tm = matTranslate(-pivot[0], -pivot[1], -pivot[2])
+  return matMul(matMul(tp, r), tm)
+}
+
+export function matTransformPoint(m: Mat4, p: Vec3): Vec3 {
+  const [x, y, z] = p
+  return [
+    nz(m[0]! * x + m[4]! * y + m[8]! * z + m[12]!),
+    nz(m[1]! * x + m[5]! * y + m[9]! * z + m[13]!),
+    nz(m[2]! * x + m[6]! * y + m[10]! * z + m[14]!),
+  ]
+}
+
+function matTransformBbox(bbox: BboxMm, m: Mat4): BboxMm {
+  const xs = [bbox.min[0], bbox.max[0]]
+  const ys = [bbox.min[1], bbox.max[1]]
+  const zs = [bbox.min[2], bbox.max[2]]
+  let minX = Infinity
+  let minY = Infinity
+  let minZ = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  let maxZ = -Infinity
+  for (const x of xs) {
+    for (const y of ys) {
+      for (const z of zs) {
+        const rp = matTransformPoint(m, [x, y, z])
+        if (rp[0] < minX) minX = rp[0]
+        if (rp[1] < minY) minY = rp[1]
+        if (rp[2] < minZ) minZ = rp[2]
+        if (rp[0] > maxX) maxX = rp[0]
+        if (rp[1] > maxY) maxY = rp[1]
+        if (rp[2] > maxZ) maxZ = rp[2]
+      }
+    }
+  }
+  return {
+    min: [nz(minX), nz(minY), nz(minZ)],
+    max: [nz(maxX), nz(maxY), nz(maxZ)],
+  }
+}
+
+function unionBbox(a: BboxMm, b: BboxMm): BboxMm {
+  return {
+    min: [nz(Math.min(a.min[0], b.min[0])), nz(Math.min(a.min[1], b.min[1])), nz(Math.min(a.min[2], b.min[2]))],
+    max: [nz(Math.max(a.max[0], b.max[0])), nz(Math.max(a.max[1], b.max[1])), nz(Math.max(a.max[2], b.max[2]))],
+  }
 }
 
 function add3(a: Vec3, b: Vec3): Vec3 {
@@ -118,85 +277,301 @@ function resolvePivot(actor: ParsedActorNode, pivot: ReelCue['pivot']): Vec3 {
   return [...actor.centerMm]
 }
 
-function rotatePointEulerDeg(p: Vec3, pivot: Vec3, rotDeg: Vec3): Vec3 {
-  if (rotDeg[0] === 0 && rotDeg[1] === 0 && rotDeg[2] === 0) return p
-  let x = p[0] - pivot[0]
-  let y = p[1] - pivot[1]
-  let z = p[2] - pivot[2]
-  const rad = Math.PI / 180
-  if (rotDeg[0] !== 0) {
-    const a = rotDeg[0] * rad
-    const c = Math.cos(a)
-    const s = Math.sin(a)
-    const ny = y * c - z * s
-    const nzz = y * s + z * c
-    y = ny
-    z = nzz
+function resolveAnchor(actor: ParsedActorNode, anchor: WaypointAnchor = 'bottom'): Vec3 {
+  if (anchor === 'origin') return [...actor.originMm]
+  if (anchor === 'center') return [...actor.centerMm]
+  // For Russian-Doll assets placed with s3d.at(), originMm lies inside the actor's
+  // XY bbox and marks the true body/spine axis (unaffected by asymmetric outstretched arms).
+  const ox = actor.originMm[0]
+  const oy = actor.originMm[1]
+  const originInXY =
+    ox >= actor.bboxMm.min[0] &&
+    ox <= actor.bboxMm.max[0] &&
+    oy >= actor.bboxMm.min[1] &&
+    oy <= actor.bboxMm.max[1]
+  if (originInXY) {
+    return [ox, oy, actor.bboxMm.min[2]]
   }
-  if (rotDeg[1] !== 0) {
-    const a = rotDeg[1] * rad
-    const c = Math.cos(a)
-    const s = Math.sin(a)
-    const nx = x * c + z * s
-    const nzz = -x * s + z * c
-    x = nx
-    z = nzz
-  }
-  if (rotDeg[2] !== 0) {
-    const a = rotDeg[2] * rad
-    const c = Math.cos(a)
-    const s = Math.sin(a)
-    const nx = x * c - y * s
-    const ny = x * s + y * c
-    x = nx
-    y = ny
-  }
-  return [nz(x + pivot[0]), nz(y + pivot[1]), nz(z + pivot[2])]
-}
-
-function transformBbox(bbox: BboxMm, pivot: Vec3, rotDeg: Vec3, offset: Vec3): BboxMm {
-  if (rotDeg[0] === 0 && rotDeg[1] === 0 && rotDeg[2] === 0) {
-    return {
-      min: add3(bbox.min, offset),
-      max: add3(bbox.max, offset),
-    }
-  }
-  const xs = [bbox.min[0], bbox.max[0]]
-  const ys = [bbox.min[1], bbox.max[1]]
-  const zs = [bbox.min[2], bbox.max[2]]
-  let minX = Infinity
-  let minY = Infinity
-  let minZ = Infinity
-  let maxX = -Infinity
-  let maxY = -Infinity
-  let maxZ = -Infinity
-  for (const x of xs) {
-    for (const y of ys) {
-      for (const z of zs) {
-        const rp = add3(rotatePointEulerDeg([x, y, z], pivot, rotDeg), offset)
-        if (rp[0] < minX) minX = rp[0]
-        if (rp[1] < minY) minY = rp[1]
-        if (rp[2] < minZ) minZ = rp[2]
-        if (rp[0] > maxX) maxX = rp[0]
-        if (rp[1] > maxY) maxY = rp[1]
-        if (rp[2] > maxZ) maxZ = rp[2]
-      }
-    }
-  }
-  return {
-    min: [nz(minX), nz(minY), nz(minZ)],
-    max: [nz(maxX), nz(maxY), nz(maxZ)],
-  }
+  return [actor.centerMm[0], actor.centerMm[1], actor.bboxMm.min[2]]
 }
 
 function cueWindow(cue: ReelCue, durationS: number): [number, number] {
+  if (typeof cue.t === 'number') {
+    return [cue.t, cue.t + 1e-6]
+  }
   const start = cue.t?.[0] ?? 0
   const end = cue.t?.[1] ?? durationS
   return [start, Math.max(start + 1e-6, end)]
 }
 
+// ------------------------------------------------------------------ Splines & Waves
+
+function catmull1D(p0: number, p1: number, p2: number, p3: number, u: number): number {
+  const u2 = u * u
+  const u3 = u2 * u
+  return (
+    0.5 *
+    (2 * p1 +
+      (-p0 + p2) * u +
+      (2 * p0 - 5 * p1 + 4 * p2 - p3) * u2 +
+      (-p0 + 3 * p1 - 3 * p2 + p3) * u3)
+  )
+}
+
+function evalWaypoints(
+  waypoints: MoveWaypoint[],
+  tS: number,
+  interp?: InterpKind,
+): { pos: Vec3; rzDeg: number | null; tangentXY: [number, number] | null } {
+  const sorted = [...waypoints].sort((a, b) => a[0] - b[0])
+  const n = sorted.length
+  if (n === 0) return { pos: [0, 0, 0], rzDeg: null, tangentXY: null }
+  if (n === 1 || tS <= sorted[0]![0]) {
+    const wp = sorted[0]!
+    const next = sorted[Math.min(1, n - 1)]!
+    const dx = next[1] - wp[1]
+    const dy = next[2] - wp[2]
+    return {
+      pos: [nz(wp[1]), nz(wp[2]), nz(wp[3])],
+      rzDeg: wp.length >= 5 && typeof wp[4] === 'number' ? nz(wp[4]) : null,
+      tangentXY: Math.hypot(dx, dy) > 1e-3 ? [dx, dy] : null,
+    }
+  }
+  if (tS >= sorted[n - 1]![0]) {
+    const wp = sorted[n - 1]!
+    const prev = sorted[Math.max(0, n - 2)]!
+    const dx = wp[1] - prev[1]
+    const dy = wp[2] - prev[2]
+    return {
+      pos: [nz(wp[1]), nz(wp[2]), nz(wp[3])],
+      rzDeg: wp.length >= 5 && typeof wp[4] === 'number' ? nz(wp[4]) : null,
+      tangentXY: Math.hypot(dx, dy) > 1e-3 ? [dx, dy] : null,
+    }
+  }
+
+  let idx = 0
+  for (let i = 0; i < n - 1; i++) {
+    if (tS >= sorted[i]![0] && tS <= sorted[i + 1]![0]) {
+      idx = i
+      break
+    }
+  }
+  const p1 = sorted[idx]!
+  const p2 = sorted[idx + 1]!
+  const span = Math.max(1e-6, p2[0] - p1[0])
+  const u = Math.max(0, Math.min(1, (tS - p1[0]) / span))
+  const mode: InterpKind = interp ?? (n >= 3 ? 'catmull' : 'smoothstep')
+
+  const hasRz = (p1.length >= 5 && typeof p1[4] === 'number') || (p2.length >= 5 && typeof p2[4] === 'number')
+  const rzAt = (wp: MoveWaypoint) => (wp.length >= 5 && typeof wp[4] === 'number' ? wp[4] : 0)
+
+  if (mode === 'catmull' && n >= 3) {
+    const p0 = sorted[Math.max(0, idx - 1)]!
+    const p3 = sorted[Math.min(n - 1, idx + 2)]!
+    const x = catmull1D(p0[1], p1[1], p2[1], p3[1], u)
+    const y = catmull1D(p0[2], p1[2], p2[2], p3[2], u)
+    const z = catmull1D(p0[3], p1[3], p2[3], p3[3], u)
+    const rzDeg = hasRz ? nz(catmull1D(rzAt(p0), rzAt(p1), rzAt(p2), rzAt(p3), u)) : null
+    // Finite-difference tangent for faceMotion
+    const uNext = Math.min(1, u + 0.01)
+    const uPrev = Math.max(0, u - 0.01)
+    const tx = catmull1D(p0[1], p1[1], p2[1], p3[1], uNext) - catmull1D(p0[1], p1[1], p2[1], p3[1], uPrev)
+    const ty = catmull1D(p0[2], p1[2], p2[2], p3[2], uNext) - catmull1D(p0[2], p1[2], p2[2], p3[2], uPrev)
+    return {
+      pos: [nz(x), nz(y), nz(z)],
+      rzDeg,
+      tangentXY: Math.hypot(tx, ty) > 1e-4 ? [tx, ty] : null,
+    }
+  }
+
+  const eu = mode === 'linear' ? u : applyEase(u, 'in_out')
+  const x = p1[1] + (p2[1] - p1[1]) * eu
+  const y = p1[2] + (p2[2] - p1[2]) * eu
+  const z = p1[3] + (p2[3] - p1[3]) * eu
+  const rzDeg = hasRz ? nz(rzAt(p1) + (rzAt(p2) - rzAt(p1)) * eu) : null
+  const dx = p2[1] - p1[1]
+  const dy = p2[2] - p1[2]
+  return {
+    pos: [nz(x), nz(y), nz(z)],
+    rzDeg,
+    tangentXY: Math.hypot(dx, dy) > 1e-3 ? [dx, dy] : null,
+  }
+}
+
+function evalPoseKeys(keys: PoseKey[], tS: number, ease?: EaseKind, interp?: InterpKind): number {
+  const sorted = [...keys].sort((a, b) => a[0] - b[0])
+  const n = sorted.length
+  if (n === 0) return 0
+  if (n === 1 || tS <= sorted[0]![0]) return nz(sorted[0]![1])
+  if (tS >= sorted[n - 1]![0]) return nz(sorted[n - 1]![1])
+  let idx = 0
+  for (let i = 0; i < n - 1; i++) {
+    if (tS >= sorted[i]![0] && tS <= sorted[i + 1]![0]) {
+      idx = i
+      break
+    }
+  }
+  const k1 = sorted[idx]!
+  const k2 = sorted[idx + 1]!
+  const span = Math.max(1e-6, k2[0] - k1[0])
+  const u = Math.max(0, Math.min(1, (tS - k1[0]) / span))
+  if (interp === 'catmull' && n >= 3) {
+    const k0 = sorted[Math.max(0, idx - 1)]!
+    const k3 = sorted[Math.min(n - 1, idx + 2)]!
+    return nz(catmull1D(k0[1], k1[1], k2[1], k3[1], u))
+  }
+  const eu = interp === 'linear' ? u : applyEase(u, ease ?? 'in_out')
+  return nz(k1[1] + (k2[1] - k1[1]) * eu)
+}
+
+function evalWave(
+  wave: WaveKind,
+  ampDeg: number,
+  periodS: number,
+  elapsedS: number,
+  span: number,
+  phaseDeg?: number,
+  phaseRad?: number,
+  offsetDeg = 0,
+  fadeInS = 0,
+  fadeOutS = 0,
+): number {
+  const period = Math.max(0.1, periodS)
+  const phi = typeof phaseDeg === 'number' ? (phaseDeg * Math.PI) / 180 : (phaseRad ?? 0)
+  const theta = (2 * Math.PI * elapsedS) / period + phi
+  let s: number
+  if (wave === 'cosine') s = Math.cos(theta)
+  else if (wave === 'triangle') s = (2 / Math.PI) * Math.asin(Math.sin(theta))
+  else s = Math.sin(theta)
+
+  let env = 1
+  if (fadeInS > 0 && elapsedS < fadeInS) {
+    env *= applyEase(Math.max(0, elapsedS) / fadeInS, 'in_out')
+  }
+  const remain = span - elapsedS
+  if (fadeOutS > 0 && remain < fadeOutS) {
+    env *= applyEase(Math.max(0, remain) / fadeOutS, 'in_out')
+  }
+  return nz(offsetDeg + ampDeg * s * env)
+}
+
+// ------------------------------------------------------------------ Joint Resolution
+
+export function resolveJointAxis(
+  jointMeta: CastJoint | null,
+  explicitAxis?: AxisName,
+): { idx: 0 | 1 | 2; sign: 1 | -1 } {
+  if (explicitAxis === 'X') return { idx: 0, sign: 1 }
+  if (explicitAxis === 'Y') return { idx: 1, sign: 1 }
+  if (explicitAxis === 'Z') return { idx: 2, sign: 1 }
+  const ax = jointMeta?.axis
+  if (typeof ax === 'string') {
+    const clean = ax.trim().toUpperCase()
+    const sign: 1 | -1 = clean.startsWith('-') ? -1 : 1
+    const ch = clean.replace(/^[+-]/, '')
+    if (ch === 'X') return { idx: 0, sign }
+    if (ch === 'Y') return { idx: 1, sign }
+    if (ch === 'Z') return { idx: 2, sign }
+  } else if (Array.isArray(ax) && ax.length >= 3) {
+    const abs = [Math.abs(ax[0]!), Math.abs(ax[1]!), Math.abs(ax[2]!)]
+    let best: 0 | 1 | 2 = 2
+    if (abs[0]! >= abs[1]! && abs[0]! >= abs[2]!) best = 0
+    else if (abs[1]! >= abs[0]! && abs[1]! >= abs[2]!) best = 1
+    else best = 2
+    return { idx: best, sign: ax[best]! < 0 ? -1 : 1 }
+  }
+  return { idx: 2, sign: 1 }
+}
+
+export function resolvePoseTarget(
+  hierarchy: ParsedGlbHierarchy,
+  targetName: string,
+  explicitJoint?: string,
+): { node: ParsedActorNode; jointMeta: CastJoint | null } | null {
+  if (explicitJoint) {
+    const jm = hierarchy.jointByName.get(explicitJoint) ?? hierarchy.joints.find((j) => j.name === explicitJoint) ?? null
+    const jNode = hierarchy.nodeByJointName.get(explicitJoint) ?? hierarchy.byName.get(targetName) ?? null
+    if (jNode) return { node: jNode, jointMeta: jm }
+  }
+  const byJoint = hierarchy.nodeByJointName.get(targetName)
+  if (byJoint) {
+    return { node: byJoint, jointMeta: hierarchy.jointByName.get(targetName) ?? null }
+  }
+  const node = hierarchy.byName.get(targetName)
+  if (!node) return null
+  const jm =
+    hierarchy.joints.find((j) => j.nodePath === node.path || j.node === node.nodeName || j.name === targetName) ?? null
+  return { node, jointMeta: jm }
+}
+
+export function resolveScopedJoint(
+  hierarchy: ParsedGlbHierarchy,
+  actorNode: ParsedActorNode,
+  key: string,
+): { node: ParsedActorNode; jointMeta: CastJoint | null } | null {
+  // 1. Exact joint name belonging to this actor (or global)
+  const exactJoint = hierarchy.jointByName.get(key)
+  if (exactJoint) {
+    const jNode = hierarchy.nodeByJointName.get(key)
+    if (jNode && jNode.rootPath === actorNode.rootPath) {
+      return { node: jNode, jointMeta: exactJoint }
+    }
+  }
+  // 2. Actor-prefixed joint name (e.g. actor="woman", key="waist_pitch" -> "woman_waist_pitch")
+  const prefixed = `${actorNode.nodeName}_${key}`
+  const prefJoint = hierarchy.jointByName.get(prefixed)
+  if (prefJoint) {
+    const jNode = hierarchy.nodeByJointName.get(prefixed)
+    if (jNode) return { node: jNode, jointMeta: prefJoint }
+  }
+  // 3. Path-scoped node (e.g. "woman/waist_pitch")
+  const scopedNode = hierarchy.byName.get(`${actorNode.path}/${key}`)
+  if (scopedNode) {
+    const jm = hierarchy.joints.find((j) => j.nodePath === scopedNode.path) ?? null
+    return { node: scopedNode, jointMeta: jm }
+  }
+  // 4. Descendant joint whose name or node matches suffix `_key` or exact `key`
+  const prefixPath = `${actorNode.path}/`
+  const suffix = `_${key}`
+  for (const j of hierarchy.joints) {
+    if (j.nodePath !== actorNode.path && !(j.nodePath && j.nodePath.startsWith(prefixPath))) continue
+    if (j.name === key || j.name === prefixed || j.name.endsWith(suffix) || j.node === key || j.node.endsWith(suffix)) {
+      const jNode = (j.nodePath ? hierarchy.byName.get(j.nodePath) : null) ?? hierarchy.nodeByJointName.get(j.name)
+      if (jNode) return { node: jNode, jointMeta: j }
+    }
+  }
+  // 5. Fallback: descendant node name match even without s3d_joint extra
+  const walkFind = (n: ParsedActorNode): ParsedActorNode | null => {
+    if (n.nodeName === key || n.nodeName === prefixed || n.nodeName.endsWith(suffix)) return n
+    for (const c of n.children) {
+      const hit = walkFind(c)
+      if (hit) return hit
+    }
+    return null
+  }
+  const desc = walkFind(actorNode)
+  if (desc) {
+    const jm = hierarchy.joints.find((j) => j.nodePath === desc.path) ?? null
+    return { node: desc, jointMeta: jm }
+  }
+  // 6. Global exact fallback
+  if (exactJoint) {
+    const jNode = hierarchy.nodeByJointName.get(key)
+    if (jNode) return { node: jNode, jointMeta: exactJoint }
+  }
+  const globalNode = hierarchy.byName.get(key)
+  if (globalNode) {
+    const jm = hierarchy.joints.find((j) => j.nodePath === globalNode.path) ?? null
+    return { node: globalNode, jointMeta: jm }
+  }
+  return null
+}
+
+// ------------------------------------------------------------------ Main Evaluator
+
 /**
- * Evaluate all unmuted cues in `spec` at time `tS` against `hierarchy`.
+ * Evaluate all unmuted cues in `spec` at time `tS` against `hierarchy`,
+ * including full top-down FK propagation and floor/foot contact resolution.
  */
 export function evaluateReelAt(
   spec: ReelSpec,
@@ -207,27 +582,42 @@ export function evaluateReelAt(
   const groundZ = hierarchy.totalBboxMm?.min[2] ?? 0
   const actors = new Map<string, ActorPose>()
   const lights = new Map<string, LightPose>()
+  const handLinks: ActiveHandLink[] = []
 
-  // Seed rest poses for all top-level actors + any explicitly targeted sub-dolls
   const ensureActor = (name: string): { node: ParsedActorNode; pose: ActorPose } | null => {
-    const node = hierarchy.byName.get(name)
+    const node = hierarchy.byName.get(name) ?? hierarchy.nodeByJointName.get(name)
     if (!node) return null
     let pose = actors.get(node.path)
     if (!pose) {
       pose = {
         name: node.path,
+        rootPath: node.rootPath,
         offsetMm: [0, 0, 0],
         rotationDeg: [0, 0, 0],
         pivotMm: [...node.centerMm],
+        worldMatrix: matIdentity(),
+        worldOriginMm: [...node.originMm],
         worldBboxMm: { min: [...node.bboxMm.min], max: [...node.bboxMm.max] },
+        directWorldBboxMm: node.directMeshBboxMm
+          ? { min: [...node.directMeshBboxMm.min], max: [...node.directMeshBboxMm.max] }
+          : null,
         worldCenterMm: [...node.centerMm],
         moved: false,
+        localMoved: false,
         groundClamped: false,
+        footContact: false,
+        hasVerticalLift: false,
         attachedTo: null,
+        coupledWith: [],
       }
       actors.set(node.path, pose)
     }
     return { node, pose }
+  }
+
+  const ensureSubtree = (root: ParsedActorNode): void => {
+    ensureActor(root.path)
+    for (const c of root.children) ensureSubtree(c)
   }
 
   for (const top of hierarchy.topActors) {
@@ -240,7 +630,30 @@ export function evaluateReelAt(
   const activeCues = spec.cues.filter((c) => !c.muted)
   const spinDegByCueTarget = new Map<string, number>()
 
-  // Pass 1: primary motion verbs (spin, bob, orbit, move, pose, light_cue)
+  // Collect single-frame pose_frame cues (without `frames` array) to group by actor
+  const groupedPoseFrames = new Map<string, { actorNode: ParsedActorNode; cues: ReelCue[] }>()
+
+  const applyJointAngle = (
+    node: ParsedActorNode,
+    jointMeta: CastJoint | null,
+    rawAngleDeg: number,
+    explicitAxis?: AxisName,
+  ) => {
+    const res = ensureActor(node.path)
+    if (!res) return
+    let angle = rawAngleDeg
+    if (jointMeta?.range) {
+      angle = Math.max(jointMeta.range[0], Math.min(jointMeta.range[1], angle))
+    }
+    const { idx, sign } = resolveJointAxis(jointMeta, explicitAxis)
+    if (jointMeta) res.pose.pivotMm = [...jointMeta.positionMm]
+    else res.pose.pivotMm = [...node.originMm]
+    res.pose.rotationDeg[idx] = nz(res.pose.rotationDeg[idx]! + angle * sign)
+    res.pose.moved = true
+    res.pose.localMoved = true
+  }
+
+  // Pass 1: primary motion verbs (spin, bob, orbit, move, pose, pose_frame, couple/couple_orbit, light_cue)
   for (const cue of activeCues) {
     const [t0, t1] = cueWindow(cue, durationS)
     const span = t1 - t0
@@ -271,6 +684,264 @@ export function evaluateReelAt(
 
     if (cue.verb === 'look_at' || cue.verb === 'attach') continue
 
+    // ---- pose_frame (whole-body articulated keyframes)
+    if (cue.verb === 'pose_frame') {
+      const actorName = cue.actor ?? cue.target
+      const actorRes = ensureActor(actorName)
+      if (!actorRes) continue
+      const { node: actorNode, pose: actorPose } = actorRes
+      if (cue.groundClamp) actorPose.groundClamped = true
+      if (cue.footContact) actorPose.footContact = true
+
+      if (Array.isArray(cue.frames) && cue.frames.length > 0) {
+        if (Array.isArray(cue.t) && tS < cue.t[0]) continue
+        const evalT = Array.isArray(cue.t) ? Math.min(tS, cue.t[1]) : tS
+        // Collect per-joint keyframe tracks across frames
+        const trackMap = new Map<string, { keys: PoseKey[]; ease?: EaseKind }>()
+        const sortedFrames = [...cue.frames].sort((a, b) => a.t - b.t)
+        for (const fr of sortedFrames) {
+          if (!fr.joints || typeof fr.joints !== 'object') continue
+          for (const [jKey, degVal] of Object.entries(fr.joints)) {
+            if (typeof degVal !== 'number' || !Number.isFinite(degVal)) continue
+            let entry = trackMap.get(jKey)
+            if (!entry) {
+              entry = { keys: [], ease: fr.ease ?? cue.ease }
+              trackMap.set(jKey, entry)
+            }
+            entry.keys.push([fr.t, degVal])
+          }
+        }
+        for (const [jKey, track] of trackMap) {
+          const resolved = resolveScopedJoint(hierarchy, actorNode, jKey)
+          if (!resolved) continue
+          const angle = evalPoseKeys(track.keys, evalT, track.ease ?? cue.ease, cue.interp)
+          applyJointAngle(resolved.node, resolved.jointMeta, angle)
+        }
+      } else if (cue.joints && typeof cue.joints === 'object') {
+        let g = groupedPoseFrames.get(actorNode.path)
+        if (!g) {
+          g = { actorNode, cues: [] }
+          groupedPoseFrames.set(actorNode.path, g)
+        }
+        g.cues.push(cue)
+      }
+      continue
+    }
+
+    // ---- couple / couple_orbit (coupled partner frame)
+    if (cue.verb === 'couple' || cue.verb === 'couple_orbit') {
+      if (tS < t0) continue
+      const leaderName = cue.actors?.[0] ?? cue.target
+      const followerName = cue.actors?.[1] ?? cue.partner
+      if (!leaderName || !followerName) continue
+      const leaderRes = ensureActor(leaderName)
+      const followerRes = ensureActor(followerName)
+      if (!leaderRes || !followerRes) continue
+
+      const clampedT = Math.min(tS, t1)
+      const elapsed = clampedT - t0
+      const u = Math.max(0, Math.min(1, elapsed / span))
+      const eu = applyEase(u, cue.ease ?? 'in_out')
+
+      const baseA = resolveAnchor(leaderRes.node, cue.anchor ?? 'bottom')
+      const baseB = resolveAnchor(followerRes.node, cue.anchor ?? 'bottom')
+      const curA = add3(baseA, leaderRes.pose.offsetMm)
+      const curB = add3(baseB, followerRes.pose.offsetMm)
+
+      const restMid: Vec3 = cue.center
+        ? [nz(cue.center[0]), nz(cue.center[1]), nz(cue.center[2])]
+        : [nz((curA[0] + curB[0]) / 2), nz((curA[1] + curB[1]) / 2), nz(Math.min(curA[2], curB[2]))]
+
+      // 1. Evaluate virtual couple center C(t) and couple yaw deltaDeg
+      let centerT: Vec3 = [...restMid]
+      let wpYawDeg = 0
+      if (Array.isArray(cue.waypoints) && cue.waypoints.length > 0) {
+        const wp = evalWaypoints(cue.waypoints, clampedT, cue.interp)
+        centerT = wp.pos
+        if (wp.rzDeg !== null) wpYawDeg = wp.rzDeg
+      } else if (cue.around !== undefined || typeof cue.radiusMm === 'number') {
+        let orbitOrigin: Vec3 = [...restMid]
+        if (Array.isArray(cue.around) && cue.around.length === 3) {
+          orbitOrigin = [cue.around[0], cue.around[1], cue.around[2]]
+        } else if (typeof cue.around === 'string') {
+          const ref = hierarchy.byName.get(cue.around)
+          if (ref) orbitOrigin = [ref.centerMm[0], ref.centerMm[1], restMid[2]]
+        }
+        const dx0 = restMid[0] - orbitOrigin[0]
+        const dy0 = restMid[1] - orbitOrigin[1]
+        const initR = Math.hypot(dx0, dy0)
+        const radius = cue.radiusMm ?? (initR > 1 ? initR : 800)
+        const baseAng =
+          typeof cue.phaseDeg === 'number'
+            ? (cue.phaseDeg * Math.PI) / 180
+            : initR > 1
+              ? Math.atan2(dy0, dx0)
+              : 0
+        const turns = cue.turns ?? 1
+        const theta = baseAng + eu * turns * 2 * Math.PI
+        centerT = [
+          nz(orbitOrigin[0] + radius * Math.cos(theta)),
+          nz(orbitOrigin[1] + radius * Math.sin(theta)),
+          nz(restMid[2] + (cue.heightOffsetMm ?? 0)),
+        ]
+      }
+
+      let extraSpinDeg = 0
+      if (typeof cue.spinRpm === 'number') {
+        extraSpinDeg += cue.spinRpm * 6 * elapsed
+      }
+      if (typeof cue.degPerS === 'number') {
+        extraSpinDeg += cue.degPerS * elapsed
+      }
+      if (typeof cue.spinDeg === 'number') {
+        extraSpinDeg += cue.spinDeg * eu
+      } else if (cue.around === undefined && typeof cue.radiusMm !== 'number' && typeof cue.turns === 'number') {
+        extraSpinDeg += cue.turns * 360 * eu
+      }
+      const totalYawDeg = nz(wpYawDeg + extraSpinDeg)
+
+      // 2. Partner local offsets relative to couple center before rotation
+      let vA: Vec3
+      let vB: Vec3
+      let baseYawA = leaderRes.pose.rotationDeg[2]
+      let baseYawB = followerRes.pose.rotationDeg[2]
+
+      if (typeof cue.separationMm === 'number') {
+        const halfSep = cue.separationMm / 2
+        const halfLat = (cue.lateralOffsetMm ?? 0) / 2
+        vA = [-halfSep, -halfLat, 0]
+        vB = [halfSep, halfLat, 0]
+        if (cue.faceEachOther !== false) {
+          baseYawA = 0
+          baseYawB = 180
+        }
+      } else {
+        vA = sub3(curA, restMid)
+        vB = sub3(curB, restMid)
+      }
+
+      // 3. Rotate partner offsets around virtual couple pivot
+      const rotMat = matRotateEulerDeg([0, 0, totalYawDeg])
+      const worldA = add3(centerT, matTransformPoint(rotMat, vA))
+      const worldB = add3(centerT, matTransformPoint(rotMat, vB))
+
+      // 4. Optional supported lift & dip on follower
+      const envelope = cue.pingPong ? 0.5 - 0.5 * Math.cos(2 * Math.PI * u) : eu
+      const liftZ = typeof cue.liftMm === 'number' ? cue.liftMm * envelope : 0
+      const dipDeg = (cue.dipDeg ?? cue.partnerPitchDeg ?? 0) * envelope
+      worldB[2] = nz(worldB[2] + liftZ)
+
+      // Set exact per-actor pivot=base, rotation, and offset so every point on both bodies
+      // satisfies q(t) = centerT + R(totalYawDeg) * (q - restMid) with ZERO hand drift!
+      leaderRes.pose.pivotMm = [...baseA]
+      leaderRes.pose.offsetMm = sub3(worldA, baseA)
+      leaderRes.pose.rotationDeg[2] = nz(baseYawA + totalYawDeg)
+      leaderRes.pose.moved = true
+      leaderRes.pose.localMoved = true
+
+      followerRes.pose.pivotMm = [...baseB]
+      followerRes.pose.offsetMm = sub3(worldB, baseB)
+      followerRes.pose.rotationDeg[2] = nz(baseYawB + totalYawDeg)
+      if (dipDeg !== 0) {
+        followerRes.pose.rotationDeg[1] = nz(followerRes.pose.rotationDeg[1]! + dipDeg)
+      }
+      followerRes.pose.moved = true
+      followerRes.pose.localMoved = true
+      if (Math.abs(liftZ) > 5) {
+        followerRes.pose.hasVerticalLift = true
+      }
+
+      if (cue.groundClamp) {
+        leaderRes.pose.groundClamped = true
+        if (liftZ <= 0) followerRes.pose.groundClamped = true
+      }
+      if (cue.footContact) {
+        leaderRes.pose.footContact = true
+        if (liftZ <= 0) followerRes.pose.footContact = true
+      }
+      if (cue.allowContact !== false && tS <= t1) {
+        if (!leaderRes.pose.coupledWith.includes(followerRes.node.rootPath)) {
+          leaderRes.pose.coupledWith.push(followerRes.node.rootPath)
+        }
+        if (!followerRes.pose.coupledWith.includes(leaderRes.node.rootPath)) {
+          followerRes.pose.coupledWith.push(leaderRes.node.rootPath)
+        }
+      }
+      if (cue.handLink && tS <= t1) {
+        const hl: HandLinkSpec = cue.handLink
+        const fromNode = hierarchy.byName.get(hl.from) ?? hierarchy.nodeByJointName.get(hl.from)
+        const toNode = hierarchy.byName.get(hl.to) ?? hierarchy.nodeByJointName.get(hl.to)
+        if (fromNode && toNode) {
+          ensureSubtree(hierarchy.byName.get(fromNode.rootPath) ?? fromNode)
+          ensureSubtree(hierarchy.byName.get(toNode.rootPath) ?? toNode)
+          handLinks.push({
+            cueId: cue.id,
+            fromPath: fromNode.path,
+            toPath: toNode.path,
+            maxDriftMm: typeof hl.maxDriftMm === 'number' && hl.maxDriftMm > 0 ? hl.maxDriftMm : 140,
+          })
+        }
+      }
+      continue
+    }
+
+    // ---- pose (s3d_joint: single transition, keys[], or wave)
+    if (cue.verb === 'pose') {
+      const resolvedPose = resolvePoseTarget(hierarchy, cue.target, cue.joint)
+      if (!resolvedPose) continue
+      const { node, jointMeta } = resolvedPose
+
+      if (Array.isArray(cue.t) && tS < t0) continue
+      const clampedT = Math.min(tS, t1)
+      const elapsed = clampedT - t0
+
+      let angle = 0
+      let applied = false
+
+      if (Array.isArray(cue.keys) && cue.keys.length > 0) {
+        angle += evalPoseKeys(cue.keys, clampedT, cue.ease, cue.interp)
+        applied = true
+      }
+
+      if (cue.wave) {
+        if (tS >= t0 && tS <= t1) {
+          angle += evalWave(
+            cue.wave,
+            cue.ampDeg ?? 10,
+            cue.periodS ?? 2.0,
+            tS - t0,
+            span,
+            cue.phaseDeg,
+            cue.phase,
+            cue.offsetDeg ?? 0,
+            cue.fadeInS ?? 0,
+            cue.fadeOutS ?? 0,
+          )
+          applied = true
+        }
+      }
+
+      if (!applied) {
+        const fromDeg = cue.from ?? 0
+        const toDeg =
+          cue.toDeg ??
+          (typeof (cue as unknown as { to?: number }).to === 'number'
+            ? (cue as unknown as { to: number }).to
+            : 0)
+        let u: number
+        if (cue.pingPong) {
+          const period = Math.max(0.2, cue.periodS ?? span)
+          u = 0.5 - 0.5 * Math.cos((2 * Math.PI * elapsed) / period)
+        } else {
+          u = applyEase(Math.max(0, Math.min(1, elapsed / span)), cue.ease ?? 'in_out')
+        }
+        angle = fromDeg + (toDeg - fromDeg) * u
+      }
+
+      applyJointAngle(node, jointMeta, angle, cue.axis)
+      continue
+    }
+
     const resolved = ensureActor(cue.target)
     if (!resolved) continue
     const { node, pose } = resolved
@@ -283,6 +954,8 @@ export function evaluateReelAt(
         angleDeg = spinDegByCueTarget.get(cue.follows)! * (cue.gearRatio ?? 1)
       } else if (typeof cue.rpm === 'number') {
         angleDeg = cue.rpm * 6 * elapsed
+      } else if (typeof cue.degPerS === 'number') {
+        angleDeg = cue.degPerS * elapsed
       } else if (typeof cue.deg === 'number') {
         const u = Math.max(0, Math.min(1, elapsed / span))
         angleDeg = cue.deg * applyEase(u, cue.ease ?? 'linear')
@@ -292,6 +965,7 @@ export function evaluateReelAt(
       pose.pivotMm = resolvePivot(node, cue.pivot ?? 'center')
       pose.rotationDeg[idx] = nz(pose.rotationDeg[idx]! + angleDeg)
       pose.moved = true
+      pose.localMoved = true
       spinDegByCueTarget.set(cue.target, angleDeg)
       spinDegByCueTarget.set(cue.id, angleDeg)
       continue
@@ -300,7 +974,7 @@ export function evaluateReelAt(
     if (cue.verb === 'bob') {
       if (tS < t0 || tS > t1) continue
       const period = Math.max(0.1, cue.periodS ?? 3.0)
-      const phase = cue.phase ?? 0
+      const phase = typeof cue.phaseDeg === 'number' ? (cue.phaseDeg * Math.PI) / 180 : (cue.phase ?? 0)
       const theta = (2 * Math.PI * (tS - t0)) / period + phase
       const amp = cue.ampMm ?? 40
       const axis = cue.axis ?? 'Z'
@@ -313,6 +987,7 @@ export function evaluateReelAt(
         pose.rotationDeg[1] = nz(pose.rotationDeg[1]! + cue.rollDeg * Math.sin(theta))
       }
       pose.moved = true
+      pose.localMoved = true
       continue
     }
 
@@ -355,10 +1030,34 @@ export function evaluateReelAt(
         pose.rotationDeg[1] = nz(pose.rotationDeg[1]! + (turns >= 0 ? cue.bankDeg : -cue.bankDeg))
       }
       pose.moved = true
+      pose.localMoved = true
       continue
     }
 
     if (cue.verb === 'move') {
+      if (Array.isArray(cue.waypoints) && cue.waypoints.length > 0) {
+        // Absolute trajectory mode: waypoints [[t, x, y, z, rz?], ...]
+        if (Array.isArray(cue.t) && tS < t0) continue
+        const evalT = Array.isArray(cue.t) ? Math.min(tS, t1) : tS
+        const wp = evalWaypoints(cue.waypoints, evalT, cue.interp)
+        const refAnchor = resolveAnchor(node, cue.anchor ?? 'bottom')
+        pose.pivotMm = [...refAnchor]
+        pose.offsetMm = sub3(wp.pos, refAnchor)
+        if (wp.rzDeg !== null) {
+          pose.rotationDeg[2] = wp.rzDeg
+        } else if (cue.faceMotion && wp.tangentXY) {
+          pose.rotationDeg[2] = nz((Math.atan2(wp.tangentXY[1], wp.tangentXY[0]) * 180) / Math.PI)
+        }
+        if (wp.pos[2] - groundZ > 30) {
+          pose.hasVerticalLift = true
+        }
+        if (cue.groundClamp) pose.groundClamped = true
+        if (cue.footContact) pose.footContact = true
+        pose.moved = true
+        pose.localMoved = true
+        continue
+      }
+
       if (tS < t0) continue
       const u = Math.max(0, Math.min(1, (Math.min(tS, t1) - t0) / span))
       const eu = applyEase(u, cue.ease ?? 'in_out')
@@ -380,48 +1079,61 @@ export function evaluateReelAt(
         }
       }
       const arcZ = typeof cue.arcMm === 'number' ? 4 * cue.arcMm * u * (1 - u) : 0
+      if (arcZ > 5 || delta[2] * eu > 30) {
+        pose.hasVerticalLift = true
+      }
       pose.offsetMm = add3(pose.offsetMm, [delta[0] * eu, delta[1] * eu, delta[2] * eu + arcZ])
       if (cue.faceMotion && (Math.abs(delta[0]) > 1e-3 || Math.abs(delta[1]) > 1e-3)) {
         pose.rotationDeg[2] = nz((Math.atan2(delta[1], delta[0]) * 180) / Math.PI)
       }
-      if (cue.groundClamp) {
-        pose.groundClamped = true
-      }
+      if (cue.groundClamp) pose.groundClamped = true
+      if (cue.footContact) pose.footContact = true
       pose.moved = true
-      continue
-    }
-
-    if (cue.verb === 'pose') {
-      if (tS < t0) continue
-      const elapsed = Math.min(tS, t1) - t0
-      const jointMeta =
-        hierarchy.joints.find((j) => j.name === cue.joint || j.node === node.nodeName) ?? null
-      const fromDeg = cue.from ?? 0
-      const toDeg = cue.toDeg ?? (typeof (cue as unknown as { to?: number }).to === 'number' ? (cue as unknown as { to: number }).to : 0)
-      let u: number
-      if (cue.pingPong) {
-        const period = Math.max(0.2, cue.periodS ?? span)
-        u = 0.5 - 0.5 * Math.cos((2 * Math.PI * elapsed) / period)
-      } else {
-        u = applyEase(Math.max(0, Math.min(1, elapsed / span)), cue.ease ?? 'in_out')
-      }
-      let angle = fromDeg + (toDeg - fromDeg) * u
-      if (jointMeta?.range) {
-        angle = Math.max(jointMeta.range[0], Math.min(jointMeta.range[1], angle))
-      }
-      const axis =
-        typeof jointMeta?.axis === 'string' && (jointMeta.axis === 'X' || jointMeta.axis === 'Y' || jointMeta.axis === 'Z')
-          ? jointMeta.axis
-          : cue.axis ?? 'Z'
-      const idx = axis === 'X' ? 0 : axis === 'Y' ? 1 : 2
-      if (jointMeta) pose.pivotMm = [...jointMeta.positionMm]
-      pose.rotationDeg[idx] = nz(pose.rotationDeg[idx]! + angle)
-      pose.moved = true
+      pose.localMoved = true
       continue
     }
   }
 
-  // Pass 2: attach cues (lock child offset to parent offset over [t0, t1])
+  // Pass 1b: evaluate grouped single-frame pose_frame cues per actor
+  for (const { actorNode, cues } of groupedPoseFrames.values()) {
+    const ordered = [...cues].sort((a, b) => {
+      const ta = typeof a.t === 'number' ? a.t : (a.t?.[0] ?? 0)
+      const tb = typeof b.t === 'number' ? b.t : (b.t?.[0] ?? 0)
+      return ta - tb
+    })
+    const perJoint = new Map<string, { keys: PoseKey[]; ease?: EaseKind }>()
+    for (const cue of ordered) {
+      if (!cue.joints) continue
+      for (const [jKey, degVal] of Object.entries(cue.joints)) {
+        if (typeof degVal !== 'number' || !Number.isFinite(degVal)) continue
+        let tr = perJoint.get(jKey)
+        if (!tr) {
+          tr = { keys: [], ease: cue.ease }
+          perJoint.set(jKey, tr)
+        }
+        if (typeof cue.t === 'number') {
+          tr.keys.push([cue.t, degVal])
+        } else if (Array.isArray(cue.t)) {
+          const [w0, w1] = cue.t
+          const prevVal = tr.keys.length > 0 ? tr.keys[tr.keys.length - 1]![1] : 0
+          if (tr.keys.length === 0 || tr.keys[tr.keys.length - 1]![0] < w0 - 1e-5) {
+            tr.keys.push([w0, prevVal])
+          }
+          tr.keys.push([w1, degVal])
+        } else {
+          tr.keys.push([0, degVal])
+        }
+      }
+    }
+    for (const [jKey, tr] of perJoint) {
+      const resolved = resolveScopedJoint(hierarchy, actorNode, jKey)
+      if (!resolved) continue
+      const angle = evalPoseKeys(tr.keys, tS, tr.ease)
+      applyJointAngle(resolved.node, resolved.jointMeta, angle)
+    }
+  }
+
+  // Pass 2: rigid attach cues (inherit parent translation AND rotation around parent pivot)
   for (const cue of activeCues) {
     if (cue.verb !== 'attach' || !cue.parent) continue
     const [t0, t1] = cueWindow(cue, durationS)
@@ -429,32 +1141,120 @@ export function evaluateReelAt(
     const childRes = ensureActor(cue.target)
     const parentRes = ensureActor(cue.parent)
     if (!childRes || !parentRes) continue
-    childRes.pose.offsetMm = add3(childRes.pose.offsetMm, parentRes.pose.offsetMm)
+    const parentMat = makeLocalTransformMatrix(
+      parentRes.pose.pivotMm,
+      parentRes.pose.rotationDeg,
+      parentRes.pose.offsetMm,
+    )
+    const movedPivot = matTransformPoint(parentMat, childRes.pose.pivotMm)
+    const deltaFromParent = sub3(movedPivot, childRes.pose.pivotMm)
+    childRes.pose.offsetMm = add3(childRes.pose.offsetMm, deltaFromParent)
+    childRes.pose.rotationDeg = add3(childRes.pose.rotationDeg, parentRes.pose.rotationDeg)
     childRes.pose.attachedTo = parentRes.node.path
     childRes.pose.moved = childRes.pose.moved || parentRes.pose.moved
+    childRes.pose.localMoved = childRes.pose.localMoved || parentRes.pose.localMoved
   }
 
-  // Finalize world bboxes + groundClamp
-  for (const [path, pose] of actors) {
-    const node = hierarchy.byName.get(path)!
-    let wb = transformBbox(node.bboxMm, pose.pivotMm, pose.rotationDeg, pose.offsetMm)
-    if (pose.groundClamped && wb.min[2] < groundZ) {
-      const lift = groundZ - wb.min[2]
-      pose.offsetMm[2] = nz(pose.offsetMm[2] + lift)
-      wb = {
-        min: [wb.min[0], wb.min[1], nz(wb.min[2] + lift)],
-        max: [wb.max[0], wb.max[1], nz(wb.max[2] + lift)],
+  // Ensure every descendant of any moved or articulated root actor is materialized
+  // so FK transforms propagate through the entire skeleton (joints, limbs, feet, hands).
+  for (const top of hierarchy.topActors) {
+    const topPose = actors.get(top.path)
+    const hasMovedDescendant =
+      topPose?.moved ||
+      [...actors.values()].some((p) => p.rootPath === top.path && p.moved)
+    if (hasMovedDescendant) {
+      ensureSubtree(top)
+    }
+  }
+
+  // Pass 3: Top-down FK propagation & bottom-up bbox union
+  const propagateSubtree = (node: ParsedActorNode, parentMatrix: Mat4, parentMoved: boolean): BboxMm => {
+    const pose = actors.get(node.path)!
+    const localMat = makeLocalTransformMatrix(pose.pivotMm, pose.rotationDeg, pose.offsetMm)
+    const worldMat = matMul(parentMatrix, localMat)
+    const moved = pose.moved || parentMoved
+
+    pose.worldMatrix = worldMat
+    pose.moved = moved
+    pose.worldOriginMm = matTransformPoint(worldMat, node.originMm)
+
+    const ownBox = node.directMeshBboxMm ? matTransformBbox(node.directMeshBboxMm, worldMat) : null
+    pose.directWorldBboxMm = ownBox
+    let accBox: BboxMm | null = ownBox
+    for (const child of node.children) {
+      if (actors.has(child.path)) {
+        const cb = propagateSubtree(child, worldMat, moved)
+        accBox = accBox ? unionBbox(accBox, cb) : cb
+      } else {
+        const cb = matTransformBbox(child.bboxMm, worldMat)
+        accBox = accBox ? unionBbox(accBox, cb) : cb
       }
     }
-    pose.worldBboxMm = wb
+    if (!accBox) {
+      accBox = matTransformBbox(node.bboxMm, worldMat)
+    } else {
+      accBox = { min: [...accBox.min], max: [...accBox.max] }
+    }
+    pose.worldBboxMm = accBox
     pose.worldCenterMm = [
-      nz((wb.min[0] + wb.max[0]) / 2),
-      nz((wb.min[1] + wb.max[1]) / 2),
-      nz((wb.min[2] + wb.max[2]) / 2),
+      nz((accBox.min[0] + accBox.max[0]) / 2),
+      nz((accBox.min[1] + accBox.max[1]) / 2),
+      nz((accBox.min[2] + accBox.max[2]) / 2),
     ]
+    return accBox
   }
 
-  // Pass 3: look_at cues (orient toward evaluated worldCenterMm of aimAt)
+  const shiftSubtreeZ = (node: ParsedActorNode, dz: number): void => {
+    const pose = actors.get(node.path)
+    if (!pose) return
+    pose.worldMatrix[14] = nz(pose.worldMatrix[14]! + dz)
+    pose.worldOriginMm[2] = nz(pose.worldOriginMm[2] + dz)
+    pose.worldBboxMm.min[2] = nz(pose.worldBboxMm.min[2] + dz)
+    pose.worldBboxMm.max[2] = nz(pose.worldBboxMm.max[2] + dz)
+    if (pose.directWorldBboxMm) {
+      pose.directWorldBboxMm.min[2] = nz(pose.directWorldBboxMm.min[2] + dz)
+      pose.directWorldBboxMm.max[2] = nz(pose.directWorldBboxMm.max[2] + dz)
+    }
+    pose.worldCenterMm[2] = nz(pose.worldCenterMm[2] + dz)
+    for (const c of node.children) {
+      if (actors.has(c.path)) shiftSubtreeZ(c, dz)
+    }
+  }
+
+  const findLowestFootZ = (node: ParsedActorNode): number | null => {
+    let best: number | null = null
+    const walk = (n: ParsedActorNode) => {
+      const p = actors.get(n.path)
+      if (p && isFootNodeName(n.nodeName)) {
+        best = best === null ? p.worldBboxMm.min[2] : Math.min(best, p.worldBboxMm.min[2])
+      }
+      for (const c of n.children) walk(c)
+    }
+    walk(node)
+    return best
+  }
+
+  for (const top of hierarchy.topActors) {
+    propagateSubtree(top, matIdentity(), false)
+    const rootPose = actors.get(top.path)!
+    if (rootPose.groundClamped || rootPose.footContact) {
+      const footMinZ = findLowestFootZ(top)
+      const lowestZ = footMinZ !== null ? Math.min(footMinZ, rootPose.worldBboxMm.min[2]) : rootPose.worldBboxMm.min[2]
+      let dz = 0
+      if (rootPose.footContact && !rootPose.hasVerticalLift) {
+        dz = groundZ - lowestZ
+      } else if (rootPose.groundClamped && lowestZ < groundZ) {
+        dz = groundZ - lowestZ
+      }
+      if (Math.abs(dz) > 1e-4) {
+        rootPose.offsetMm[2] = nz(rootPose.offsetMm[2] + dz)
+        rootPose.localMoved = true
+        shiftSubtreeZ(top, dz)
+      }
+    }
+  }
+
+  // Pass 4: look_at cues (orient toward evaluated FK worldCenterMm of aimAt)
   for (const cue of activeCues) {
     if (cue.verb !== 'look_at' || cue.aimAt === undefined) continue
     const [t0, t1] = cueWindow(cue, durationS)
@@ -465,7 +1265,7 @@ export function evaluateReelAt(
     if (Array.isArray(cue.aimAt) && cue.aimAt.length === 3) {
       aimPoint = [cue.aimAt[0], cue.aimAt[1], cue.aimAt[2]]
     } else if (typeof cue.aimAt === 'string') {
-      const targetNode = hierarchy.byName.get(cue.aimAt)
+      const targetNode = hierarchy.byName.get(cue.aimAt) ?? hierarchy.nodeByJointName.get(cue.aimAt)
       if (targetNode) {
         const targetPose = actors.get(targetNode.path)
         aimPoint = targetPose ? targetPose.worldCenterMm : targetNode.centerMm
@@ -478,8 +1278,9 @@ export function evaluateReelAt(
       res.pose.rotationDeg[2] = nz((Math.atan2(dir[1], dir[0]) * 180) / Math.PI)
       res.pose.rotationDeg[0] = nz((Math.atan2(dir[2], Math.max(1e-3, horiz)) * 180) / Math.PI)
       res.pose.moved = true
+      res.pose.localMoved = true
     }
   }
 
-  return { tS, actors, lights }
+  return { tS, actors, lights, handLinks }
 }

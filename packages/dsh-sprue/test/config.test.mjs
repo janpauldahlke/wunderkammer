@@ -91,7 +91,7 @@ test('pilot: unconfigured by default; pilotProvider resolves with defaults', () 
   const cfg2 = resolveSprueConfig({ pilotProvider: { baseUrl: 'http://vlm:8080/v1' } }, EMPTY_ENV)
   assert.equal(cfg2.pilot.baseUrl, 'http://vlm:8080/v1')
   assert.equal(cfg2.pilot.model, undefined)
-  assert.equal(cfg2.pilot.maxTokens, 2_800)
+  assert.equal(cfg2.pilot.maxTokens, 4_096)
   assert.equal(cfg2.pilot.maxShots, 3)
 })
 
@@ -113,7 +113,7 @@ test('pilot: SPRUE_PILOT_* env fallback; raw config wins', () => {
   )
   assert.equal(cfg2.pilot.baseUrl, 'http://raw:8/v1')
   assert.equal(cfg2.pilot.maxShots, 1)
-  assert.equal(cfg2.pilot.maxTokens, 2_800)
+  assert.equal(cfg2.pilot.maxTokens, 4_096)
 })
 
 test('pilot: pilotProvider without baseUrl stays null (actionable sprue_pilot error path)', () => {

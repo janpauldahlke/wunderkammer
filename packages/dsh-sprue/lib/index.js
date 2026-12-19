@@ -222,9 +222,9 @@ function resolveSprueConfig(raw, env = process.env) {
       ...pilotModel !== void 0 ? { model: pilotModel } : {},
       ...pilotApiKey !== void 0 ? { apiKey: pilotApiKey } : {},
       maxTokens: intInRange(
-        num(rawPilot.maxTokens) ?? num(env.SPRUE_PILOT_MAX_TOKENS) ?? 2800,
+        num(rawPilot.maxTokens) ?? num(env.SPRUE_PILOT_MAX_TOKENS) ?? 4096,
         256,
-        8192,
+        16384,
         "pilotProvider.maxTokens"
       ),
       maxShots: intInRange(
@@ -1536,7 +1536,7 @@ async function requestPilotVerdict(cfg, req, fetchImpl = fetch) {
   const body = {
     messages: buildPilotMessages(req),
     ...cfg.model ? { model: cfg.model } : {},
-    max_tokens: cfg.maxTokens ?? 2800,
+    max_tokens: cfg.maxTokens ?? 4096,
     temperature: 0,
     stream: false
   };

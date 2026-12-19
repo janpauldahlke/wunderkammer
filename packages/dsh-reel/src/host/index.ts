@@ -1,7 +1,7 @@
 /**
  * dsh-reel host face — Cordis plugin providing:
  * - `ctx.provide('reel', service)`
- * - 4 closed-schema agent tools (reel_cast, reel_direct, reel_camera, reel_check)
+ * - 7 closed-schema agent tools (reel_api, reel_cast, reel_direct, reel_camera, reel_check, reel_clone, reel_preview)
  * - HTTP API + zero-chrome standalone cinema player at `/api/reel/player`
  */
 import { readFile } from 'node:fs/promises'
@@ -10,13 +10,16 @@ import { fileURLToPath } from 'node:url'
 import {
   PLUGIN_NAME,
   PLUGIN_VERSION,
+  REEL_API_TOPICS,
+  type PreviewCameraOption,
   type ReelCue,
   type ReelShot,
   type ReelSpec,
 } from '../core/index.ts'
-import { ReelService, type SpruePeerLike } from './service.ts'
+import { ReelService, type ReelServiceConfig, type SpruePeerLike } from './service.ts'
 
 export { ReelService } from './service.ts'
+export type { ReelRenderFn, ReelRenderReceipt, ReelServiceConfig, SpruePeerLike } from './service.ts'
 export const name = PLUGIN_NAME
 export const inject: string[] = []
 
@@ -78,6 +81,20 @@ function numOpt(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) ? v : undefined
 }
 
+function numArrayOpt(v: unknown): number[] | undefined {
+  if (!Array.isArray(v)) return undefined
+  const nums = v.filter((x): x is number => typeof x === 'number' && Number.isFinite(x))
+  return nums.length > 0 ? nums : undefined
+}
+
+function cameraOpt(v: unknown): PreviewCameraOption | undefined {
+  if (v === 'director' || v === 'auto') return v
+  if (v && typeof v === 'object' && !Array.isArray(v)) {
+    return v as PreviewCameraOption
+  }
+  return undefined
+}
+
 function withOptionalService<T>(
   ctx: any,
   key: 'tools' | 'webServer' | 'sprue',
@@ -132,9 +149,30 @@ function buildToolDefs(service: ReelService) {
 
   return [
     {
+      name: 'reel_api',
+      description:
+        'Read-only dsh-reel API reference (mirroring sprue_api). Call BEFORE authoring cues to get exact verb schemas, Sand3D z-up mm units, additive vs. absolute waypoints semantics, pose keys/waves, whole-body pose_frame presets, couple_orbit partner frames, reel_camera conventions, reel_clone, and reel_preview.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          topic: {
+            type: 'string',
+            enum: [...REEL_API_TOPICS],
+            description: 'Optional topic filter (default "all").',
+          },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: renderJson,
+      },
+      execute: (args: Json) => wrap(async () => service.api(strOpt(args.topic))),
+    },
+    {
       name: 'reel_cast',
       description:
-        'Return the compact Director\'s Cast Sheet (<600 tokens) for the active (or named) scene\'s immutable asset.glb: top-level actors, world bboxes (z-up mm), pivots, s3d_joint ranges, and lights. Pass `expand` to inspect sub-dolls inside one hero actor.',
+        'Return the compact Director\'s Cast Sheet (<600 tokens) for the active (or named) scene\'s immutable asset.glb: top-level actors, world bboxes (z-up mm), pivots, s3d_joint names/axes/ranges, and lights. Pass `expand` to inspect sub-dolls inside one hero actor.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -159,13 +197,14 @@ function buildToolDefs(service: ReelService) {
     {
       name: 'reel_direct',
       description:
-        'Choreograph actors and lights on a named reel (default "idle"; e.g. "idle" for ambient snowglobe loops, "trailer" for directed cuts) without rebuilding CAD. Zero trig/quaternions — use verbs: spin, bob, orbit, move, pose (s3d_joint), look_at, light_cue, attach. Cues patch by stable `id` (mode="merge" default, or "replace").',
+        'Choreograph actors and lights on a named reel (default "idle"; e.g. "idle" for ambient loops, "trailer" for directed cuts) without rebuilding CAD. Call reel_api() for exact schemas. Supports: move (additive by/to OR absolute waypoints [[t,x,y,z,rz?],...] + footContact), spin, bob, orbit, pose (keys [[t,deg],...] & wave sine/cosine/triangle), pose_frame (whole-body keyframes), couple_orbit (coupled partner frame + handLink), look_at, light_cue, attach. Pass cloneFrom to copy cues from another reel first.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
           scene: { type: 'string', description: 'Optional scene name (defaults to active scene).' },
           reel: { type: 'string', description: 'Named reel (defaults to active reel, e.g. "idle" or "trailer").' },
+          cloneFrom: { type: 'string', description: 'Optional source reel to clone cues & duration from before patching.' },
           durationS: { type: 'number', description: 'Reel duration in seconds (default 12).' },
           loop: { type: 'boolean', description: 'Loop playback continuously (default true).' },
           mode: { type: 'string', enum: ['merge', 'replace'], description: 'Merge cues by id (default) or replace all cues.' },
@@ -176,7 +215,7 @@ function buildToolDefs(service: ReelService) {
           },
           cues: {
             type: 'array',
-            description: 'Array of choreography cues (each needs id, target, verb).',
+            description: 'Array of choreography cues (each needs id, target, verb). Call reel_api() for exact fields.',
             items: { type: 'object', additionalProperties: true },
           },
         },
@@ -190,6 +229,7 @@ function buildToolDefs(service: ReelService) {
           service.direct({
             scene: strOpt(args.scene),
             reel: strOpt(args.reel),
+            cloneFrom: strOpt(args.cloneFrom),
             durationS: numOpt(args.durationS),
             loop: typeof args.loop === 'boolean' ? args.loop : undefined,
             mode: args.mode === 'replace' ? 'replace' : 'merge',
@@ -201,7 +241,7 @@ function buildToolDefs(service: ReelService) {
     {
       name: 'reel_camera',
       description:
-        'Author subject-relative camera shots for Director Cut mode on a named reel. Specify subject (actor name or "__scene__"), move (static|establishing|orbit|dolly_in|dolly_out|crane_up|crane_down|track|flythrough), framing (extreme_wide|wide|medium|closeup|detail), angle (eye_level|low_hero|high_34|top_down|over_shoulder), and lensMm. Harness computes exact collision-cleared rails.',
+        'Author subject-relative camera shots for Director Cut mode on a named reel. Specify subject (actor name, "__scene__", or [x,y,z] mm), move (static|establishing|orbit|dolly_in|dolly_out|crane_up|crane_down|track|flythrough), framing (extreme_wide|wide|medium|closeup|detail), angle (eye_level|low_hero|high_34|top_down|over_shoulder), azimuthDeg, elevationDeg, and lensMm.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -241,7 +281,7 @@ function buildToolDefs(service: ReelService) {
     {
       name: 'reel_check',
       description:
-        'Deterministic ~10 ms kinematic linter (10 Hz) verifying missing targets, groundClamp drops, actor-vs-static/actor AABB collisions, camera sightline occlusions, and framing coverage — returns 1-line actionable fixes before any render.',
+        'Deterministic ~10 ms FK-aware kinematic linter (10 Hz). Propagates parent transforms down s3d_joint skeletons, skips intra-character sibling-joint collisions, and checks missing targets, groundClamp drops, foot_contact float, hand_drift on couple_orbit, inter-character/static collisions, camera occlusions, and framing coverage.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -258,6 +298,97 @@ function buildToolDefs(service: ReelService) {
       execute: (args: Json) =>
         wrap(() => service.check(strOpt(args.scene), strOpt(args.reel), numOpt(args.sampleHz) ?? 10)),
     },
+    {
+      name: 'reel_clone',
+      description:
+        'Clone choreography cues (and optionally camera shots) from one named reel to another in a single call (e.g. copy "trailer" choreography onto "idle" with includeShots: false and loop: true without resending cues).',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          scene: { type: 'string', description: 'Optional scene name (defaults to active scene).' },
+          from: { type: 'string', description: 'Source reel name (e.g. "trailer").' },
+          to: { type: 'string', description: 'Target reel name (e.g. "idle").' },
+          includeCues: { type: 'boolean', description: 'Copy cues from source reel (default true).' },
+          includeShots: { type: 'boolean', description: 'Copy camera shots from source reel (default true).' },
+          loop: { type: 'boolean', description: 'Optional loop override on the cloned reel.' },
+          durationS: { type: 'number', description: 'Optional duration override on the cloned reel.' },
+          overwrite: { type: 'boolean', description: 'Overwrite target reel if it already exists (default true).' },
+        },
+        required: ['from', 'to'],
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: renderJson,
+      },
+      execute: (args: Json) =>
+        wrap(() =>
+          service.clone({
+            scene: strOpt(args.scene),
+            from: strOpt(args.from) ?? '',
+            to: strOpt(args.to) ?? '',
+            includeCues: typeof args.includeCues === 'boolean' ? args.includeCues : undefined,
+            includeShots: typeof args.includeShots === 'boolean' ? args.includeShots : undefined,
+            loop: typeof args.loop === 'boolean' ? args.loop : undefined,
+            durationS: numOpt(args.durationS),
+            overwrite: typeof args.overwrite === 'boolean' ? args.overwrite : undefined,
+          }),
+        ),
+    },
+    {
+      name: 'reel_preview',
+      description:
+        'Render animated keyframes (default 4 timestamps, e.g. times: [3.5, 16.5, 25.0, 38.0]) + a 2x2 contact sheet PNG of the live FK reel via headless Blender, and optionally send them to the configured pilotProvider VLM (default pilot: true) to critique actual poses, hand contact, grounded feet, silhouette, and camera framing.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          scene: { type: 'string', description: 'Optional scene name (defaults to active scene).' },
+          reel: { type: 'string', description: 'Optional reel name (defaults to active reel).' },
+          times: {
+            type: 'array',
+            items: { type: 'number' },
+            description: 'Up to 6 timestamps in seconds to render (default: 4 evenly spread timestamps).',
+          },
+          camera: {
+            description: 'Camera mode: "director" (default when shots exist), "auto" (studio 3/4 framing), or { azimuthDeg, elevationDeg, subject?, lensMm? }.',
+            oneOf: [
+              { type: 'string', enum: ['director', 'auto'] },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  azimuthDeg: { type: 'number' },
+                  elevationDeg: { type: 'number' },
+                  subject: { type: 'string' },
+                  lensMm: { type: 'number' },
+                  framingFactor: { type: 'number' },
+                },
+              },
+            ],
+          },
+          size: { type: 'integer', description: 'Per-frame render resolution in px (256..1024, default 512).' },
+          pilot: { type: 'boolean', description: 'Send rendered frames to pilotProvider VLM for structured critique (default true).' },
+          focus: { type: 'string', description: 'Optional critique focus hint for the VLM (e.g. "check hand hold and dip posture at t=38s").' },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: renderJson,
+      },
+      execute: (args: Json) =>
+        wrap(() =>
+          service.preview({
+            scene: strOpt(args.scene),
+            reel: strOpt(args.reel),
+            times: numArrayOpt(args.times),
+            camera: cameraOpt(args.camera),
+            size: numOpt(args.size),
+            pilot: typeof args.pilot === 'boolean' ? args.pilot : undefined,
+            focus: strOpt(args.focus),
+          }),
+        ),
+    },
   ]
 }
 
@@ -267,7 +398,25 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
       ? rawConfig.storeDir.trim()
       : process.env.SPRUE_STORE_DIR?.trim() || join(process.cwd(), '.dsh', 'sprue'),
   )
-  const service = new ReelService({ storeDir })
+  const svcCfg: ReelServiceConfig = {
+    storeDir,
+    ...(typeof rawConfig?.pythonBin === 'string' && rawConfig.pythonBin.trim()
+      ? { pythonBin: rawConfig.pythonBin.trim() }
+      : {}),
+    ...(typeof rawConfig?.renderScriptPath === 'string' && rawConfig.renderScriptPath.trim()
+      ? { renderScriptPath: rawConfig.renderScriptPath.trim() }
+      : {}),
+    ...(rawConfig?.pilot && typeof rawConfig.pilot === 'object'
+      ? { pilot: rawConfig.pilot as ReelServiceConfig['pilot'] }
+      : {}),
+    ...(typeof rawConfig?.renderFramesFn === 'function'
+      ? { renderFramesFn: rawConfig.renderFramesFn as ReelServiceConfig['renderFramesFn'] }
+      : {}),
+    ...(typeof rawConfig?.fetchImpl === 'function'
+      ? { fetchImpl: rawConfig.fetchImpl as typeof fetch }
+      : {}),
+  }
+  const service = new ReelService(svcCfg)
 
   if (typeof ctx.provide === 'function') {
     try {
@@ -277,7 +426,7 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
     }
   }
 
-  // Attach dsh-sprue peer when present so activeScene & storeDir stay 100% synced
+  // Attach dsh-sprue peer when present so activeScene, storeDir, pythonBin & pilot stay 100% synced
   withOptionalService<SpruePeerLike>(
     ctx,
     'sprue',
@@ -290,7 +439,7 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
     },
   )
 
-  // Register 4 closed-schema agent tools
+  // Register 7 closed-schema agent tools
   withOptionalService<{ register: (def: any) => () => void }>(
     ctx,
     'tools',
@@ -326,6 +475,13 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
           path: '/api/reel/health',
           handler: async (_req, res) => {
             sendJson(res, 200, { ok: true, plugin: PLUGIN_NAME, version: PLUGIN_VERSION })
+          },
+        },
+        {
+          path: '/api/reel/api',
+          handler: async (req, res) => {
+            const q = queryParams(req)
+            sendJson(res, 200, service.api(q.get('topic') ?? undefined))
           },
         },
         {
@@ -390,11 +546,36 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
               const out = await service.direct({
                 scene: strOpt(body.scene),
                 reel: strOpt(body.reel),
+                cloneFrom: strOpt(body.cloneFrom),
                 durationS: numOpt(body.durationS),
                 loop: typeof body.loop === 'boolean' ? body.loop : undefined,
                 mode: body.mode === 'replace' ? 'replace' : 'merge',
                 removeIds: Array.isArray(body.removeIds) ? (body.removeIds as string[]) : undefined,
                 cues: Array.isArray(body.cues) ? (body.cues as ReelCue[]) : undefined,
+              })
+              sendJson(res, 200, out)
+            } catch (err) {
+              sendJson(res, 400, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/clone',
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req)
+              const from = strOpt(body.from)
+              const to = strOpt(body.to)
+              if (!from || !to) return sendJson(res, 400, { ok: false, error: 'missing from or to reel name' })
+              const out = await service.clone({
+                scene: strOpt(body.scene),
+                from,
+                to,
+                includeCues: typeof body.includeCues === 'boolean' ? body.includeCues : undefined,
+                includeShots: typeof body.includeShots === 'boolean' ? body.includeShots : undefined,
+                loop: typeof body.loop === 'boolean' ? body.loop : undefined,
+                durationS: numOpt(body.durationS),
+                overwrite: typeof body.overwrite === 'boolean' ? body.overwrite : undefined,
               })
               sendJson(res, 200, out)
             } catch (err) {
@@ -448,6 +629,26 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
                 Number.isFinite(hz) ? hz : 10,
               )
               sendJson(res, 200, report)
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/preview',
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req)
+              const out = await service.preview({
+                scene: strOpt(body.scene),
+                reel: strOpt(body.reel),
+                times: numArrayOpt(body.times),
+                camera: cameraOpt(body.camera),
+                size: numOpt(body.size),
+                pilot: typeof body.pilot === 'boolean' ? body.pilot : undefined,
+                focus: strOpt(body.focus),
+              })
+              sendJson(res, out.ok ? 200 : 400, out)
             } catch (err) {
               sendJson(res, 500, { ok: false, error: msg(err) })
             }

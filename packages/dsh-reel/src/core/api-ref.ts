@@ -1,0 +1,181 @@
+/**
+ * On-demand dsh-reel API reference (mirroring sprue_api — zero base prompt bloat).
+ *
+ * Eliminates blind reel_check probing by documenting exact verb schemas, units,
+ * additive vs. absolute semantics, keyframe tracks, partner coupling, camera
+ * presets, skeleton-aware linting, cloning, and visual contact-sheet preview.
+ */
+
+export const REEL_API_TOPICS = [
+  'all',
+  'verbs',
+  'keyframes',
+  'couple',
+  'camera',
+  'joints',
+  'preview',
+  'gotchas',
+] as const
+
+export type ReelApiTopic = (typeof REEL_API_TOPICS)[number]
+
+export interface ReelApiRef {
+  ok: true
+  reelVersion: string
+  topic: ReelApiTopic
+  availableTopics: readonly ReelApiTopic[]
+  reference: string
+}
+
+const SECTIONS: Record<Exclude<ReelApiTopic, 'all'>, string> = {
+  verbs: `## Core Verbs in reel_direct (Sand3D z-up mm, degrees, seconds)
+Every cue needs { id, target, verb } plus optional t: [startS, endS] (default [0, durationS]), ease ('linear'|'in'|'out'|'in_out', default 'in_out'), muted, note.
+Patching: mode="merge" (default) updates cues by stable id; pass removeIds to delete; mode="replace" overwrites all cues.
+Clone shortcut: pass cloneFrom: "trailer" on reel_direct (or call reel_clone) to copy choreography without resending cues!
+
+- move (ADDITIVE mode): { by?: [dx,dy,dz], to?: [x,y,z], toward?: actor, stopDistanceMm?, arcMm?, faceMotion?, groundClamp?, footContact?, ease? }
+  - Chained by/to cues are ADDITIVE deltas (to computes delta = to - restCenterMm and adds it).
+  - For multi-point floor choreography WITHOUT additive math, use move with ABSOLUTE waypoints (see topic "keyframes")!
+- spin: { axis?: 'X'|'Y'|'Z' (default 'Z'), rpm?, degPerS?, deg?, pivot?: 'center'|'origin'|'bottom'|[x,y,z], follows?: cueIdOrTarget, gearRatio?, ease? }
+  - rpm and degPerS (= rpm * 6) rotate continuously over [t0, t1]; deg rotates a fixed total angle with ease.
+- bob: { axis?: 'X'|'Y'|'Z' (default 'Z'), ampMm? (default 40), periodS? (default 3), pitchDeg?, rollDeg?, phase? (rad) }
+- orbit: { around?: actor|[x,y,z], radiusMm?, turns? (default 1), bankDeg?, faceMotion? (default true), heightOffsetMm?, phaseDeg?, ease? }
+- pose (s3d_joint): { joint?, from?, toDeg?, pingPong?, periodS?, keys?, wave?, ampDeg?, phaseDeg?, offsetDeg?, fadeInS?, fadeOutS?, axis?, ease? }
+  - Supports single transitions, keyframe arrays (keys), AND rhythmic oscillation (wave). See topic "keyframes" & "joints".
+- pose_frame (whole-body): { target/actor, frames?: [{ t, joints: { shortOrFullJoint: deg }, ease? }], OR single-frame t + joints: { ... }, footContact?, groundClamp? }
+- couple_orbit (alias: couple): Shared moving/spinning virtual pivot for 2 coupled partners (waltz, twirl, dip, lift). See topic "couple".
+- look_at: { aimAt: actor|[x,y,z] } — continuously aims target toward aimAt's live evaluated world center.
+- light_cue: { target: lightName, intensity?: number|[start,end], color?: '#rrggbb'|['#a','#b'], flicker?: { amp, periodS }, ease? }
+- attach: { target: childActor, parent: parentActor, t?: [t0, t1] } — full rigid parent-child lock (inherits parent translation AND rotation around parent pivot).`,
+
+  keyframes: `## Keyframe Tracks, Absolute Waypoints, Rhythmic Waves & Whole-Body pose_frame
+Author an entire 45 s dance in ~10 compact cues instead of 240 single-segment cues!
+
+1. move with ABSOLUTE waypoints (NO additive origin+dP math!):
+\`\`\`json
+{
+  "id": "man_floor_path",
+  "target": "man",
+  "verb": "move",
+  "anchor": "bottom",
+  "interp": "catmull",
+  "groundClamp": true,
+  "footContact": true,
+  "waypoints": [
+    [0,    0, -400, 0,   0],
+    [6,  600, -100, 0,  90],
+    [12,   0,  400, 0, 180],
+    [18,-600, -100, 0, 270],
+    [24,   0, -400, 0, 360]
+  ]
+}
+\`\`\`
+- Format: [tS, xMm, yMm, zMm] or [tS, xMm, yMm, zMm, rzDeg].
+- anchor: 'bottom' (default: [centerX, centerY, minZ] — so z=0 sits squarely on floor!), 'origin' (node originMm), or 'center' (node centerMm).
+- interp: 'catmull' (default for ≥3 points — smooth curved circles/arcs), 'smoothstep', or 'linear'.
+- rzDeg interpolates continuously (0 → 360 → 720 spins cleanly without wrap-around snaps).
+
+2. pose with keys (1 cue per joint for the full reel) & wave (rhythmic 3/4 sway/breathing/footwork):
+\`\`\`json
+{ "id": "w_waist", "target": "woman_waist_pitch", "verb": "pose", "keys": [[0, 0], [10, 8], [36, 12], [38, 42], [42, 0]], "ease": "in_out" }
+{ "id": "w_sway",  "target": "woman_waist_roll",  "verb": "pose", "t": [2, 34], "wave": "sine", "ampDeg": 7, "periodS": 1.8, "phaseDeg": 0, "fadeInS": 0.6, "fadeOutS": 0.6 }
+\`\`\`
+- wave: 'sine' | 'cosine' | 'triangle'. Optional offsetDeg shifts the wave center; fadeInS/fadeOutS smoothly ramp amplitude at [t0, t1] edges.
+- Can combine keys + wave in the same cue (wave adds on top of the keyframed curve).
+
+3. Whole-body pose_frame presets (author dance beats, not 15 joint cues per beat):
+\`\`\`json
+{
+  "id": "woman_choreo",
+  "verb": "pose_frame",
+  "target": "woman",
+  "footContact": true,
+  "frames": [
+    { "t": 0,    "joints": { "waist_pitch": 0,  "sh_l_pitch": -35, "sh_r_pitch": -35, "knee_l_pitch": 0  } },
+    { "t": 16.5, "joints": { "waist_pitch": 6,  "sh_l_pitch": -115,"sh_r_pitch": -95, "knee_l_pitch": 12 } },
+    { "t": 38.0, "joints": { "waist_pitch": 38, "sh_l_pitch": -88, "sh_r_pitch": -25, "knee_l_pitch": 28 } }
+  ]
+}
+\`\`\`
+- Short joint keys (e.g. "waist_pitch") auto-resolve under target actor ("woman_waist_pitch" or "woman/.../waist_pitch"); full joint names also work.
+- You may also author separate scalar-t cues: { id: "dip", verb: "pose_frame", target: "woman", t: 38.0, joints: { ... } } — cues on the same actor auto-interpolate in time!`,
+
+  couple: `## Coupled Partner Frame (couple_orbit / couple)
+Moves and spins two partners rigidly around a shared virtual center so hands stay locked in closed-hold waltz, twirls, lifts, and dips without trig or hand drift.
+
+Fields:
+- verb: "couple_orbit" (or alias "couple")
+- target: leader actor name, partner: follower actor name (or actors: [leader, follower])
+- t: [startS, endS]
+- Center trajectory (choose one):
+  - waypoints: [[t, x, y, z, rzDeg?], ...] — couple virtual pivot travels along absolute spline & rotates by rzDeg!
+  - around: [x,y,z]|actor, radiusMm, turns, phaseDeg — couple orbits around floor center while turning!
+  - center: [x,y,z] — fixed virtual center (defaults to midpoint of the two partners at t0).
+- Shared spin: spinRpm, spinDeg, or turns (combined with waypoint rzDeg if present), spinAxis (default 'Z'), ease.
+- Partner framing:
+  - keepOffset: true (default) preserves each partner's separation/orientation at t0 relative to the virtual pivot.
+  - separationMm: explicit center-to-center distance in mm (overrides keepOffset; faceEachOther default true, lateralOffsetMm for right-hip ballroom hold).
+- Supported lift & dip:
+  - liftMm: raises partner smoothly (parabolic over [t0, t1] if ease='in_out', or eased up).
+  - dipDeg (or partnerPitchDeg): pitches partner smoothly around the couple's lateral axis during a dip!
+- Grounding & verification:
+  - footContact: true / groundClamp: true keeps leader/grounded feet planted on z=0.
+  - allowContact: true (default) suppresses benign partner-hold collision noise in reel_check.
+  - handLink: { from: "man_hand_l", to: "woman_hand_r", maxDriftMm: 120 } — reel_check measures real world hand distance across the window and flags hand_drift if they separate!`,
+
+  camera: `## reel_camera — Subject-Relative Cinematography
+Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" default, or "replace").
+- subject: actor name, "__scene__" (whole diorama), or world [x, y, z] mm. Optional endSubject pans/tracks from subject → endSubject.
+- move: 'static' | 'establishing' | 'orbit' | 'dolly_in' | 'dolly_out' | 'crane_up' | 'crane_down' | 'track' | 'flythrough' (with waypoints: [[x,y,z], ...]).
+- framing: 'extreme_wide' (3.3×) | 'wide' (2.35×) | 'medium' (1.65×) | 'closeup' (1.08×) | 'detail' (0.68×).
+- angle: 'eye_level' (+9°) | 'low_hero' (-5°) | 'high_34' (+32°) | 'top_down' (+74°) | 'over_shoulder' (+14°).
+- Exact spherical overrides:
+  - azimuthDeg: horizontal angle in Sand3D XY plane (0° = +X, 90° = +Y, 180° = -X, -90° = -Y). Default 35°.
+  - azimuthSpanDeg: [startAzDeg, endAzDeg] for 'orbit' and 'establishing'.
+  - elevationDeg: vertical angle above XY plane in degrees (overrides angle preset).
+  - lensMm: 35mm full-frame focal length (default 35; 24 wide, 50 portrait, 85 tight).
+- Auto-clearance nudges the camera out of solid obstacles and above groundZ + 25 mm.`,
+
+  joints: `## Articulated Skeletons, FK Propagation & Foot Contact
+- Call reel_cast() first to see top-level actors, lights, and ALL s3d_joint names, axes, ranges, and world positions. Pass expand: "actorName" to inspect sub-dolls.
+- pose target can be EITHER the joint's GLB node name/path OR the s3d_joint name directly.
+- Axis & sign: dsh-reel reads s3d_joint.axis automatically — string ('X', '+X', '-X', 'Y', 'Z') OR vector ([1,0,0], [0,-1,0]). Joint range [minDeg, maxDeg] is enforced automatically.
+- Full Forward Kinematics (FK): parent move/spin/couple transforms propagate down the entire joint chain (torso → shoulder → elbow → hand, hip → knee → foot) in BOTH playback AND reel_check!
+- Sibling joints on the same body (same root actor) NEVER trigger self-collision noise in reel_check.
+- Grounding:
+  - groundClamp: true prevents any part of the articulated character (including pitched/dipped feet) from sinking below floor Z.
+  - footContact: true actively pins the character's lowest foot to z=groundZ during knee bends, pliés, and torso dips so feet neither sink nor float!`,
+
+  preview: `## Visual Motion Inspection (reel_preview) & Cloning (reel_clone)
+1. reel_preview({ reel?, times?, camera?, size?, pilot?, focus? }):
+   - Renders animated frames at chosen timestamps (default 4 frames, e.g. times: [3.5, 16.5, 25.0, 38.0]) plus a 2×2 contact sheet PNG via headless Blender with the exact FK poses and active camera!
+   - When pilot !== false and pilotProvider is configured (local VLM on :8082), sends the contact sheet + frames to the VLM and returns a structured critique: { verdict, poses, handContact, silhouette, framing, anomalies, notes }.
+   - camera: 'director' (default when shots exist — uses reel_camera), 'auto' (3/4 studio framing around animated actors), or { azimuthDeg, elevationDeg, subject? }.
+2. reel_clone({ from, to, includeCues?, includeShots?, loop?, overwrite? }):
+   - Clones choreography (cues, durationS, optionally shots) from one named reel to another in 1 tool call (e.g. from: "trailer", to: "idle", includeShots: false, loop: true).`,
+
+  gotchas: `## High-Frequency Gotchas (Read Once, Save 10 Minutes!)
+1. Coordinate space: ALL units are Sand3D z-up millimetres (X right, Y depth, Z up), angles in degrees, times in seconds.
+2. Additive vs. Absolute move:
+   - Chained move cues with by: or to: ADD their deltas together.
+   - Use ONE move cue with waypoints: [[t, x, y, z, rz?], ...] for absolute floor paths — zero manual delta math!
+3. Floor height with waypoints: default anchor is 'bottom', so z=0 places the actor's feet right on the floor (do NOT pass center-of-mass Z unless anchor: 'center').
+4. Do NOT duplicate 200 cues between "trailer" and "idle": author once, then call reel_clone({ from: "trailer", to: "idle", includeShots: false, loop: true }).
+5. Workflow loop: reel_api() → reel_cast() → reel_direct() + reel_camera() → reel_check() (10 ms physics/FK/foot-contact lint) → reel_preview(times=[...]) (VLM critique of actual animated poses) → patch by cue id.`,
+}
+
+export function getReelApiRef(topic?: string): ReelApiRef {
+  const key = (topic ?? 'all').trim().toLowerCase() as ReelApiTopic
+  const valid: ReelApiTopic = (REEL_API_TOPICS as readonly string[]).includes(key) ? key : 'all'
+  const reference =
+    valid === 'all'
+      ? (Object.values(SECTIONS) as string[]).join('\n\n')
+      : SECTIONS[valid]
+  return {
+    ok: true,
+    reelVersion: '0.2.0',
+    topic: valid,
+    availableTopics: REEL_API_TOPICS,
+    reference,
+  }
+}

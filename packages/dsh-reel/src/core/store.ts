@@ -59,11 +59,28 @@ export interface ReelSummary {
 
 export interface DirectPatchInput {
   reel?: string
+  /** Optional source reel name to clone cues/duration from before applying patch. */
+  cloneFrom?: string
   durationS?: number
   loop?: boolean
   cues?: ReelCue[]
   removeIds?: string[]
   mode?: 'merge' | 'replace'
+}
+
+export interface CloneReelInput {
+  from: string
+  to: string
+  /** Copy choreography cues (default true). */
+  includeCues?: boolean
+  /** Copy camera shots (default true). */
+  includeShots?: boolean
+  /** Optional loop override on target reel. */
+  loop?: boolean
+  /** Optional durationS override on target reel. */
+  durationS?: number
+  /** Overwrite existing target reel if present (default true). */
+  overwrite?: boolean
 }
 
 export interface CameraPatchInput {
@@ -177,7 +194,16 @@ export class ReelStore {
 
   async patchDirect(sceneDir: string, input: DirectPatchInput): Promise<ReelSpec> {
     const reelName = assertValidReelName(input.reel ?? (await this.getActive(sceneDir)))
-    const current = await this.load(sceneDir, reelName)
+    let current = await this.load(sceneDir, reelName)
+    if (input.cloneFrom && input.cloneFrom.trim()) {
+      const srcName = assertValidReelName(input.cloneFrom)
+      const src = await this.load(sceneDir, srcName)
+      current = {
+        ...current,
+        durationS: src.durationS,
+        cues: src.cues.map((c) => structuredClone(c)),
+      }
+    }
     if (typeof input.durationS === 'number' && Number.isFinite(input.durationS) && input.durationS > 0) {
       current.durationS = input.durationS
     }
@@ -203,6 +229,37 @@ export class ReelStore {
       current.cues = next
     }
     const saved = await this.save(sceneDir, current)
+    await this.setActive(sceneDir, saved.name)
+    return saved
+  }
+
+  async clone(sceneDir: string, input: CloneReelInput): Promise<ReelSpec> {
+    const fromName = assertValidReelName(input.from)
+    const toName = assertValidReelName(input.to)
+    const existingList = await this.list(sceneDir)
+    if (!existingList.some((r) => r.name === fromName)) {
+      throw new Error(`dsh-reel: source reel ${JSON.stringify(fromName)} does not exist`)
+    }
+    if (input.overwrite === false && existingList.some((r) => r.name === toName)) {
+      throw new Error(`dsh-reel: target reel ${JSON.stringify(toName)} already exists (pass overwrite: true to replace)`)
+    }
+    const src = await this.load(sceneDir, fromName)
+    const dstExisting = await this.load(sceneDir, toName)
+    const includeCues = input.includeCues !== false
+    const includeShots = input.includeShots !== false
+    const next: ReelSpec = {
+      version: 1,
+      name: toName,
+      durationS:
+        typeof input.durationS === 'number' && Number.isFinite(input.durationS) && input.durationS > 0
+          ? input.durationS
+          : src.durationS,
+      loop: typeof input.loop === 'boolean' ? input.loop : src.loop,
+      cues: includeCues ? src.cues.map((c) => structuredClone(c)) : dstExisting.cues,
+      shots: includeShots ? src.shots.map((s) => structuredClone(s)) : dstExisting.shots,
+      updatedAt: new Date().toISOString(),
+    }
+    const saved = await this.save(sceneDir, next)
     await this.setActive(sceneDir, saved.name)
     return saved
   }

@@ -217,7 +217,7 @@ Restart `dsh web`. **The Sprue** appears in the right-sidebar guide.
 | `pilotProvider.baseUrl` | `SPRUE_PILOT_BASE_URL` | — (unconfigured until set) |
 | `pilotProvider.model` | `SPRUE_PILOT_MODEL` | server default |
 | `pilotProvider.apiKey` | `SPRUE_PILOT_API_KEY` | — |
-| `pilotProvider.maxTokens` | — | `2800` |
+| `pilotProvider.maxTokens` | `SPRUE_PILOT_MAX_TOKENS` | `4096` |
 | `pilotProvider.maxShots` | — | `3` (per revision, 1–20) |
 | `storeDir` | `SPRUE_STORE_DIR` | `$DSH_HOME/sprue` |
 | `exportDir` | `SPRUE_EXPORT_DIR` | `<cwd>/sprue-exports` |

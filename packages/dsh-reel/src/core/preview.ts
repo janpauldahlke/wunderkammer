@@ -1,0 +1,353 @@
+/**
+ * Animated Reel Contact-Sheet Planner & VLM Pilot Critique (`reel_preview`).
+ *
+ * Pure-Node core (no browser/Cordis deps, mockable fetch) that:
+ * 1. Builds a deterministic per-timestamp FK frame plan (4x4 Sand3D world matrices,
+ *    light intensity/color overrides, and camera poses) for `sidecar/render-reel.py`.
+ * 2. Sends the rendered contact sheet / frames to the configured `pilotProvider` VLM
+ *    for structured choreography critique (poses, hand contact, silhouette, framing).
+ */
+import {
+  nz,
+  round1,
+  type BboxMm,
+  type ReelPilotVerdict,
+  type ReelSpec,
+  type Vec3,
+} from '../shared/types.ts'
+import type { ParsedGlbHierarchy } from './cast.ts'
+import { evaluateCameraAt, lensMmToFovDeg } from './camera.ts'
+import { evaluateReelAt, type Mat4 } from './kinematics.ts'
+
+export interface PreviewCameraOverride {
+  azimuthDeg?: number
+  elevationDeg?: number
+  subject?: string | Vec3
+  lensMm?: number
+  framingFactor?: number
+}
+
+export type PreviewCameraOption = 'director' | 'auto' | PreviewCameraOverride
+
+export interface PlannedFrame {
+  index: number
+  tS: number
+  label: string
+  /** Map of actor/node path (and unique leaf nodeName) -> 4x4 column-major Sand3D mm delta matrix. */
+  transforms: Record<string, Mat4>
+  /** Map of light name -> { intensityScale, colorHex }. */
+  lights: Record<string, { intensityScale: number; colorHex: string | null }>
+  camera: {
+    eyeMm: Vec3
+    targetMm: Vec3
+    lensMm: number
+    fovDeg: number
+    shotId: string | null
+  }
+}
+
+export interface ReelRenderPlan {
+  scene: string
+  reel: string
+  durationS: number
+  size: number
+  frames: PlannedFrame[]
+}
+
+export interface ReelPilotProviderConfig {
+  baseUrl: string
+  model?: string
+  apiKey?: string
+  /** Verdict completion cap (default 4096 so reasoning VLMs like gemma-4-12b never truncate). */
+  maxTokens?: number
+}
+
+export interface ReelPilotRequest {
+  images: string[]
+  scene: string
+  reel: string
+  times: number[]
+  actorNames: string[]
+  focus?: string
+  signal?: AbortSignal
+}
+
+export const REEL_PILOT_SYSTEM_MESSAGE =
+  'You are a choreography & cinematography visual QA pilot for animated 3D scenes. Inspect the temporal storyboard frames (in chronological order) for pose readability, partner hand contact, grounded feet, silhouette, and camera framing. Reply with ONE JSON object only.'
+
+function unionBbox(a: BboxMm, b: BboxMm): BboxMm {
+  return {
+    min: [nz(Math.min(a.min[0], b.min[0])), nz(Math.min(a.min[1], b.min[1])), nz(Math.min(a.min[2], b.min[2]))],
+    max: [nz(Math.max(a.max[0], b.max[0])), nz(Math.max(a.max[1], b.max[1])), nz(Math.max(a.max[2], b.max[2]))],
+  }
+}
+
+function sphericalEye(target: Vec3, dist: number, azimuthDeg: number, elevationDeg: number): Vec3 {
+  const az = (azimuthDeg * Math.PI) / 180
+  const el = (elevationDeg * Math.PI) / 180
+  const horiz = dist * Math.cos(el)
+  return [
+    nz(target[0] + horiz * Math.cos(az)),
+    nz(target[1] + horiz * Math.sin(az)),
+    nz(target[2] + dist * Math.sin(el)),
+  ]
+}
+
+export function resolvePreviewTimes(durationS: number, times?: number[]): number[] {
+  const dur = Math.max(0.1, durationS)
+  if (Array.isArray(times) && times.length > 0) {
+    const valid = times
+      .filter((t) => typeof t === 'number' && Number.isFinite(t))
+      .map((t) => round1(Math.max(0, Math.min(dur, t))))
+      .slice(0, 6)
+    if (valid.length > 0) return valid
+  }
+  // Default 4 canonical timestamps spread cleanly across the reel
+  return [0.1, 0.37, 0.65, 0.9].map((f) => round1(dur * f))
+}
+
+/**
+ * Compile a deterministic per-timestamp render plan for `sidecar/render-reel.py`.
+ */
+export function buildReelRenderPlan(
+  scene: string,
+  spec: ReelSpec,
+  hierarchy: ParsedGlbHierarchy,
+  opts?: {
+    times?: number[]
+    camera?: PreviewCameraOption
+    size?: number
+  },
+): ReelRenderPlan {
+  const times = resolvePreviewTimes(spec.durationS, opts?.times)
+  const size = Math.max(256, Math.min(1024, Math.trunc(opts?.size ?? 512)))
+  const cameraMode = opts?.camera ?? (spec.shots.some((s) => !s.muted) ? 'director' : 'auto')
+
+  const frames: PlannedFrame[] = times.map((tS, index) => {
+    const frame = evaluateReelAt(spec, hierarchy, tS)
+    const transforms: Record<string, Mat4> = {}
+    for (const [path, pose] of frame.actors) {
+      if (!pose.moved) continue
+      transforms[path] = pose.worldMatrix
+      const node = hierarchy.byName.get(path)
+      if (node && !(node.nodeName in transforms)) {
+        transforms[node.nodeName] = pose.worldMatrix
+      }
+    }
+
+    const lights: Record<string, { intensityScale: number; colorHex: string | null }> = {}
+    for (const [name, lp] of frame.lights) {
+      lights[name] = { intensityScale: lp.intensityScale, colorHex: lp.colorHex }
+    }
+
+    let cam: PlannedFrame['camera']
+    if (cameraMode === 'director' && spec.shots.some((s) => !s.muted)) {
+      const cp = evaluateCameraAt(spec, hierarchy, frame, tS)
+      cam = {
+        eyeMm: cp.eyeMm,
+        targetMm: cp.targetMm,
+        lensMm: cp.lensMm,
+        fovDeg: cp.fovDeg,
+        shotId: cp.shotId,
+      }
+    } else {
+      const ov = typeof cameraMode === 'object' && cameraMode !== null ? cameraMode : {}
+      // Frame the evaluated live bbox of moved actors (or subject override, else whole scene)
+      let box: BboxMm | null = null
+      if (typeof ov.subject === 'string' && ov.subject !== '__scene__') {
+        const sn = hierarchy.byName.get(ov.subject)
+        if (sn) {
+          box = frame.actors.get(sn.path)?.worldBboxMm ?? sn.bboxMm
+        }
+      } else if (!Array.isArray(ov.subject)) {
+        for (const top of hierarchy.topActors) {
+          const p = frame.actors.get(top.path)
+          const b = p ? p.worldBboxMm : top.bboxMm
+          if (p?.moved) {
+            box = box ? unionBbox(box, b) : b
+          }
+        }
+      }
+      if (!box) {
+        for (const top of hierarchy.topActors) {
+          const b = frame.actors.get(top.path)?.worldBboxMm ?? top.bboxMm
+          box = box ? unionBbox(box, b) : b
+        }
+      }
+      const fallbackBox: BboxMm = box ?? hierarchy.totalBboxMm ?? { min: [-500, -500, 0], max: [500, 500, 1000] }
+      const targetMm: Vec3 = Array.isArray(ov.subject) && ov.subject.length === 3
+        ? [nz(ov.subject[0]), nz(ov.subject[1]), nz(ov.subject[2])]
+        : [
+            nz((fallbackBox.min[0] + fallbackBox.max[0]) / 2),
+            nz((fallbackBox.min[1] + fallbackBox.max[1]) / 2),
+            nz((fallbackBox.min[2] + fallbackBox.max[2]) / 2),
+          ]
+      const diag = Math.max(
+        100,
+        Math.hypot(
+          fallbackBox.max[0] - fallbackBox.min[0],
+          fallbackBox.max[1] - fallbackBox.min[1],
+          fallbackBox.max[2] - fallbackBox.min[2],
+        ),
+      )
+      const lensMm = ov.lensMm ?? 38
+      const fovDeg = lensMmToFovDeg(lensMm)
+      const halfFov = (fovDeg * Math.PI) / 360
+      const framingFactor = ov.framingFactor ?? 0.92
+      const dist = (0.5 * diag * framingFactor) / Math.max(0.1, Math.sin(halfFov))
+      const az = ov.azimuthDeg ?? 40
+      const el = ov.elevationDeg ?? 20
+      cam = {
+        eyeMm: sphericalEye(targetMm, dist, az, el),
+        targetMm,
+        lensMm,
+        fovDeg,
+        shotId: null,
+      }
+    }
+
+    return {
+      index,
+      tS,
+      label: `t=${tS.toFixed(1)}s`,
+      transforms,
+      lights,
+      camera: cam,
+    }
+  })
+
+  return {
+    scene,
+    reel: spec.name,
+    durationS: spec.durationS,
+    size,
+    frames,
+  }
+}
+
+export function buildReelPilotMessages(req: ReelPilotRequest): Array<{ role: string; content: unknown }> {
+  const timesStr = req.times.map((t, i) => `Frame ${i + 1}: t=${t.toFixed(1)}s`).join(', ')
+  const actorsStr = req.actorNames.length > 0 ? `Actors: ${req.actorNames.slice(0, 40).join(', ')}.` : ''
+  const focusStr = req.focus && req.focus.trim().length > 0 ? `Focus: ${req.focus.trim()}` : ''
+  const text = [
+    `Scene "${req.scene}", reel "${req.reel}". Timestamps: ${timesStr}.`,
+    actorsStr,
+    focusStr,
+    'Inspect poses, hand contact, grounded feet, silhouette, and camera framing across the frames.',
+    'Reply with ONE JSON object exactly of the form:',
+    '{"verdict":"forward|revise|reset","poses":"natural|stiff|clipping","handContact":"ok|drifted|na","silhouette":"clear|occluded|cropped","framing":"ok|too_tight|too_wide|occluded","anomalies":[],"notes":null}',
+    'Use verdict=forward when motion & framing read clearly; revise when targeted cue/shot fixes are needed; reset only if fundamentally broken.',
+  ]
+    .filter(Boolean)
+    .join('\n')
+
+  const content: unknown[] = [{ type: 'text', text }]
+  for (const url of req.images) {
+    content.push({ type: 'image_url', image_url: { url } })
+  }
+  return [
+    { role: 'system', content: REEL_PILOT_SYSTEM_MESSAGE },
+    { role: 'user', content },
+  ]
+}
+
+const VALID_REEL_VERDICTS = new Set(['forward', 'revise', 'reset'])
+
+export function extractReelPilotVerdict(raw: string): ReelPilotVerdict {
+  const text = raw.trim()
+  const start = text.indexOf('{')
+  const end = text.lastIndexOf('}')
+  if (start === -1 || end <= start) {
+    throw new Error(`reel pilot returned no JSON object: ${text.slice(0, 160)}`)
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text.slice(start, end + 1))
+  } catch (err) {
+    throw new Error(
+      `reel pilot returned unparseable JSON: ${err instanceof Error ? err.message : String(err)} — raw: ${text.slice(0, 160)}`,
+    )
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`reel pilot JSON is not an object`)
+  }
+  const obj = parsed as Record<string, unknown>
+  const verdict = typeof obj.verdict === 'string' && VALID_REEL_VERDICTS.has(obj.verdict)
+    ? (obj.verdict as ReelPilotVerdict['verdict'])
+    : obj.verdict === 'reshot_part'
+      ? 'revise'
+      : null
+  if (!verdict) {
+    throw new Error(`reel pilot verdict must be forward|revise|reset, got ${JSON.stringify(obj.verdict)}`)
+  }
+  const strOrNull = (v: unknown): string | null => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : null)
+  return {
+    verdict,
+    poses: strOrNull(obj.poses),
+    handContact: strOrNull(obj.handContact),
+    silhouette: strOrNull(obj.silhouette),
+    framing: strOrNull(obj.framing),
+    anomalies: Array.isArray(obj.anomalies) ? obj.anomalies.filter((a): a is string => typeof a === 'string') : [],
+    notes: strOrNull(obj.notes),
+  }
+}
+
+export async function requestReelPilotVerdict(
+  cfg: ReelPilotProviderConfig,
+  req: ReelPilotRequest,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ verdict: ReelPilotVerdict; raw: string; usage?: unknown; finishReason?: string }> {
+  const url = `${cfg.baseUrl.replace(/\/+$/, '')}/chat/completions`
+  const headers: Record<string, string> = { 'content-type': 'application/json' }
+  if (cfg.apiKey) headers.authorization = `Bearer ${cfg.apiKey}`
+
+  const body = {
+    messages: buildReelPilotMessages(req),
+    ...(cfg.model ? { model: cfg.model } : {}),
+    max_tokens: cfg.maxTokens ?? 4_096,
+    temperature: 0,
+    stream: false,
+  }
+
+  let res: Response
+  try {
+    res = await fetchImpl(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: req.signal,
+    })
+  } catch (err) {
+    throw new Error(`reel pilot provider unreachable: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  const text = await res.text()
+  if (!res.ok) {
+    throw new Error(`reel pilot provider HTTP ${res.status}: ${text.slice(0, 240)}`)
+  }
+
+  let json: {
+    choices?: Array<{ message?: { content?: string }; finish_reason?: string }>
+    usage?: unknown
+  }
+  try {
+    json = JSON.parse(text)
+  } catch {
+    throw new Error(`reel pilot provider returned non-JSON body: ${text.slice(0, 240)}`)
+  }
+
+  const choice = json.choices?.[0]
+  const raw = choice?.message?.content
+  if (typeof raw !== 'string' || raw.trim().length === 0) {
+    throw new Error(
+      'reel pilot returned an empty completion — reasoning model? raise pilotProvider.maxTokens',
+    )
+  }
+
+  return {
+    verdict: extractReelPilotVerdict(raw),
+    raw,
+    usage: json.usage,
+    finishReason: choice?.finish_reason,
+  }
+}

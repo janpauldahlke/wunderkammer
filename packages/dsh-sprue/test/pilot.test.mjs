@@ -131,7 +131,7 @@ test('requestPilotVerdict: default max_tokens headroom for reasoning models, no 
     })
   }
   await requestPilotVerdict({ baseUrl: 'http://p/v1' }, { images: [] }, fetchImpl)
-  assert.equal(body.max_tokens, 2800)
+  assert.equal(body.max_tokens, 4096)
   assert.equal(body.model, undefined)
 })
 

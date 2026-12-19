@@ -237,13 +237,21 @@ export class ReelStage {
     this.modelRoot.add(root)
     this.modelRoot.updateMatrixWorld(true)
 
-    // Index named nodes & normalize GLB punctual lights for the mm stage
+    // Index named nodes (including unwrapped generic-root paths matching cast.ts) & normalize GLB punctual lights
     let hasSceneLights = false
+    const genericRoots = new Set(['scene', 'root', 'world', 'stage'])
     const walk = (obj: THREE.Object3D, parentPath: string) => {
       const n = obj.name?.trim() || ''
       const path = n ? (parentPath ? `${parentPath}/${n}` : n) : parentPath
       if (n) {
         if (!this.nodeByName.has(path)) this.nodeByName.set(path, obj)
+        const slashIdx = path.indexOf('/')
+        if (slashIdx > 0 && genericRoots.has(path.slice(0, slashIdx).toLowerCase())) {
+          const unwrapped = path.slice(slashIdx + 1)
+          if (unwrapped && !this.nodeByName.has(unwrapped)) {
+            this.nodeByName.set(unwrapped, obj)
+          }
+        }
         if (!this.nodeByName.has(n)) this.nodeByName.set(n, obj)
       }
       if ((obj as THREE.Mesh).isMesh) {
@@ -391,30 +399,38 @@ export class ReelStage {
       p.wrapper.quaternion.copy(p.restQuat)
     }
 
-    // Collect animated actor paths from unmuted non-light cues
-    const animatedPaths = new Set<string>()
-    for (const cue of spec.cues) {
-      if (cue.muted || cue.verb === 'light_cue') continue
-      const node = this.hierarchy.byName.get(cue.target)
-      if (node) animatedPaths.add(node.path)
-    }
-
+    // Collect ALL locally animated actor/joint paths across sampled frames
+    // (covers move, spin, bob, orbit, pose, pose_frame child joints, couple_orbit partners, attach, footContact)
     const times: number[] = []
     for (let i = 0; i < sampleCount; i++) {
       times.push((durationS * i) / (sampleCount - 1))
     }
 
+    const sampledFrames = times.map((t) => evaluateReelAt(spec, this.hierarchy!, t))
+    const animatedPaths = new Set<string>()
+    const pivotByPathMm = new Map<string, [number, number, number]>()
+    for (const frame of sampledFrames) {
+      for (const [path, pose] of frame.actors) {
+        if (pose.localMoved) {
+          animatedPaths.add(path)
+          if (!pivotByPathMm.has(path)) {
+            pivotByPathMm.set(path, pose.pivotMm)
+          }
+        }
+      }
+    }
+
+    // Sort top-down by hierarchy depth so parent __pivot wrappers are created before child wrappers
+    const sortedPaths = [...animatedPaths].sort((a, b) => a.split('/').length - b.split('/').length)
+
     const posBuffers = new Map<string, number[]>()
     const quatBuffers = new Map<string, number[]>()
     const pivotByPath = new Map<string, PivotEntry>()
 
-    // Evaluate once at t=0 to establish pivots
-    const frame0 = evaluateReelAt(spec, this.hierarchy, 0)
-    for (const path of animatedPaths) {
-      const pose0 = frame0.actors.get(path)
+    for (const path of sortedPaths) {
       const node = this.hierarchy.byName.get(path)
       if (!node) continue
-      const pivot = this.ensurePivotWrapper(path, pose0?.pivotMm ?? node.centerMm)
+      const pivot = this.ensurePivotWrapper(path, pivotByPathMm.get(path) ?? node.centerMm)
       if (pivot) {
         pivotByPath.set(path, pivot)
         posBuffers.set(path, [])
@@ -422,9 +438,9 @@ export class ReelStage {
       }
     }
 
-    // Sample transforms into flat keyframe track arrays
+    // Sample local transforms into flat keyframe track arrays (Three.js scene graph composes FK naturally)
     for (let i = 0; i < sampleCount; i++) {
-      const frame = evaluateReelAt(spec, this.hierarchy, times[i]!)
+      const frame = sampledFrames[i]!
       for (const [path, pivot] of pivotByPath) {
         const pose = frame.actors.get(path)
         const offsetGltf = pose ? sand3dToGltfVec3(pose.offsetMm) : [0, 0, 0]

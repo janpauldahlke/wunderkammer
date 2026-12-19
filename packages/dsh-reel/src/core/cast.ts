@@ -79,6 +79,8 @@ interface GltfJson {
 export interface ParsedActorNode {
   /** Hierarchical path (e.g. 'orr_celestial_orrery_2/oc_gear_main'). */
   path: string
+  /** Top-level root actor path (e.g. 'orr_celestial_orrery_2' for all descendants). */
+  rootPath: string
   /** Raw glTF node name. */
   nodeName: string
   /** Parent path (null for top-level actors). */
@@ -86,7 +88,10 @@ export interface ParsedActorNode {
   depth: number
   meshCount: number
   children: ParsedActorNode[]
+  /** Unioned rest world bbox in Sand3D mm (self + all descendants). */
   bboxMm: BboxMm
+  /** Rest world bbox of THIS node's own mesh (null for pure group nodes). */
+  directMeshBboxMm: BboxMm | null
   centerMm: Vec3
   sizeMm: Vec3
   originMm: Vec3
@@ -99,6 +104,10 @@ export interface ParsedGlbHierarchy {
   topActors: ParsedActorNode[]
   /** Lookup by full path AND by unique leaf nodeName. */
   byName: Map<string, ParsedActorNode>
+  /** Lookup joint metadata by joint name. */
+  jointByName: Map<string, CastJoint>
+  /** Lookup actor node owning a given s3d_joint name. */
+  nodeByJointName: Map<string, ParsedActorNode>
   lights: CastLight[]
   joints: CastJoint[]
 }
@@ -314,7 +323,9 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
     originMm: Vec3
     meshCount: number
     bboxMm: BboxMm | null
+    directMeshBboxMm: BboxMm | null
     joints: string[]
+    ownJoints: CastJoint[]
     children: BuiltNode[]
   }
 
@@ -352,6 +363,7 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
 
     // Joints
     const nodeJointNames: string[] = []
+    const ownJoints: CastJoint[] = []
     const rawJoints = node.extras?.s3d_joint
     const jointArr = Array.isArray(rawJoints) ? rawJoints : rawJoints ? [rawJoints] : []
     for (const j of jointArr) {
@@ -367,7 +379,7 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
           ? j.axis
           : null
       nodeJointNames.push(jName)
-      joints.push({
+      const cj: CastJoint = {
         name: jName,
         node: nodeName,
         kind: j.kind ?? j.type ?? null,
@@ -376,16 +388,20 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
         follows: typeof j.follows === 'string' ? j.follows : null,
         ratio: typeof j.ratio === 'number' ? nz(j.ratio) : null,
         positionMm: originMm,
-      })
+      }
+      ownJoints.push(cj)
+      joints.push(cj)
     }
 
     let bboxMm: BboxMm | null = null
+    let directMeshBboxMm: BboxMm | null = null
     let meshCount = 0
     if (typeof node.mesh === 'number') {
       const gltfBox = meshWorldBboxGltf(json, node.mesh, world)
       if (gltfBox) {
         const s3dBox = gltfBoxToSand3dMm(gltfBox)
         bboxMm = s3dBox
+        directMeshBboxMm = s3dBox
         meshCount = 1
         totalMeshCount += 1
         meshPartsForOcclusion.push({ name: nodeName, bboxMm: s3dBox })
@@ -412,7 +428,9 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
       originMm,
       meshCount,
       bboxMm,
+      directMeshBboxMm,
       joints: nodeJointNames,
+      ownJoints,
       children: builtChildren,
     }
   }
@@ -448,6 +466,8 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
   }
 
   const byName = new Map<string, ParsedActorNode>()
+  const jointByName = new Map<string, CastJoint>()
+  const nodeByJointName = new Map<string, ParsedActorNode>()
   const leafCounts = new Map<string, number>()
 
   const countLeaves = (bn: BuiltNode) => {
@@ -456,22 +476,30 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
   }
   for (const r of builtRoots) countLeaves(r)
 
-  const finalize = (bn: BuiltNode, parentPath: string | null, depth: number): ParsedActorNode | null => {
+  const finalize = (
+    bn: BuiltNode,
+    parentPath: string | null,
+    rootPath: string | null,
+    depth: number,
+  ): ParsedActorNode | null => {
     if (!bn.bboxMm) return null
     const path = parentPath ? `${parentPath}/${bn.nodeName}` : bn.nodeName
+    const topRoot = rootPath ?? path
     const childActors: ParsedActorNode[] = []
     for (const c of bn.children) {
-      const fin = finalize(c, path, depth + 1)
+      const fin = finalize(c, path, topRoot, depth + 1)
       if (fin) childActors.push(fin)
     }
     const actor: ParsedActorNode = {
       path,
+      rootPath: topRoot,
       nodeName: bn.nodeName,
       parentPath,
       depth,
       meshCount: bn.meshCount,
       children: childActors,
       bboxMm: bn.bboxMm,
+      directMeshBboxMm: bn.directMeshBboxMm,
       centerMm: bboxCenter(bn.bboxMm),
       sizeMm: bboxSize(bn.bboxMm),
       originMm: bn.originMm,
@@ -481,13 +509,18 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
     if (!byName.has(bn.nodeName)) {
       byName.set(bn.nodeName, actor)
     }
+    for (const cj of bn.ownJoints) {
+      cj.nodePath = path
+      jointByName.set(cj.name, cj)
+      nodeByJointName.set(cj.name, actor)
+    }
     return actor
   }
 
   const topActors: ParsedActorNode[] = []
   let totalBboxMm: BboxMm | null = null
   for (const r of builtRoots) {
-    const fin = finalize(r, null, 0)
+    const fin = finalize(r, null, null, 0)
     if (fin) {
       topActors.push(fin)
       totalBboxMm = totalBboxMm ? unionBbox(totalBboxMm, fin.bboxMm) : fin.bboxMm
@@ -499,6 +532,8 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
     totalMeshCount,
     topActors,
     byName,
+    jointByName,
+    nodeByJointName,
     lights,
     joints,
   }

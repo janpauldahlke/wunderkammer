@@ -8,18 +8,19 @@ Wunderkammer turns `dsh` into an isolated, zero-fork **3D Studio** (`~/.dsh-wund
 
 ---
 
-## Architecture Cut (5 Model-Kit Craft Organs)
+## Architecture Cut (6 Model-Kit & Cinema Craft Organs)
 
 | Layer | Package | Craft Metaphor | Responsibility |
 |---|---|---|---|
 | **Shell** | [`dsh-wunderkammer-shell`](./packages/dsh-wunderkammer-shell) | *Basteltisch* (Workbench) | Zero-fork `preset-wunderkammer` (**no `tool-bash`**), Workshop/Brass/Slate palette, `~/Wunderkammer/Projects/{slug}/` shelf |
 | **Control** | [`dsh-wright`](./packages/dsh-wright) | *Baumeister* (Master Builder) | `Plan · Build · Review` postures, compaction-proof **SceneBrief** (`<= 560` chars), hard `.dsh/*` store shield (`ctx.tools.guard`) |
-| **Craft** | [`dsh-sprue`](./packages/dsh-sprue) | *Spritzgussrahmen* (Sprue Runner) | Single-asset parametric Sand3D drafter (`Dust`), `bpy` sidecar build, surgical `@part:`/`@face:` patching, `sprue_health`, live Three.js stage |
-| **Vault** | [`dsh-kitbox`](./packages/dsh-kitbox) | *Teilekiste* (Spare-Parts Box) | Named reusable *Musterstück* Sand3D asset library — draft 1 object at a time on `dsh-sprue`, stash cleanly without clobbering scenes |
+| **Craft** | [`dsh-sprue`](./packages/dsh-sprue) | *Spritzgussrahmen* (Sprue Runner) | Direct parametric Sand3D craft + `sprue_api`, `bpy` sidecar build, surgical `@part:`/`@face:` patching, `sprue_pilot` VLM critique, live Three.js stage |
+| **Vault** | [`dsh-kitbox`](./packages/dsh-kitbox) | *Teilekiste* (Spare-Parts Box) | Named reusable *Musterstück* Sand3D asset library + curated `tag="pattern"` recipes — draft 1 object at a time on `dsh-sprue`, stash/fork cleanly |
 | **Scene** | [`dsh-plinth`](./packages/dsh-plinth) | *Dioramasockel* (Display Plinth) | Deterministic scatter (`grid`, `ring`, `vogel-spiral`, `poisson`, `line`) + collision-free multi-asset scene composition (`kb_<slug>__<def>`) |
+| **Cinema** | [`dsh-reel`](./packages/dsh-reel) | *Filmrolle* (Cinema Reel) | Live diorama choreography & cinematography (`reel_api`, `reel_cast`, `reel_direct`, `reel_camera`, `reel_check`, `reel_clone`, `reel_preview`): absolute `waypoints`, `pose` keys/waves, `pose_frame`, `couple_orbit`, FK-aware 10 ms linting, Three.js player + Blender contact-sheet VLM preview |
 
 - **External MIT Companion:** [`dsh-cache-pilot`](https://github.com/janpauldahlke/dsh-cache-pilot) mounted headless (`uiMode: 'headless'`).
-- **Docs:** [Architecture](./docs/architecture.md) · [Consolidation Review](./docs/consolidation-review.md)
+- **Docs:** [Architecture](./docs/architecture.md) · [dsh-reel](./packages/dsh-reel/README.md) · [dsh-sprue](./packages/dsh-sprue/README.md)
 
 ---
 

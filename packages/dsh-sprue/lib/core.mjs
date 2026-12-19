@@ -1239,7 +1239,7 @@ async function requestPilotVerdict(cfg, req, fetchImpl = fetch) {
   const body = {
     messages: buildPilotMessages(req),
     ...cfg.model ? { model: cfg.model } : {},
-    max_tokens: cfg.maxTokens ?? 2800,
+    max_tokens: cfg.maxTokens ?? 4096,
     temperature: 0,
     stream: false
   };

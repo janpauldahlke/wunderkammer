@@ -7,7 +7,7 @@
  */
 
 export const PLUGIN_NAME = 'dsh-reel'
-export const PLUGIN_VERSION = '0.1.0'
+export const PLUGIN_VERSION = '0.2.0'
 export const DEFAULT_REEL_NAME = 'idle'
 export const DEFAULT_DURATION_S = 12
 
@@ -22,12 +22,42 @@ export type AxisName = 'X' | 'Y' | 'Z'
 
 export type EaseKind = 'linear' | 'in' | 'out' | 'in_out'
 
+export type InterpKind = 'catmull' | 'smoothstep' | 'linear'
+
+export type WaveKind = 'sine' | 'cosine' | 'triangle'
+
+export type WaypointAnchor = 'bottom' | 'center' | 'origin'
+
+/** Absolute waypoint: [tS, xMm, yMm, zMm] or [tS, xMm, yMm, zMm, rzDeg]. */
+export type MoveWaypoint = [number, number, number, number] | [number, number, number, number, number]
+
+/** Joint pose keyframe: [tS, angleDeg]. */
+export type PoseKey = [number, number]
+
+/** Whole-body keyframe for pose_frame verb. */
+export interface PoseFrameKeyframe {
+  t: number
+  joints: Record<string, number>
+  ease?: EaseKind
+}
+
+/** Optional partner hand-contact verification link on couple / couple_orbit cues. */
+export interface HandLinkSpec {
+  from: string
+  to: string
+  /** Max allowed world-space separation in mm before reel_check warns (default 140). */
+  maxDriftMm?: number
+}
+
 export type ReelCueVerb =
   | 'spin'
   | 'bob'
   | 'orbit'
   | 'move'
   | 'pose'
+  | 'pose_frame'
+  | 'couple'
+  | 'couple_orbit'
   | 'look_at'
   | 'light_cue'
   | 'attach'
@@ -41,8 +71,8 @@ export interface ReelCue {
   id: string
   target: string
   verb: ReelCueVerb
-  /** Time window [startS, endS]; defaults to [0, durationS]. */
-  t?: [number, number]
+  /** Time window [startS, endS] (defaults to [0, durationS]), or scalar tS for single-instant pose_frame keyframes. */
+  t?: [number, number] | number
   muted?: boolean
   note?: string
 
@@ -50,11 +80,13 @@ export interface ReelCue {
   axis?: AxisName
   rpm?: number
   deg?: number
+  /** Optional angular speed in deg/s (alternative to rpm; degPerS = rpm * 6). */
+  degPerS?: number
   pivot?: 'center' | 'origin' | 'bottom' | Vec3
   gearRatio?: number
   follows?: string
 
-  // bob
+  // bob / shared wave timing
   ampMm?: number
   periodS?: number
   pitchDeg?: number
@@ -77,12 +109,65 @@ export interface ReelCue {
   stopDistanceMm?: number
   arcMm?: number
   groundClamp?: boolean
+  /** Pin lowest foot/base strictly to floor Z=groundZ (compensates knee bends & torso dips). */
+  footContact?: boolean
+  /** Absolute trajectory waypoints [[t, x, y, z, rz?], ...] in Sand3D world mm. */
+  waypoints?: MoveWaypoint[]
+  /** Reference point for absolute waypoints (default 'bottom' = [centerX, centerY, minZ]). */
+  anchor?: WaypointAnchor
+  /** Spline interpolation for waypoints/keys (default 'catmull' for ≥3 waypoints, 'smoothstep' otherwise). */
+  interp?: InterpKind
 
   // pose (s3d_joint)
   joint?: string
   from?: number
   toDeg?: number
   pingPong?: boolean
+  /** Piecewise keyframe array [[tS, deg], ...] — one cue drives a joint for the entire reel. */
+  keys?: PoseKey[]
+  /** Rhythmic oscillation mode ('sine' | 'cosine' | 'triangle') for waltz sway, breathing, footwork. */
+  wave?: WaveKind
+  ampDeg?: number
+  offsetDeg?: number
+  fadeInS?: number
+  fadeOutS?: number
+
+  // pose_frame (whole-body articulated preset)
+  /** Optional alias for target actor name on pose_frame. */
+  actor?: string
+  /** Map of jointName (full or actor-scoped short name) -> angleDeg. */
+  joints?: Record<string, number>
+  /** Multi-timestamp whole-body keyframe sequence inside a single pose_frame cue. */
+  frames?: PoseFrameKeyframe[]
+
+  // couple / couple_orbit (coupled partner frame)
+  /** Second partner actor name (paired with target). */
+  partner?: string
+  /** Optional [leader, follower] tuple (alternative to target + partner). */
+  actors?: [string, string]
+  /** Fixed world center [x, y, z] for couple spin when waypoints/around are omitted. */
+  center?: Vec3
+  /** Shared rotation rate (rpm) around couple virtual pivot. */
+  spinRpm?: number
+  /** Shared total rotation (deg) around couple virtual pivot over [t0, t1]. */
+  spinDeg?: number
+  spinAxis?: AxisName
+  /** Explicit center-to-center distance between partners in mm (overrides keepOffset). */
+  separationMm?: number
+  /** Ballroom closed-hold right-hip lateral offset in mm (default 0). */
+  lateralOffsetMm?: number
+  /** Vertical lift of partner in mm (parabolic or eased over cue window). */
+  liftMm?: number
+  /** Supported dip pitch angle of partner in degrees. */
+  dipDeg?: number
+  /** Partner pitch angle in degrees (alias for dipDeg). */
+  partnerPitchDeg?: number
+  /** Orient partners to face each other when separationMm is set (default true). */
+  faceEachOther?: boolean
+  /** Allow intentional hand/body contact between coupled partners in reel_check (default true). */
+  allowContact?: boolean
+  /** Optional hand-link nodes verified by reel_check for drift. */
+  handLink?: HandLinkSpec
 
   // look_at
   aimAt?: string | Vec3
@@ -147,6 +232,8 @@ export interface ReelSpec {
 export interface CastJoint {
   name: string
   node: string
+  /** Full hierarchical path of the joint's GLB node (e.g. 'woman/torso/sh_l'). */
+  nodePath?: string
   kind: string | null
   axis: Vec3 | string | null
   range: [number, number] | null
@@ -195,7 +282,15 @@ export type LintSeverity = 'error' | 'warn'
 
 export interface LintFinding {
   severity: LintSeverity
-  kind: 'collision' | 'ground_clamp' | 'camera_occlusion' | 'framing' | 'missing_target' | 'timing'
+  kind:
+    | 'collision'
+    | 'ground_clamp'
+    | 'foot_contact'
+    | 'hand_drift'
+    | 'camera_occlusion'
+    | 'framing'
+    | 'missing_target'
+    | 'timing'
   id: string
   tS: number
   message: string
@@ -213,6 +308,30 @@ export interface ReelCheckReport {
   errorCount: number
   warnCount: number
   findings: LintFinding[]
+}
+
+export interface ReelPilotVerdict {
+  verdict: 'forward' | 'revise' | 'reset'
+  poses?: string | null
+  handContact?: string | null
+  silhouette?: string | null
+  framing?: string | null
+  anomalies?: string[]
+  notes?: string | null
+}
+
+export interface ReelPreviewReport {
+  ok: boolean
+  scene: string
+  reel: string
+  times: number[]
+  frames?: string[]
+  contactSheet?: string | null
+  pilot?: ReelPilotVerdict | null
+  pilotError?: string | null
+  usage?: unknown
+  error?: string
+  stage?: string
 }
 
 export type CameraMode = 'free' | 'director'

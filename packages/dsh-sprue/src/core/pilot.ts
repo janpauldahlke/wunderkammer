@@ -15,7 +15,7 @@ export interface PilotProviderConfig {
   /** Optional model id; the server default applies when omitted. */
   model?: string
   apiKey?: string
-  /** Verdict completion cap — reasoning models need headroom (default 2800). */
+  /** Verdict completion cap — reasoning models need headroom (default 4096). */
   maxTokens?: number
   /** Max verdict shots per revision before the model must change (default 3). */
   maxShots?: number
@@ -196,7 +196,7 @@ export async function requestPilotVerdict(
   const body = {
     messages: buildPilotMessages(req),
     ...(cfg.model ? { model: cfg.model } : {}),
-    max_tokens: cfg.maxTokens ?? 2_800,
+    max_tokens: cfg.maxTokens ?? 4_096,
     temperature: 0,
     stream: false,
   }
