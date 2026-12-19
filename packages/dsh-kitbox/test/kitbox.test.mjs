@@ -169,3 +169,42 @@ test('dsh-kitbox host registers 7 tools + 3 routes, stashes from sprue peer, for
   assert.equal(parsed.ok, true)
   assert.equal(parsed.loadedSlug, 'long_bench')
 })
+
+test('kitbox_save rejects banned imports and gives actionable def <slug>(): contract on rootless scripts + raw GLB stash error', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kitbox-guard-'))
+  dirs.push(dir)
+  const store = new KitboxStore(dir)
+
+  await assert.rejects(
+    () => store.save({ slug: 'bad_os', source: 'import os\ndef bad_os():\n    return None\n' }),
+    /imports forbidden module "os"/,
+  )
+  await assert.rejects(
+    () => store.save({ slug: 'bad_eval', source: 'import sand3d as s3d\ndef bad_eval():\n    return eval("1")\n' }),
+    /uses forbidden call "eval/,
+  )
+  await assert.rejects(
+    () => store.save({ slug: 'brass_lamp', source: 'import sand3d as s3d\ns3d.box("b", 100, 100, 100)\n' }),
+    /def brass_lamp\(\):/,
+  )
+
+  // Raw imported GLB (hasBuild: true, no program.py) returns clear frozen-mesh guidance
+  const tools = []
+  hostMod.apply(
+    {
+      provide: () => {},
+      effect: (fn) => fn(),
+      tools: { register: (t) => { tools.push(t); return () => {} } },
+      webServer: { register: () => () => {} },
+      sprue: {
+        load: async () => ({ ok: false, error: 'no program' }),
+        state: async () => ({ hasBuild: true, buildKind: 'glb', totalBboxMm: null }),
+      },
+    },
+    { storeDir: dir },
+  )
+  const stash = tools.find((t) => t.name === 'kitbox_stash_current')
+  const rawRes = await stash.execute({ slug: 'imported_statue' })
+  assert.equal(rawRes.ok, false)
+  assert.match(rawRes.error, /frozen imported mesh/i)
+})

@@ -162,6 +162,31 @@ var BUILTIN_PATTERN_MAP = new Map(
 var SLUG_RE = /^[a-z][a-z0-9_-]{0,63}$/;
 var DEF_SIG_RE = /^def\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?:->[^:]+)?:/gm;
 var PREFERRED_ROOTS = /* @__PURE__ */ new Set(["scene", "main", "root"]);
+var ALLOWED_IMPORTS = /* @__PURE__ */ new Set(["sand3d", "numpy", "math", "random"]);
+var BANNED_CALL_RE = /\b(eval|exec|open|__import__|compile|globals|locals)\s*\(/;
+function validateKitboxSource(slug, source) {
+  const lines = source.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const impM = /^(?:import\s+([A-Za-z_][\w.]*)|from\s+([A-Za-z_][\w.]*)\s+import\b)/.exec(trimmed);
+    if (impM) {
+      const mod = (impM[1] ?? impM[2] ?? "").split(".")[0];
+      if (!ALLOWED_IMPORTS.has(mod)) {
+        throw new Error(
+          `kitbox: asset "${slug}" line ${i + 1} imports forbidden module "${mod}" (only sand3d, numpy, math, and random are allowed)`
+        );
+      }
+    }
+    const callM = BANNED_CALL_RE.exec(trimmed);
+    if (callM && !trimmed.includes(`.${callM[1]}`)) {
+      throw new Error(
+        `kitbox: asset "${slug}" line ${i + 1} uses forbidden call "${callM[1]}(...)"`
+      );
+    }
+  }
+}
 var tmpSeq = 0;
 async function atomicWrite(path, content) {
   const tmp = `${path}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
@@ -252,9 +277,12 @@ var KitboxStore = class {
     return this.withLock(async () => {
       const slug = normalizeSlug(input.slug);
       const source = input.source.trimEnd() + "\n";
+      validateKitboxSource(slug, source);
       const defs = extractTopLevelDefs(source);
       if (defs.length === 0) {
-        throw new Error(`kitbox: asset "${slug}" contains no top-level def blocks`);
+        throw new Error(
+          `kitbox: asset "${slug}" contains no top-level def blocks \u2014 wrap your Sand3D geometry in a zero-arg function like: import sand3d as s3d / def ${slug}(): return s3d.group("${slug}", ...)`
+        );
       }
       await mkdir(join(this.rootDir, "assets"), { recursive: true });
       await atomicWrite(this.assetPath(slug), source);

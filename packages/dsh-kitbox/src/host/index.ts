@@ -58,7 +58,7 @@ function readJsonBody(req: any, limit = 64 * 1024): Promise<Json> {
 
 interface SprueLike {
   load(): Promise<{ ok?: boolean; source?: string; rev?: number; error?: string }>
-  state(): Promise<{ totalBboxMm?: KitboxBboxMm | null }>
+  state(): Promise<{ totalBboxMm?: KitboxBboxMm | null; hasBuild?: boolean; buildKind?: string | null }>
   patch?(input: { source: string; note?: string }): Promise<Record<string, unknown>>
 }
 
@@ -174,6 +174,14 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
           }
           const loaded = await spruePeer.load()
           if (!loaded?.ok || typeof loaded.source !== 'string') {
+            const stCheck = await spruePeer.state().catch(() => null)
+            if (stCheck?.hasBuild) {
+              return {
+                ok: false,
+                error:
+                  'Active sprue scene is a frozen imported mesh (no parametric program.py) — Kitbox only stores parametric Sand3D scripts. Re-draft it as a Sand3D def first, or pass explicit source to kitbox_save.',
+              }
+            }
             return { ok: false, error: loaded?.error ?? 'no active sprue program to stash' }
           }
           const st = await spruePeer.state().catch(() => ({ totalBboxMm: null }))
@@ -209,6 +217,14 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
           }
           const loaded = await spruePeer.load()
           if (!loaded?.ok || typeof loaded.source !== 'string') {
+            const stCheck = await spruePeer.state().catch(() => null)
+            if (stCheck?.hasBuild) {
+              return {
+                ok: false,
+                error:
+                  'Active sprue scene is a frozen imported mesh (no parametric program.py) — Kitbox only stores parametric Sand3D scripts. Re-draft it as a Sand3D def first, or pass explicit source to kitbox_save.',
+              }
+            }
             return { ok: false, error: loaded?.error ?? 'no active sprue program to stash' }
           }
           const st = await spruePeer.state().catch(() => ({ totalBboxMm: null }))

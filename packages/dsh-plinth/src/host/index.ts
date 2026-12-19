@@ -22,17 +22,68 @@ function renderJson(_args: unknown, value: unknown) {
 
 const PLINTH_PARTS_CAP = 60
 
-function compactBuild(out: Record<string, unknown>): Record<string, unknown> {
+function buildAssetSummary(
+  placements: readonly ScenePlacement[],
+  parts: readonly { name?: string }[] | null,
+  partHints: Record<string, { def?: string }> | null,
+): Array<{ slug: string; placements: number; partCount: number }> {
+  const counts = new Map<string, { placements: number; partCount: number }>()
+  for (const p of placements) {
+    const slug = String(p.asset ?? '').trim()
+    if (!slug) continue
+    const cur = counts.get(slug) ?? { placements: 0, partCount: 0 }
+    cur.placements += 1
+    counts.set(slug, cur)
+  }
+  if (parts && counts.size > 0) {
+    const slugs = Array.from(counts.keys())
+    for (const part of parts) {
+      const pname = typeof part?.name === 'string' ? part.name : ''
+      if (!pname) continue
+      const defName = typeof partHints?.[pname]?.def === 'string' ? partHints[pname]!.def! : ''
+      let matched: string | null = null
+      if (defName.startsWith('kb_')) {
+        for (const s of slugs) {
+          if (defName.startsWith(`kb_${s}__`)) {
+            matched = s
+            break
+          }
+        }
+      }
+      if (!matched) {
+        for (const s of slugs) {
+          if (pname === s || pname.startsWith(`${s}_`) || pname.startsWith(`${s}/`)) {
+            matched = s
+            break
+          }
+        }
+      }
+      if (matched) counts.get(matched)!.partCount += 1
+    }
+  }
+  return Array.from(counts.entries()).map(([slug, v]) => ({ slug, ...v }))
+}
+
+function compactBuild(
+  out: Record<string, unknown>,
+  placements?: readonly ScenePlacement[],
+): Record<string, unknown> {
   const parts = Array.isArray(out.parts) ? (out.parts as Array<{ name?: string }>) : null
+  const rawHints =
+    out.partHints && typeof out.partHints === 'object' && !Array.isArray(out.partHints)
+      ? (out.partHints as Record<string, { def?: string }>)
+      : null
+  const assetSummary =
+    placements && placements.length > 0 ? buildAssetSummary(placements, parts, rawHints) : undefined
   if (!parts || parts.length <= PLINTH_PARTS_CAP) {
-    return parts ? { ...out, partCount: parts.length } : out
+    return {
+      ...out,
+      ...(parts ? { partCount: parts.length } : {}),
+      ...(assetSummary ? { assetSummary } : {}),
+    }
   }
   const kept = parts.slice(0, PLINTH_PARTS_CAP)
   const keptNames = new Set(kept.map((p) => p?.name).filter((n): n is string => typeof n === 'string'))
-  const rawHints =
-    out.partHints && typeof out.partHints === 'object' && !Array.isArray(out.partHints)
-      ? (out.partHints as Record<string, unknown>)
-      : null
   const compactHints = rawHints
     ? Object.fromEntries(Object.entries(rawHints).filter(([k]) => keptNames.has(k)))
     : undefined
@@ -41,6 +92,7 @@ function compactBuild(out: Record<string, unknown>): Record<string, unknown> {
     partCount: parts.length,
     partsTruncated: true,
     parts: kept,
+    ...(assetSummary ? { assetSummary } : {}),
     ...(compactHints !== undefined ? { partHints: compactHints } : {}),
   }
 }
@@ -263,12 +315,15 @@ export function apply(ctx: any): void {
             note: typeof args.note === 'string' && args.note.trim() ? args.note.trim() : `plinth: ${composed.assetCount} assets, ${composed.placementCount} placements`,
             ...(expectedScene ? { expectedScene } : {}),
           })
-          return compactBuild({
-            ...buildRes,
-            composedAssets: composed.assetCount,
-            composedPlacements: composed.placementCount,
-            programChars: composed.source.length,
-          })
+          return compactBuild(
+            {
+              ...buildRes,
+              composedAssets: composed.assetCount,
+              composedPlacements: composed.placementCount,
+              programChars: composed.source.length,
+            },
+            rawPlacements,
+          )
         }),
     },
   ]
