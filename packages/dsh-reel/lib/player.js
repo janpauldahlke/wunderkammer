@@ -16,6 +16,7 @@
       sunElevationDeg: 10,
       sunAzimuthDeg: 235,
       turbidity: 4.5,
+      clouds: 0.28,
       strength: 0.95
     },
     daylight_sky: {
@@ -25,6 +26,7 @@
       sunElevationDeg: 42,
       sunAzimuthDeg: 145,
       turbidity: 2.2,
+      clouds: 0.38,
       strength: 1
     },
     overcast_studio: {
@@ -44,6 +46,7 @@
       horizonColor: "#d97b54",
       bottomColor: "#1a1824",
       stars: true,
+      horizonSilhouette: "mountains",
       strength: 0.82
     },
     night_stars: {
@@ -54,6 +57,8 @@
       horizonColor: "#131d36",
       bottomColor: "#07090f",
       stars: true,
+      milkyWay: true,
+      starDensity: 1.25,
       strength: 0.65
     },
     void_dark: {
@@ -75,6 +80,7 @@
   ];
   var REEL_BACKGROUND_PRESET_NAMES = Object.keys(REEL_BACKGROUND_PRESETS);
   var VALID_MODES = /* @__PURE__ */ new Set(["grid", "sky", "gradient", "solid", "hdri"]);
+  var VALID_SILHOUETTES = /* @__PURE__ */ new Set(["none", "mountains", "hills", "observatory"]);
   var HEX_COLOR_RE = /^#?[0-9a-fA-F]{6}$/;
   function isBackgroundPreset(v) {
     return typeof v === "string" && v in REEL_BACKGROUND_PRESETS;
@@ -116,10 +122,16 @@
     };
     const strength = clampNum(obj.strength, 0.1, 4) ?? base.strength;
     if (strength !== void 0) out.strength = Math.round(strength * 100) / 100;
+    const rawSil = typeof obj.horizonSilhouette === "string" && VALID_SILHOUETTES.has(obj.horizonSilhouette) ? obj.horizonSilhouette : base.horizonSilhouette;
+    if (rawSil && rawSil !== "none" && (mode === "sky" || mode === "gradient")) {
+      out.horizonSilhouette = rawSil;
+    }
     if (mode === "sky") {
       out.sunElevationDeg = clampNum(obj.sunElevationDeg, -5, 90) ?? base.sunElevationDeg ?? 28;
       out.sunAzimuthDeg = clampNum(obj.sunAzimuthDeg, 0, 360) ?? base.sunAzimuthDeg ?? 210;
       out.turbidity = clampNum(obj.turbidity, 1, 12) ?? base.turbidity ?? 3;
+      const clouds = clampNum(obj.clouds, 0, 1) ?? base.clouds;
+      if (clouds !== void 0 && clouds > 0) out.clouds = Math.round(clouds * 100) / 100;
       const rot = clampNum(obj.rotationDeg, -360, 360) ?? base.rotationDeg;
       if (rot !== void 0) out.rotationDeg = rot;
     } else if (mode === "gradient") {
@@ -128,6 +140,14 @@
       out.bottomColor = cleanHex(obj.bottomColor) ?? base.bottomColor ?? "#1a1c22";
       const stars = typeof obj.stars === "boolean" ? obj.stars : base.stars;
       if (stars) out.stars = true;
+      const milkyWay = typeof obj.milkyWay === "boolean" ? obj.milkyWay : base.milkyWay;
+      if (milkyWay) out.milkyWay = true;
+      const starDensity = clampNum(obj.starDensity, 0.1, 3) ?? base.starDensity;
+      if (starDensity !== void 0 && (stars || milkyWay)) out.starDensity = Math.round(starDensity * 100) / 100;
+      const clouds = clampNum(obj.clouds, 0, 1) ?? base.clouds;
+      if (clouds !== void 0 && clouds > 0) out.clouds = Math.round(clouds * 100) / 100;
+      const rot = clampNum(obj.rotationDeg, -360, 360) ?? base.rotationDeg;
+      if (rot !== void 0) out.rotationDeg = rot;
     } else if (mode === "solid" || mode === "grid") {
       const c = cleanHex(obj.topColor) ?? base.topColor;
       if (c) out.topColor = c;
@@ -12469,6 +12489,118 @@
     }
     return true;
   }
+  var _tables = /* @__PURE__ */ _generateTables();
+  function _generateTables() {
+    const buffer = new ArrayBuffer(4);
+    const floatView = new Float32Array(buffer);
+    const uint32View = new Uint32Array(buffer);
+    const baseTable = new Uint32Array(512);
+    const shiftTable = new Uint32Array(512);
+    for (let i = 0; i < 256; ++i) {
+      const e = i - 127;
+      if (e < -27) {
+        baseTable[i] = 0;
+        baseTable[i | 256] = 32768;
+        shiftTable[i] = 24;
+        shiftTable[i | 256] = 24;
+      } else if (e < -14) {
+        baseTable[i] = 1024 >> -e - 14;
+        baseTable[i | 256] = 1024 >> -e - 14 | 32768;
+        shiftTable[i] = -e - 1;
+        shiftTable[i | 256] = -e - 1;
+      } else if (e <= 15) {
+        baseTable[i] = e + 15 << 10;
+        baseTable[i | 256] = e + 15 << 10 | 32768;
+        shiftTable[i] = 13;
+        shiftTable[i | 256] = 13;
+      } else if (e < 128) {
+        baseTable[i] = 31744;
+        baseTable[i | 256] = 64512;
+        shiftTable[i] = 24;
+        shiftTable[i | 256] = 24;
+      } else {
+        baseTable[i] = 31744;
+        baseTable[i | 256] = 64512;
+        shiftTable[i] = 13;
+        shiftTable[i | 256] = 13;
+      }
+    }
+    const mantissaTable = new Uint32Array(2048);
+    const exponentTable = new Uint32Array(64);
+    const offsetTable = new Uint32Array(64);
+    for (let i = 1; i < 1024; ++i) {
+      let m = i << 13;
+      let e = 0;
+      while ((m & 8388608) === 0) {
+        m <<= 1;
+        e -= 8388608;
+      }
+      m &= -8388609;
+      e += 947912704;
+      mantissaTable[i] = m | e;
+    }
+    for (let i = 1024; i < 2048; ++i) {
+      mantissaTable[i] = 939524096 + (i - 1024 << 13);
+    }
+    for (let i = 1; i < 31; ++i) {
+      exponentTable[i] = i << 23;
+    }
+    exponentTable[31] = 1199570944;
+    exponentTable[32] = 2147483648;
+    for (let i = 33; i < 63; ++i) {
+      exponentTable[i] = 2147483648 + (i - 32 << 23);
+    }
+    exponentTable[63] = 3347054592;
+    for (let i = 1; i < 64; ++i) {
+      if (i !== 32) {
+        offsetTable[i] = 1024;
+      }
+    }
+    return {
+      floatView,
+      uint32View,
+      baseTable,
+      shiftTable,
+      mantissaTable,
+      exponentTable,
+      offsetTable
+    };
+  }
+  function toHalfFloat(val) {
+    if (Math.abs(val) > 65504) warn("DataUtils.toHalfFloat(): Value out of range.");
+    val = clamp2(val, -65504, 65504);
+    _tables.floatView[0] = val;
+    const f = _tables.uint32View[0];
+    const e = f >> 23 & 511;
+    return _tables.baseTable[e] + ((f & 8388607) >> _tables.shiftTable[e]);
+  }
+  function fromHalfFloat(val) {
+    const m = val >> 10;
+    _tables.uint32View[0] = _tables.mantissaTable[_tables.offsetTable[m] + (val & 1023)] + _tables.exponentTable[m];
+    return _tables.floatView[0];
+  }
+  var DataUtils = class {
+    /**
+     * Returns a half precision floating point value (FP16) from the given single
+     * precision floating point value (FP32).
+     *
+     * @param {number} val - A single precision floating point value.
+     * @return {number} The FP16 value.
+     */
+    static toHalfFloat(val) {
+      return toHalfFloat(val);
+    }
+    /**
+     * Returns a single precision floating point value (FP32) from the given half
+     * precision floating point value (FP16).
+     *
+     * @param {number} val - A half precision floating point value.
+     * @return {number} The FP32 value.
+     */
+    static fromHalfFloat(val) {
+      return fromHalfFloat(val);
+    }
+  };
   var _vector$a = /* @__PURE__ */ new Vector3();
   var _vector2$1 = /* @__PURE__ */ new Vector2();
   var _id$2 = 0;
@@ -20324,6 +20456,112 @@
       image.fetchPriority = this.priority;
       image.src = url;
       return image;
+    }
+  };
+  var DataTextureLoader = class extends Loader {
+    /**
+     * Constructs a new data texture loader.
+     *
+     * @param {LoadingManager} [manager] - The loading manager.
+     */
+    constructor(manager) {
+      super(manager);
+    }
+    /**
+     * Starts loading from the given URL and passes the loaded data texture
+     * to the `onLoad()` callback. The method also returns a new texture object which can
+     * directly be used for material creation. If you do it this way, the texture
+     * may pop up in your scene once the respective loading process is finished.
+     *
+     * @param {string} url - The path/URL of the file to be loaded. This can also be a data URI.
+     * @param {function(DataTexture)} onLoad - Executed when the loading process has been finished.
+     * @param {onProgressCallback} onProgress - Executed while the loading is in progress.
+     * @param {onErrorCallback} onError - Executed when errors occur.
+     * @return {DataTexture} The data texture.
+     */
+    load(url, onLoad, onProgress, onError) {
+      const scope = this;
+      const texture = new DataTexture();
+      const loader = new FileLoader(this.manager);
+      loader.setPriority(this.priority);
+      loader.setCache(this.cache);
+      loader.setResponseType("arraybuffer");
+      loader.setRequestHeader(this.requestHeader);
+      loader.setPath(this.path);
+      loader.setWithCredentials(scope.withCredentials);
+      loader.load(url, function(buffer) {
+        let texData;
+        try {
+          texData = scope.parse(buffer);
+        } catch (e) {
+          if (onError !== void 0) {
+            onError(e);
+          } else {
+            error(e);
+          }
+          return;
+        }
+        scope._applyTexData(texture, texData);
+        if (onLoad) onLoad(texture, texData);
+      }, onProgress, onError);
+      return texture;
+    }
+    /**
+     * Parses the given buffer and returns a configured data texture. Use this method
+     * for parsing texture data that is already in memory (e.g. drag and drop or data
+     * loaded from a server) without going through {@link DataTextureLoader#load}.
+     *
+     * @param {ArrayBuffer} buffer - The raw texture data.
+     * @return {DataTexture} The data texture.
+     */
+    createDataTexture(buffer) {
+      const texture = new DataTexture();
+      this._applyTexData(texture, this.parse(buffer));
+      return texture;
+    }
+    /**
+     * Applies the given parsed texture data to the given data texture.
+     *
+     * @private
+     * @param {DataTexture} texture - The data texture.
+     * @param {DataTextureLoader~TexData} texData - The parsed texture data.
+     */
+    _applyTexData(texture, texData) {
+      if (texData.image !== void 0) {
+        texture.image = texData.image;
+      } else if (texData.data !== void 0) {
+        texture.image.width = texData.width;
+        texture.image.height = texData.height;
+        texture.image.data = texData.data;
+      }
+      texture.wrapS = texData.wrapS !== void 0 ? texData.wrapS : ClampToEdgeWrapping;
+      texture.wrapT = texData.wrapT !== void 0 ? texData.wrapT : ClampToEdgeWrapping;
+      texture.magFilter = texData.magFilter !== void 0 ? texData.magFilter : LinearFilter;
+      texture.minFilter = texData.minFilter !== void 0 ? texData.minFilter : LinearFilter;
+      texture.anisotropy = texData.anisotropy !== void 0 ? texData.anisotropy : 1;
+      if (texData.colorSpace !== void 0) {
+        texture.colorSpace = texData.colorSpace;
+      }
+      if (texData.flipY !== void 0) {
+        texture.flipY = texData.flipY;
+      }
+      if (texData.format !== void 0) {
+        texture.format = texData.format;
+      }
+      if (texData.type !== void 0) {
+        texture.type = texData.type;
+      }
+      if (texData.mipmaps !== void 0) {
+        texture.mipmaps = texData.mipmaps;
+        texture.minFilter = LinearMipmapLinearFilter;
+      }
+      if (texData.mipmapCount === 1) {
+        texture.minFilter = LinearFilter;
+      }
+      if (texData.generateMipmaps !== void 0) {
+        texture.generateMipmaps = texData.generateMipmaps;
+      }
+      texture.needsUpdate = true;
     }
   };
   var TextureLoader = class extends Loader {
@@ -38570,6 +38808,259 @@ void main() {
     });
   }
 
+  // ../../node_modules/.pnpm/three@0.187.0/node_modules/three/examples/jsm/loaders/HDRLoader.js
+  var HDRLoader = class extends DataTextureLoader {
+    /**
+        * Constructs a new RGBE/HDR loader.
+        *
+        * @param {LoadingManager} [manager] - The loading manager.
+        */
+    constructor(manager) {
+      super(manager);
+      this.type = HalfFloatType;
+    }
+    /**
+        * Parses the given RGBE texture data.
+        *
+        * @param {ArrayBuffer} buffer - The raw texture data.
+        * @return {DataTextureLoader~TexData} An object representing the parsed texture data.
+        */
+    parse(buffer) {
+      const rgbe_read_error = 1, rgbe_write_error = 2, rgbe_format_error = 3, rgbe_memory_error = 4, rgbe_error = function(rgbe_error_code, msg) {
+        switch (rgbe_error_code) {
+          case rgbe_read_error:
+            throw new Error("THREE.HDRLoader: Read Error: " + (msg || ""));
+          case rgbe_write_error:
+            throw new Error("THREE.HDRLoader: Write Error: " + (msg || ""));
+          case rgbe_format_error:
+            throw new Error("THREE.HDRLoader: Bad File Format: " + (msg || ""));
+          default:
+          case rgbe_memory_error:
+            throw new Error("THREE.HDRLoader: Memory Error: " + (msg || ""));
+        }
+      }, RGBE_VALID_PROGRAMTYPE = 1, RGBE_VALID_FORMAT = 2, RGBE_VALID_DIMENSIONS = 4, NEWLINE = "\n", fgets = function(buffer2, lineLimit, consume) {
+        const chunkSize = 128;
+        lineLimit = !lineLimit ? 1024 : lineLimit;
+        let p = buffer2.pos, i = -1, len = 0, s = "", chunk = String.fromCharCode.apply(null, new Uint16Array(buffer2.subarray(p, p + chunkSize)));
+        while (0 > (i = chunk.indexOf(NEWLINE)) && len < lineLimit && p < buffer2.byteLength) {
+          s += chunk;
+          len += chunk.length;
+          p += chunkSize;
+          chunk = String.fromCharCode.apply(null, new Uint16Array(buffer2.subarray(p, p + chunkSize)));
+        }
+        if (-1 < i) {
+          if (false !== consume) buffer2.pos += len + i + 1;
+          return s + chunk.slice(0, i);
+        }
+        return false;
+      }, RGBE_ReadHeader = function(buffer2) {
+        const magic_token_re = /^#\?(\S+)/, gamma_re = /^\s*GAMMA\s*=\s*(\d+(\.\d+)?)\s*$/, exposure_re = /^\s*EXPOSURE\s*=\s*(\d+(\.\d+)?)\s*$/, format_re = /^\s*FORMAT=(\S+)\s*$/, dimensions_re = /^\s*\-Y\s+(\d+)\s+\+X\s+(\d+)\s*$/, header = {
+          valid: 0,
+          /* indicate which fields are valid */
+          string: "",
+          /* the actual header string */
+          comments: "",
+          /* comments found in header */
+          programtype: "RGBE",
+          /* listed at beginning of file to identify it after "#?". defaults to "RGBE" */
+          format: "",
+          /* RGBE format, default 32-bit_rle_rgbe */
+          gamma: 1,
+          /* image has already been gamma corrected with given gamma. defaults to 1.0 (no correction) */
+          exposure: 1,
+          /* a value of 1.0 in an image corresponds to <exposure> watts/steradian/m^2. defaults to 1.0 */
+          width: 0,
+          height: 0
+          /* image dimensions, width/height */
+        };
+        let line, match;
+        if (buffer2.pos >= buffer2.byteLength || !(line = fgets(buffer2))) {
+          rgbe_error(rgbe_read_error, "no header found");
+        }
+        if (!(match = line.match(magic_token_re))) {
+          rgbe_error(rgbe_format_error, "bad initial token");
+        }
+        header.valid |= RGBE_VALID_PROGRAMTYPE;
+        header.programtype = match[1];
+        header.string += line + "\n";
+        while (true) {
+          line = fgets(buffer2);
+          if (false === line) break;
+          header.string += line + "\n";
+          if ("#" === line.charAt(0)) {
+            header.comments += line + "\n";
+            continue;
+          }
+          if (match = line.match(gamma_re)) {
+            header.gamma = parseFloat(match[1]);
+          }
+          if (match = line.match(exposure_re)) {
+            header.exposure = parseFloat(match[1]);
+          }
+          if (match = line.match(format_re)) {
+            header.valid |= RGBE_VALID_FORMAT;
+            header.format = match[1];
+          }
+          if (match = line.match(dimensions_re)) {
+            header.valid |= RGBE_VALID_DIMENSIONS;
+            header.height = parseInt(match[1], 10);
+            header.width = parseInt(match[2], 10);
+          }
+          if (header.valid & RGBE_VALID_FORMAT && header.valid & RGBE_VALID_DIMENSIONS) break;
+        }
+        if (!(header.valid & RGBE_VALID_FORMAT)) {
+          rgbe_error(rgbe_format_error, "missing format specifier");
+        }
+        if (!(header.valid & RGBE_VALID_DIMENSIONS)) {
+          rgbe_error(rgbe_format_error, "missing image size specifier");
+        }
+        return header;
+      }, RGBE_ReadPixels_RLE = function(buffer2, w2, h2) {
+        const scanline_width = w2;
+        if (
+          // run length encoding is not allowed so read flat
+          scanline_width < 8 || scanline_width > 32767 || // this file is not run length encoded
+          (2 !== buffer2[0] || 2 !== buffer2[1] || buffer2[2] & 128)
+        ) {
+          return new Uint8Array(buffer2);
+        }
+        if (scanline_width !== (buffer2[2] << 8 | buffer2[3])) {
+          rgbe_error(rgbe_format_error, "wrong scanline width");
+        }
+        const data_rgba = new Uint8Array(4 * w2 * h2);
+        if (!data_rgba.length) {
+          rgbe_error(rgbe_memory_error, "unable to allocate buffer space");
+        }
+        let offset = 0, pos = 0;
+        const ptr_end = 4 * scanline_width;
+        const rgbeStart = new Uint8Array(4);
+        const scanline_buffer = new Uint8Array(ptr_end);
+        let num_scanlines = h2;
+        while (num_scanlines > 0 && pos < buffer2.byteLength) {
+          if (pos + 4 > buffer2.byteLength) {
+            rgbe_error(rgbe_read_error);
+          }
+          rgbeStart[0] = buffer2[pos++];
+          rgbeStart[1] = buffer2[pos++];
+          rgbeStart[2] = buffer2[pos++];
+          rgbeStart[3] = buffer2[pos++];
+          if (2 != rgbeStart[0] || 2 != rgbeStart[1] || (rgbeStart[2] << 8 | rgbeStart[3]) != scanline_width) {
+            rgbe_error(rgbe_format_error, "bad rgbe scanline format");
+          }
+          let ptr = 0, count;
+          while (ptr < ptr_end && pos < buffer2.byteLength) {
+            count = buffer2[pos++];
+            const isEncodedRun = count > 128;
+            if (isEncodedRun) count -= 128;
+            if (0 === count || ptr + count > ptr_end) {
+              rgbe_error(rgbe_format_error, "bad scanline data");
+            }
+            if (isEncodedRun) {
+              const byteValue = buffer2[pos++];
+              for (let i = 0; i < count; i++) {
+                scanline_buffer[ptr++] = byteValue;
+              }
+            } else {
+              scanline_buffer.set(buffer2.subarray(pos, pos + count), ptr);
+              ptr += count;
+              pos += count;
+            }
+          }
+          const l = scanline_width;
+          for (let i = 0; i < l; i++) {
+            let off = 0;
+            data_rgba[offset] = scanline_buffer[i + off];
+            off += scanline_width;
+            data_rgba[offset + 1] = scanline_buffer[i + off];
+            off += scanline_width;
+            data_rgba[offset + 2] = scanline_buffer[i + off];
+            off += scanline_width;
+            data_rgba[offset + 3] = scanline_buffer[i + off];
+            offset += 4;
+          }
+          num_scanlines--;
+        }
+        return data_rgba;
+      };
+      const RGBEByteToRGBFloat = function(sourceArray, sourceOffset, destArray, destOffset) {
+        const e = sourceArray[sourceOffset + 3];
+        const scale = Math.pow(2, e - 128) / 255;
+        destArray[destOffset + 0] = sourceArray[sourceOffset + 0] * scale;
+        destArray[destOffset + 1] = sourceArray[sourceOffset + 1] * scale;
+        destArray[destOffset + 2] = sourceArray[sourceOffset + 2] * scale;
+        destArray[destOffset + 3] = 1;
+      };
+      const RGBEByteToRGBHalf = function(sourceArray, sourceOffset, destArray, destOffset) {
+        const e = sourceArray[sourceOffset + 3];
+        const scale = Math.pow(2, e - 128) / 255;
+        destArray[destOffset + 0] = DataUtils.toHalfFloat(Math.min(sourceArray[sourceOffset + 0] * scale, 65504));
+        destArray[destOffset + 1] = DataUtils.toHalfFloat(Math.min(sourceArray[sourceOffset + 1] * scale, 65504));
+        destArray[destOffset + 2] = DataUtils.toHalfFloat(Math.min(sourceArray[sourceOffset + 2] * scale, 65504));
+        destArray[destOffset + 3] = DataUtils.toHalfFloat(1);
+      };
+      const byteArray = new Uint8Array(buffer);
+      byteArray.pos = 0;
+      const rgbe_header_info = RGBE_ReadHeader(byteArray);
+      const w = rgbe_header_info.width, h = rgbe_header_info.height, image_rgba_data = RGBE_ReadPixels_RLE(byteArray.subarray(byteArray.pos), w, h);
+      let data, type;
+      let numElements;
+      switch (this.type) {
+        case FloatType:
+          numElements = image_rgba_data.length / 4;
+          const floatArray = new Float32Array(numElements * 4);
+          for (let j = 0; j < numElements; j++) {
+            RGBEByteToRGBFloat(image_rgba_data, j * 4, floatArray, j * 4);
+          }
+          data = floatArray;
+          type = FloatType;
+          break;
+        case HalfFloatType:
+          numElements = image_rgba_data.length / 4;
+          const halfArray = new Uint16Array(numElements * 4);
+          for (let j = 0; j < numElements; j++) {
+            RGBEByteToRGBHalf(image_rgba_data, j * 4, halfArray, j * 4);
+          }
+          data = halfArray;
+          type = HalfFloatType;
+          break;
+        default:
+          throw new Error("THREE.HDRLoader: Unsupported type: " + this.type);
+      }
+      return {
+        width: w,
+        height: h,
+        data,
+        header: rgbe_header_info.string,
+        gamma: rgbe_header_info.gamma,
+        exposure: rgbe_header_info.exposure,
+        type,
+        colorSpace: LinearSRGBColorSpace,
+        minFilter: LinearFilter,
+        magFilter: LinearFilter,
+        generateMipmaps: false,
+        flipY: true
+      };
+    }
+    /**
+        * Sets the texture type.
+        *
+        * @param {(HalfFloatType|FloatType)} value - The texture type to set.
+        * @return {HDRLoader} A reference to this loader.
+        */
+    setDataType(value) {
+      this.type = value;
+      return this;
+    }
+  };
+
+  // ../../node_modules/.pnpm/three@0.187.0/node_modules/three/examples/jsm/loaders/RGBELoader.js
+  var RGBELoader = class extends HDRLoader {
+    constructor(manager) {
+      console.warn("RGBELoader has been deprecated. Please use HDRLoader instead.");
+      super(manager);
+    }
+  };
+
   // ../../node_modules/.pnpm/three@0.187.0/node_modules/three/examples/jsm/objects/Sky.js
   var Sky = class _Sky extends Mesh {
     /**
@@ -39382,6 +39873,8 @@ void main() {
     skyDome = null;
     backgroundSpec = { ...REEL_BACKGROUND_PRESETS.workshop_grid };
     backgroundKey = "";
+    bgLoadSeq = 0;
+    activeRecorder = null;
     studioHemi;
     studioKey;
     studioRim;
@@ -39667,15 +40160,17 @@ void main() {
       return { ...this.spec, stepFps: this.stepFpsOverride };
     }
     /** Apply a pure World/Stage skydome backdrop (never touches modelRoot or scene bbox). */
-    setBackground(bg) {
+    setBackground(bg, opts) {
       const resolved = resolveBackgroundSpec(bg);
-      const key = JSON.stringify(resolved);
+      const imageUrl = opts?.imageUrl;
+      const key = `${JSON.stringify(resolved)}|${imageUrl ?? ""}`;
       this.backgroundSpec = resolved;
       if (this.grid) {
         this.grid.visible = Boolean(resolved.showGrid);
       }
       if (key === this.backgroundKey) return;
       this.backgroundKey = key;
+      const loadSeq = ++this.bgLoadSeq;
       if (this.skyDome) {
         this.scene.remove(this.skyDome);
         this.skyDome.geometry.dispose();
@@ -39686,6 +40181,18 @@ void main() {
         this.bgTexture.dispose();
         this.bgTexture = null;
       }
+      const applyBgRotation = (deg) => {
+        const rad = MathUtils.degToRad(deg);
+        if (this.scene.backgroundRotation) {
+          ;
+          this.scene.backgroundRotation.set(0, rad, 0);
+        }
+        if (this.scene.environmentRotation) {
+          ;
+          this.scene.environmentRotation.set(0, rad, 0);
+        }
+      };
+      applyBgRotation(resolved.rotationDeg ?? 0);
       const rebuildRoomEnv = (intensity) => {
         try {
           const pmrem = new PMREMGenerator(this.renderer);
@@ -39746,9 +40253,45 @@ void main() {
         }
         return;
       }
+      if (resolved.mode === "hdri" && imageUrl) {
+        this.renderer.toneMappingExposure = Math.max(0.55, Math.min(1.6, 1 * strength));
+        const isHdr = Boolean(resolved.hdriPath?.toLowerCase().endsWith(".hdr"));
+        const onTexLoaded = (tex) => {
+          if (this.disposed || loadSeq !== this.bgLoadSeq) {
+            tex.dispose();
+            return;
+          }
+          tex.mapping = EquirectangularReflectionMapping;
+          if (!isHdr) tex.colorSpace = SRGBColorSpace;
+          this.bgTexture?.dispose();
+          this.bgTexture = tex;
+          this.scene.background = tex;
+          try {
+            const pmrem = new PMREMGenerator(this.renderer);
+            const nextEnv = pmrem.fromEquirectangular(tex);
+            this.envTarget?.dispose();
+            this.envTarget = nextEnv;
+            this.scene.environment = nextEnv.texture;
+            this.scene.environmentIntensity = Math.max(0.25, Math.min(1.4, 0.7 * strength));
+            pmrem.dispose();
+          } catch {
+            rebuildRoomEnv(0.55);
+          }
+        };
+        if (isHdr) {
+          new RGBELoader().load(imageUrl, onTexLoaded, void 0, () => {
+            if (loadSeq === this.bgLoadSeq) rebuildRoomEnv(0.5);
+          });
+        } else {
+          new TextureLoader().load(imageUrl, onTexLoaded, void 0, () => {
+            if (loadSeq === this.bgLoadSeq) rebuildRoomEnv(0.5);
+          });
+        }
+        return;
+      }
       if (resolved.mode === "gradient" && typeof document !== "undefined") {
-        const w = 1024;
-        const h = 512;
+        const w = 2048;
+        const h = 1024;
         const canvas = document.createElement("canvas");
         canvas.width = w;
         canvas.height = h;
@@ -39761,23 +40304,132 @@ void main() {
           grad.addColorStop(1, resolved.bottomColor ?? "#1a1c22");
           ctx2d.fillStyle = grad;
           ctx2d.fillRect(0, 0, w, h);
-          if (resolved.stars) {
-            let seed = 421337;
-            const rand = () => {
-              seed = seed + 1831565813 >>> 0;
-              let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
-              t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
-              return ((t ^ t >>> 14) >>> 0) / 4294967296;
-            };
-            for (let i = 0; i < 420; i++) {
-              const sx = rand() * w;
-              const sy = rand() * (h * 0.44);
-              const horizonFade = Math.max(0, Math.min(1, (h * 0.44 - sy) / (h * 0.14)));
-              const alpha = (0.35 + rand() * 0.65) * horizonFade;
-              const r = rand() > 0.88 ? 1.5 : 0.9;
-              ctx2d.fillStyle = rand() > 0.75 ? `rgba(220,234,255,${alpha.toFixed(2)})` : `rgba(255,248,236,${alpha.toFixed(2)})`;
+          let seed = 421337;
+          const rand = () => {
+            seed = seed + 1831565813 >>> 0;
+            let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+            t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+            return ((t ^ t >>> 14) >>> 0) / 4294967296;
+          };
+          if (resolved.milkyWay) {
+            ctx2d.save();
+            ctx2d.globalCompositeOperation = "screen";
+            for (let i = 0; i < 140; i++) {
+              const u = rand();
+              const theta = u * Math.PI * 2;
+              const bandCenterY = h * (0.28 + 0.16 * Math.sin(theta + 0.65));
+              const spread = (rand() - 0.5) * h * 0.13;
+              const cx = u * w;
+              const cy = Math.max(24, Math.min(h * 0.48, bandCenterY + spread));
+              const rx = 45 + rand() * 140;
+              const ry = 18 + rand() * 54;
+              const rg = ctx2d.createRadialGradient(cx, cy, 0, cx, cy, rx);
+              const warmCore = Math.sin(theta + 0.65) > 0.25 && rand() > 0.55;
+              const col = warmCore ? "185,155,215" : "110,145,220";
+              const a = 0.03 + rand() * 0.055;
+              rg.addColorStop(0, `rgba(${col},${a.toFixed(3)})`);
+              rg.addColorStop(1, `rgba(${col},0)`);
+              ctx2d.fillStyle = rg;
+              ctx2d.beginPath();
+              ctx2d.ellipse(cx, cy, rx, ry, 0.28 * Math.cos(theta + 0.65), 0, Math.PI * 2);
+              ctx2d.fill();
+              if (cx < rx) {
+                ctx2d.beginPath();
+                ctx2d.ellipse(cx + w, cy, rx, ry, 0.28 * Math.cos(theta + 0.65), 0, Math.PI * 2);
+                ctx2d.fill();
+              } else if (cx > w - rx) {
+                ctx2d.beginPath();
+                ctx2d.ellipse(cx - w, cy, rx, ry, 0.28 * Math.cos(theta + 0.65), 0, Math.PI * 2);
+                ctx2d.fill();
+              }
+            }
+            ctx2d.restore();
+          }
+          if (resolved.stars || resolved.milkyWay) {
+            const density = resolved.starDensity ?? 1;
+            const count = Math.round(900 * density);
+            for (let i = 0; i < count; i++) {
+              const inBand = Boolean(resolved.milkyWay) && i > count * 0.55;
+              const u = rand();
+              const sx = u * w;
+              const sy = inBand ? Math.max(
+                6,
+                Math.min(
+                  h * 0.46,
+                  h * (0.28 + 0.16 * Math.sin(u * Math.PI * 2 + 0.65)) + (rand() - 0.5) * h * 0.12
+                )
+              ) : rand() * (h * 0.47);
+              const horizonFade = Math.max(0, Math.min(1, (h * 0.47 - sy) / (h * 0.11)));
+              const bright = rand() > 0.92;
+              const alpha = (bright ? 0.72 + rand() * 0.28 : 0.25 + rand() * 0.6) * horizonFade;
+              const r = bright ? 1.8 + rand() * 1 : 0.7 + rand() * 0.85;
+              const tint = rand();
+              ctx2d.fillStyle = tint > 0.72 ? `rgba(205,226,255,${alpha.toFixed(2)})` : tint < 0.15 ? `rgba(255,228,196,${alpha.toFixed(2)})` : `rgba(255,250,242,${alpha.toFixed(2)})`;
               ctx2d.beginPath();
               ctx2d.arc(sx, sy, r, 0, Math.PI * 2);
+              ctx2d.fill();
+            }
+          }
+          if ((resolved.clouds ?? 0) > 0.01) {
+            const cov = Math.max(0, Math.min(1, resolved.clouds ?? 0));
+            const isNight = Boolean(resolved.stars || resolved.milkyWay);
+            const puffs = Math.round(45 + cov * 95);
+            for (let i = 0; i < puffs; i++) {
+              const cx = rand() * w;
+              const cy = h * (0.1 + rand() * 0.34);
+              const rx = 55 + rand() * 165;
+              const ry = 12 + rand() * 34;
+              const a = (0.06 + rand() * 0.14) * cov;
+              const rgb = isNight ? "45,58,86" : "250,242,232";
+              const rg = ctx2d.createRadialGradient(cx, cy, 0, cx, cy, rx);
+              rg.addColorStop(0, `rgba(${rgb},${a.toFixed(3)})`);
+              rg.addColorStop(1, `rgba(${rgb},0)`);
+              ctx2d.fillStyle = rg;
+              ctx2d.beginPath();
+              ctx2d.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+              ctx2d.fill();
+              if (cx < rx) {
+                ctx2d.beginPath();
+                ctx2d.ellipse(cx + w, cy, rx, ry, 0, 0, Math.PI * 2);
+                ctx2d.fill();
+              } else if (cx > w - rx) {
+                ctx2d.beginPath();
+                ctx2d.ellipse(cx - w, cy, rx, ry, 0, 0, Math.PI * 2);
+                ctx2d.fill();
+              }
+            }
+          }
+          const sil = resolved.horizonSilhouette;
+          if (sil && sil !== "none") {
+            const horizonY = h * 0.5;
+            const isNight = Boolean(resolved.stars || resolved.milkyWay);
+            const layers = sil === "mountains" ? [
+              { amp: h * 0.095, col: isNight ? "rgba(14,20,38,0.68)" : "rgba(42,48,66,0.55)", seedOff: 0.4 },
+              { amp: h * 0.062, col: isNight ? "rgba(8,11,22,0.92)" : "rgba(20,24,34,0.86)", seedOff: 2.1 }
+            ] : sil === "hills" ? [{ amp: h * 0.048, col: isNight ? "rgba(10,14,26,0.88)" : "rgba(26,32,42,0.82)", seedOff: 1.3 }] : [{ amp: h * 0.075, col: isNight ? "rgba(8,11,20,0.94)" : "rgba(22,26,36,0.88)", seedOff: 0.9 }];
+            for (const layer of layers) {
+              ctx2d.fillStyle = layer.col;
+              ctx2d.beginPath();
+              ctx2d.moveTo(0, horizonY + h * 0.03);
+              const steps = 256;
+              for (let s = 0; s <= steps; s++) {
+                const u = s / steps;
+                const th = u * Math.PI * 2;
+                let elev = 0;
+                if (sil === "mountains") {
+                  elev = 0.42 + 0.28 * Math.sin(th * 3 + layer.seedOff) + 0.18 * Math.abs(Math.sin(th * 7 + layer.seedOff * 1.7)) + 0.12 * Math.sin(th * 13 + layer.seedOff * 2.3);
+                } else if (sil === "hills") {
+                  elev = 0.45 + 0.32 * Math.sin(th * 2 + layer.seedOff) + 0.23 * Math.sin(th * 5 + layer.seedOff * 1.4);
+                } else {
+                  const dome1 = Math.exp(-Math.pow((u - 0.22 + 1) % 1 * 28, 2)) * 0.55;
+                  const dome2 = Math.exp(-Math.pow((u - 0.68 + 1) % 1 * 34, 2)) * 0.42;
+                  elev = 0.28 + 0.16 * Math.sin(th * 4 + layer.seedOff) + dome1 + dome2;
+                }
+                const y = horizonY - Math.max(0.05, elev) * layer.amp;
+                ctx2d.lineTo(u * w, y);
+              }
+              ctx2d.lineTo(w, horizonY + h * 0.03);
+              ctx2d.closePath();
               ctx2d.fill();
             }
           }
@@ -39805,7 +40457,7 @@ void main() {
       this.scene.background = new Color(resolved.topColor ?? STAGE_BG);
       rebuildRoomEnv(Math.max(0.25, Math.min(0.9, 0.5 * strength)));
     }
-    setReel(spec, sceneBackground) {
+    setReel(spec, sceneBackground, opts) {
       const prev = this.spec;
       if (!prev || prev.name !== spec.name || (prev.stepFps ?? null) !== (spec.stepFps ?? null)) {
         this.stepFpsOverride = void 0;
@@ -39813,7 +40465,9 @@ void main() {
       this.spec = spec;
       this.loop = spec.loop;
       if (spec.background !== void 0 || sceneBackground !== void 0) {
-        this.setBackground(resolveBackgroundSpec(spec.background, sceneBackground));
+        this.setBackground(resolveBackgroundSpec(spec.background, sceneBackground), {
+          imageUrl: opts?.backgroundImageUrl
+        });
       }
       if (this.hierarchy && this.modelRoot.children.length > 0) {
         this.compileReel(this.effectiveSpec());
@@ -40218,7 +40872,106 @@ void main() {
         this.callbacks.onCameraModeChange?.("free");
       }
     }
+    /**
+     * Record the active reel at 1x real-time directly from the GPU WebGL canvas (MediaRecorder WebM).
+     * Zero server CPU load — a 12s reel records in 12s with the exact live World Skydome & shadows.
+     */
+    recordReelWebm(opts) {
+      if (this.activeRecorder) {
+        return Promise.reject(new Error("a live recording is already in progress"));
+      }
+      const spec = this.spec;
+      if (!spec) {
+        return Promise.reject(new Error("no active reel loaded"));
+      }
+      const canvas = this.renderer.domElement;
+      if (typeof MediaRecorder === "undefined" || typeof canvas.captureStream !== "function") {
+        return Promise.reject(new Error("browser MediaRecorder / canvas.captureStream is not available"));
+      }
+      const fps = Math.max(12, Math.min(60, Math.round(opts?.fps ?? (spec.stepFps && spec.stepFps > 0 ? spec.stepFps : 30))));
+      const durationS = Math.max(0.2, spec.durationS);
+      const mimeCandidates = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"];
+      const mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) ?? "";
+      const prevPlaying = this.playing;
+      const prevLoop = this.loop;
+      const prevMode = this.cameraMode;
+      const prevTime = this.currentTimeS;
+      const prevSpeed = this.speed;
+      const targetMode = opts?.cameraMode ?? (spec.shots.some((s) => !s.muted) ? "director" : this.cameraMode);
+      return new Promise((resolveBlob, rejectBlob) => {
+        const stream = canvas.captureStream(fps);
+        const recorder = new MediaRecorder(stream, {
+          ...mimeType ? { mimeType } : {},
+          videoBitsPerSecond: 6e6
+        });
+        const chunks = [];
+        let cancelled = false;
+        let finished = false;
+        let pollId = 0;
+        const cleanup = () => {
+          if (pollId) window.clearInterval(pollId);
+          stream.getTracks().forEach((tr) => tr.stop());
+          this.activeRecorder = null;
+          this.loop = prevLoop;
+          this.speed = prevSpeed;
+          this.setCameraMode(prevMode);
+          this.seek(prevTime);
+          this.setPlaying(prevPlaying);
+        };
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+        };
+        recorder.onerror = () => {
+          if (finished) return;
+          finished = true;
+          cleanup();
+          rejectBlob(new Error("WebGL MediaRecorder error"));
+        };
+        recorder.onstop = () => {
+          if (finished) return;
+          finished = true;
+          cleanup();
+          if (cancelled) {
+            rejectBlob(new Error("recording cancelled"));
+          } else {
+            resolveBlob(new Blob(chunks, { type: mimeType || "video/webm" }));
+          }
+        };
+        this.activeRecorder = {
+          stop: () => {
+            if (recorder.state !== "inactive") recorder.stop();
+          },
+          cancel: () => {
+            cancelled = true;
+            if (recorder.state !== "inactive") recorder.stop();
+          }
+        };
+        this.loop = false;
+        this.speed = 1;
+        this.setCameraMode(targetMode);
+        this.seek(0);
+        this.setPlaying(true);
+        recorder.start(250);
+        opts?.onProgress?.(0);
+        pollId = window.setInterval(() => {
+          if (finished || this.disposed) {
+            if (recorder.state !== "inactive") recorder.stop();
+            return;
+          }
+          const pct = Math.max(0, Math.min(99, Math.round(this.currentTimeS / durationS * 100)));
+          opts?.onProgress?.(pct);
+          if (this.currentTimeS >= durationS - 0.02 || !this.playing) {
+            opts?.onProgress?.(100);
+            if (recorder.state !== "inactive") recorder.stop();
+          }
+        }, 100);
+      });
+    }
+    cancelRecording() {
+      this.activeRecorder?.cancel();
+    }
     dispose() {
+      this.cancelRecording();
       this.disposed = true;
       cancelAnimationFrame(this.rafId);
       this.resizeObserver?.disconnect();
@@ -40343,8 +41096,11 @@ void main() {
           <button id="wk-tick" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;" title="Toggle Stop-Motion tick">\u{1F39E} Smooth</button>
           <select id="wk-bg" title="World Skydome backdrop (all reels in scene; Three.js & Blender World)" style="background:#14171c;color:#e8e2d5;border:1px solid #343946;border-radius:4px;padding:3px 6px;font-size:11px;cursor:pointer;"></select>
           <button id="wk-grid" title="Toggle floor matrix grid" style="padding:3px 7px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">\u25A6</button>
+          <input id="wk-bg-file" type="file" accept=".png,.jpg,.jpeg,.webp,.hdr" style="display:none;" />
+          <button id="wk-bg-upload" title="Upload 360\xB0 equirectangular panorama (.png/.jpg/.webp/.hdr)" style="padding:3px 7px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">\u{1F5BC} 360\xB0</button>
           <button id="wk-check" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">Check</button>
-          <button id="wk-export" title="Export Director Cut MP4 (720p Blender EEVEE + Skydome + FFmpeg)" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">\u{1F3AC} Export</button>
+          <button id="wk-rec" title="Instant 1\xD7 real-time GPU WebGL recording (.webm)" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">\u26A1 Rec</button>
+          <button id="wk-export" title="Export Director Cut MP4 (720p fast Blender EEVEE + Skydome + FFmpeg)" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">\u{1F3AC} MP4</button>
           <a id="wk-export-dl" style="display:none;padding:3px 8px;border-radius:4px;border:1px solid #d4a14c;background:rgba(212,161,76,0.2);color:#d4a14c;text-decoration:none;font-size:11px;font-weight:600;">\u2B07 MP4</a>
           <button id="wk-reset" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">Reset</button>
         </div>
@@ -40387,7 +41143,10 @@ void main() {
     const tickBtn = document.getElementById("wk-tick");
     const bgSel = document.getElementById("wk-bg");
     const gridBtn = document.getElementById("wk-grid");
+    const bgFileEl = document.getElementById("wk-bg-file");
+    const bgUploadBtn = document.getElementById("wk-bg-upload");
     const checkBtn = document.getElementById("wk-check");
+    const recBtn = document.getElementById("wk-rec");
     const exportBtn = document.getElementById("wk-export");
     const exportDlLink = document.getElementById("wk-export-dl");
     const resetBtn = document.getElementById("wk-reset");
@@ -40769,7 +41528,80 @@ void main() {
     gridBtn.onclick = () => {
       void persistBg({ ...currentBg, showGrid: !currentBg.showGrid });
     };
+    bgUploadBtn.onclick = () => bgFileEl.click();
+    bgFileEl.onchange = async () => {
+      const file = bgFileEl.files?.[0];
+      bgFileEl.value = "";
+      if (!file || !lastPayload) return;
+      showToast(`Uploading 360\xB0 skydome (${file.name})\u2026`);
+      try {
+        const buf = await file.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let bin = "";
+        for (let i = 0; i < bytes.length; i += 32768) {
+          bin += String.fromCharCode(...bytes.subarray(i, i + 32768));
+        }
+        const res = await fetch("/api/reel/background/upload", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            scene: lastPayload.scene,
+            reel: lastPayload.activeReel,
+            scope: "scene",
+            filename: file.name,
+            dataBase64: btoa(bin)
+          })
+        });
+        const data = await res.json();
+        if (!data.ok) showToast(data.error ?? "360\xB0 upload failed");
+        else {
+          loadedReelKey = "";
+          showToast(`360\xB0 Skydome active: ${file.name}`);
+          void poll();
+        }
+      } catch {
+        showToast("360\xB0 upload failed");
+      }
+    };
     paintBgControls(currentBg);
+    let recRunning = false;
+    recBtn.onclick = async () => {
+      if (recRunning) {
+        stage.cancelRecording();
+        return;
+      }
+      if (!lastPayload) return;
+      recRunning = true;
+      recBtn.textContent = "\u23FA 0% \u2715";
+      recBtn.style.borderColor = "#d4a14c";
+      recBtn.style.background = "rgba(212,161,76,0.2)";
+      recBtn.style.color = "#d4a14c";
+      showToast(`Recording live 1\xD7 WebGL (${lastPayload.reel.durationS}s)\u2026`);
+      try {
+        const blob = await stage.recordReelWebm({
+          onProgress: (pct) => {
+            recBtn.textContent = `\u23FA ${pct}% \u2715`;
+          }
+        });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `${lastPayload.scene}-${lastPayload.activeReel}-live.webm`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1e4);
+        showToast(`Live WebM saved (${(blob.size / (1024 * 1024)).toFixed(1)} MB)`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "Recording stopped");
+      } finally {
+        recRunning = false;
+        recBtn.textContent = "\u26A1 Rec";
+        recBtn.style.borderColor = "#343946";
+        recBtn.style.background = "transparent";
+        recBtn.style.color = "#e8e2d5";
+      }
+    };
     let activeExportJob = null;
     let exportPollTimer = 0;
     const paintExportControls = (job) => {
@@ -40782,7 +41614,7 @@ void main() {
         exportBtn.style.color = "#d4a14c";
         exportDlLink.style.display = "none";
       } else {
-        exportBtn.textContent = "\u{1F3AC} Export";
+        exportBtn.textContent = "\u{1F3AC} MP4";
         exportBtn.style.borderColor = "#343946";
         exportBtn.style.background = "transparent";
         exportBtn.style.color = "#e8e2d5";
@@ -40994,14 +41826,15 @@ void main() {
         if (seq !== pollSeq) return;
         const r = payload.reel;
         const effBg = payload.effectiveBackground ?? resolveBackgroundSpec(r.background, payload.sceneBackground);
+        const bgImgUrl = effBg.mode === "hdri" && effBg.hdriPath ? `/api/reel/background/image?scene=${encodeURIComponent(payload.scene)}&reel=${encodeURIComponent(r.name)}&v=${encodeURIComponent(effBg.hdriPath)}` : void 0;
         const bgKey = JSON.stringify(effBg);
-        stage.setBackground(effBg);
+        stage.setBackground(effBg, { imageUrl: bgImgUrl });
         paintBgControls(effBg);
         const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ""}:${r.bpm ?? ""}:${r.jitterMm ?? ""}:${r.jitterDeg ?? ""}:${bgKey}`;
         if (reelKey !== loadedReelKey) {
           durationS = r.durationS;
           scrubEl.max = String(durationS);
-          stage.setReel(r, payload.sceneBackground);
+          stage.setReel(r, payload.sceneBackground, { backgroundImageUrl: bgImgUrl });
           if (viewKind === "sprue") {
             stage.setPlaying(false);
             stage.seek(0);

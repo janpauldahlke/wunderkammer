@@ -128,8 +128,11 @@ function mountStandalonePlayer(): void {
           <button id="wk-tick" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;" title="Toggle Stop-Motion tick">🎞 Smooth</button>
           <select id="wk-bg" title="World Skydome backdrop (all reels in scene; Three.js & Blender World)" style="background:#14171c;color:#e8e2d5;border:1px solid #343946;border-radius:4px;padding:3px 6px;font-size:11px;cursor:pointer;"></select>
           <button id="wk-grid" title="Toggle floor matrix grid" style="padding:3px 7px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">▦</button>
+          <input id="wk-bg-file" type="file" accept=".png,.jpg,.jpeg,.webp,.hdr" style="display:none;" />
+          <button id="wk-bg-upload" title="Upload 360° equirectangular panorama (.png/.jpg/.webp/.hdr)" style="padding:3px 7px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">🖼 360°</button>
           <button id="wk-check" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">Check</button>
-          <button id="wk-export" title="Export Director Cut MP4 (720p Blender EEVEE + Skydome + FFmpeg)" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">🎬 Export</button>
+          <button id="wk-rec" title="Instant 1× real-time GPU WebGL recording (.webm)" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">⚡ Rec</button>
+          <button id="wk-export" title="Export Director Cut MP4 (720p fast Blender EEVEE + Skydome + FFmpeg)" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">🎬 MP4</button>
           <a id="wk-export-dl" style="display:none;padding:3px 8px;border-radius:4px;border:1px solid #d4a14c;background:rgba(212,161,76,0.2);color:#d4a14c;text-decoration:none;font-size:11px;font-weight:600;">⬇ MP4</a>
           <button id="wk-reset" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">Reset</button>
         </div>
@@ -173,7 +176,10 @@ function mountStandalonePlayer(): void {
   const tickBtn = document.getElementById('wk-tick') as HTMLButtonElement
   const bgSel = document.getElementById('wk-bg') as HTMLSelectElement
   const gridBtn = document.getElementById('wk-grid') as HTMLButtonElement
+  const bgFileEl = document.getElementById('wk-bg-file') as HTMLInputElement
+  const bgUploadBtn = document.getElementById('wk-bg-upload') as HTMLButtonElement
   const checkBtn = document.getElementById('wk-check') as HTMLButtonElement
+  const recBtn = document.getElementById('wk-rec') as HTMLButtonElement
   const exportBtn = document.getElementById('wk-export') as HTMLButtonElement
   const exportDlLink = document.getElementById('wk-export-dl') as HTMLAnchorElement
   const resetBtn = document.getElementById('wk-reset') as HTMLButtonElement
@@ -573,7 +579,81 @@ function mountStandalonePlayer(): void {
   gridBtn.onclick = () => {
     void persistBg({ ...currentBg, showGrid: !currentBg.showGrid })
   }
+  bgUploadBtn.onclick = () => bgFileEl.click()
+  bgFileEl.onchange = async () => {
+    const file = bgFileEl.files?.[0]
+    bgFileEl.value = ''
+    if (!file || !lastPayload) return
+    showToast(`Uploading 360° skydome (${file.name})…`)
+    try {
+      const buf = await file.arrayBuffer()
+      const bytes = new Uint8Array(buf)
+      let bin = ''
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+      }
+      const res = await fetch('/api/reel/background/upload', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          scene: lastPayload.scene,
+          reel: lastPayload.activeReel,
+          scope: 'scene',
+          filename: file.name,
+          dataBase64: btoa(bin),
+        }),
+      })
+      const data = (await res.json()) as { ok?: boolean; error?: string }
+      if (!data.ok) showToast(data.error ?? '360° upload failed')
+      else {
+        loadedReelKey = ''
+        showToast(`360° Skydome active: ${file.name}`)
+        void poll()
+      }
+    } catch {
+      showToast('360° upload failed')
+    }
+  }
   paintBgControls(currentBg)
+
+  let recRunning = false
+  recBtn.onclick = async () => {
+    if (recRunning) {
+      stage.cancelRecording()
+      return
+    }
+    if (!lastPayload) return
+    recRunning = true
+    recBtn.textContent = '⏺ 0% ✕'
+    recBtn.style.borderColor = '#d4a14c'
+    recBtn.style.background = 'rgba(212,161,76,0.2)'
+    recBtn.style.color = '#d4a14c'
+    showToast(`Recording live 1× WebGL (${lastPayload.reel.durationS}s)…`)
+    try {
+      const blob = await stage.recordReelWebm({
+        onProgress: (pct) => {
+          recBtn.textContent = `⏺ ${pct}% ✕`
+        },
+      })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `${lastPayload.scene}-${lastPayload.activeReel}-live.webm`
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000)
+      showToast(`Live WebM saved (${(blob.size / (1024 * 1024)).toFixed(1)} MB)`)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Recording stopped')
+    } finally {
+      recRunning = false
+      recBtn.textContent = '⚡ Rec'
+      recBtn.style.borderColor = '#343946'
+      recBtn.style.background = 'transparent'
+      recBtn.style.color = '#e8e2d5'
+    }
+  }
 
   let activeExportJob: ReelExportJob | null = null
   let exportPollTimer = 0
@@ -587,7 +667,7 @@ function mountStandalonePlayer(): void {
       exportBtn.style.color = '#d4a14c'
       exportDlLink.style.display = 'none'
     } else {
-      exportBtn.textContent = '🎬 Export'
+      exportBtn.textContent = '🎬 MP4'
       exportBtn.style.borderColor = '#343946'
       exportBtn.style.background = 'transparent'
       exportBtn.style.color = '#e8e2d5'
@@ -835,14 +915,18 @@ function mountStandalonePlayer(): void {
 
       const r = payload.reel
       const effBg = payload.effectiveBackground ?? resolveBackgroundSpec(r.background, payload.sceneBackground)
+      const bgImgUrl =
+        effBg.mode === 'hdri' && effBg.hdriPath
+          ? `/api/reel/background/image?scene=${encodeURIComponent(payload.scene)}&reel=${encodeURIComponent(r.name)}&v=${encodeURIComponent(effBg.hdriPath)}`
+          : undefined
       const bgKey = JSON.stringify(effBg)
-      stage.setBackground(effBg)
+      stage.setBackground(effBg, { imageUrl: bgImgUrl })
       paintBgControls(effBg)
       const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ''}:${r.bpm ?? ''}:${r.jitterMm ?? ''}:${r.jitterDeg ?? ''}:${bgKey}`
       if (reelKey !== loadedReelKey) {
         durationS = r.durationS
         scrubEl.max = String(durationS)
-        stage.setReel(r, payload.sceneBackground)
+        stage.setReel(r, payload.sceneBackground, { backgroundImageUrl: bgImgUrl })
         if (viewKind === 'sprue') {
           stage.setPlaying(false)
           stage.seek(0)

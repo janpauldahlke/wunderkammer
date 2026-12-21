@@ -11,6 +11,7 @@ import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
+import { RGBELoader } from 'three/addons/loaders/RGBELoader.js'
 import { Sky } from 'three/addons/objects/Sky.js'
 import { REEL_BACKGROUND_PRESETS, resolveBackgroundSpec } from '../core/background.ts'
 import { parseGlbHierarchy, type ParsedGlbHierarchy } from '../core/cast.ts'
@@ -73,6 +74,8 @@ export class ReelStage {
   private skyDome: Sky | null = null
   private backgroundSpec: ReelBackgroundSpec = { ...REEL_BACKGROUND_PRESETS.workshop_grid }
   private backgroundKey = ''
+  private bgLoadSeq = 0
+  private activeRecorder: { stop: () => void; cancel: () => void } | null = null
   private studioHemi: THREE.HemisphereLight
   private studioKey: THREE.DirectionalLight
   private studioRim: THREE.DirectionalLight
@@ -398,15 +401,17 @@ export class ReelStage {
   }
 
   /** Apply a pure World/Stage skydome backdrop (never touches modelRoot or scene bbox). */
-  setBackground(bg: ReelBackgroundSpec | null | undefined): void {
+  setBackground(bg: ReelBackgroundSpec | null | undefined, opts?: { imageUrl?: string }): void {
     const resolved = resolveBackgroundSpec(bg)
-    const key = JSON.stringify(resolved)
+    const imageUrl = opts?.imageUrl
+    const key = `${JSON.stringify(resolved)}|${imageUrl ?? ''}`
     this.backgroundSpec = resolved
     if (this.grid) {
       this.grid.visible = Boolean(resolved.showGrid)
     }
     if (key === this.backgroundKey) return
     this.backgroundKey = key
+    const loadSeq = ++this.bgLoadSeq
 
     // Dispose previous sky/background resources
     if (this.skyDome) {
@@ -419,6 +424,17 @@ export class ReelStage {
       this.bgTexture.dispose()
       this.bgTexture = null
     }
+
+    const applyBgRotation = (deg: number) => {
+      const rad = THREE.MathUtils.degToRad(deg)
+      if ((this.scene as any).backgroundRotation) {
+        ;(this.scene as any).backgroundRotation.set(0, rad, 0)
+      }
+      if ((this.scene as any).environmentRotation) {
+        ;(this.scene as any).environmentRotation.set(0, rad, 0)
+      }
+    }
+    applyBgRotation(resolved.rotationDeg ?? 0)
 
     const rebuildRoomEnv = (intensity: number) => {
       try {
@@ -486,9 +502,46 @@ export class ReelStage {
       return
     }
 
+    if (resolved.mode === 'hdri' && imageUrl) {
+      this.renderer.toneMappingExposure = Math.max(0.55, Math.min(1.6, 1.0 * strength))
+      const isHdr = Boolean(resolved.hdriPath?.toLowerCase().endsWith('.hdr'))
+      const onTexLoaded = (tex: THREE.Texture) => {
+        if (this.disposed || loadSeq !== this.bgLoadSeq) {
+          tex.dispose()
+          return
+        }
+        tex.mapping = THREE.EquirectangularReflectionMapping
+        if (!isHdr) tex.colorSpace = THREE.SRGBColorSpace
+        this.bgTexture?.dispose()
+        this.bgTexture = tex
+        this.scene.background = tex
+        try {
+          const pmrem = new THREE.PMREMGenerator(this.renderer)
+          const nextEnv = pmrem.fromEquirectangular(tex)
+          this.envTarget?.dispose()
+          this.envTarget = nextEnv
+          this.scene.environment = nextEnv.texture
+          this.scene.environmentIntensity = Math.max(0.25, Math.min(1.4, 0.7 * strength))
+          pmrem.dispose()
+        } catch {
+          rebuildRoomEnv(0.55)
+        }
+      }
+      if (isHdr) {
+        new RGBELoader().load(imageUrl, onTexLoaded, undefined, () => {
+          if (loadSeq === this.bgLoadSeq) rebuildRoomEnv(0.5)
+        })
+      } else {
+        new THREE.TextureLoader().load(imageUrl, onTexLoaded, undefined, () => {
+          if (loadSeq === this.bgLoadSeq) rebuildRoomEnv(0.5)
+        })
+      }
+      return
+    }
+
     if (resolved.mode === 'gradient' && typeof document !== 'undefined') {
-      const w = 1024
-      const h = 512
+      const w = 2048
+      const h = 1024
       const canvas = document.createElement('canvas')
       canvas.width = w
       canvas.height = h
@@ -502,23 +555,162 @@ export class ReelStage {
         ctx2d.fillStyle = grad
         ctx2d.fillRect(0, 0, w, h)
 
-        if (resolved.stars) {
-          let seed = 421337
-          const rand = () => {
-            seed = (seed + 0x6d2b79f5) >>> 0
-            let t = Math.imul(seed ^ (seed >>> 15), 1 | seed)
-            t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
-            return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+        let seed = 421337
+        const rand = () => {
+          seed = (seed + 0x6d2b79f5) >>> 0
+          let t = Math.imul(seed ^ (seed >>> 15), 1 | seed)
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+        }
+
+        // Tilted 360° Milky Way galactic band + nebula dust
+        if (resolved.milkyWay) {
+          ctx2d.save()
+          ctx2d.globalCompositeOperation = 'screen'
+          for (let i = 0; i < 140; i++) {
+            const u = rand()
+            const theta = u * Math.PI * 2
+            const bandCenterY = h * (0.28 + 0.16 * Math.sin(theta + 0.65))
+            const spread = (rand() - 0.5) * h * 0.13
+            const cx = u * w
+            const cy = Math.max(24, Math.min(h * 0.48, bandCenterY + spread))
+            const rx = 45 + rand() * 140
+            const ry = 18 + rand() * 54
+            const rg = ctx2d.createRadialGradient(cx, cy, 0, cx, cy, rx)
+            const warmCore = Math.sin(theta + 0.65) > 0.25 && rand() > 0.55
+            const col = warmCore ? '185,155,215' : '110,145,220'
+            const a = 0.03 + rand() * 0.055
+            rg.addColorStop(0, `rgba(${col},${a.toFixed(3)})`)
+            rg.addColorStop(1, `rgba(${col},0)`)
+            ctx2d.fillStyle = rg
+            ctx2d.beginPath()
+            ctx2d.ellipse(cx, cy, rx, ry, 0.28 * Math.cos(theta + 0.65), 0, Math.PI * 2)
+            ctx2d.fill()
+            // Seamless wrap near seam x=0 / x=w
+            if (cx < rx) {
+              ctx2d.beginPath()
+              ctx2d.ellipse(cx + w, cy, rx, ry, 0.28 * Math.cos(theta + 0.65), 0, Math.PI * 2)
+              ctx2d.fill()
+            } else if (cx > w - rx) {
+              ctx2d.beginPath()
+              ctx2d.ellipse(cx - w, cy, rx, ry, 0.28 * Math.cos(theta + 0.65), 0, Math.PI * 2)
+              ctx2d.fill()
+            }
           }
-          for (let i = 0; i < 420; i++) {
-            const sx = rand() * w
-            const sy = rand() * (h * 0.44)
-            const horizonFade = Math.max(0, Math.min(1, (h * 0.44 - sy) / (h * 0.14)))
-            const alpha = (0.35 + rand() * 0.65) * horizonFade
-            const r = rand() > 0.88 ? 1.5 : 0.9
-            ctx2d.fillStyle = rand() > 0.75 ? `rgba(220,234,255,${alpha.toFixed(2)})` : `rgba(255,248,236,${alpha.toFixed(2)})`
+          ctx2d.restore()
+        }
+
+        // Procedural 360° starfield (+ dense Milky Way cluster stars when enabled)
+        if (resolved.stars || resolved.milkyWay) {
+          const density = resolved.starDensity ?? 1.0
+          const count = Math.round(900 * density)
+          for (let i = 0; i < count; i++) {
+            const inBand = Boolean(resolved.milkyWay) && i > count * 0.55
+            const u = rand()
+            const sx = u * w
+            const sy = inBand
+              ? Math.max(
+                  6,
+                  Math.min(
+                    h * 0.46,
+                    h * (0.28 + 0.16 * Math.sin(u * Math.PI * 2 + 0.65)) + (rand() - 0.5) * h * 0.12,
+                  ),
+                )
+              : rand() * (h * 0.47)
+            const horizonFade = Math.max(0, Math.min(1, (h * 0.47 - sy) / (h * 0.11)))
+            const bright = rand() > 0.92
+            const alpha = (bright ? 0.72 + rand() * 0.28 : 0.25 + rand() * 0.6) * horizonFade
+            const r = bright ? 1.8 + rand() * 1.0 : 0.7 + rand() * 0.85
+            const tint = rand()
+            ctx2d.fillStyle =
+              tint > 0.72
+                ? `rgba(205,226,255,${alpha.toFixed(2)})`
+                : tint < 0.15
+                  ? `rgba(255,228,196,${alpha.toFixed(2)})`
+                  : `rgba(255,250,242,${alpha.toFixed(2)})`
             ctx2d.beginPath()
             ctx2d.arc(sx, sy, r, 0, Math.PI * 2)
+            ctx2d.fill()
+          }
+        }
+
+        // Soft 360° procedural clouds
+        if ((resolved.clouds ?? 0) > 0.01) {
+          const cov = Math.max(0, Math.min(1, resolved.clouds ?? 0))
+          const isNight = Boolean(resolved.stars || resolved.milkyWay)
+          const puffs = Math.round(45 + cov * 95)
+          for (let i = 0; i < puffs; i++) {
+            const cx = rand() * w
+            const cy = h * (0.1 + rand() * 0.34)
+            const rx = 55 + rand() * 165
+            const ry = 12 + rand() * 34
+            const a = (0.06 + rand() * 0.14) * cov
+            const rgb = isNight ? '45,58,86' : '250,242,232'
+            const rg = ctx2d.createRadialGradient(cx, cy, 0, cx, cy, rx)
+            rg.addColorStop(0, `rgba(${rgb},${a.toFixed(3)})`)
+            rg.addColorStop(1, `rgba(${rgb},0)`)
+            ctx2d.fillStyle = rg
+            ctx2d.beginPath()
+            ctx2d.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2)
+            ctx2d.fill()
+            if (cx < rx) {
+              ctx2d.beginPath()
+              ctx2d.ellipse(cx + w, cy, rx, ry, 0, 0, Math.PI * 2)
+              ctx2d.fill()
+            } else if (cx > w - rx) {
+              ctx2d.beginPath()
+              ctx2d.ellipse(cx - w, cy, rx, ry, 0, 0, Math.PI * 2)
+              ctx2d.fill()
+            }
+          }
+        }
+
+        // 90s-style 360° infinite distant horizon silhouette ring (pure equirect paint, zero geometry)
+        const sil = resolved.horizonSilhouette
+        if (sil && sil !== 'none') {
+          const horizonY = h * 0.5
+          const isNight = Boolean(resolved.stars || resolved.milkyWay)
+          const layers =
+            sil === 'mountains'
+              ? [
+                  { amp: h * 0.095, col: isNight ? 'rgba(14,20,38,0.68)' : 'rgba(42,48,66,0.55)', seedOff: 0.4 },
+                  { amp: h * 0.062, col: isNight ? 'rgba(8,11,22,0.92)' : 'rgba(20,24,34,0.86)', seedOff: 2.1 },
+                ]
+              : sil === 'hills'
+                ? [{ amp: h * 0.048, col: isNight ? 'rgba(10,14,26,0.88)' : 'rgba(26,32,42,0.82)', seedOff: 1.3 }]
+                : [{ amp: h * 0.075, col: isNight ? 'rgba(8,11,20,0.94)' : 'rgba(22,26,36,0.88)', seedOff: 0.9 }]
+
+          for (const layer of layers) {
+            ctx2d.fillStyle = layer.col
+            ctx2d.beginPath()
+            ctx2d.moveTo(0, horizonY + h * 0.03)
+            const steps = 256
+            for (let s = 0; s <= steps; s++) {
+              const u = s / steps
+              const th = u * Math.PI * 2
+              let elev = 0
+              if (sil === 'mountains') {
+                elev =
+                  0.42 +
+                  0.28 * Math.sin(th * 3 + layer.seedOff) +
+                  0.18 * Math.abs(Math.sin(th * 7 + layer.seedOff * 1.7)) +
+                  0.12 * Math.sin(th * 13 + layer.seedOff * 2.3)
+              } else if (sil === 'hills') {
+                elev =
+                  0.45 +
+                  0.32 * Math.sin(th * 2 + layer.seedOff) +
+                  0.23 * Math.sin(th * 5 + layer.seedOff * 1.4)
+              } else {
+                // observatory: gentle ridge + crisp distant observatory dome silhouettes
+                const dome1 = Math.exp(-Math.pow(((u - 0.22 + 1) % 1) * 28, 2)) * 0.55
+                const dome2 = Math.exp(-Math.pow(((u - 0.68 + 1) % 1) * 34, 2)) * 0.42
+                elev = 0.28 + 0.16 * Math.sin(th * 4 + layer.seedOff) + dome1 + dome2
+              }
+              const y = horizonY - Math.max(0.05, elev) * layer.amp
+              ctx2d.lineTo(u * w, y)
+            }
+            ctx2d.lineTo(w, horizonY + h * 0.03)
+            ctx2d.closePath()
             ctx2d.fill()
           }
         }
@@ -551,7 +743,7 @@ export class ReelStage {
     rebuildRoomEnv(Math.max(0.25, Math.min(0.9, 0.5 * strength)))
   }
 
-  setReel(spec: ReelSpec, sceneBackground?: ReelBackgroundSpec | null): void {
+  setReel(spec: ReelSpec, sceneBackground?: ReelBackgroundSpec | null, opts?: { backgroundImageUrl?: string }): void {
     const prev = this.spec
     if (!prev || prev.name !== spec.name || (prev.stepFps ?? null) !== (spec.stepFps ?? null)) {
       this.stepFpsOverride = undefined
@@ -559,7 +751,9 @@ export class ReelStage {
     this.spec = spec
     this.loop = spec.loop
     if (spec.background !== undefined || sceneBackground !== undefined) {
-      this.setBackground(resolveBackgroundSpec(spec.background, sceneBackground))
+      this.setBackground(resolveBackgroundSpec(spec.background, sceneBackground), {
+        imageUrl: opts?.backgroundImageUrl,
+      })
     }
     if (this.hierarchy && this.modelRoot.children.length > 0) {
       this.compileReel(this.effectiveSpec()!)
@@ -1025,7 +1219,121 @@ export class ReelStage {
     }
   }
 
+  /**
+   * Record the active reel at 1x real-time directly from the GPU WebGL canvas (MediaRecorder WebM).
+   * Zero server CPU load — a 12s reel records in 12s with the exact live World Skydome & shadows.
+   */
+  recordReelWebm(opts?: {
+    fps?: number
+    cameraMode?: CameraMode
+    onProgress?: (pct: number) => void
+  }): Promise<Blob> {
+    if (this.activeRecorder) {
+      return Promise.reject(new Error('a live recording is already in progress'))
+    }
+    const spec = this.spec
+    if (!spec) {
+      return Promise.reject(new Error('no active reel loaded'))
+    }
+    const canvas = this.renderer.domElement as HTMLCanvasElement & { captureStream?: (fps?: number) => MediaStream }
+    if (typeof MediaRecorder === 'undefined' || typeof canvas.captureStream !== 'function') {
+      return Promise.reject(new Error('browser MediaRecorder / canvas.captureStream is not available'))
+    }
+
+    const fps = Math.max(12, Math.min(60, Math.round(opts?.fps ?? (spec.stepFps && spec.stepFps > 0 ? spec.stepFps : 30))))
+    const durationS = Math.max(0.2, spec.durationS)
+    const mimeCandidates = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm']
+    const mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) ?? ''
+
+    const prevPlaying = this.playing
+    const prevLoop = this.loop
+    const prevMode = this.cameraMode
+    const prevTime = this.currentTimeS
+    const prevSpeed = this.speed
+
+    const targetMode: CameraMode = opts?.cameraMode ?? (spec.shots.some((s) => !s.muted) ? 'director' : this.cameraMode)
+
+    return new Promise<Blob>((resolveBlob, rejectBlob) => {
+      const stream = canvas.captureStream(fps)
+      const recorder = new MediaRecorder(stream, {
+        ...(mimeType ? { mimeType } : {}),
+        videoBitsPerSecond: 6_000_000,
+      })
+      const chunks: Blob[] = []
+      let cancelled = false
+      let finished = false
+      let pollId = 0
+
+      const cleanup = () => {
+        if (pollId) window.clearInterval(pollId)
+        stream.getTracks().forEach((tr) => tr.stop())
+        this.activeRecorder = null
+        this.loop = prevLoop
+        this.speed = prevSpeed
+        this.setCameraMode(prevMode)
+        this.seek(prevTime)
+        this.setPlaying(prevPlaying)
+      }
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data)
+      }
+      recorder.onerror = () => {
+        if (finished) return
+        finished = true
+        cleanup()
+        rejectBlob(new Error('WebGL MediaRecorder error'))
+      }
+      recorder.onstop = () => {
+        if (finished) return
+        finished = true
+        cleanup()
+        if (cancelled) {
+          rejectBlob(new Error('recording cancelled'))
+        } else {
+          resolveBlob(new Blob(chunks, { type: mimeType || 'video/webm' }))
+        }
+      }
+
+      this.activeRecorder = {
+        stop: () => {
+          if (recorder.state !== 'inactive') recorder.stop()
+        },
+        cancel: () => {
+          cancelled = true
+          if (recorder.state !== 'inactive') recorder.stop()
+        },
+      }
+
+      this.loop = false
+      this.speed = 1
+      this.setCameraMode(targetMode)
+      this.seek(0)
+      this.setPlaying(true)
+      recorder.start(250)
+      opts?.onProgress?.(0)
+
+      pollId = window.setInterval(() => {
+        if (finished || this.disposed) {
+          if (recorder.state !== 'inactive') recorder.stop()
+          return
+        }
+        const pct = Math.max(0, Math.min(99, Math.round((this.currentTimeS / durationS) * 100)))
+        opts?.onProgress?.(pct)
+        if (this.currentTimeS >= durationS - 0.02 || !this.playing) {
+          opts?.onProgress?.(100)
+          if (recorder.state !== 'inactive') recorder.stop()
+        }
+      }, 100)
+    })
+  }
+
+  cancelRecording(): void {
+    this.activeRecorder?.cancel()
+  }
+
   dispose(): void {
+    this.cancelRecording()
     this.disposed = true
     cancelAnimationFrame(this.rafId)
     this.resizeObserver?.disconnect()

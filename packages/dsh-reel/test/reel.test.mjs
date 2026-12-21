@@ -2122,10 +2122,34 @@ test('Director Cut MP4 export: buildReelExportPlan, reel_export tool lifecycle, 
   assert.equal(built.width, 1280)
   assert.equal(built.height, 720)
   assert.equal(built.fps, 12)
+  assert.equal(built.quality, 'standard')
+  assert.equal(built.plan.samples, 16)
   assert.equal(built.plan.frames.length, 24)
   assert.equal(built.plan.zeroPad, true)
   assert.equal(built.plan.skipContactSheet, true)
   assert.equal(built.plan.background?.preset, 'golden_hour')
+
+  // Draft quality defaults to 8 samples & 15 fps when stepFps is not set
+  const builtDraft = buildReelExportPlan('demo', { ...spec, stepFps: null }, h, { preset: '720p', quality: 'draft' })
+  assert.equal(builtDraft.quality, 'draft')
+  assert.equal(builtDraft.plan.samples, 8)
+  assert.equal(builtDraft.fps, 15)
+
+  // Rich 360° skydome fields (milkyWay, starDensity, clouds, horizonSilhouette) normalize cleanly
+  const richNight = normalizeBackgroundSpec({
+    mode: 'gradient',
+    stars: true,
+    milkyWay: true,
+    starDensity: 2.2,
+    clouds: 0.4,
+    horizonSilhouette: 'observatory',
+    rotationDeg: 45,
+  })
+  assert.equal(richNight?.milkyWay, true)
+  assert.equal(richNight?.starDensity, 2.2)
+  assert.equal(richNight?.clouds, 0.4)
+  assert.equal(richNight?.horizonSilhouette, 'observatory')
+  assert.equal(richNight?.rotationDeg, 45)
 
   // 2. End-to-end reel_export closed-schema agent tool + mocked Blender + mocked VideoEncoder
   const tmpDir = await mkdtemp(join(tmpdir(), 'dsh-reel-export-'))

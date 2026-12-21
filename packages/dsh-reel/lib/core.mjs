@@ -218,8 +218,8 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
   2. Puppenhaus / Diorama-Podest Rule: in enclosed interiors/streets, keep camera distance proportional to open air (tighter framing + 38\u201350 mm lens) instead of pulling back through walls/roofs.
 - World Skydome / Background (pure World shader in Blender & Three.js \u2014 NEVER add a dome/box mesh to Sand3D!):
   - Pass background on reel_camera (e.g. background: "golden_hour" or full spec) + optional backgroundScope: "scene" (applies to ALL reels in the scene) | "reel" (default).
-  - Presets: "workshop_grid" (matrix floor grid), "golden_hour" (warm Nishita sky), "daylight_sky" (crisp Nishita sky), "overcast_studio" (soft matte dome), "twilight" (indigo/amber dusk + stars), "night_stars" (midnight starfield), "void_dark" (clean dark cinema void).
-  - Custom spec: { mode: "sky"|"gradient"|"solid"|"grid"|"hdri", showGrid?, sunElevationDeg?, sunAzimuthDeg?, turbidity?, topColor?, horizonColor?, bottomColor?, stars?, hdriPath?, rotationDeg?, strength? }.`,
+  - Presets: "workshop_grid" (matrix floor grid), "golden_hour" (warm Nishita sky + clouds), "daylight_sky" (crisp Nishita sky + clouds), "overcast_studio" (soft matte dome), "twilight" (indigo/amber dusk + stars + mountain horizon), "night_stars" (midnight starfield + Milky Way band), "void_dark" (clean dark cinema void).
+  - Custom spec: { mode: "sky"|"gradient"|"solid"|"grid"|"hdri", showGrid?, sunElevationDeg?, sunAzimuthDeg?, turbidity?, topColor?, horizonColor?, bottomColor?, stars?, milkyWay?, starDensity?, clouds?, horizonSilhouette?: "none"|"mountains"|"hills"|"observatory", hdriPath?, rotationDeg?, strength? }.`,
   joints: `## Articulated Skeletons, FK Propagation & Foot Contact
 - Call reel_cast() first to see top-level actors, lights, the resolved Sand3D z-up jointTree (parent, pivot mm, axisLabel, unit axisVec, frameTiltDeg, range), and current active reel cues. Pass expand: "actorName" to inspect sub-dolls.
 - pose target can be EITHER the joint's GLB node name/path OR the s3d_joint name directly.
@@ -238,8 +238,8 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
    - Mechanically capped at 1 visual shot per unchanged reel state (and blocked on external paid routes like OpenRouter).
 2. reel_clone({ from, to, includeCues?, includeShots?, loop?, overwrite? }):
    - Clones choreography (cues, durationS, optionally shots) from one named reel to another in 1 tool call (e.g. from: "trailer", to: "idle", includeShots: false, loop: true).
-3. reel_export({ action?: "start"|"status"|"cancel", reel?, preset?: "720p"|"1080p"|"square", fps?, camera?: "director"|"auto", crf?, jobId? }):
-   - Exports a full Director Cut MP4 via headless Blender EEVEE (including World Skydome) + FFmpeg H.264 asynchronously, returning jobId, progressPct, outPath, and downloadUrl.`,
+3. reel_export({ action?: "start"|"status"|"cancel", reel?, preset?: "720p"|"1080p"|"square", quality?: "draft"|"standard"|"cinema", fps?, camera?: "director"|"auto", crf?, jobId? }):
+   - Exports a full Director Cut MP4 via headless Blender EEVEE (including World Skydome) + FFmpeg H.264 asynchronously, returning jobId, progressPct, outPath, and downloadUrl. Use quality="draft" (8 samples, 15fps default) for fast turnarounds or "standard" (16 samples, raytracing off, default).`,
   gotchas: `## High-Frequency Gotchas (Read Once, Save 10 Minutes!)
 1. Coordinate space: ALL units and joint axes in dsh-sprue and dsh-reel are Sand3D z-up millimetres (X right, Y depth, Z up), angles in degrees, times in seconds.
 2. Additive vs. Absolute move:
@@ -278,6 +278,7 @@ var REEL_BACKGROUND_PRESETS = {
     sunElevationDeg: 10,
     sunAzimuthDeg: 235,
     turbidity: 4.5,
+    clouds: 0.28,
     strength: 0.95
   },
   daylight_sky: {
@@ -287,6 +288,7 @@ var REEL_BACKGROUND_PRESETS = {
     sunElevationDeg: 42,
     sunAzimuthDeg: 145,
     turbidity: 2.2,
+    clouds: 0.38,
     strength: 1
   },
   overcast_studio: {
@@ -306,6 +308,7 @@ var REEL_BACKGROUND_PRESETS = {
     horizonColor: "#d97b54",
     bottomColor: "#1a1824",
     stars: true,
+    horizonSilhouette: "mountains",
     strength: 0.82
   },
   night_stars: {
@@ -316,6 +319,8 @@ var REEL_BACKGROUND_PRESETS = {
     horizonColor: "#131d36",
     bottomColor: "#07090f",
     stars: true,
+    milkyWay: true,
+    starDensity: 1.25,
     strength: 0.65
   },
   void_dark: {
@@ -337,6 +342,7 @@ var REEL_BACKGROUND_PRESET_LIST = [
 ];
 var REEL_BACKGROUND_PRESET_NAMES = Object.keys(REEL_BACKGROUND_PRESETS);
 var VALID_MODES = /* @__PURE__ */ new Set(["grid", "sky", "gradient", "solid", "hdri"]);
+var VALID_SILHOUETTES = /* @__PURE__ */ new Set(["none", "mountains", "hills", "observatory"]);
 var HEX_COLOR_RE = /^#?[0-9a-fA-F]{6}$/;
 function isBackgroundPreset(v) {
   return typeof v === "string" && v in REEL_BACKGROUND_PRESETS;
@@ -378,10 +384,16 @@ function normalizeBackgroundSpec(raw) {
   };
   const strength = clampNum(obj.strength, 0.1, 4) ?? base.strength;
   if (strength !== void 0) out.strength = Math.round(strength * 100) / 100;
+  const rawSil = typeof obj.horizonSilhouette === "string" && VALID_SILHOUETTES.has(obj.horizonSilhouette) ? obj.horizonSilhouette : base.horizonSilhouette;
+  if (rawSil && rawSil !== "none" && (mode === "sky" || mode === "gradient")) {
+    out.horizonSilhouette = rawSil;
+  }
   if (mode === "sky") {
     out.sunElevationDeg = clampNum(obj.sunElevationDeg, -5, 90) ?? base.sunElevationDeg ?? 28;
     out.sunAzimuthDeg = clampNum(obj.sunAzimuthDeg, 0, 360) ?? base.sunAzimuthDeg ?? 210;
     out.turbidity = clampNum(obj.turbidity, 1, 12) ?? base.turbidity ?? 3;
+    const clouds = clampNum(obj.clouds, 0, 1) ?? base.clouds;
+    if (clouds !== void 0 && clouds > 0) out.clouds = Math.round(clouds * 100) / 100;
     const rot = clampNum(obj.rotationDeg, -360, 360) ?? base.rotationDeg;
     if (rot !== void 0) out.rotationDeg = rot;
   } else if (mode === "gradient") {
@@ -390,6 +402,14 @@ function normalizeBackgroundSpec(raw) {
     out.bottomColor = cleanHex(obj.bottomColor) ?? base.bottomColor ?? "#1a1c22";
     const stars = typeof obj.stars === "boolean" ? obj.stars : base.stars;
     if (stars) out.stars = true;
+    const milkyWay = typeof obj.milkyWay === "boolean" ? obj.milkyWay : base.milkyWay;
+    if (milkyWay) out.milkyWay = true;
+    const starDensity = clampNum(obj.starDensity, 0.1, 3) ?? base.starDensity;
+    if (starDensity !== void 0 && (stars || milkyWay)) out.starDensity = Math.round(starDensity * 100) / 100;
+    const clouds = clampNum(obj.clouds, 0, 1) ?? base.clouds;
+    if (clouds !== void 0 && clouds > 0) out.clouds = Math.round(clouds * 100) / 100;
+    const rot = clampNum(obj.rotationDeg, -360, 360) ?? base.rotationDeg;
+    if (rot !== void 0) out.rotationDeg = rot;
   } else if (mode === "solid" || mode === "grid") {
     const c = cleanHex(obj.topColor) ?? base.topColor;
     if (c) out.topColor = c;
@@ -5029,12 +5049,19 @@ var REEL_EXPORT_PRESETS = {
   "1080p": { width: 1920, height: 1080 },
   square: { width: 720, height: 720 }
 };
+var REEL_EXPORT_QUALITIES = {
+  draft: { samples: 8, defaultFps: 15 },
+  standard: { samples: 16, defaultFps: 24 },
+  cinema: { samples: 48, defaultFps: 24 }
+};
 function buildReelExportPlan(scene, spec, hierarchy, opts) {
   const preset = opts?.preset === "1080p" || opts?.preset === "square" ? opts.preset : "720p";
+  const quality = opts?.quality === "draft" || opts?.quality === "cinema" ? opts.quality : "standard";
+  const qualSpec = REEL_EXPORT_QUALITIES[quality];
   const baseDims = REEL_EXPORT_PRESETS[preset];
   const width = Math.max(256, Math.min(3840, Math.round((opts?.width ?? baseDims.width) / 2) * 2));
   const height = Math.max(256, Math.min(2160, Math.round((opts?.height ?? baseDims.height) / 2) * 2));
-  const defaultFps = typeof spec.stepFps === "number" && Number.isFinite(spec.stepFps) && spec.stepFps > 0 ? spec.stepFps : 24;
+  const defaultFps = typeof spec.stepFps === "number" && Number.isFinite(spec.stepFps) && spec.stepFps > 0 ? spec.stepFps : qualSpec.defaultFps;
   const fps = Math.max(6, Math.min(60, Math.round(opts?.fps ?? defaultFps)));
   const durationS = Math.max(0.1, spec.durationS);
   const totalFrames = Math.max(1, Math.min(3600, Math.round(durationS * fps)));
@@ -5122,13 +5149,16 @@ function buildReelExportPlan(scene, spec, hierarchy, opts) {
       height,
       zeroPad: true,
       skipContactSheet: true,
+      samples: qualSpec.samples,
+      quality,
       background,
       frames
     },
     fps,
     width,
     height,
-    preset
+    preset,
+    quality
   };
 }
 function buildReelPilotMessages(req) {
@@ -5250,6 +5280,7 @@ export {
   REEL_BACKGROUND_PRESET_LIST,
   REEL_BACKGROUND_PRESET_NAMES,
   REEL_EXPORT_PRESETS,
+  REEL_EXPORT_QUALITIES,
   REEL_PILOT_SYSTEM_MESSAGE,
   ReelStore,
   applyEase,

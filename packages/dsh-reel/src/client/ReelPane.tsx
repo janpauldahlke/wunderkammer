@@ -250,6 +250,8 @@ export function ReelPane(): React.JSX.Element {
   const [drawerOpen, setDrawerOpen] = React.useState(Boolean(initialPrefsRef.current.drawerOpen))
   const [checkReport, setCheckReport] = React.useState<ReelCheckReport | null>(null)
   const [exportJob, setExportJob] = React.useState<ReelExportJob | null>(null)
+  const [liveRecPct, setLiveRecPct] = React.useState<number | null>(null)
+  const bgUploadInputRef = React.useRef<HTMLInputElement | null>(null)
   const [statusMsg, setStatusMsg] = React.useState<string>('')
 
   React.useEffect(() => {
@@ -309,11 +311,15 @@ export function ReelPane(): React.JSX.Element {
       // Recompile AnimationClip only when reel changed
       const r = payload.reel
       const effBg = payload.effectiveBackground ?? resolveBackgroundSpec(r.background, payload.sceneBackground)
+      const bgImgUrl =
+        effBg.mode === 'hdri' && effBg.hdriPath
+          ? `/api/reel/background/image?scene=${encodeURIComponent(payload.scene)}&reel=${encodeURIComponent(r.name)}&v=${encodeURIComponent(effBg.hdriPath)}`
+          : undefined
       const bgKey = JSON.stringify(effBg)
-      stage.setBackground(effBg)
+      stage.setBackground(effBg, { imageUrl: bgImgUrl })
       const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ''}:${r.bpm ?? ''}:${r.jitterMm ?? ''}:${r.jitterDeg ?? ''}:${bgKey}`
       if (reelKey !== loadedReelKeyRef.current) {
-        stage.setReel(r, payload.sceneBackground)
+        stage.setReel(r, payload.sceneBackground, { backgroundImageUrl: bgImgUrl })
         setLoop(r.loop)
         const stepKey = `${r.name}:${r.stepFps ?? ''}`
         if (stepKey !== loadedStepKeyRef.current) {
@@ -432,6 +438,7 @@ export function ReelPane(): React.JSX.Element {
           scene: state.scene,
           reel: state.activeReel,
           preset: '720p',
+          quality: 'standard',
           camera: 'director',
         }),
       })
@@ -444,6 +451,72 @@ export function ReelPane(): React.JSX.Element {
       }
     } catch {
       setStatusMsg('Export request failed')
+    }
+  }
+
+  const toggleLiveWebglRecord = async () => {
+    const stage = stageRef.current
+    if (!stage || !state) return
+    if (liveRecPct !== null) {
+      stage.cancelRecording()
+      setLiveRecPct(null)
+      setStatusMsg('Live recording cancelled')
+      return
+    }
+    setLiveRecPct(0)
+    setStatusMsg(`Recording live 1× WebGL (${state.reel.durationS}s)…`)
+    try {
+      const blob = await stage.recordReelWebm({
+        onProgress: (pct) => setLiveRecPct(pct),
+      })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `${state.scene}-${state.activeReel}-live.webm`
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000)
+      setStatusMsg(`Live WebM saved (${(blob.size / (1024 * 1024)).toFixed(1)} MB)`)
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'Live recording failed')
+    } finally {
+      setLiveRecPct(null)
+    }
+  }
+
+  const handleUpload360Bg = async (file: File) => {
+    if (!state) return
+    setStatusMsg(`Uploading 360° skydome (${file.name})…`)
+    try {
+      const buf = await file.arrayBuffer()
+      const bytes = new Uint8Array(buf)
+      let bin = ''
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+      }
+      const dataBase64 = btoa(bin)
+      const res = await fetch('/api/reel/background/upload', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          scene: state.scene,
+          reel: state.activeReel,
+          scope: 'scene',
+          filename: file.name,
+          dataBase64,
+        }),
+      })
+      const data = (await res.json()) as { ok?: boolean; error?: string }
+      if (!data.ok) {
+        setStatusMsg(data.error ?? '360° upload failed')
+      } else {
+        loadedReelKeyRef.current = ''
+        setStatusMsg(`360° Skydome active: ${file.name}`)
+        void fetchState()
+      }
+    } catch {
+      setStatusMsg('360° upload failed')
     }
   }
 
@@ -684,6 +757,25 @@ export function ReelPane(): React.JSX.Element {
                 >
                   ▦
                 </button>
+                <input
+                  ref={bgUploadInputRef}
+                  type="file"
+                  accept=".png,.jpg,.jpeg,.webp,.hdr"
+                  style={{ display: 'none' }}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0]
+                    e.target.value = ''
+                    if (f) void handleUpload360Bg(f)
+                  }}
+                />
+                <button
+                  type="button"
+                  style={effBg.mode === 'hdri' ? s.btnActive : s.btn}
+                  title="Upload any 360° equirectangular panorama (.png/.jpg/.webp/.hdr) as infinite World Skydome"
+                  onClick={() => bgUploadInputRef.current?.click()}
+                >
+                  🖼 360°
+                </button>
               </>
             )
           })()}
@@ -692,6 +784,14 @@ export function ReelPane(): React.JSX.Element {
           </button>
           <button type="button" style={s.btn} onClick={() => void runCheck()}>
             Check
+          </button>
+          <button
+            type="button"
+            style={liveRecPct !== null ? s.btnActive : s.btn}
+            onClick={() => void toggleLiveWebglRecord()}
+            title="Instant 1× real-time GPU WebGL recording (.webm) directly from this viewport"
+          >
+            {liveRecPct !== null ? `⏺ ${liveRecPct}% ✕` : '⚡ Rec'}
           </button>
           {exportJob && (exportJob.status === 'queued' || exportJob.status === 'rendering' || exportJob.status === 'encoding') ? (
             <button
@@ -707,9 +807,9 @@ export function ReelPane(): React.JSX.Element {
               type="button"
               style={s.btn}
               onClick={() => void startDirectorExport()}
-              title="Export Director Cut MP4 (720p Blender EEVEE + Skydome + FFmpeg)"
+              title="Export Director Cut MP4 (720p fast Blender EEVEE + Skydome + FFmpeg)"
             >
-              🎬 Export
+              🎬 MP4
             </button>
           )}
           {exportJob?.status === 'done' && exportJob.downloadUrl && (

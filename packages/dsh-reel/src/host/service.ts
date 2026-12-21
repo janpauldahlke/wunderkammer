@@ -32,6 +32,7 @@ import {
   type ReelCheckReport,
   type ReelExportJob,
   type ReelExportPreset,
+  type ReelExportQuality,
   type ReelPilotProviderConfig,
   type ReelPreviewReport,
   type ReelRenderPlan,
@@ -80,6 +81,7 @@ export interface ExportReelInput {
   scene?: string
   reel?: string
   preset?: ReelExportPreset
+  quality?: ReelExportQuality
   width?: number
   height?: number
   fps?: number
@@ -866,6 +868,85 @@ export class ReelService {
     }
   }
 
+  async readBackgroundImage(
+    explicitScene?: string,
+    explicitReel?: string,
+  ): Promise<{ buffer: Buffer; contentType: string; filename: string } | null> {
+    const scene = await this.resolveSceneName(explicitScene)
+    const dir = this.sceneDir(scene)
+    const activeReel = explicitReel?.trim() || (await this.reels.getActive(dir))
+    const [reel, sceneBg] = await Promise.all([
+      this.reels.load(dir, activeReel),
+      this.reels.getSceneBackground(dir),
+    ])
+    const eff = resolveBackgroundSpec(reel.background, sceneBg)
+    if (eff.mode !== 'hdri' || !eff.hdriPath) return null
+    const filePath = resolve(eff.hdriPath)
+    if (!existsSync(filePath)) return null
+    const ext = filePath.slice(filePath.lastIndexOf('.')).toLowerCase()
+    const mimeByExt: Record<string, string> = {
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.webp': 'image/webp',
+      '.hdr': 'image/vnd.radiance',
+      '.exr': 'image/x-exr',
+    }
+    const contentType = mimeByExt[ext]
+    if (!contentType) return null
+    const buffer = await readFile(filePath)
+    const filename = filePath.slice(filePath.lastIndexOf('/') + 1)
+    return { buffer, contentType, filename }
+  }
+
+  async uploadBackgroundImage(input: {
+    scene?: string
+    reel?: string
+    scope?: 'reel' | 'scene'
+    filename: string
+    dataBase64: string
+    rotationDeg?: number
+    strength?: number
+  }): Promise<{
+    ok: true
+    scene: string
+    scope: 'reel' | 'scene'
+    hdriPath: string
+    reel: ReelSpec
+    sceneBackground: ReelBackgroundSpec | null
+    effectiveBackground: ReelBackgroundSpec
+  }> {
+    const scene = await this.resolveSceneName(input.scene)
+    const rawName = (input.filename || 'skydome.png').replace(/[^A-Za-z0-9._-]/g, '_')
+    const dot = rawName.lastIndexOf('.')
+    const ext = dot >= 0 ? rawName.slice(dot).toLowerCase() : ''
+    if (!['.png', '.jpg', '.jpeg', '.webp', '.hdr'].includes(ext)) {
+      throw new Error('unsupported 360° skydome format — use .png, .jpg, .webp, or .hdr')
+    }
+    const b64 = input.dataBase64.includes(',') ? input.dataBase64.slice(input.dataBase64.indexOf(',') + 1) : input.dataBase64
+    const buf = Buffer.from(b64, 'base64')
+    if (buf.length === 0) throw new Error('empty skydome image payload')
+    if (buf.length > 32 * 1024 * 1024) throw new Error('skydome image exceeds 32 MB limit')
+    const dir = join(this.sceneDir(scene), 'reels', 'skydomes')
+    await mkdir(dir, { recursive: true })
+    const safeFile = `${Date.now()}-${rawName}`
+    const hdriPath = join(dir, safeFile)
+    await writeFile(hdriPath, buf)
+    const res = await this.setBackground({
+      scene,
+      reel: input.reel,
+      scope: input.scope ?? 'scene',
+      background: {
+        mode: 'hdri',
+        hdriPath,
+        showGrid: false,
+        ...(typeof input.rotationDeg === 'number' ? { rotationDeg: input.rotationDeg } : {}),
+        ...(typeof input.strength === 'number' ? { strength: input.strength } : {}),
+      },
+    })
+    return { ...res, hdriPath }
+  }
+
   async state(explicitScene?: string, explicitReel?: string): Promise<ReelStatePayload> {
     const loaded = await this.loadHierarchy(explicitScene)
     const scene = loaded?.scene ?? (await this.resolveSceneName(explicitScene))
@@ -932,6 +1013,7 @@ export class ReelService {
 
     const built = buildReelExportPlan(scene, spec, loaded.hierarchy, {
       preset: input.preset,
+      quality: input.quality,
       width: input.width,
       height: input.height,
       fps: input.fps,
@@ -954,6 +1036,7 @@ export class ReelService {
       reel: spec.name,
       status: 'queued',
       preset: built.preset,
+      quality: built.quality,
       width: built.width,
       height: built.height,
       fps: built.fps,
@@ -981,7 +1064,12 @@ export class ReelService {
       if (oldest && oldest !== this.activeExportId) this.exportJobs.delete(oldest)
     }
 
-    this.recordActivity('export', scene, spec.name, `exporting ${built.preset} @ ${built.fps}fps (${job.totalFrames}f)`)
+    this.recordActivity(
+      'export',
+      scene,
+      spec.name,
+      `exporting ${built.preset}/${built.quality} @ ${built.fps}fps (${job.totalFrames}f)`,
+    )
 
     // Run Blender frame render + FFmpeg H.264 mux asynchronously in the background
     void (async () => {
@@ -1053,6 +1141,7 @@ export class ReelService {
           return
         }
 
+        await rm(tmpFramesDir, { recursive: true, force: true }).catch(() => undefined)
         job.status = 'done'
         job.framesEncoded = job.totalFrames
         job.progressPct = 100

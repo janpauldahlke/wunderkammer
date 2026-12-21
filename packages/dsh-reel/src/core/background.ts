@@ -10,6 +10,7 @@ import type {
   ReelBackgroundMode,
   ReelBackgroundPreset,
   ReelBackgroundSpec,
+  ReelHorizonSilhouette,
 } from '../shared/types.ts'
 
 export interface ReelBackgroundPresetMeta {
@@ -34,6 +35,7 @@ export const REEL_BACKGROUND_PRESETS: Readonly<Record<ReelBackgroundPreset, Reel
     sunElevationDeg: 10,
     sunAzimuthDeg: 235,
     turbidity: 4.5,
+    clouds: 0.28,
     strength: 0.95,
   },
   daylight_sky: {
@@ -43,6 +45,7 @@ export const REEL_BACKGROUND_PRESETS: Readonly<Record<ReelBackgroundPreset, Reel
     sunElevationDeg: 42,
     sunAzimuthDeg: 145,
     turbidity: 2.2,
+    clouds: 0.38,
     strength: 1.0,
   },
   overcast_studio: {
@@ -62,6 +65,7 @@ export const REEL_BACKGROUND_PRESETS: Readonly<Record<ReelBackgroundPreset, Reel
     horizonColor: '#d97b54',
     bottomColor: '#1a1824',
     stars: true,
+    horizonSilhouette: 'mountains',
     strength: 0.82,
   },
   night_stars: {
@@ -72,6 +76,8 @@ export const REEL_BACKGROUND_PRESETS: Readonly<Record<ReelBackgroundPreset, Reel
     horizonColor: '#131d36',
     bottomColor: '#07090f',
     stars: true,
+    milkyWay: true,
+    starDensity: 1.25,
     strength: 0.65,
   },
   void_dark: {
@@ -96,6 +102,7 @@ export const REEL_BACKGROUND_PRESET_LIST: readonly ReelBackgroundPresetMeta[] = 
 export const REEL_BACKGROUND_PRESET_NAMES = Object.keys(REEL_BACKGROUND_PRESETS) as ReelBackgroundPreset[]
 
 const VALID_MODES = new Set<ReelBackgroundMode>(['grid', 'sky', 'gradient', 'solid', 'hdri'])
+const VALID_SILHOUETTES = new Set<ReelHorizonSilhouette>(['none', 'mountains', 'hills', 'observatory'])
 const HEX_COLOR_RE = /^#?[0-9a-fA-F]{6}$/
 
 export function isBackgroundPreset(v: unknown): v is ReelBackgroundPreset {
@@ -160,10 +167,20 @@ export function normalizeBackgroundSpec(
   const strength = clampNum(obj.strength, 0.1, 4.0) ?? base.strength
   if (strength !== undefined) out.strength = Math.round(strength * 100) / 100
 
+  const rawSil =
+    typeof obj.horizonSilhouette === 'string' && VALID_SILHOUETTES.has(obj.horizonSilhouette as ReelHorizonSilhouette)
+      ? (obj.horizonSilhouette as ReelHorizonSilhouette)
+      : base.horizonSilhouette
+  if (rawSil && rawSil !== 'none' && (mode === 'sky' || mode === 'gradient')) {
+    out.horizonSilhouette = rawSil
+  }
+
   if (mode === 'sky') {
     out.sunElevationDeg = clampNum(obj.sunElevationDeg, -5, 90) ?? base.sunElevationDeg ?? 28
     out.sunAzimuthDeg = clampNum(obj.sunAzimuthDeg, 0, 360) ?? base.sunAzimuthDeg ?? 210
     out.turbidity = clampNum(obj.turbidity, 1, 12) ?? base.turbidity ?? 3.0
+    const clouds = clampNum(obj.clouds, 0, 1) ?? base.clouds
+    if (clouds !== undefined && clouds > 0) out.clouds = Math.round(clouds * 100) / 100
     const rot = clampNum(obj.rotationDeg, -360, 360) ?? base.rotationDeg
     if (rot !== undefined) out.rotationDeg = rot
   } else if (mode === 'gradient') {
@@ -172,6 +189,14 @@ export function normalizeBackgroundSpec(
     out.bottomColor = cleanHex(obj.bottomColor) ?? base.bottomColor ?? '#1a1c22'
     const stars = typeof obj.stars === 'boolean' ? obj.stars : base.stars
     if (stars) out.stars = true
+    const milkyWay = typeof obj.milkyWay === 'boolean' ? obj.milkyWay : base.milkyWay
+    if (milkyWay) out.milkyWay = true
+    const starDensity = clampNum(obj.starDensity, 0.1, 3.0) ?? base.starDensity
+    if (starDensity !== undefined && (stars || milkyWay)) out.starDensity = Math.round(starDensity * 100) / 100
+    const clouds = clampNum(obj.clouds, 0, 1) ?? base.clouds
+    if (clouds !== undefined && clouds > 0) out.clouds = Math.round(clouds * 100) / 100
+    const rot = clampNum(obj.rotationDeg, -360, 360) ?? base.rotationDeg
+    if (rot !== undefined) out.rotationDeg = rot
   } else if (mode === 'solid' || mode === 'grid') {
     const c = cleanHex(obj.topColor) ?? base.topColor
     if (c) out.topColor = c

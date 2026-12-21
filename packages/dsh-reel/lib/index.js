@@ -219,8 +219,8 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
   2. Puppenhaus / Diorama-Podest Rule: in enclosed interiors/streets, keep camera distance proportional to open air (tighter framing + 38\u201350 mm lens) instead of pulling back through walls/roofs.
 - World Skydome / Background (pure World shader in Blender & Three.js \u2014 NEVER add a dome/box mesh to Sand3D!):
   - Pass background on reel_camera (e.g. background: "golden_hour" or full spec) + optional backgroundScope: "scene" (applies to ALL reels in the scene) | "reel" (default).
-  - Presets: "workshop_grid" (matrix floor grid), "golden_hour" (warm Nishita sky), "daylight_sky" (crisp Nishita sky), "overcast_studio" (soft matte dome), "twilight" (indigo/amber dusk + stars), "night_stars" (midnight starfield), "void_dark" (clean dark cinema void).
-  - Custom spec: { mode: "sky"|"gradient"|"solid"|"grid"|"hdri", showGrid?, sunElevationDeg?, sunAzimuthDeg?, turbidity?, topColor?, horizonColor?, bottomColor?, stars?, hdriPath?, rotationDeg?, strength? }.`,
+  - Presets: "workshop_grid" (matrix floor grid), "golden_hour" (warm Nishita sky + clouds), "daylight_sky" (crisp Nishita sky + clouds), "overcast_studio" (soft matte dome), "twilight" (indigo/amber dusk + stars + mountain horizon), "night_stars" (midnight starfield + Milky Way band), "void_dark" (clean dark cinema void).
+  - Custom spec: { mode: "sky"|"gradient"|"solid"|"grid"|"hdri", showGrid?, sunElevationDeg?, sunAzimuthDeg?, turbidity?, topColor?, horizonColor?, bottomColor?, stars?, milkyWay?, starDensity?, clouds?, horizonSilhouette?: "none"|"mountains"|"hills"|"observatory", hdriPath?, rotationDeg?, strength? }.`,
   joints: `## Articulated Skeletons, FK Propagation & Foot Contact
 - Call reel_cast() first to see top-level actors, lights, the resolved Sand3D z-up jointTree (parent, pivot mm, axisLabel, unit axisVec, frameTiltDeg, range), and current active reel cues. Pass expand: "actorName" to inspect sub-dolls.
 - pose target can be EITHER the joint's GLB node name/path OR the s3d_joint name directly.
@@ -239,8 +239,8 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
    - Mechanically capped at 1 visual shot per unchanged reel state (and blocked on external paid routes like OpenRouter).
 2. reel_clone({ from, to, includeCues?, includeShots?, loop?, overwrite? }):
    - Clones choreography (cues, durationS, optionally shots) from one named reel to another in 1 tool call (e.g. from: "trailer", to: "idle", includeShots: false, loop: true).
-3. reel_export({ action?: "start"|"status"|"cancel", reel?, preset?: "720p"|"1080p"|"square", fps?, camera?: "director"|"auto", crf?, jobId? }):
-   - Exports a full Director Cut MP4 via headless Blender EEVEE (including World Skydome) + FFmpeg H.264 asynchronously, returning jobId, progressPct, outPath, and downloadUrl.`,
+3. reel_export({ action?: "start"|"status"|"cancel", reel?, preset?: "720p"|"1080p"|"square", quality?: "draft"|"standard"|"cinema", fps?, camera?: "director"|"auto", crf?, jobId? }):
+   - Exports a full Director Cut MP4 via headless Blender EEVEE (including World Skydome) + FFmpeg H.264 asynchronously, returning jobId, progressPct, outPath, and downloadUrl. Use quality="draft" (8 samples, 15fps default) for fast turnarounds or "standard" (16 samples, raytracing off, default).`,
   gotchas: `## High-Frequency Gotchas (Read Once, Save 10 Minutes!)
 1. Coordinate space: ALL units and joint axes in dsh-sprue and dsh-reel are Sand3D z-up millimetres (X right, Y depth, Z up), angles in degrees, times in seconds.
 2. Additive vs. Absolute move:
@@ -279,6 +279,7 @@ var REEL_BACKGROUND_PRESETS = {
     sunElevationDeg: 10,
     sunAzimuthDeg: 235,
     turbidity: 4.5,
+    clouds: 0.28,
     strength: 0.95
   },
   daylight_sky: {
@@ -288,6 +289,7 @@ var REEL_BACKGROUND_PRESETS = {
     sunElevationDeg: 42,
     sunAzimuthDeg: 145,
     turbidity: 2.2,
+    clouds: 0.38,
     strength: 1
   },
   overcast_studio: {
@@ -307,6 +309,7 @@ var REEL_BACKGROUND_PRESETS = {
     horizonColor: "#d97b54",
     bottomColor: "#1a1824",
     stars: true,
+    horizonSilhouette: "mountains",
     strength: 0.82
   },
   night_stars: {
@@ -317,6 +320,8 @@ var REEL_BACKGROUND_PRESETS = {
     horizonColor: "#131d36",
     bottomColor: "#07090f",
     stars: true,
+    milkyWay: true,
+    starDensity: 1.25,
     strength: 0.65
   },
   void_dark: {
@@ -338,6 +343,7 @@ var REEL_BACKGROUND_PRESET_LIST = [
 ];
 var REEL_BACKGROUND_PRESET_NAMES = Object.keys(REEL_BACKGROUND_PRESETS);
 var VALID_MODES = /* @__PURE__ */ new Set(["grid", "sky", "gradient", "solid", "hdri"]);
+var VALID_SILHOUETTES = /* @__PURE__ */ new Set(["none", "mountains", "hills", "observatory"]);
 var HEX_COLOR_RE = /^#?[0-9a-fA-F]{6}$/;
 function isBackgroundPreset(v) {
   return typeof v === "string" && v in REEL_BACKGROUND_PRESETS;
@@ -379,10 +385,16 @@ function normalizeBackgroundSpec(raw) {
   };
   const strength = clampNum(obj.strength, 0.1, 4) ?? base.strength;
   if (strength !== void 0) out.strength = Math.round(strength * 100) / 100;
+  const rawSil = typeof obj.horizonSilhouette === "string" && VALID_SILHOUETTES.has(obj.horizonSilhouette) ? obj.horizonSilhouette : base.horizonSilhouette;
+  if (rawSil && rawSil !== "none" && (mode === "sky" || mode === "gradient")) {
+    out.horizonSilhouette = rawSil;
+  }
   if (mode === "sky") {
     out.sunElevationDeg = clampNum(obj.sunElevationDeg, -5, 90) ?? base.sunElevationDeg ?? 28;
     out.sunAzimuthDeg = clampNum(obj.sunAzimuthDeg, 0, 360) ?? base.sunAzimuthDeg ?? 210;
     out.turbidity = clampNum(obj.turbidity, 1, 12) ?? base.turbidity ?? 3;
+    const clouds = clampNum(obj.clouds, 0, 1) ?? base.clouds;
+    if (clouds !== void 0 && clouds > 0) out.clouds = Math.round(clouds * 100) / 100;
     const rot = clampNum(obj.rotationDeg, -360, 360) ?? base.rotationDeg;
     if (rot !== void 0) out.rotationDeg = rot;
   } else if (mode === "gradient") {
@@ -391,6 +403,14 @@ function normalizeBackgroundSpec(raw) {
     out.bottomColor = cleanHex(obj.bottomColor) ?? base.bottomColor ?? "#1a1c22";
     const stars = typeof obj.stars === "boolean" ? obj.stars : base.stars;
     if (stars) out.stars = true;
+    const milkyWay = typeof obj.milkyWay === "boolean" ? obj.milkyWay : base.milkyWay;
+    if (milkyWay) out.milkyWay = true;
+    const starDensity = clampNum(obj.starDensity, 0.1, 3) ?? base.starDensity;
+    if (starDensity !== void 0 && (stars || milkyWay)) out.starDensity = Math.round(starDensity * 100) / 100;
+    const clouds = clampNum(obj.clouds, 0, 1) ?? base.clouds;
+    if (clouds !== void 0 && clouds > 0) out.clouds = Math.round(clouds * 100) / 100;
+    const rot = clampNum(obj.rotationDeg, -360, 360) ?? base.rotationDeg;
+    if (rot !== void 0) out.rotationDeg = rot;
   } else if (mode === "solid" || mode === "grid") {
     const c = cleanHex(obj.topColor) ?? base.topColor;
     if (c) out.topColor = c;
@@ -5013,12 +5033,19 @@ var REEL_EXPORT_PRESETS = {
   "1080p": { width: 1920, height: 1080 },
   square: { width: 720, height: 720 }
 };
+var REEL_EXPORT_QUALITIES = {
+  draft: { samples: 8, defaultFps: 15 },
+  standard: { samples: 16, defaultFps: 24 },
+  cinema: { samples: 48, defaultFps: 24 }
+};
 function buildReelExportPlan(scene, spec, hierarchy, opts) {
   const preset = opts?.preset === "1080p" || opts?.preset === "square" ? opts.preset : "720p";
+  const quality = opts?.quality === "draft" || opts?.quality === "cinema" ? opts.quality : "standard";
+  const qualSpec = REEL_EXPORT_QUALITIES[quality];
   const baseDims = REEL_EXPORT_PRESETS[preset];
   const width = Math.max(256, Math.min(3840, Math.round((opts?.width ?? baseDims.width) / 2) * 2));
   const height = Math.max(256, Math.min(2160, Math.round((opts?.height ?? baseDims.height) / 2) * 2));
-  const defaultFps = typeof spec.stepFps === "number" && Number.isFinite(spec.stepFps) && spec.stepFps > 0 ? spec.stepFps : 24;
+  const defaultFps = typeof spec.stepFps === "number" && Number.isFinite(spec.stepFps) && spec.stepFps > 0 ? spec.stepFps : qualSpec.defaultFps;
   const fps = Math.max(6, Math.min(60, Math.round(opts?.fps ?? defaultFps)));
   const durationS = Math.max(0.1, spec.durationS);
   const totalFrames = Math.max(1, Math.min(3600, Math.round(durationS * fps)));
@@ -5106,13 +5133,16 @@ function buildReelExportPlan(scene, spec, hierarchy, opts) {
       height,
       zeroPad: true,
       skipContactSheet: true,
+      samples: qualSpec.samples,
+      quality,
       background,
       frames
     },
     fps,
     width,
     height,
-    preset
+    preset,
+    quality
   };
 }
 function buildReelPilotMessages(req) {
@@ -6020,6 +6050,64 @@ var ReelService = class {
       effectiveBackground
     };
   }
+  async readBackgroundImage(explicitScene, explicitReel) {
+    const scene = await this.resolveSceneName(explicitScene);
+    const dir = this.sceneDir(scene);
+    const activeReel = explicitReel?.trim() || await this.reels.getActive(dir);
+    const [reel, sceneBg] = await Promise.all([
+      this.reels.load(dir, activeReel),
+      this.reels.getSceneBackground(dir)
+    ]);
+    const eff = resolveBackgroundSpec(reel.background, sceneBg);
+    if (eff.mode !== "hdri" || !eff.hdriPath) return null;
+    const filePath = resolve(eff.hdriPath);
+    if (!existsSync(filePath)) return null;
+    const ext = filePath.slice(filePath.lastIndexOf(".")).toLowerCase();
+    const mimeByExt = {
+      ".png": "image/png",
+      ".jpg": "image/jpeg",
+      ".jpeg": "image/jpeg",
+      ".webp": "image/webp",
+      ".hdr": "image/vnd.radiance",
+      ".exr": "image/x-exr"
+    };
+    const contentType = mimeByExt[ext];
+    if (!contentType) return null;
+    const buffer = await readFile2(filePath);
+    const filename = filePath.slice(filePath.lastIndexOf("/") + 1);
+    return { buffer, contentType, filename };
+  }
+  async uploadBackgroundImage(input) {
+    const scene = await this.resolveSceneName(input.scene);
+    const rawName = (input.filename || "skydome.png").replace(/[^A-Za-z0-9._-]/g, "_");
+    const dot = rawName.lastIndexOf(".");
+    const ext = dot >= 0 ? rawName.slice(dot).toLowerCase() : "";
+    if (![".png", ".jpg", ".jpeg", ".webp", ".hdr"].includes(ext)) {
+      throw new Error("unsupported 360\xB0 skydome format \u2014 use .png, .jpg, .webp, or .hdr");
+    }
+    const b64 = input.dataBase64.includes(",") ? input.dataBase64.slice(input.dataBase64.indexOf(",") + 1) : input.dataBase64;
+    const buf = Buffer.from(b64, "base64");
+    if (buf.length === 0) throw new Error("empty skydome image payload");
+    if (buf.length > 32 * 1024 * 1024) throw new Error("skydome image exceeds 32 MB limit");
+    const dir = join3(this.sceneDir(scene), "reels", "skydomes");
+    await mkdir2(dir, { recursive: true });
+    const safeFile = `${Date.now()}-${rawName}`;
+    const hdriPath = join3(dir, safeFile);
+    await writeFile2(hdriPath, buf);
+    const res = await this.setBackground({
+      scene,
+      reel: input.reel,
+      scope: input.scope ?? "scene",
+      background: {
+        mode: "hdri",
+        hdriPath,
+        showGrid: false,
+        ...typeof input.rotationDeg === "number" ? { rotationDeg: input.rotationDeg } : {},
+        ...typeof input.strength === "number" ? { strength: input.strength } : {}
+      }
+    });
+    return { ...res, hdriPath };
+  }
   async state(explicitScene, explicitReel) {
     const loaded = await this.loadHierarchy(explicitScene);
     const scene = loaded?.scene ?? await this.resolveSceneName(explicitScene);
@@ -6080,6 +6168,7 @@ var ReelService = class {
     ]);
     const built = buildReelExportPlan(scene, spec, loaded.hierarchy, {
       preset: input.preset,
+      quality: input.quality,
       width: input.width,
       height: input.height,
       fps: input.fps,
@@ -6100,6 +6189,7 @@ var ReelService = class {
       reel: spec.name,
       status: "queued",
       preset: built.preset,
+      quality: built.quality,
       width: built.width,
       height: built.height,
       fps: built.fps,
@@ -6123,7 +6213,12 @@ var ReelService = class {
       const oldest = this.exportJobs.keys().next().value;
       if (oldest && oldest !== this.activeExportId) this.exportJobs.delete(oldest);
     }
-    this.recordActivity("export", scene, spec.name, `exporting ${built.preset} @ ${built.fps}fps (${job.totalFrames}f)`);
+    this.recordActivity(
+      "export",
+      scene,
+      spec.name,
+      `exporting ${built.preset}/${built.quality} @ ${built.fps}fps (${job.totalFrames}f)`
+    );
     void (async () => {
       try {
         await mkdir2(exportsDir, { recursive: true });
@@ -6186,6 +6281,7 @@ var ReelService = class {
           job.error = encRes.error ?? "ffmpeg encode failed";
           return;
         }
+        await rm2(tmpFramesDir, { recursive: true, force: true }).catch(() => void 0);
         job.status = "done";
         job.framesEncoded = job.totalFrames;
         job.progressPct = 100;
@@ -6552,7 +6648,7 @@ function buildToolDefs(service, ctx, visionProviders, maxVisualPerTurn) {
             description: 'Optional shot ids to remove when mode="merge".'
           },
           background: {
-            description: 'Optional World Skydome backdrop: preset string ("workshop_grid"|"golden_hour"|"daylight_sky"|"overcast_studio"|"twilight"|"night_stars"|"void_dark"), full { mode, showGrid?, sunElevationDeg?, sunAzimuthDeg?, turbidity?, topColor?, horizonColor?, bottomColor?, stars?, hdriPath?, rotationDeg?, strength? }, or null to clear override.',
+            description: 'Optional World Skydome backdrop: preset string ("workshop_grid"|"golden_hour"|"daylight_sky"|"overcast_studio"|"twilight"|"night_stars"|"void_dark"), full { mode, showGrid?, sunElevationDeg?, sunAzimuthDeg?, turbidity?, topColor?, horizonColor?, bottomColor?, stars?, milkyWay?, starDensity?, clouds?, horizonSilhouette?, hdriPath?, rotationDeg?, strength? }, or null to clear override.',
             oneOf: [
               { type: "string", enum: [...REEL_BACKGROUND_PRESET_NAMES] },
               { type: "object", additionalProperties: true },
@@ -6766,7 +6862,12 @@ function buildToolDefs(service, ctx, visionProviders, maxVisualPerTurn) {
             enum: ["720p", "1080p", "square"],
             description: 'Resolution preset: "720p" (1280x720, default), "1080p" (1920x1080), or "square" (720x720).'
           },
-          fps: { type: "integer", description: "Frames per second (6..60; defaults to reel.stepFps or 24)." },
+          quality: {
+            type: "string",
+            enum: ["draft", "standard", "cinema"],
+            description: 'Render speed/quality: "draft" (8 EEVEE samples, 15fps default, fastest), "standard" (16 samples, raytracing off, default), or "cinema" (48 samples, full EEVEE).'
+          },
+          fps: { type: "integer", description: "Frames per second (6..60; defaults to reel.stepFps or 24; 15 for draft)." },
           camera: {
             type: "string",
             enum: ["director", "auto"],
@@ -6788,10 +6889,12 @@ function buildToolDefs(service, ctx, visionProviders, maxVisualPerTurn) {
           return service.cancelExport(strOpt(args.jobId));
         }
         const preset = args.preset === "1080p" || args.preset === "square" ? args.preset : "720p";
+        const quality = args.quality === "draft" || args.quality === "cinema" ? args.quality : "standard";
         return service.startExport({
           scene: strOpt(args.scene),
           reel: strOpt(args.reel),
           preset,
+          quality,
           fps: numOpt(args.fps),
           camera: cameraOpt(args.camera),
           crf: numOpt(args.crf)
@@ -7046,6 +7149,48 @@ function apply(ctx, rawConfig) {
           }
         },
         {
+          path: "/api/reel/background/image",
+          handler: async (req, res) => {
+            try {
+              const q = queryParams(req);
+              const img = await service.readBackgroundImage(q.get("scene") ?? void 0, q.get("reel") ?? void 0);
+              if (!img) {
+                return sendJson(res, 404, { ok: false, error: "no 360\xB0 skydome image configured for this scene/reel" });
+              }
+              res.statusCode = 200;
+              res.setHeader("cache-control", "no-store");
+              res.setHeader("content-type", img.contentType);
+              res.setHeader("content-length", img.buffer.length);
+              res.end(img.buffer);
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) });
+            }
+          }
+        },
+        {
+          path: "/api/reel/background/upload",
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req, 48 * 1024 * 1024);
+              const filename = strOpt(body.filename) ?? "skydome.png";
+              const dataBase64 = strOpt(body.dataBase64);
+              if (!dataBase64) return sendJson(res, 400, { ok: false, error: "missing dataBase64" });
+              const out = await service.uploadBackgroundImage({
+                scene: strOpt(body.scene),
+                reel: strOpt(body.reel),
+                scope: body.scope === "reel" ? "reel" : "scene",
+                filename,
+                dataBase64,
+                rotationDeg: numOpt(body.rotationDeg),
+                strength: numOpt(body.strength)
+              });
+              sendJson(res, 200, out);
+            } catch (err) {
+              sendJson(res, 400, { ok: false, error: msg(err) });
+            }
+          }
+        },
+        {
           path: "/api/reel/delete",
           handler: async (req, res) => {
             try {
@@ -7103,10 +7248,12 @@ function apply(ctx, rawConfig) {
             try {
               const body = await readJsonBody(req);
               const preset = body.preset === "1080p" || body.preset === "square" ? body.preset : "720p";
+              const quality = body.quality === "draft" || body.quality === "cinema" ? body.quality : "standard";
               const out = await service.startExport({
                 scene: strOpt(body.scene),
                 reel: strOpt(body.reel),
                 preset,
+                quality,
                 width: numOpt(body.width),
                 height: numOpt(body.height),
                 fps: numOpt(body.fps),

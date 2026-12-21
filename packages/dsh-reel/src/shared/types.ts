@@ -332,6 +332,8 @@ export interface ReelShot {
 
 export type ReelBackgroundMode = 'grid' | 'sky' | 'gradient' | 'solid' | 'hdri'
 
+export type ReelHorizonSilhouette = 'none' | 'mountains' | 'hills' | 'observatory'
+
 export type ReelBackgroundPreset =
   | 'workshop_grid'
   | 'golden_hour'
@@ -366,9 +368,17 @@ export interface ReelBackgroundSpec {
   bottomColor?: string
   /** Subtle procedural starfield in upper hemisphere (mode === 'gradient'). */
   stars?: boolean
-  /** Optional equirectangular HDRI file path on disk (mode === 'hdri'). */
+  /** Procedural tilted Milky Way galactic band + nebula glow (mode === 'gradient'). */
+  milkyWay?: boolean
+  /** Starfield density multiplier (0.1..3.0, default 1.0). */
+  starDensity?: number
+  /** Soft procedural 360° cloud layer coverage (0..1, mode === 'sky' or 'gradient'). */
+  clouds?: number
+  /** Infinite 360° distant horizon silhouette ring painted at infinity (never scene geometry). */
+  horizonSilhouette?: ReelHorizonSilhouette
+  /** Optional equirectangular 360° HDRI/panorama file path on disk (mode === 'hdri'). */
   hdriPath?: string
-  /** World Z-rotation in degrees (mode === 'hdri' or 'sky'). */
+  /** World Z-rotation in degrees (mode === 'hdri', 'sky', or 'gradient'). */
   rotationDeg?: number
 }
 
@@ -569,6 +579,8 @@ export type CameraMode = 'free' | 'director'
 
 export type ReelExportPreset = '720p' | '1080p' | 'square'
 
+export type ReelExportQuality = 'draft' | 'standard' | 'cinema'
+
 export type ReelExportStatus = 'queued' | 'rendering' | 'encoding' | 'done' | 'error' | 'cancelled'
 
 export interface ReelExportJob {
@@ -577,6 +589,7 @@ export interface ReelExportJob {
   reel: string
   status: ReelExportStatus
   preset: ReelExportPreset
+  quality?: ReelExportQuality
   width: number
   height: number
   fps: number

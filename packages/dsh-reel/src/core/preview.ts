@@ -13,6 +13,7 @@ import {
   type BboxMm,
   type ReelBackgroundSpec,
   type ReelExportPreset,
+  type ReelExportQuality,
   type ReelPilotVerdict,
   type ReelSpec,
   type Vec3,
@@ -61,6 +62,8 @@ export interface ReelRenderPlan {
   height?: number
   zeroPad?: boolean
   skipContactSheet?: boolean
+  samples?: number
+  quality?: ReelExportQuality
   background?: ReelBackgroundSpec
   frames: PlannedFrame[]
 }
@@ -254,8 +257,17 @@ export const REEL_EXPORT_PRESETS: Readonly<Record<ReelExportPreset, { width: num
   square: { width: 720, height: 720 },
 }
 
+export const REEL_EXPORT_QUALITIES: Readonly<
+  Record<ReelExportQuality, { samples: number; defaultFps: number }>
+> = {
+  draft: { samples: 8, defaultFps: 15 },
+  standard: { samples: 16, defaultFps: 24 },
+  cinema: { samples: 48, defaultFps: 24 },
+}
+
 export interface BuildExportPlanOptions {
   preset?: ReelExportPreset
+  quality?: ReelExportQuality
   width?: number
   height?: number
   fps?: number
@@ -271,16 +283,26 @@ export function buildReelExportPlan(
   spec: ReelSpec,
   hierarchy: ParsedGlbHierarchy,
   opts?: BuildExportPlanOptions,
-): { plan: ReelRenderPlan; fps: number; width: number; height: number; preset: ReelExportPreset } {
+): {
+  plan: ReelRenderPlan
+  fps: number
+  width: number
+  height: number
+  preset: ReelExportPreset
+  quality: ReelExportQuality
+} {
   const preset: ReelExportPreset =
     opts?.preset === '1080p' || opts?.preset === 'square' ? opts.preset : '720p'
+  const quality: ReelExportQuality =
+    opts?.quality === 'draft' || opts?.quality === 'cinema' ? opts.quality : 'standard'
+  const qualSpec = REEL_EXPORT_QUALITIES[quality]
   const baseDims = REEL_EXPORT_PRESETS[preset]
   const width = Math.max(256, Math.min(3840, Math.round((opts?.width ?? baseDims.width) / 2) * 2))
   const height = Math.max(256, Math.min(2160, Math.round((opts?.height ?? baseDims.height) / 2) * 2))
   const defaultFps =
     typeof spec.stepFps === 'number' && Number.isFinite(spec.stepFps) && spec.stepFps > 0
       ? spec.stepFps
-      : 24
+      : qualSpec.defaultFps
   const fps = Math.max(6, Math.min(60, Math.round(opts?.fps ?? defaultFps)))
   const durationS = Math.max(0.1, spec.durationS)
   const totalFrames = Math.max(1, Math.min(3600, Math.round(durationS * fps)))
@@ -375,6 +397,8 @@ export function buildReelExportPlan(
       height,
       zeroPad: true,
       skipContactSheet: true,
+      samples: qualSpec.samples,
+      quality,
       background,
       frames,
     },
@@ -382,6 +406,7 @@ export function buildReelExportPlan(
     width,
     height,
     preset,
+    quality,
   }
 }
 

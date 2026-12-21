@@ -17,6 +17,7 @@ import {
   type ReelBackgroundSpec,
   type ReelCue,
   type ReelExportPreset,
+  type ReelExportQuality,
   type ReelShot,
   type ReelSpec,
 } from '../core/index.ts'
@@ -376,7 +377,7 @@ function buildToolDefs(
           },
           background: {
             description:
-              'Optional World Skydome backdrop: preset string ("workshop_grid"|"golden_hour"|"daylight_sky"|"overcast_studio"|"twilight"|"night_stars"|"void_dark"), full { mode, showGrid?, sunElevationDeg?, sunAzimuthDeg?, turbidity?, topColor?, horizonColor?, bottomColor?, stars?, hdriPath?, rotationDeg?, strength? }, or null to clear override.',
+              'Optional World Skydome backdrop: preset string ("workshop_grid"|"golden_hour"|"daylight_sky"|"overcast_studio"|"twilight"|"night_stars"|"void_dark"), full { mode, showGrid?, sunElevationDeg?, sunAzimuthDeg?, turbidity?, topColor?, horizonColor?, bottomColor?, stars?, milkyWay?, starDensity?, clouds?, horizonSilhouette?, hdriPath?, rotationDeg?, strength? }, or null to clear override.',
             oneOf: [
               { type: 'string', enum: [...REEL_BACKGROUND_PRESET_NAMES] },
               { type: 'object', additionalProperties: true },
@@ -606,7 +607,13 @@ function buildToolDefs(
             enum: ['720p', '1080p', 'square'],
             description: 'Resolution preset: "720p" (1280x720, default), "1080p" (1920x1080), or "square" (720x720).',
           },
-          fps: { type: 'integer', description: 'Frames per second (6..60; defaults to reel.stepFps or 24).' },
+          quality: {
+            type: 'string',
+            enum: ['draft', 'standard', 'cinema'],
+            description:
+              'Render speed/quality: "draft" (8 EEVEE samples, 15fps default, fastest), "standard" (16 samples, raytracing off, default), or "cinema" (48 samples, full EEVEE).',
+          },
+          fps: { type: 'integer', description: 'Frames per second (6..60; defaults to reel.stepFps or 24; 15 for draft).' },
           camera: {
             type: 'string',
             enum: ['director', 'auto'],
@@ -630,10 +637,13 @@ function buildToolDefs(
           }
           const preset =
             args.preset === '1080p' || args.preset === 'square' ? (args.preset as ReelExportPreset) : '720p'
+          const quality: ReelExportQuality =
+            args.quality === 'draft' || args.quality === 'cinema' ? (args.quality as ReelExportQuality) : 'standard'
           return service.startExport({
             scene: strOpt(args.scene),
             reel: strOpt(args.reel),
             preset,
+            quality,
             fps: numOpt(args.fps),
             camera: cameraOpt(args.camera),
             crf: numOpt(args.crf),
@@ -931,6 +941,48 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
           },
         },
         {
+          path: '/api/reel/background/image',
+          handler: async (req, res) => {
+            try {
+              const q = queryParams(req)
+              const img = await service.readBackgroundImage(q.get('scene') ?? undefined, q.get('reel') ?? undefined)
+              if (!img) {
+                return sendJson(res, 404, { ok: false, error: 'no 360° skydome image configured for this scene/reel' })
+              }
+              res.statusCode = 200
+              res.setHeader('cache-control', 'no-store')
+              res.setHeader('content-type', img.contentType)
+              res.setHeader('content-length', img.buffer.length)
+              res.end(img.buffer)
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/background/upload',
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req, 48 * 1024 * 1024)
+              const filename = strOpt(body.filename) ?? 'skydome.png'
+              const dataBase64 = strOpt(body.dataBase64)
+              if (!dataBase64) return sendJson(res, 400, { ok: false, error: 'missing dataBase64' })
+              const out = await service.uploadBackgroundImage({
+                scene: strOpt(body.scene),
+                reel: strOpt(body.reel),
+                scope: body.scope === 'reel' ? 'reel' : 'scene',
+                filename,
+                dataBase64,
+                rotationDeg: numOpt(body.rotationDeg),
+                strength: numOpt(body.strength),
+              })
+              sendJson(res, 200, out)
+            } catch (err) {
+              sendJson(res, 400, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
           path: '/api/reel/delete',
           handler: async (req, res) => {
             try {
@@ -989,10 +1041,13 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
               const body = await readJsonBody(req)
               const preset =
                 body.preset === '1080p' || body.preset === 'square' ? (body.preset as ReelExportPreset) : '720p'
+              const quality: ReelExportQuality =
+                body.quality === 'draft' || body.quality === 'cinema' ? (body.quality as ReelExportQuality) : 'standard'
               const out = await service.startExport({
                 scene: strOpt(body.scene),
                 reel: strOpt(body.reel),
                 preset,
+                quality,
                 width: numOpt(body.width),
                 height: numOpt(body.height),
                 fps: numOpt(body.fps),
