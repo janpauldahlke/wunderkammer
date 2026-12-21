@@ -52,6 +52,149 @@ function round1(v) {
 // src/client/ReelPane.tsx
 var React = __toESM(require("react"), 1);
 
+// src/core/background.ts
+var REEL_BACKGROUND_PRESETS = {
+  workshop_grid: {
+    mode: "grid",
+    preset: "workshop_grid",
+    showGrid: true,
+    topColor: "#14171c",
+    strength: 1
+  },
+  golden_hour: {
+    mode: "sky",
+    preset: "golden_hour",
+    showGrid: false,
+    sunElevationDeg: 10,
+    sunAzimuthDeg: 235,
+    turbidity: 4.5,
+    strength: 0.95
+  },
+  daylight_sky: {
+    mode: "sky",
+    preset: "daylight_sky",
+    showGrid: false,
+    sunElevationDeg: 42,
+    sunAzimuthDeg: 145,
+    turbidity: 2.2,
+    strength: 1
+  },
+  overcast_studio: {
+    mode: "gradient",
+    preset: "overcast_studio",
+    showGrid: false,
+    topColor: "#c4cdd8",
+    horizonColor: "#e2e6ec",
+    bottomColor: "#8d939c",
+    strength: 0.78
+  },
+  twilight: {
+    mode: "gradient",
+    preset: "twilight",
+    showGrid: false,
+    topColor: "#152042",
+    horizonColor: "#d97b54",
+    bottomColor: "#1a1824",
+    stars: true,
+    strength: 0.82
+  },
+  night_stars: {
+    mode: "gradient",
+    preset: "night_stars",
+    showGrid: false,
+    topColor: "#050814",
+    horizonColor: "#131d36",
+    bottomColor: "#07090f",
+    stars: true,
+    strength: 0.65
+  },
+  void_dark: {
+    mode: "solid",
+    preset: "void_dark",
+    showGrid: false,
+    topColor: "#14171c",
+    strength: 0.85
+  }
+};
+var REEL_BACKGROUND_PRESET_LIST = [
+  { id: "workshop_grid", label: "Workshop Grid", shortLabel: "Grid", spec: REEL_BACKGROUND_PRESETS.workshop_grid },
+  { id: "golden_hour", label: "Golden Hour Sky", shortLabel: "Golden Hour", spec: REEL_BACKGROUND_PRESETS.golden_hour },
+  { id: "daylight_sky", label: "Daylight Sky", shortLabel: "Daylight", spec: REEL_BACKGROUND_PRESETS.daylight_sky },
+  { id: "overcast_studio", label: "Overcast Studio", shortLabel: "Overcast", spec: REEL_BACKGROUND_PRESETS.overcast_studio },
+  { id: "twilight", label: "Twilight Dusk", shortLabel: "Twilight", spec: REEL_BACKGROUND_PRESETS.twilight },
+  { id: "night_stars", label: "Night Stars", shortLabel: "Night", spec: REEL_BACKGROUND_PRESETS.night_stars },
+  { id: "void_dark", label: "Dark Cinema Void", shortLabel: "Void", spec: REEL_BACKGROUND_PRESETS.void_dark }
+];
+var REEL_BACKGROUND_PRESET_NAMES = Object.keys(REEL_BACKGROUND_PRESETS);
+var VALID_MODES = /* @__PURE__ */ new Set(["grid", "sky", "gradient", "solid", "hdri"]);
+var HEX_COLOR_RE = /^#?[0-9a-fA-F]{6}$/;
+function isBackgroundPreset(v) {
+  return typeof v === "string" && v in REEL_BACKGROUND_PRESETS;
+}
+function cleanHex(v) {
+  if (typeof v !== "string") return void 0;
+  const s2 = v.trim();
+  if (!HEX_COLOR_RE.test(s2)) return void 0;
+  return s2.startsWith("#") ? s2.toLowerCase() : `#${s2.toLowerCase()}`;
+}
+function clampNum(v, min, max) {
+  if (typeof v !== "number" || !Number.isFinite(v)) return void 0;
+  return Math.max(min, Math.min(max, v));
+}
+function normalizeBackgroundSpec(raw) {
+  if (raw === null || raw === void 0) return void 0;
+  if (typeof raw === "string") {
+    const key = raw.trim();
+    if (isBackgroundPreset(key)) {
+      return { ...REEL_BACKGROUND_PRESETS[key] };
+    }
+    if (VALID_MODES.has(key)) {
+      return normalizeBackgroundSpec({ mode: key });
+    }
+    return void 0;
+  }
+  if (typeof raw !== "object" || Array.isArray(raw)) return void 0;
+  const obj = raw;
+  const presetKey = isBackgroundPreset(obj.preset) ? obj.preset : void 0;
+  const base = presetKey ? { ...REEL_BACKGROUND_PRESETS[presetKey] } : {};
+  const rawMode = typeof obj.mode === "string" && VALID_MODES.has(obj.mode) ? obj.mode : base.mode;
+  if (!rawMode) return void 0;
+  const mode = rawMode;
+  const showGrid = typeof obj.showGrid === "boolean" ? obj.showGrid : typeof base.showGrid === "boolean" ? base.showGrid : mode === "grid";
+  const out = {
+    mode,
+    ...presetKey ? { preset: presetKey } : {},
+    showGrid
+  };
+  const strength = clampNum(obj.strength, 0.1, 4) ?? base.strength;
+  if (strength !== void 0) out.strength = Math.round(strength * 100) / 100;
+  if (mode === "sky") {
+    out.sunElevationDeg = clampNum(obj.sunElevationDeg, -5, 90) ?? base.sunElevationDeg ?? 28;
+    out.sunAzimuthDeg = clampNum(obj.sunAzimuthDeg, 0, 360) ?? base.sunAzimuthDeg ?? 210;
+    out.turbidity = clampNum(obj.turbidity, 1, 12) ?? base.turbidity ?? 3;
+    const rot = clampNum(obj.rotationDeg, -360, 360) ?? base.rotationDeg;
+    if (rot !== void 0) out.rotationDeg = rot;
+  } else if (mode === "gradient") {
+    out.topColor = cleanHex(obj.topColor) ?? base.topColor ?? "#1b2b4a";
+    out.horizonColor = cleanHex(obj.horizonColor) ?? base.horizonColor ?? "#d49a6a";
+    out.bottomColor = cleanHex(obj.bottomColor) ?? base.bottomColor ?? "#1a1c22";
+    const stars = typeof obj.stars === "boolean" ? obj.stars : base.stars;
+    if (stars) out.stars = true;
+  } else if (mode === "solid" || mode === "grid") {
+    const c = cleanHex(obj.topColor) ?? base.topColor;
+    if (c) out.topColor = c;
+  } else if (mode === "hdri") {
+    const hdriPath = typeof obj.hdriPath === "string" && obj.hdriPath.trim() ? obj.hdriPath.trim() : base.hdriPath;
+    if (hdriPath) out.hdriPath = hdriPath;
+    const rot = clampNum(obj.rotationDeg, -360, 360) ?? base.rotationDeg;
+    if (rot !== void 0) out.rotationDeg = rot;
+  }
+  return out;
+}
+function resolveBackgroundSpec(reelBg, sceneBg) {
+  return normalizeBackgroundSpec(reelBg) ?? normalizeBackgroundSpec(sceneBg) ?? { ...REEL_BACKGROUND_PRESETS.workshop_grid };
+}
+
 // src/core/ik.ts
 var HAND_PRESETS = {
   open: { fingersCurlDeg: -12, thumbCurlDeg: -8 },
@@ -17457,6 +17600,26 @@ var CubeTexture = class extends Texture {
   }
   set images(value) {
     this.image = value;
+  }
+};
+var CanvasTexture = class extends Texture {
+  /**
+   * Constructs a new texture.
+   *
+   * @param {HTMLCanvasElement} [canvas] - The HTML canvas element.
+   * @param {number} [mapping=Texture.DEFAULT_MAPPING] - The texture mapping.
+   * @param {number} [wrapS=ClampToEdgeWrapping] - The wrapS value.
+   * @param {number} [wrapT=ClampToEdgeWrapping] - The wrapT value.
+   * @param {number} [magFilter=LinearFilter] - The mag filter value.
+   * @param {number} [minFilter=LinearMipmapLinearFilter] - The min filter value.
+   * @param {number} [format=RGBAFormat] - The texture format.
+   * @param {number} [type=UnsignedByteType] - The texture type.
+   * @param {number} [anisotropy=Texture.DEFAULT_ANISOTROPY] - The anisotropy value.
+   */
+  constructor(canvas, mapping, wrapS, wrapT, magFilter, minFilter, format, type, anisotropy) {
+    super(canvas, mapping, wrapS, wrapT, magFilter, minFilter, format, type, anisotropy);
+    this.isCanvasTexture = true;
+    this.needsUpdate = true;
   }
 };
 var DepthTexture = class extends Texture {
@@ -38449,6 +38612,293 @@ function addPrimitiveAttributes(geometry, primitiveDef, parser) {
   });
 }
 
+// ../../node_modules/.pnpm/three@0.187.0/node_modules/three/examples/jsm/objects/Sky.js
+var Sky = class _Sky extends Mesh {
+  /**
+   * Constructs a new skydome.
+   */
+  constructor() {
+    const shader = _Sky.SkyShader;
+    const material = new ShaderMaterial({
+      name: shader.name,
+      uniforms: UniformsUtils.clone(shader.uniforms),
+      vertexShader: shader.vertexShader,
+      fragmentShader: shader.fragmentShader,
+      side: BackSide,
+      depthWrite: false
+    });
+    super(new BoxGeometry(1, 1, 1), material);
+    this.isSky = true;
+  }
+};
+Sky.SkyShader = {
+  name: "SkyShader",
+  uniforms: {
+    "turbidity": { value: 2 },
+    "rayleigh": { value: 1 },
+    "mieCoefficient": { value: 5e-3 },
+    "mieDirectionalG": { value: 0.8 },
+    "sunPosition": { value: new Vector3() },
+    "cloudScale": { value: 2e-4 },
+    "cloudSpeed": { value: 2e-5 },
+    "cloudCoverage": { value: 0.4 },
+    "cloudDensity": { value: 0.4 },
+    "cloudElevation": { value: 0.5 },
+    "showSunDisc": { value: 1 },
+    "time": { value: 0 }
+  },
+  vertexShader: (
+    /* glsl */
+    `
+		uniform vec3 sunPosition;
+		uniform float rayleigh;
+		uniform float turbidity;
+		uniform float mieCoefficient;
+
+		varying vec3 vWorldPosition;
+		varying vec3 vSunDirection;
+		varying float vSunfade;
+		varying vec3 vBetaR;
+		varying vec3 vBetaM;
+		varying float vSunE;
+
+		// constants for atmospheric scattering
+		const float e = 2.71828182845904523536028747135266249775724709369995957;
+		const float pi = 3.141592653589793238462643383279502884197169;
+
+		// wavelength of used primaries, according to preetham
+		const vec3 lambda = vec3( 680E-9, 550E-9, 450E-9 );
+		// this pre-calculation replaces older TotalRayleigh(vec3 lambda) function:
+		// (8.0 * pow(pi, 3.0) * pow(pow(n, 2.0) - 1.0, 2.0) * (6.0 + 3.0 * pn)) / (3.0 * N * pow(lambda, vec3(4.0)) * (6.0 - 7.0 * pn))
+		const vec3 totalRayleigh = vec3( 5.804542996261093E-6, 1.3562911419845635E-5, 3.0265902468824876E-5 );
+
+		// mie stuff
+		// K coefficient for the primaries
+		const float v = 4.0;
+		const vec3 K = vec3( 0.686, 0.678, 0.666 );
+		// MieConst = pi * pow( ( 2.0 * pi ) / lambda, vec3( v - 2.0 ) ) * K
+		const vec3 MieConst = vec3( 1.8399918514433978E14, 2.7798023919660528E14, 4.0790479543861094E14 );
+
+		// earth shadow hack
+		// cutoffAngle = pi / 1.95;
+		const float cutoffAngle = 1.6110731556870734;
+		const float steepness = 1.5;
+		const float EE = 1000.0;
+
+		float sunIntensity( float zenithAngleCos ) {
+			zenithAngleCos = clamp( zenithAngleCos, -1.0, 1.0 );
+			return EE * max( 0.0, 1.0 - pow( e, -( ( cutoffAngle - acos( zenithAngleCos ) ) / steepness ) ) );
+		}
+
+		vec3 totalMie( float T ) {
+			float c = ( 0.2 * T ) * 10E-18;
+			return 0.434 * c * MieConst;
+		}
+
+		void main() {
+
+			vec4 worldPosition = modelMatrix * vec4( position, 1.0 );
+			vWorldPosition = worldPosition.xyz;
+
+			gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );
+			gl_Position.z = gl_Position.w; // set z to camera.far
+
+			vSunDirection = normalize( sunPosition );
+
+			vSunE = sunIntensity( vSunDirection.y );
+
+			vSunfade = 1.0 - clamp( 1.0 - exp( ( sunPosition.y / 450000.0 ) ), 0.0, 1.0 );
+
+			float rayleighCoefficient = rayleigh - ( 1.0 * ( 1.0 - vSunfade ) );
+
+			// extinction (absorption + out scattering)
+			// rayleigh coefficients
+			vBetaR = totalRayleigh * rayleighCoefficient;
+
+			// mie coefficients
+			vBetaM = totalMie( turbidity ) * mieCoefficient;
+
+		}`
+  ),
+  fragmentShader: (
+    /* glsl */
+    `
+		varying vec3 vWorldPosition;
+		varying vec3 vSunDirection;
+		varying vec3 vBetaR;
+		varying vec3 vBetaM;
+		varying float vSunE;
+
+		uniform float mieDirectionalG;
+		uniform float cloudScale;
+		uniform float cloudSpeed;
+		uniform float cloudCoverage;
+		uniform float cloudDensity;
+		uniform float cloudElevation;
+		uniform float showSunDisc;
+		uniform float time;
+
+		// gradient at a lattice corner; sinless hash so every GPU produces the same clouds
+		vec2 gradient( vec2 i ) {
+			vec3 p = fract( i.xyx * vec3( 0.1031, 0.1030, 0.0973 ) );
+			p += dot( p, p.yzx + 33.33 );
+			return fract( ( p.xx + p.yz ) * p.zy ) * 2.0 - 1.0;
+		}
+
+		// 2D gradient noise: isotropic lobes like Perlin at value-noise cost
+		float noise( vec2 p ) {
+			vec2 i = floor( p );
+			vec2 f = fract( p );
+			vec2 u = f * f * f * ( f * ( f * 6.0 - 15.0 ) + 10.0 ); // quintic fade
+			float a = dot( gradient( i ), f );
+			float b = dot( gradient( i + vec2( 1.0, 0.0 ) ), f - vec2( 1.0, 0.0 ) );
+			float c = dot( gradient( i + vec2( 0.0, 1.0 ) ), f - vec2( 0.0, 1.0 ) );
+			float d = dot( gradient( i + vec2( 1.0, 1.0 ) ), f - vec2( 1.0, 1.0 ) );
+			return mix( mix( a, b, u.x ), mix( c, d, u.x ), u.y ) * 1.6; // ~[-1,1]
+		}
+
+		// fbm; per-octave drift makes clouds billow instead of scrolling as a rigid stamp
+		float fbm( vec2 p, float drift ) {
+			float result = 0.0;
+			float amplitude = 1.0;
+			for ( int i = 0; i < 4; i ++ ) {
+				result += amplitude * noise( p );
+				amplitude *= 0.5;
+				p = p * 2.0 + drift;
+			}
+			return result;
+		}
+
+		// constants for atmospheric scattering
+		const float pi = 3.141592653589793238462643383279502884197169;
+
+		const float n = 1.0003; // refractive index of air
+		const float N = 2.545E25; // number of molecules per unit volume for air at 288.15K and 1013mb (sea level -45 celsius)
+
+		// optical length at zenith for molecules
+		const float rayleighZenithLength = 8.4E3;
+		const float mieZenithLength = 1.25E3;
+		// 66 arc seconds -> degrees, and the cosine of that
+		const float sunAngularDiameterCos = 0.999956676946448443553574619906976478926848692873900859324;
+
+		// 3.0 / ( 16.0 * pi )
+		const float THREE_OVER_SIXTEENPI = 0.05968310365946075;
+		// 1.0 / ( 4.0 * pi )
+		const float ONE_OVER_FOURPI = 0.07957747154594767;
+
+		float rayleighPhase( float cosTheta ) {
+			return THREE_OVER_SIXTEENPI * ( 1.0 + pow( cosTheta, 2.0 ) );
+		}
+
+		float hgPhase( float cosTheta, float g ) {
+			float g2 = pow( g, 2.0 );
+			float inverse = 1.0 / pow( 1.0 - 2.0 * g * cosTheta + g2, 1.5 );
+			return ONE_OVER_FOURPI * ( ( 1.0 - g2 ) * inverse );
+		}
+
+		void main() {
+
+			vec3 direction = normalize( vWorldPosition - cameraPosition );
+
+			// optical length
+			// cutoff angle at 90 to avoid singularity in next formula.
+			float zenithAngle = acos( max( 0.0, direction.y ) );
+			float inverse = 1.0 / ( cos( zenithAngle ) + 0.15 * pow( 93.885 - ( ( zenithAngle * 180.0 ) / pi ), -1.253 ) );
+			float sR = rayleighZenithLength * inverse;
+			float sM = mieZenithLength * inverse;
+
+			// combined extinction factor
+			vec3 Fex = exp( -( vBetaR * sR + vBetaM * sM ) );
+
+			// in scattering
+			float cosTheta = dot( direction, vSunDirection );
+
+			float rPhase = rayleighPhase( cosTheta * 0.5 + 0.5 );
+			vec3 betaRTheta = vBetaR * rPhase;
+
+			float mPhase = hgPhase( cosTheta, mieDirectionalG );
+			vec3 betaMTheta = vBetaM * mPhase;
+
+			vec3 Lin = pow( vSunE * ( ( betaRTheta + betaMTheta ) / ( vBetaR + vBetaM ) ) * ( 1.0 - Fex ), vec3( 1.5 ) );
+			Lin *= mix( vec3( 1.0 ), pow( vSunE * ( ( betaRTheta + betaMTheta ) / ( vBetaR + vBetaM ) ) * Fex, vec3( 1.0 / 2.0 ) ), clamp( pow( 1.0 - vSunDirection.y, 5.0 ), 0.0, 1.0 ) );
+
+			// nightsky
+			float theta = acos( direction.y ); // elevation --> y-axis, [-pi/2, pi/2]
+			float phi = atan( direction.z, direction.x ); // azimuth --> x-axis [-pi/2, pi/2]
+			vec2 uv = vec2( phi, theta ) / vec2( 2.0 * pi, pi ) + vec2( 0.5, 0.0 );
+			vec3 L0 = vec3( 0.1 ) * Fex;
+
+			// composition + solar disc
+			float sundisc = clamp( ( cosTheta - sunAngularDiameterCos ) * 50000.0, 0.0, 1.0 ) * showSunDisc;
+			vec3 sundiscColor = ( 760.0 * sundisc ) * min( vSunE * Fex, 80.0 );
+
+			vec3 texColor = ( Lin + L0 ) * 0.04 + sundiscColor + vec3( 0.0, 0.0003, 0.00075 );
+
+			// Clouds
+			if ( direction.y > 0.0 && cloudCoverage > 0.0 ) {
+
+				// Project to cloud plane (higher elevation = clouds appear lower/closer)
+				float elevation = mix( 1.0, 0.1, cloudElevation );
+				vec2 cloudUV = direction.xz / ( direction.y * elevation );
+				cloudUV *= cloudScale;
+				cloudUV += time * cloudSpeed;
+
+				// Cloud density field
+				float evolve = time * cloudSpeed * 300.0;
+				float cloudNoise = clamp( fbm( cloudUV * 1000.0, evolve ) * 0.7 + 0.5, 0.0, 1.0 );
+
+				// Large-scale coverage variation: clear gaps next to dense banks
+				float region = noise( cloudUV * 300.0 ) * 0.37 + 0.5;
+				float cov = clamp( cloudCoverage + ( region - 0.5 ) * 0.6, 0.0, 1.0 );
+
+				// Carve clouds where noise rises above the coverage level
+				float threshold = 1.0 - cov;
+				float cloudMask = smoothstep( threshold, threshold + 0.3, cloudNoise );
+
+				// Fade clouds near horizon (adjusted by elevation)
+				float horizonFade = smoothstep( 0.0, 0.03 + 0.06 * cloudElevation, direction.y );
+				cloudMask *= horizonFade;
+
+				// Cloud lighting from the sky's own radiance
+				float dayFactor = smoothstep( -0.08, 0.3, vSunDirection.y );
+				vec3 sunColor = vSunE * Fex * 0.22 * 0.04; // 0.22 ~ albedo/pi, 0.04 = exposure; the aerial composite adds the eye-leg extinction
+				vec3 skyAmbient = Lin * 0.04 + vec3( 0.0, 0.0003, 0.00075 );
+
+				// Beer-powder self-shadow from the sampled density
+				float depth = max( 0.0, cloudNoise - threshold );
+				float beer = exp( depth * -4.0 );
+				float powder = 1.0 - beer * beer; // beer*beer == exp(-8*depth)
+				float shade = mix( 0.45, 1.0, clamp( beer * powder * 2.6, 0.0, 1.0 ) ); // 2.6 = 1/0.385, normalizes beer*powder peak to 1
+
+				// Henyey-Greenstein forward lobe ( g = 0.7 ): silver lining on rims toward the sun
+				float silver = clamp( 0.51 / pow( 1.49 - cosTheta * 1.4, 1.5 ), 0.0, 3.0 ); // 0.51=1-g^2, 1.49=1+g^2, 1.4=2g
+				float edge = cloudMask * ( 1.0 - cloudMask ) * 4.0;
+
+				vec3 cloudColor = skyAmbient + sunColor * shade;
+				cloudColor += sunColor * silver * edge * 0.6;
+				cloudColor *= max( dayFactor, 0.03 );
+
+				// Cloud opacity via Beer's law: density sets how solid the clouds get
+				float alpha = ( 1.0 - exp( depth * cloudDensity * -12.0 ) ) * horizonFade;
+
+				// Occlude the sun disc/glow behind opaque cloud
+				texColor -= L0 * 0.04 * alpha;
+
+				// Composite through the atmosphere so distant clouds dissolve into haze
+				vec3 cloudAerial = mix( texColor, cloudColor, Fex );
+				texColor = mix( texColor, cloudAerial, alpha );
+
+			}
+
+			gl_FragColor = vec4( texColor, 1.0 );
+
+			#include <tonemapping_fragment>
+			#include <colorspace_fragment>
+
+		}`
+  )
+};
+
 // src/core/cast.ts
 var ANCHOR_NODE_NAME_RE = /(?:^|[_/-])(grip|sole|anchor|socket|palm_anchor)(?:$|[_/-]|[lr0-9])/i;
 var EXPLICIT_RIG_ANCHOR_RE = /(?:^|[_/-])(grip|sole)_[lr]$/i;
@@ -38970,6 +39420,10 @@ var ReelStage = class {
   modelRoot;
   grid = null;
   envTarget = null;
+  bgTexture = null;
+  skyDome = null;
+  backgroundSpec = { ...REEL_BACKGROUND_PRESETS.workshop_grid };
+  backgroundKey = "";
   studioHemi;
   studioKey;
   studioRim;
@@ -39174,6 +39628,7 @@ var ReelStage = class {
       const gm = stageGridMetrics(maxDim);
       this.grid = new GridHelper(gm.size, gm.divisions, GRID_MAJOR, GRID_MINOR);
       this.grid.position.set(center.x, box.min.y, center.z);
+      this.grid.visible = Boolean(this.backgroundSpec.showGrid);
       this.scene.add(this.grid);
       const r = maxDim * 0.85;
       this.studioKey.position.set(center.x + maxDim * 1.1, center.y + maxDim * 1.6, center.z + maxDim * 0.9);
@@ -39253,13 +39708,155 @@ var ReelStage = class {
     }
     return { ...this.spec, stepFps: this.stepFpsOverride };
   }
-  setReel(spec) {
+  /** Apply a pure World/Stage skydome backdrop (never touches modelRoot or scene bbox). */
+  setBackground(bg) {
+    const resolved = resolveBackgroundSpec(bg);
+    const key = JSON.stringify(resolved);
+    this.backgroundSpec = resolved;
+    if (this.grid) {
+      this.grid.visible = Boolean(resolved.showGrid);
+    }
+    if (key === this.backgroundKey) return;
+    this.backgroundKey = key;
+    if (this.skyDome) {
+      this.scene.remove(this.skyDome);
+      this.skyDome.geometry.dispose();
+      this.skyDome.material.dispose();
+      this.skyDome = null;
+    }
+    if (this.bgTexture) {
+      this.bgTexture.dispose();
+      this.bgTexture = null;
+    }
+    const rebuildRoomEnv = (intensity) => {
+      try {
+        const pmrem = new PMREMGenerator(this.renderer);
+        const nextEnv = pmrem.fromScene(new RoomEnvironment(), 0.04);
+        this.envTarget?.dispose();
+        this.envTarget = nextEnv;
+        this.scene.environment = nextEnv.texture;
+        this.scene.environmentIntensity = intensity;
+        pmrem.dispose();
+      } catch {
+      }
+    };
+    const strength = resolved.strength ?? 1;
+    if (resolved.mode === "sky") {
+      const configureSky = (skyObj) => {
+        const u = skyObj.material.uniforms;
+        const elDeg = resolved.sunElevationDeg ?? 28;
+        const azDeg = (resolved.sunAzimuthDeg ?? 210) + (resolved.rotationDeg ?? 0);
+        if (u.turbidity) u.turbidity.value = resolved.turbidity ?? 3;
+        if (u.rayleigh) u.rayleigh.value = elDeg < 16 ? 2.5 : 1.35;
+        if (u.mieCoefficient) u.mieCoefficient.value = 5e-3;
+        if (u.mieDirectionalG) u.mieDirectionalG.value = 0.82;
+        if (u.sunPosition) {
+          const phi = MathUtils.degToRad(90 - Math.max(-5, Math.min(89, elDeg)));
+          const theta = MathUtils.degToRad(azDeg);
+          const sun = new Vector3().setFromSphericalCoords(1, phi, theta);
+          u.sunPosition.value.copy(sun);
+        }
+      };
+      const sky = new Sky();
+      configureSky(sky);
+      sky.scale.setScalar(Math.max(2e4, this.camera.far * 0.5));
+      sky.material.depthWrite = false;
+      sky.renderOrder = -1e3;
+      sky.frustumCulled = false;
+      sky.position.copy(this.camera.position);
+      this.skyDome = sky;
+      this.scene.add(sky);
+      this.scene.background = null;
+      this.renderer.toneMappingExposure = Math.max(0.6, Math.min(1.45, 0.9 * strength));
+      try {
+        const pmrem = new PMREMGenerator(this.renderer);
+        const envScene = new Scene();
+        const envSky = new Sky();
+        configureSky(envSky);
+        envSky.scale.setScalar(1e3);
+        envScene.add(envSky);
+        const nextEnv = pmrem.fromScene(envScene, 0.04);
+        this.envTarget?.dispose();
+        this.envTarget = nextEnv;
+        this.scene.environment = nextEnv.texture;
+        this.scene.environmentIntensity = Math.max(0.22, Math.min(1.1, 0.55 * strength));
+        envSky.geometry.dispose();
+        envSky.material.dispose();
+        pmrem.dispose();
+      } catch {
+        rebuildRoomEnv(0.5);
+      }
+      return;
+    }
+    if (resolved.mode === "gradient" && typeof document !== "undefined") {
+      const w = 1024;
+      const h = 512;
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const ctx2d = canvas.getContext("2d");
+      if (ctx2d) {
+        const grad = ctx2d.createLinearGradient(0, 0, 0, h);
+        grad.addColorStop(0, resolved.topColor ?? "#1b2b4a");
+        grad.addColorStop(0.47, resolved.horizonColor ?? "#d49a6a");
+        grad.addColorStop(0.55, resolved.horizonColor ?? "#d49a6a");
+        grad.addColorStop(1, resolved.bottomColor ?? "#1a1c22");
+        ctx2d.fillStyle = grad;
+        ctx2d.fillRect(0, 0, w, h);
+        if (resolved.stars) {
+          let seed = 421337;
+          const rand = () => {
+            seed = seed + 1831565813 >>> 0;
+            let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+            t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+            return ((t ^ t >>> 14) >>> 0) / 4294967296;
+          };
+          for (let i = 0; i < 420; i++) {
+            const sx = rand() * w;
+            const sy = rand() * (h * 0.44);
+            const horizonFade = Math.max(0, Math.min(1, (h * 0.44 - sy) / (h * 0.14)));
+            const alpha = (0.35 + rand() * 0.65) * horizonFade;
+            const r = rand() > 0.88 ? 1.5 : 0.9;
+            ctx2d.fillStyle = rand() > 0.75 ? `rgba(220,234,255,${alpha.toFixed(2)})` : `rgba(255,248,236,${alpha.toFixed(2)})`;
+            ctx2d.beginPath();
+            ctx2d.arc(sx, sy, r, 0, Math.PI * 2);
+            ctx2d.fill();
+          }
+        }
+      }
+      const tex = new CanvasTexture(canvas);
+      tex.mapping = EquirectangularReflectionMapping;
+      tex.colorSpace = SRGBColorSpace;
+      this.bgTexture = tex;
+      this.scene.background = tex;
+      this.renderer.toneMappingExposure = 1;
+      try {
+        const pmrem = new PMREMGenerator(this.renderer);
+        const nextEnv = pmrem.fromEquirectangular(tex);
+        this.envTarget?.dispose();
+        this.envTarget = nextEnv;
+        this.scene.environment = nextEnv.texture;
+        this.scene.environmentIntensity = Math.max(0.25, Math.min(1, 0.55 * strength));
+        pmrem.dispose();
+      } catch {
+        rebuildRoomEnv(0.5);
+      }
+      return;
+    }
+    this.renderer.toneMappingExposure = 1;
+    this.scene.background = new Color(resolved.topColor ?? STAGE_BG);
+    rebuildRoomEnv(Math.max(0.25, Math.min(0.9, 0.5 * strength)));
+  }
+  setReel(spec, sceneBackground) {
     const prev = this.spec;
     if (!prev || prev.name !== spec.name || (prev.stepFps ?? null) !== (spec.stepFps ?? null)) {
       this.stepFpsOverride = void 0;
     }
     this.spec = spec;
     this.loop = spec.loop;
+    if (spec.background !== void 0 || sceneBackground !== void 0) {
+      this.setBackground(resolveBackgroundSpec(spec.background, sceneBackground));
+    }
     if (this.hierarchy && this.modelRoot.children.length > 0) {
       this.compileReel(this.effectiveSpec());
     }
@@ -39479,6 +40076,9 @@ var ReelStage = class {
       this.applyKeyboardFly(dtS);
       this.controls.update();
     }
+    if (this.skyDome) {
+      this.skyDome.position.copy(this.camera.position);
+    }
     this.renderer.render(this.scene, this.camera);
     if (now - this.lastHudEmitMs > 60) {
       this.lastHudEmitMs = now;
@@ -39598,6 +40198,7 @@ var ReelStage = class {
         this.camera.updateProjectionMatrix();
         this.camera.position.set(eye[0], eye[1], eye[2]);
         this.camera.lookAt(tgt[0], tgt[1], tgt[2]);
+        if (this.skyDome) this.skyDome.position.copy(this.camera.position);
         this.renderer.render(this.scene, this.camera);
         if (sheetCtx && sheetCanvas) {
           const r = Math.floor(i / cols);
@@ -39644,6 +40245,9 @@ var ReelStage = class {
     const dist = maxDim * 1.9;
     this.camera.near = Math.max(0.5, maxDim * 2e-3);
     this.camera.far = Math.max(5e4, maxDim * 30);
+    if (this.skyDome) {
+      this.skyDome.scale.setScalar(Math.max(2e4, this.camera.far * 0.5));
+    }
     this.camera.fov = 45;
     this.camera.updateProjectionMatrix();
     this.camera.position.set(center.x + dist * 0.72, center.y + dist * 0.55, center.z + dist * 0.72);
@@ -39667,6 +40271,14 @@ var ReelStage = class {
     this.renderer.domElement.removeEventListener("keyup", this.onKeyUp);
     window.removeEventListener("blur", this.onWindowBlur);
     this.clearModel();
+    if (this.skyDome) {
+      this.scene.remove(this.skyDome);
+      this.skyDome.geometry.dispose();
+      this.skyDome.material.dispose();
+      this.skyDome = null;
+    }
+    this.bgTexture?.dispose();
+    this.bgTexture = null;
     this.envTarget?.dispose();
     this.renderer.dispose();
     this.renderer.domElement.remove();
@@ -39886,6 +40498,7 @@ function ReelPane() {
   const [activeShotId, setActiveShotId] = React.useState(null);
   const [drawerOpen, setDrawerOpen] = React.useState(Boolean(initialPrefsRef.current.drawerOpen));
   const [checkReport, setCheckReport] = React.useState(null);
+  const [exportJob, setExportJob] = React.useState(null);
   const [statusMsg, setStatusMsg] = React.useState("");
   React.useEffect(() => {
     saveReelUiPrefs({ cameraMode, drawerOpen, speedIdx });
@@ -39934,9 +40547,12 @@ function ReelPane() {
       }
       if (seq !== fetchSeqRef.current) return;
       const r = payload.reel;
-      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ""}:${r.bpm ?? ""}:${r.jitterMm ?? ""}:${r.jitterDeg ?? ""}`;
+      const effBg = payload.effectiveBackground ?? resolveBackgroundSpec(r.background, payload.sceneBackground);
+      const bgKey = JSON.stringify(effBg);
+      stage.setBackground(effBg);
+      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ""}:${r.bpm ?? ""}:${r.jitterMm ?? ""}:${r.jitterDeg ?? ""}:${bgKey}`;
       if (reelKey !== loadedReelKeyRef.current) {
-        stage.setReel(r);
+        stage.setReel(r, payload.sceneBackground);
         setLoop(r.loop);
         const stepKey = `${r.name}:${r.stepFps ?? ""}`;
         if (stepKey !== loadedStepKeyRef.current) {
@@ -40036,6 +40652,69 @@ function ReelPane() {
       setStatusMsg("Check failed");
     }
   };
+  const startDirectorExport = async () => {
+    if (!state) return;
+    setStatusMsg("Starting Director Cut MP4 export\u2026");
+    try {
+      const res = await fetch("/api/reel/export", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          scene: state.scene,
+          reel: state.activeReel,
+          preset: "720p",
+          camera: "director"
+        })
+      });
+      const data = await res.json();
+      if (data.job) setExportJob(data.job);
+      if (!data.ok) {
+        setStatusMsg(data.error ?? "Export failed to start");
+      } else {
+        setStatusMsg(`Exporting ${data.job?.totalFrames ?? 0} frames (720p)\u2026`);
+      }
+    } catch {
+      setStatusMsg("Export request failed");
+    }
+  };
+  const cancelDirectorExport = async () => {
+    if (!exportJob) return;
+    try {
+      const res = await fetch("/api/reel/export/cancel", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id: exportJob.id })
+      });
+      const data = await res.json();
+      if (data.job) setExportJob(data.job);
+      setStatusMsg("Export cancelled");
+    } catch {
+    }
+  };
+  React.useEffect(() => {
+    if (!exportJob) return;
+    if (exportJob.status !== "queued" && exportJob.status !== "rendering" && exportJob.status !== "encoding") return;
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await fetch(`/api/reel/export/status?id=${encodeURIComponent(exportJob.id)}`, { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!data.job) return;
+        setExportJob(data.job);
+        if (data.job.status === "rendering") {
+          setStatusMsg(`Rendering ${data.job.framesRendered}/${data.job.totalFrames} (${data.job.progressPct}%)\u2026`);
+        } else if (data.job.status === "encoding") {
+          setStatusMsg(`Encoding MP4 (${data.job.progressPct}%)\u2026`);
+        } else if (data.job.status === "done") {
+          setStatusMsg(`Export ready: ${data.job.filename ?? "director-cut.mp4"}`);
+        } else if (data.job.status === "error") {
+          setStatusMsg(`Export error: ${data.job.error ?? "failed"}`);
+        }
+      } catch {
+      }
+    }, 1e3);
+    return () => window.clearInterval(timer);
+  }, [exportJob?.id, exportJob?.status]);
   const openPopout = () => {
     const q = new URLSearchParams({ follow: "1", mode: "reel" });
     if (state?.scene) q.set("scene", state.scene);
@@ -40182,8 +40861,93 @@ function ReelPane() {
             ]
           }
         ),
+        (() => {
+          const effBg = state?.effectiveBackground ?? resolveBackgroundSpec(reel?.background, state?.sceneBackground);
+          const curPreset = effBg.preset ?? (effBg.mode === "grid" ? "workshop_grid" : "custom");
+          const applyBg = async (nextBg) => {
+            stageRef.current?.setBackground(nextBg);
+            if (!state) return;
+            setState((prev) => prev ? { ...prev, sceneBackground: nextBg, effectiveBackground: nextBg } : prev);
+            try {
+              await fetch("/api/reel/background", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ scene: state.scene, reel: state.activeReel, background: nextBg, scope: "scene" })
+              });
+              loadedReelKeyRef.current = "";
+              void fetchState();
+            } catch {
+            }
+          };
+          return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+              "select",
+              {
+                style: s.select,
+                value: curPreset,
+                title: "World Skydome backdrop (applies to all reels in this scene; rendered in Three.js & Blender World)",
+                onChange: (e) => {
+                  const id = e.target.value;
+                  const base = REEL_BACKGROUND_PRESETS[id];
+                  if (!base) return;
+                  void applyBg({ ...base });
+                },
+                children: [
+                  curPreset === "custom" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", { value: "custom", children: "Sky: Custom" }),
+                  REEL_BACKGROUND_PRESET_LIST.map((p) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("option", { value: p.id, children: [
+                    "\u2600 ",
+                    p.shortLabel
+                  ] }, p.id))
+                ]
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              "button",
+              {
+                type: "button",
+                style: effBg.showGrid ? s.btnActive : s.btn,
+                title: "Toggle floor matrix grid",
+                onClick: () => void applyBg({ ...effBg, showGrid: !effBg.showGrid }),
+                children: "\u25A6"
+              }
+            )
+          ] });
+        })(),
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", style: s.btn, onClick: () => stageRef.current?.resetView(), children: "Reset" }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", style: s.btn, onClick: () => void runCheck(), children: "Check" }),
+        exportJob && (exportJob.status === "queued" || exportJob.status === "rendering" || exportJob.status === "encoding") ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+          "button",
+          {
+            type: "button",
+            style: s.btnActive,
+            onClick: () => void cancelDirectorExport(),
+            title: "Click to cancel running Director Cut MP4 export",
+            children: [
+              "\u23F3 ",
+              exportJob.progressPct,
+              "% \u2715"
+            ]
+          }
+        ) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          "button",
+          {
+            type: "button",
+            style: s.btn,
+            onClick: () => void startDirectorExport(),
+            title: "Export Director Cut MP4 (720p Blender EEVEE + Skydome + FFmpeg)",
+            children: "\u{1F3AC} Export"
+          }
+        ),
+        exportJob?.status === "done" && exportJob.downloadUrl && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          "a",
+          {
+            href: exportJob.downloadUrl,
+            download: exportJob.filename ?? "director-cut.mp4",
+            style: { ...s.btnActive, textDecoration: "none" },
+            title: `Download ${exportJob.filename ?? "MP4"}`,
+            children: "\u2B07 MP4"
+          }
+        ),
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
           "button",
           {

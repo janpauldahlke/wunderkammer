@@ -330,6 +330,48 @@ export interface ReelShot {
   note?: string
 }
 
+export type ReelBackgroundMode = 'grid' | 'sky' | 'gradient' | 'solid' | 'hdri'
+
+export type ReelBackgroundPreset =
+  | 'workshop_grid'
+  | 'golden_hour'
+  | 'daylight_sky'
+  | 'overcast_studio'
+  | 'twilight'
+  | 'night_stars'
+  | 'void_dark'
+
+/**
+ * Pure World / Stage skydome backdrop (never scene geometry in asset.glb).
+ * Rendered identically by Three.js ReelStage and headless Blender `scene.world`.
+ */
+export interface ReelBackgroundSpec {
+  mode: ReelBackgroundMode
+  preset?: ReelBackgroundPreset
+  /** Show/hide the adaptive decade floor grid ("matrix grid"). Defaults to true only when mode === 'grid'. */
+  showGrid?: boolean
+  /** Physical sky sun elevation in degrees (-5..90, mode === 'sky'). */
+  sunElevationDeg?: number
+  /** Physical sky sun azimuth in degrees (0..360, mode === 'sky'). */
+  sunAzimuthDeg?: number
+  /** Atmospheric turbidity / haze (1..12, mode === 'sky'). */
+  turbidity?: number
+  /** World backdrop / IBL strength multiplier (0.1..4.0, default 1.0). */
+  strength?: number
+  /** Zenith hex color (mode === 'gradient' or 'solid'). */
+  topColor?: string
+  /** Horizon hex color (mode === 'gradient'). */
+  horizonColor?: string
+  /** Nadir / ground-bounce hex color (mode === 'gradient'). */
+  bottomColor?: string
+  /** Subtle procedural starfield in upper hemisphere (mode === 'gradient'). */
+  stars?: boolean
+  /** Optional equirectangular HDRI file path on disk (mode === 'hdri'). */
+  hdriPath?: string
+  /** World Z-rotation in degrees (mode === 'hdri' or 'sky'). */
+  rotationDeg?: number
+}
+
 export interface ReelSpec {
   version: 1
   name: string
@@ -345,6 +387,8 @@ export interface ReelSpec {
   jitterMm?: number
   /** Optional deterministic per-tick stop-motion puppet rotation tremor in deg (default 0). */
   jitterDeg?: number
+  /** Optional World/Stage skydome backdrop (overrides scene default when set). */
+  background?: ReelBackgroundSpec
   cues: ReelCue[]
   shots: ReelShot[]
   updatedAt: string
@@ -523,9 +567,37 @@ export interface ReelPreviewReport {
 
 export type CameraMode = 'free' | 'director'
 
+export type ReelExportPreset = '720p' | '1080p' | 'square'
+
+export type ReelExportStatus = 'queued' | 'rendering' | 'encoding' | 'done' | 'error' | 'cancelled'
+
+export interface ReelExportJob {
+  id: string
+  scene: string
+  reel: string
+  status: ReelExportStatus
+  preset: ReelExportPreset
+  width: number
+  height: number
+  fps: number
+  durationS: number
+  totalFrames: number
+  framesRendered: number
+  framesEncoded: number
+  progressPct: number
+  createdAt: string
+  updatedAt: string
+  elapsedMs: number
+  filename?: string
+  outPath?: string
+  bytes?: number
+  downloadUrl?: string
+  error?: string
+}
+
 export interface ReelActivityStamp {
   at: number
-  kind: 'direct' | 'camera' | 'clone' | 'save' | 'delete' | 'active'
+  kind: 'direct' | 'camera' | 'clone' | 'save' | 'delete' | 'active' | 'background' | 'export'
   scene: string
   reel: string
   summary: string
@@ -546,6 +618,10 @@ export interface ReelStatePayload {
     updatedAt: string
   }>
   reel: ReelSpec
+  /** Scene-wide default skydome backdrop inherited by reels without their own background override. */
+  sceneBackground?: ReelBackgroundSpec | null
+  /** Effective resolved skydome backdrop for the active reel (reel.background ?? sceneBackground ?? workshop_grid). */
+  effectiveBackground?: ReelBackgroundSpec
   cast: CastSheet | null
   lastActivity?: ReelActivityStamp | null
   error?: string

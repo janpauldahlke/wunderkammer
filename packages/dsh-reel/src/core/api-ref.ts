@@ -220,7 +220,11 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
 - Auto-clearance: nudges camera out of solid obstacles, keeps eye above groundZ + 25 mm, AND pulls eye inward along the sightline whenever a roof, wall, or frame bar slices between camera and subject.
 - Filmmaker Craft Rules (learned from live dogfood):
   1. Prefer crisp 2–4 s closeups & mediums from multiple angles over long wandering camera drives — let the SUBJECT move while the camera holds steady or dollies gently.
-  2. Puppenhaus / Diorama-Podest Rule: in enclosed interiors/streets, keep camera distance proportional to open air (tighter framing + 38–50 mm lens) instead of pulling back through walls/roofs.`,
+  2. Puppenhaus / Diorama-Podest Rule: in enclosed interiors/streets, keep camera distance proportional to open air (tighter framing + 38–50 mm lens) instead of pulling back through walls/roofs.
+- World Skydome / Background (pure World shader in Blender & Three.js — NEVER add a dome/box mesh to Sand3D!):
+  - Pass background on reel_camera (e.g. background: "golden_hour" or full spec) + optional backgroundScope: "scene" (applies to ALL reels in the scene) | "reel" (default).
+  - Presets: "workshop_grid" (matrix floor grid), "golden_hour" (warm Nishita sky), "daylight_sky" (crisp Nishita sky), "overcast_studio" (soft matte dome), "twilight" (indigo/amber dusk + stars), "night_stars" (midnight starfield), "void_dark" (clean dark cinema void).
+  - Custom spec: { mode: "sky"|"gradient"|"solid"|"grid"|"hdri", showGrid?, sunElevationDeg?, sunAzimuthDeg?, turbidity?, topColor?, horizonColor?, bottomColor?, stars?, hdriPath?, rotationDeg?, strength? }.`,
 
   joints: `## Articulated Skeletons, FK Propagation & Foot Contact
 - Call reel_cast() first to see top-level actors, lights, the resolved Sand3D z-up jointTree (parent, pivot mm, axisLabel, unit axisVec, frameTiltDeg, range), and current active reel cues. Pass expand: "actorName" to inspect sub-dolls.
@@ -235,12 +239,14 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
   - verb: "foot_lock" runs analytical 2-bone Leg-IK (hip→knee→ankle→sole) to lock left/right/both soles onto world floor targets during kneels, squats, and grooves!
   - verb: "turn" rotates any doll in place around its bottom-bbox center toward face: "+Y"|"-Y"|"+X"|"-X"|actor|[x,y,z] while snapping feet to z=groundZ.`,
 
-  preview: `## Native Vision Preview (reel_preview) & Cloning (reel_clone)
+  preview: `## Native Vision Preview (reel_preview), Cloning (reel_clone) & Director Cut MP4 Export (reel_export)
 1. reel_preview({ reel?, times?, camera?, size?, source?, force? }):
    - Fast Live-Canvas Path (default when browser stage is open): grabs up to 4 timestamps directly from Three.js WebGL (<300 ms, 1:1 visual parity with the operator's screen, ZERO disk growth), stitches them into ONE 2x2 JPEG contact sheet, and attaches it natively for vision-capable local models (falls back to headless Blender when no browser tab is open).
    - Mechanically capped at 1 visual shot per unchanged reel state (and blocked on external paid routes like OpenRouter).
 2. reel_clone({ from, to, includeCues?, includeShots?, loop?, overwrite? }):
-   - Clones choreography (cues, durationS, optionally shots) from one named reel to another in 1 tool call (e.g. from: "trailer", to: "idle", includeShots: false, loop: true).`,
+   - Clones choreography (cues, durationS, optionally shots) from one named reel to another in 1 tool call (e.g. from: "trailer", to: "idle", includeShots: false, loop: true).
+3. reel_export({ action?: "start"|"status"|"cancel", reel?, preset?: "720p"|"1080p"|"square", fps?, camera?: "director"|"auto", crf?, jobId? }):
+   - Exports a full Director Cut MP4 via headless Blender EEVEE (including World Skydome) + FFmpeg H.264 asynchronously, returning jobId, progressPct, outPath, and downloadUrl.`,
 
   gotchas: `## High-Frequency Gotchas (Read Once, Save 10 Minutes!)
 1. Coordinate space: ALL units and joint axes in dsh-sprue and dsh-reel are Sand3D z-up millimetres (X right, Y depth, Z up), angles in degrees, times in seconds.

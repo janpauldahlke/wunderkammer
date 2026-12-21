@@ -11,10 +11,12 @@ import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
+import { Sky } from 'three/addons/objects/Sky.js'
+import { REEL_BACKGROUND_PRESETS, resolveBackgroundSpec } from '../core/background.ts'
 import { parseGlbHierarchy, type ParsedGlbHierarchy } from '../core/cast.ts'
 import { evaluateCameraAt } from '../core/camera.ts'
 import { evaluateReelAt, quantizeReelTime, sand3dToGltfVec3 } from '../core/kinematics.ts'
-import type { CameraMode, ReelSpec } from '../shared/types.ts'
+import type { CameraMode, ReelBackgroundSpec, ReelSpec } from '../shared/types.ts'
 
 const STAGE_BG = 0x14171c
 const GRID_MINOR = 0x262c38
@@ -67,6 +69,10 @@ export class ReelStage {
   private modelRoot: THREE.Group
   private grid: THREE.GridHelper | null = null
   private envTarget: THREE.WebGLRenderTarget | null = null
+  private bgTexture: THREE.Texture | null = null
+  private skyDome: Sky | null = null
+  private backgroundSpec: ReelBackgroundSpec = { ...REEL_BACKGROUND_PRESETS.workshop_grid }
+  private backgroundKey = ''
   private studioHemi: THREE.HemisphereLight
   private studioKey: THREE.DirectionalLight
   private studioRim: THREE.DirectionalLight
@@ -299,6 +305,7 @@ export class ReelStage {
       const gm = stageGridMetrics(maxDim)
       this.grid = new THREE.GridHelper(gm.size, gm.divisions, GRID_MAJOR, GRID_MINOR)
       this.grid.position.set(center.x, box.min.y, center.z)
+      this.grid.visible = Boolean(this.backgroundSpec.showGrid)
       this.scene.add(this.grid)
 
       // Fit directional shadow frustum to scene
@@ -390,13 +397,170 @@ export class ReelStage {
     return { ...this.spec, stepFps: this.stepFpsOverride }
   }
 
-  setReel(spec: ReelSpec): void {
+  /** Apply a pure World/Stage skydome backdrop (never touches modelRoot or scene bbox). */
+  setBackground(bg: ReelBackgroundSpec | null | undefined): void {
+    const resolved = resolveBackgroundSpec(bg)
+    const key = JSON.stringify(resolved)
+    this.backgroundSpec = resolved
+    if (this.grid) {
+      this.grid.visible = Boolean(resolved.showGrid)
+    }
+    if (key === this.backgroundKey) return
+    this.backgroundKey = key
+
+    // Dispose previous sky/background resources
+    if (this.skyDome) {
+      this.scene.remove(this.skyDome)
+      this.skyDome.geometry.dispose()
+      ;(this.skyDome.material as THREE.Material).dispose()
+      this.skyDome = null
+    }
+    if (this.bgTexture) {
+      this.bgTexture.dispose()
+      this.bgTexture = null
+    }
+
+    const rebuildRoomEnv = (intensity: number) => {
+      try {
+        const pmrem = new THREE.PMREMGenerator(this.renderer)
+        const nextEnv = pmrem.fromScene(new RoomEnvironment(), 0.04)
+        this.envTarget?.dispose()
+        this.envTarget = nextEnv
+        this.scene.environment = nextEnv.texture
+        this.scene.environmentIntensity = intensity
+        pmrem.dispose()
+      } catch {
+        /* safe fallback */
+      }
+    }
+
+    const strength = resolved.strength ?? 1.0
+
+    if (resolved.mode === 'sky') {
+      const configureSky = (skyObj: Sky) => {
+        const u = skyObj.material.uniforms as Record<string, { value: any }>
+        const elDeg = resolved.sunElevationDeg ?? 28
+        const azDeg = (resolved.sunAzimuthDeg ?? 210) + (resolved.rotationDeg ?? 0)
+        if (u.turbidity) u.turbidity.value = resolved.turbidity ?? 3.0
+        if (u.rayleigh) u.rayleigh.value = elDeg < 16 ? 2.5 : 1.35
+        if (u.mieCoefficient) u.mieCoefficient.value = 0.005
+        if (u.mieDirectionalG) u.mieDirectionalG.value = 0.82
+        if (u.sunPosition) {
+          const phi = THREE.MathUtils.degToRad(90 - Math.max(-5, Math.min(89, elDeg)))
+          const theta = THREE.MathUtils.degToRad(azDeg)
+          const sun = new THREE.Vector3().setFromSphericalCoords(1, phi, theta)
+          u.sunPosition.value.copy(sun)
+        }
+      }
+
+      const sky = new Sky()
+      configureSky(sky)
+      sky.scale.setScalar(Math.max(20_000, this.camera.far * 0.5))
+      sky.material.depthWrite = false
+      sky.renderOrder = -1000
+      sky.frustumCulled = false
+      sky.position.copy(this.camera.position)
+      this.skyDome = sky
+      this.scene.add(sky)
+      this.scene.background = null
+      this.renderer.toneMappingExposure = Math.max(0.6, Math.min(1.45, 0.9 * strength))
+
+      try {
+        const pmrem = new THREE.PMREMGenerator(this.renderer)
+        const envScene = new THREE.Scene()
+        const envSky = new Sky()
+        configureSky(envSky)
+        envSky.scale.setScalar(1000)
+        envScene.add(envSky)
+        const nextEnv = pmrem.fromScene(envScene, 0.04)
+        this.envTarget?.dispose()
+        this.envTarget = nextEnv
+        this.scene.environment = nextEnv.texture
+        this.scene.environmentIntensity = Math.max(0.22, Math.min(1.1, 0.55 * strength))
+        envSky.geometry.dispose()
+        ;(envSky.material as THREE.Material).dispose()
+        pmrem.dispose()
+      } catch {
+        rebuildRoomEnv(0.5)
+      }
+      return
+    }
+
+    if (resolved.mode === 'gradient' && typeof document !== 'undefined') {
+      const w = 1024
+      const h = 512
+      const canvas = document.createElement('canvas')
+      canvas.width = w
+      canvas.height = h
+      const ctx2d = canvas.getContext('2d')
+      if (ctx2d) {
+        const grad = ctx2d.createLinearGradient(0, 0, 0, h)
+        grad.addColorStop(0.0, resolved.topColor ?? '#1b2b4a')
+        grad.addColorStop(0.47, resolved.horizonColor ?? '#d49a6a')
+        grad.addColorStop(0.55, resolved.horizonColor ?? '#d49a6a')
+        grad.addColorStop(1.0, resolved.bottomColor ?? '#1a1c22')
+        ctx2d.fillStyle = grad
+        ctx2d.fillRect(0, 0, w, h)
+
+        if (resolved.stars) {
+          let seed = 421337
+          const rand = () => {
+            seed = (seed + 0x6d2b79f5) >>> 0
+            let t = Math.imul(seed ^ (seed >>> 15), 1 | seed)
+            t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+            return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+          }
+          for (let i = 0; i < 420; i++) {
+            const sx = rand() * w
+            const sy = rand() * (h * 0.44)
+            const horizonFade = Math.max(0, Math.min(1, (h * 0.44 - sy) / (h * 0.14)))
+            const alpha = (0.35 + rand() * 0.65) * horizonFade
+            const r = rand() > 0.88 ? 1.5 : 0.9
+            ctx2d.fillStyle = rand() > 0.75 ? `rgba(220,234,255,${alpha.toFixed(2)})` : `rgba(255,248,236,${alpha.toFixed(2)})`
+            ctx2d.beginPath()
+            ctx2d.arc(sx, sy, r, 0, Math.PI * 2)
+            ctx2d.fill()
+          }
+        }
+      }
+
+      const tex = new THREE.CanvasTexture(canvas)
+      tex.mapping = THREE.EquirectangularReflectionMapping
+      tex.colorSpace = THREE.SRGBColorSpace
+      this.bgTexture = tex
+      this.scene.background = tex
+      this.renderer.toneMappingExposure = 1.0
+
+      try {
+        const pmrem = new THREE.PMREMGenerator(this.renderer)
+        const nextEnv = pmrem.fromEquirectangular(tex)
+        this.envTarget?.dispose()
+        this.envTarget = nextEnv
+        this.scene.environment = nextEnv.texture
+        this.scene.environmentIntensity = Math.max(0.25, Math.min(1.0, 0.55 * strength))
+        pmrem.dispose()
+      } catch {
+        rebuildRoomEnv(0.5)
+      }
+      return
+    }
+
+    // 'solid', 'grid', or fallback
+    this.renderer.toneMappingExposure = 1.0
+    this.scene.background = new THREE.Color(resolved.topColor ?? STAGE_BG)
+    rebuildRoomEnv(Math.max(0.25, Math.min(0.9, 0.5 * strength)))
+  }
+
+  setReel(spec: ReelSpec, sceneBackground?: ReelBackgroundSpec | null): void {
     const prev = this.spec
     if (!prev || prev.name !== spec.name || (prev.stepFps ?? null) !== (spec.stepFps ?? null)) {
       this.stepFpsOverride = undefined
     }
     this.spec = spec
     this.loop = spec.loop
+    if (spec.background !== undefined || sceneBackground !== undefined) {
+      this.setBackground(resolveBackgroundSpec(spec.background, sceneBackground))
+    }
     if (this.hierarchy && this.modelRoot.children.length > 0) {
       this.compileReel(this.effectiveSpec()!)
     }
@@ -649,6 +813,10 @@ export class ReelStage {
       this.controls.update()
     }
 
+    if (this.skyDome) {
+      this.skyDome.position.copy(this.camera.position)
+    }
+
     this.renderer.render(this.scene, this.camera)
 
     if (now - this.lastHudEmitMs > 60) {
@@ -792,6 +960,7 @@ export class ReelStage {
         this.camera.updateProjectionMatrix()
         this.camera.position.set(eye[0], eye[1], eye[2])
         this.camera.lookAt(tgt[0], tgt[1], tgt[2])
+        if (this.skyDome) this.skyDome.position.copy(this.camera.position)
         this.renderer.render(this.scene, this.camera)
         if (sheetCtx && sheetCanvas) {
           const r = Math.floor(i / cols)
@@ -840,6 +1009,9 @@ export class ReelStage {
     const dist = maxDim * 1.9
     this.camera.near = Math.max(0.5, maxDim * 0.002)
     this.camera.far = Math.max(50_000, maxDim * 30)
+    if (this.skyDome) {
+      this.skyDome.scale.setScalar(Math.max(20_000, this.camera.far * 0.5))
+    }
     this.camera.fov = 45
     this.camera.updateProjectionMatrix()
     this.camera.position.set(center.x + dist * 0.72, center.y + dist * 0.55, center.z + dist * 0.72)
@@ -864,6 +1036,14 @@ export class ReelStage {
     this.renderer.domElement.removeEventListener('keyup', this.onKeyUp)
     window.removeEventListener('blur', this.onWindowBlur)
     this.clearModel()
+    if (this.skyDome) {
+      this.scene.remove(this.skyDome)
+      this.skyDome.geometry.dispose()
+      ;(this.skyDome.material as THREE.Material).dispose()
+      this.skyDome = null
+    }
+    this.bgTexture?.dispose()
+    this.bgTexture = null
     this.envTarget?.dispose()
     this.renderer.dispose()
     this.renderer.domElement.remove()

@@ -10,8 +10,17 @@
  * - 1-click Human-in-the-Loop pins (`📌 Pin @t` + `📷 Angle`) straight to chat composer / clipboard
  * - Live browser WebGL snapshot relay (<300 ms, 0 bytes disk growth) for `reel_preview`
  */
+import { REEL_BACKGROUND_PRESETS, REEL_BACKGROUND_PRESET_LIST, resolveBackgroundSpec } from '../core/background.ts'
 import { resolveShotWindow } from '../core/camera.ts'
-import { round1, type CameraMode, type ReelCheckReport, type ReelStatePayload } from '../shared/types.ts'
+import {
+  round1,
+  type CameraMode,
+  type ReelBackgroundPreset,
+  type ReelBackgroundSpec,
+  type ReelCheckReport,
+  type ReelExportJob,
+  type ReelStatePayload,
+} from '../shared/types.ts'
 import { ReelStage } from './stage.ts'
 
 function sendTextToComposerOrClipboard(text: string): 'composer' | 'clipboard' {
@@ -117,7 +126,11 @@ function mountStandalonePlayer(): void {
           <span id="wk-time" style="font-variant-numeric:tabular-nums;min-width:86px;text-align:right;">0.0s / 12.0s</span>
           <button id="wk-loop" style="padding:3px 8px;border-radius:4px;border:1px solid #d4a14c;background:rgba(212,161,76,0.2);color:#d4a14c;cursor:pointer;font-size:11px;">Loop</button>
           <button id="wk-tick" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;" title="Toggle Stop-Motion tick">🎞 Smooth</button>
+          <select id="wk-bg" title="World Skydome backdrop (all reels in scene; Three.js & Blender World)" style="background:#14171c;color:#e8e2d5;border:1px solid #343946;border-radius:4px;padding:3px 6px;font-size:11px;cursor:pointer;"></select>
+          <button id="wk-grid" title="Toggle floor matrix grid" style="padding:3px 7px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">▦</button>
           <button id="wk-check" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">Check</button>
+          <button id="wk-export" title="Export Director Cut MP4 (720p Blender EEVEE + Skydome + FFmpeg)" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">🎬 Export</button>
+          <a id="wk-export-dl" style="display:none;padding:3px 8px;border-radius:4px;border:1px solid #d4a14c;background:rgba(212,161,76,0.2);color:#d4a14c;text-decoration:none;font-size:11px;font-weight:600;">⬇ MP4</a>
           <button id="wk-reset" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">Reset</button>
         </div>
       </div>
@@ -158,7 +171,11 @@ function mountStandalonePlayer(): void {
   const timeEl = document.getElementById('wk-time')!
   const loopBtn = document.getElementById('wk-loop') as HTMLButtonElement
   const tickBtn = document.getElementById('wk-tick') as HTMLButtonElement
+  const bgSel = document.getElementById('wk-bg') as HTMLSelectElement
+  const gridBtn = document.getElementById('wk-grid') as HTMLButtonElement
   const checkBtn = document.getElementById('wk-check') as HTMLButtonElement
+  const exportBtn = document.getElementById('wk-export') as HTMLButtonElement
+  const exportDlLink = document.getElementById('wk-export-dl') as HTMLAnchorElement
   const resetBtn = document.getElementById('wk-reset') as HTMLButtonElement
   const freeBtn = document.getElementById('wk-free') as HTMLButtonElement
   const dirBtn = document.getElementById('wk-director') as HTMLButtonElement
@@ -520,6 +537,131 @@ function mountStandalonePlayer(): void {
   resetBtn.onclick = () => stage.resetView()
   freeBtn.onclick = () => stage.setCameraMode('free')
   dirBtn.onclick = () => stage.setCameraMode('director')
+
+  bgSel.innerHTML = REEL_BACKGROUND_PRESET_LIST.map((p) => `<option value="${p.id}">☀ ${p.shortLabel}</option>`).join('')
+  let currentBg: ReelBackgroundSpec = { ...REEL_BACKGROUND_PRESETS.workshop_grid }
+  const paintBgControls = (bg: ReelBackgroundSpec) => {
+    currentBg = bg
+    const presetVal = bg.preset ?? (bg.mode === 'grid' ? 'workshop_grid' : '')
+    if (presetVal && [...bgSel.options].some((o) => o.value === presetVal)) {
+      bgSel.value = presetVal
+    }
+    const on = Boolean(bg.showGrid)
+    gridBtn.style.borderColor = on ? '#d4a14c' : '#343946'
+    gridBtn.style.background = on ? 'rgba(212,161,76,0.2)' : 'transparent'
+    gridBtn.style.color = on ? '#d4a14c' : '#e8e2d5'
+  }
+  const persistBg = async (nextBg: ReelBackgroundSpec) => {
+    stage.setBackground(nextBg)
+    paintBgControls(nextBg)
+    if (!lastPayload) return
+    try {
+      await fetch('/api/reel/background', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ scene: lastPayload.scene, reel: lastPayload.activeReel, background: nextBg, scope: 'scene' }),
+      })
+      showToast(`Skydome: ${nextBg.preset ?? nextBg.mode}`)
+    } catch {
+      /* ignore transient error */
+    }
+  }
+  bgSel.onchange = () => {
+    const base = REEL_BACKGROUND_PRESETS[bgSel.value as ReelBackgroundPreset]
+    if (base) void persistBg({ ...base })
+  }
+  gridBtn.onclick = () => {
+    void persistBg({ ...currentBg, showGrid: !currentBg.showGrid })
+  }
+  paintBgControls(currentBg)
+
+  let activeExportJob: ReelExportJob | null = null
+  let exportPollTimer = 0
+  const paintExportControls = (job: ReelExportJob | null) => {
+    activeExportJob = job
+    const running = Boolean(job && (job.status === 'queued' || job.status === 'rendering' || job.status === 'encoding'))
+    if (running && job) {
+      exportBtn.textContent = `⏳ ${job.progressPct}% ✕`
+      exportBtn.style.borderColor = '#d4a14c'
+      exportBtn.style.background = 'rgba(212,161,76,0.2)'
+      exportBtn.style.color = '#d4a14c'
+      exportDlLink.style.display = 'none'
+    } else {
+      exportBtn.textContent = '🎬 Export'
+      exportBtn.style.borderColor = '#343946'
+      exportBtn.style.background = 'transparent'
+      exportBtn.style.color = '#e8e2d5'
+      if (job?.status === 'done' && job.downloadUrl) {
+        exportDlLink.href = job.downloadUrl
+        exportDlLink.download = job.filename ?? 'director-cut.mp4'
+        exportDlLink.style.display = 'inline-block'
+      }
+    }
+  }
+  const pollExportJob = async (id: string) => {
+    try {
+      const res = await fetch(`/api/reel/export/status?id=${encodeURIComponent(id)}`, { cache: 'no-store' })
+      if (!res.ok) return
+      const data = (await res.json()) as { ok: boolean; job: ReelExportJob | null }
+      if (!data.job) return
+      paintExportControls(data.job)
+      if (data.job.status === 'done') {
+        window.clearInterval(exportPollTimer)
+        exportPollTimer = 0
+        showToast(`MP4 ready: ${data.job.filename ?? 'director-cut.mp4'}`)
+      } else if (data.job.status === 'error' || data.job.status === 'cancelled') {
+        window.clearInterval(exportPollTimer)
+        exportPollTimer = 0
+        showToast(data.job.error ?? 'Export stopped')
+      }
+    } catch {
+      /* ignore transient poll error */
+    }
+  }
+  exportBtn.onclick = async () => {
+    if (activeExportJob && (activeExportJob.status === 'queued' || activeExportJob.status === 'rendering' || activeExportJob.status === 'encoding')) {
+      try {
+        const res = await fetch('/api/reel/export/cancel', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ id: activeExportJob.id }),
+        })
+        const data = (await res.json()) as { ok: boolean; job?: ReelExportJob }
+        if (exportPollTimer) {
+          window.clearInterval(exportPollTimer)
+          exportPollTimer = 0
+        }
+        paintExportControls(data.job ?? null)
+        showToast('Export cancelled')
+      } catch {
+        /* ignore */
+      }
+      return
+    }
+    if (!lastPayload) return
+    showToast('Starting Director Cut MP4 export (720p)…')
+    try {
+      const res = await fetch('/api/reel/export', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          scene: lastPayload.scene,
+          reel: lastPayload.activeReel,
+          preset: '720p',
+          camera: 'director',
+        }),
+      })
+      const data = (await res.json()) as { ok: boolean; job?: ReelExportJob; error?: string }
+      if (data.job) {
+        paintExportControls(data.job)
+        if (exportPollTimer) window.clearInterval(exportPollTimer)
+        exportPollTimer = window.setInterval(() => void pollExportJob(data.job!.id), 1000)
+      }
+      if (!data.ok) showToast(data.error ?? 'Export failed')
+    } catch {
+      showToast('Export request failed')
+    }
+  }
   fsBtn.onclick = () => {
     if (!document.fullscreenElement) void document.documentElement.requestFullscreen?.()
     else void document.exitFullscreen?.()
@@ -692,11 +834,15 @@ function mountStandalonePlayer(): void {
       if (seq !== pollSeq) return
 
       const r = payload.reel
-      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ''}:${r.bpm ?? ''}:${r.jitterMm ?? ''}:${r.jitterDeg ?? ''}`
+      const effBg = payload.effectiveBackground ?? resolveBackgroundSpec(r.background, payload.sceneBackground)
+      const bgKey = JSON.stringify(effBg)
+      stage.setBackground(effBg)
+      paintBgControls(effBg)
+      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ''}:${r.bpm ?? ''}:${r.jitterMm ?? ''}:${r.jitterDeg ?? ''}:${bgKey}`
       if (reelKey !== loadedReelKey) {
         durationS = r.durationS
         scrubEl.max = String(durationS)
-        stage.setReel(r)
+        stage.setReel(r, payload.sceneBackground)
         if (viewKind === 'sprue') {
           stage.setPlaying(false)
           stage.seek(0)

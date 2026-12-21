@@ -215,7 +215,11 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
 - Auto-clearance: nudges camera out of solid obstacles, keeps eye above groundZ + 25 mm, AND pulls eye inward along the sightline whenever a roof, wall, or frame bar slices between camera and subject.
 - Filmmaker Craft Rules (learned from live dogfood):
   1. Prefer crisp 2\u20134 s closeups & mediums from multiple angles over long wandering camera drives \u2014 let the SUBJECT move while the camera holds steady or dollies gently.
-  2. Puppenhaus / Diorama-Podest Rule: in enclosed interiors/streets, keep camera distance proportional to open air (tighter framing + 38\u201350 mm lens) instead of pulling back through walls/roofs.`,
+  2. Puppenhaus / Diorama-Podest Rule: in enclosed interiors/streets, keep camera distance proportional to open air (tighter framing + 38\u201350 mm lens) instead of pulling back through walls/roofs.
+- World Skydome / Background (pure World shader in Blender & Three.js \u2014 NEVER add a dome/box mesh to Sand3D!):
+  - Pass background on reel_camera (e.g. background: "golden_hour" or full spec) + optional backgroundScope: "scene" (applies to ALL reels in the scene) | "reel" (default).
+  - Presets: "workshop_grid" (matrix floor grid), "golden_hour" (warm Nishita sky), "daylight_sky" (crisp Nishita sky), "overcast_studio" (soft matte dome), "twilight" (indigo/amber dusk + stars), "night_stars" (midnight starfield), "void_dark" (clean dark cinema void).
+  - Custom spec: { mode: "sky"|"gradient"|"solid"|"grid"|"hdri", showGrid?, sunElevationDeg?, sunAzimuthDeg?, turbidity?, topColor?, horizonColor?, bottomColor?, stars?, hdriPath?, rotationDeg?, strength? }.`,
   joints: `## Articulated Skeletons, FK Propagation & Foot Contact
 - Call reel_cast() first to see top-level actors, lights, the resolved Sand3D z-up jointTree (parent, pivot mm, axisLabel, unit axisVec, frameTiltDeg, range), and current active reel cues. Pass expand: "actorName" to inspect sub-dolls.
 - pose target can be EITHER the joint's GLB node name/path OR the s3d_joint name directly.
@@ -228,12 +232,14 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
   - flatFeet: true counter-rotates ankles so soles remain flat against z=groundZ.
   - verb: "foot_lock" runs analytical 2-bone Leg-IK (hip\u2192knee\u2192ankle\u2192sole) to lock left/right/both soles onto world floor targets during kneels, squats, and grooves!
   - verb: "turn" rotates any doll in place around its bottom-bbox center toward face: "+Y"|"-Y"|"+X"|"-X"|actor|[x,y,z] while snapping feet to z=groundZ.`,
-  preview: `## Native Vision Preview (reel_preview) & Cloning (reel_clone)
+  preview: `## Native Vision Preview (reel_preview), Cloning (reel_clone) & Director Cut MP4 Export (reel_export)
 1. reel_preview({ reel?, times?, camera?, size?, source?, force? }):
    - Fast Live-Canvas Path (default when browser stage is open): grabs up to 4 timestamps directly from Three.js WebGL (<300 ms, 1:1 visual parity with the operator's screen, ZERO disk growth), stitches them into ONE 2x2 JPEG contact sheet, and attaches it natively for vision-capable local models (falls back to headless Blender when no browser tab is open).
    - Mechanically capped at 1 visual shot per unchanged reel state (and blocked on external paid routes like OpenRouter).
 2. reel_clone({ from, to, includeCues?, includeShots?, loop?, overwrite? }):
-   - Clones choreography (cues, durationS, optionally shots) from one named reel to another in 1 tool call (e.g. from: "trailer", to: "idle", includeShots: false, loop: true).`,
+   - Clones choreography (cues, durationS, optionally shots) from one named reel to another in 1 tool call (e.g. from: "trailer", to: "idle", includeShots: false, loop: true).
+3. reel_export({ action?: "start"|"status"|"cancel", reel?, preset?: "720p"|"1080p"|"square", fps?, camera?: "director"|"auto", crf?, jobId? }):
+   - Exports a full Director Cut MP4 via headless Blender EEVEE (including World Skydome) + FFmpeg H.264 asynchronously, returning jobId, progressPct, outPath, and downloadUrl.`,
   gotchas: `## High-Frequency Gotchas (Read Once, Save 10 Minutes!)
 1. Coordinate space: ALL units and joint axes in dsh-sprue and dsh-reel are Sand3D z-up millimetres (X right, Y depth, Z up), angles in degrees, times in seconds.
 2. Additive vs. Absolute move:
@@ -254,6 +260,149 @@ function getReelApiRef(topic) {
     availableTopics: REEL_API_TOPICS,
     reference
   };
+}
+
+// src/core/background.ts
+var REEL_BACKGROUND_PRESETS = {
+  workshop_grid: {
+    mode: "grid",
+    preset: "workshop_grid",
+    showGrid: true,
+    topColor: "#14171c",
+    strength: 1
+  },
+  golden_hour: {
+    mode: "sky",
+    preset: "golden_hour",
+    showGrid: false,
+    sunElevationDeg: 10,
+    sunAzimuthDeg: 235,
+    turbidity: 4.5,
+    strength: 0.95
+  },
+  daylight_sky: {
+    mode: "sky",
+    preset: "daylight_sky",
+    showGrid: false,
+    sunElevationDeg: 42,
+    sunAzimuthDeg: 145,
+    turbidity: 2.2,
+    strength: 1
+  },
+  overcast_studio: {
+    mode: "gradient",
+    preset: "overcast_studio",
+    showGrid: false,
+    topColor: "#c4cdd8",
+    horizonColor: "#e2e6ec",
+    bottomColor: "#8d939c",
+    strength: 0.78
+  },
+  twilight: {
+    mode: "gradient",
+    preset: "twilight",
+    showGrid: false,
+    topColor: "#152042",
+    horizonColor: "#d97b54",
+    bottomColor: "#1a1824",
+    stars: true,
+    strength: 0.82
+  },
+  night_stars: {
+    mode: "gradient",
+    preset: "night_stars",
+    showGrid: false,
+    topColor: "#050814",
+    horizonColor: "#131d36",
+    bottomColor: "#07090f",
+    stars: true,
+    strength: 0.65
+  },
+  void_dark: {
+    mode: "solid",
+    preset: "void_dark",
+    showGrid: false,
+    topColor: "#14171c",
+    strength: 0.85
+  }
+};
+var REEL_BACKGROUND_PRESET_LIST = [
+  { id: "workshop_grid", label: "Workshop Grid", shortLabel: "Grid", spec: REEL_BACKGROUND_PRESETS.workshop_grid },
+  { id: "golden_hour", label: "Golden Hour Sky", shortLabel: "Golden Hour", spec: REEL_BACKGROUND_PRESETS.golden_hour },
+  { id: "daylight_sky", label: "Daylight Sky", shortLabel: "Daylight", spec: REEL_BACKGROUND_PRESETS.daylight_sky },
+  { id: "overcast_studio", label: "Overcast Studio", shortLabel: "Overcast", spec: REEL_BACKGROUND_PRESETS.overcast_studio },
+  { id: "twilight", label: "Twilight Dusk", shortLabel: "Twilight", spec: REEL_BACKGROUND_PRESETS.twilight },
+  { id: "night_stars", label: "Night Stars", shortLabel: "Night", spec: REEL_BACKGROUND_PRESETS.night_stars },
+  { id: "void_dark", label: "Dark Cinema Void", shortLabel: "Void", spec: REEL_BACKGROUND_PRESETS.void_dark }
+];
+var REEL_BACKGROUND_PRESET_NAMES = Object.keys(REEL_BACKGROUND_PRESETS);
+var VALID_MODES = /* @__PURE__ */ new Set(["grid", "sky", "gradient", "solid", "hdri"]);
+var HEX_COLOR_RE = /^#?[0-9a-fA-F]{6}$/;
+function isBackgroundPreset(v) {
+  return typeof v === "string" && v in REEL_BACKGROUND_PRESETS;
+}
+function cleanHex(v) {
+  if (typeof v !== "string") return void 0;
+  const s = v.trim();
+  if (!HEX_COLOR_RE.test(s)) return void 0;
+  return s.startsWith("#") ? s.toLowerCase() : `#${s.toLowerCase()}`;
+}
+function clampNum(v, min, max) {
+  if (typeof v !== "number" || !Number.isFinite(v)) return void 0;
+  return Math.max(min, Math.min(max, v));
+}
+function normalizeBackgroundSpec(raw) {
+  if (raw === null || raw === void 0) return void 0;
+  if (typeof raw === "string") {
+    const key = raw.trim();
+    if (isBackgroundPreset(key)) {
+      return { ...REEL_BACKGROUND_PRESETS[key] };
+    }
+    if (VALID_MODES.has(key)) {
+      return normalizeBackgroundSpec({ mode: key });
+    }
+    return void 0;
+  }
+  if (typeof raw !== "object" || Array.isArray(raw)) return void 0;
+  const obj = raw;
+  const presetKey = isBackgroundPreset(obj.preset) ? obj.preset : void 0;
+  const base = presetKey ? { ...REEL_BACKGROUND_PRESETS[presetKey] } : {};
+  const rawMode = typeof obj.mode === "string" && VALID_MODES.has(obj.mode) ? obj.mode : base.mode;
+  if (!rawMode) return void 0;
+  const mode = rawMode;
+  const showGrid = typeof obj.showGrid === "boolean" ? obj.showGrid : typeof base.showGrid === "boolean" ? base.showGrid : mode === "grid";
+  const out = {
+    mode,
+    ...presetKey ? { preset: presetKey } : {},
+    showGrid
+  };
+  const strength = clampNum(obj.strength, 0.1, 4) ?? base.strength;
+  if (strength !== void 0) out.strength = Math.round(strength * 100) / 100;
+  if (mode === "sky") {
+    out.sunElevationDeg = clampNum(obj.sunElevationDeg, -5, 90) ?? base.sunElevationDeg ?? 28;
+    out.sunAzimuthDeg = clampNum(obj.sunAzimuthDeg, 0, 360) ?? base.sunAzimuthDeg ?? 210;
+    out.turbidity = clampNum(obj.turbidity, 1, 12) ?? base.turbidity ?? 3;
+    const rot = clampNum(obj.rotationDeg, -360, 360) ?? base.rotationDeg;
+    if (rot !== void 0) out.rotationDeg = rot;
+  } else if (mode === "gradient") {
+    out.topColor = cleanHex(obj.topColor) ?? base.topColor ?? "#1b2b4a";
+    out.horizonColor = cleanHex(obj.horizonColor) ?? base.horizonColor ?? "#d49a6a";
+    out.bottomColor = cleanHex(obj.bottomColor) ?? base.bottomColor ?? "#1a1c22";
+    const stars = typeof obj.stars === "boolean" ? obj.stars : base.stars;
+    if (stars) out.stars = true;
+  } else if (mode === "solid" || mode === "grid") {
+    const c = cleanHex(obj.topColor) ?? base.topColor;
+    if (c) out.topColor = c;
+  } else if (mode === "hdri") {
+    const hdriPath = typeof obj.hdriPath === "string" && obj.hdriPath.trim() ? obj.hdriPath.trim() : base.hdriPath;
+    if (hdriPath) out.hdriPath = hdriPath;
+    const rot = clampNum(obj.rotationDeg, -360, 360) ?? base.rotationDeg;
+    if (rot !== void 0) out.rotationDeg = rot;
+  }
+  return out;
+}
+function resolveBackgroundSpec(reelBg, sceneBg) {
+  return normalizeBackgroundSpec(reelBg) ?? normalizeBackgroundSpec(sceneBg) ?? { ...REEL_BACKGROUND_PRESETS.workshop_grid };
 }
 
 // src/core/cast.ts
@@ -3720,6 +3869,64 @@ var ReelStore = class {
   activeFile(sceneDir) {
     return join(this.reelsDir(sceneDir), "active.json");
   }
+  backgroundFile(sceneDir) {
+    return join(this.reelsDir(sceneDir), "background.json");
+  }
+  async getSceneBackground(sceneDir) {
+    try {
+      const raw = await readFile(this.backgroundFile(sceneDir), "utf8");
+      const parsed = JSON.parse(raw);
+      return normalizeBackgroundSpec(parsed) ?? null;
+    } catch {
+      return null;
+    }
+  }
+  async setSceneBackgroundUnlocked(sceneDir, bg) {
+    const file = this.backgroundFile(sceneDir);
+    if (bg === null) {
+      await rm(file, { force: true }).catch(() => void 0);
+      return null;
+    }
+    const norm = normalizeBackgroundSpec(bg);
+    if (!norm) {
+      throw new Error(`dsh-reel: invalid background spec ${JSON.stringify(bg)}`);
+    }
+    await mkdir(this.reelsDir(sceneDir), { recursive: true });
+    await atomicWriteFile(file, JSON.stringify(norm, null, 2));
+    return norm;
+  }
+  async setSceneBackground(sceneDir, bg) {
+    return this.withSceneLock(sceneDir, () => this.setSceneBackgroundUnlocked(sceneDir, bg));
+  }
+  async patchBackground(sceneDir, input) {
+    return this.withSceneLock(sceneDir, async () => {
+      const scope = input.scope === "scene" ? "scene" : "reel";
+      const reelName = assertValidReelName(input.reel ?? await this.getActive(sceneDir));
+      if (scope === "scene") {
+        const sceneBg2 = await this.setSceneBackgroundUnlocked(sceneDir, input.background);
+        const current2 = await this.load(sceneDir, reelName);
+        if (current2.background) {
+          delete current2.background;
+          const saved2 = await this.saveUnlocked(sceneDir, current2);
+          return { scope, reel: saved2, sceneBackground: sceneBg2 };
+        }
+        return { scope, reel: current2, sceneBackground: sceneBg2 };
+      }
+      const current = await this.load(sceneDir, reelName);
+      if (input.background === null) {
+        delete current.background;
+      } else {
+        const norm = normalizeBackgroundSpec(input.background);
+        if (!norm) {
+          throw new Error(`dsh-reel: invalid background spec ${JSON.stringify(input.background)}`);
+        }
+        current.background = norm;
+      }
+      const saved = await this.saveUnlocked(sceneDir, current);
+      const sceneBg = await this.getSceneBackground(sceneDir);
+      return { scope, reel: saved, sceneBackground: sceneBg };
+    });
+  }
   async getActive(sceneDir) {
     try {
       const raw = await readFile(this.activeFile(sceneDir), "utf8");
@@ -3750,7 +3957,7 @@ var ReelStore = class {
     }
     const summaries = [];
     for (const file of files) {
-      if (!file.endsWith(".json") || file === "active.json") continue;
+      if (!file.endsWith(".json") || file === "active.json" || file === "background.json") continue;
       const name = file.slice(0, -5);
       if (!REEL_NAME_RE.test(name)) continue;
       try {
@@ -3785,6 +3992,7 @@ var ReelStore = class {
         ...typeof parsed.beatsPerBar === "number" && parsed.beatsPerBar > 0 ? { beatsPerBar: parsed.beatsPerBar } : {},
         ...typeof parsed.jitterMm === "number" && parsed.jitterMm > 0 ? { jitterMm: parsed.jitterMm } : {},
         ...typeof parsed.jitterDeg === "number" && parsed.jitterDeg > 0 ? { jitterDeg: parsed.jitterDeg } : {},
+        ...normalizeBackgroundSpec(parsed.background) ? { background: normalizeBackgroundSpec(parsed.background) } : {},
         cues: Array.isArray(parsed.cues) ? parsed.cues : [],
         shots: Array.isArray(parsed.shots) ? parsed.shots : [],
         updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : (/* @__PURE__ */ new Date()).toISOString()
@@ -3807,6 +4015,7 @@ var ReelStore = class {
       ...typeof spec.beatsPerBar === "number" && Number.isFinite(spec.beatsPerBar) && spec.beatsPerBar > 0 ? { beatsPerBar: Math.max(1, Math.min(16, Math.trunc(spec.beatsPerBar))) } : {},
       ...typeof spec.jitterMm === "number" && Number.isFinite(spec.jitterMm) && spec.jitterMm > 0 ? { jitterMm: Math.min(50, spec.jitterMm) } : {},
       ...typeof spec.jitterDeg === "number" && Number.isFinite(spec.jitterDeg) && spec.jitterDeg > 0 ? { jitterDeg: Math.min(15, spec.jitterDeg) } : {},
+      ...normalizeBackgroundSpec(spec.background) ? { background: normalizeBackgroundSpec(spec.background) } : {},
       cues: Array.isArray(spec.cues) ? spec.cues : [],
       shots: Array.isArray(spec.shots) ? spec.shots : [],
       updatedAt: (/* @__PURE__ */ new Date()).toISOString()
@@ -3864,6 +4073,12 @@ var ReelStore = class {
         if (input.jitterDeg <= 0) delete current.jitterDeg;
         else current.jitterDeg = input.jitterDeg;
       }
+      if (input.background === null) {
+        delete current.background;
+      } else if (input.background !== void 0) {
+        const normBg = normalizeBackgroundSpec(input.background);
+        if (normBg) current.background = normBg;
+      }
       const mode = input.mode ?? "merge";
       if (mode === "replace") {
         current.cues = Array.isArray(input.cues) ? [...input.cues] : [];
@@ -3912,6 +4127,7 @@ var ReelStore = class {
         ...src.beatsPerBar ? { beatsPerBar: src.beatsPerBar } : {},
         ...src.jitterMm ? { jitterMm: src.jitterMm } : {},
         ...src.jitterDeg ? { jitterDeg: src.jitterDeg } : {},
+        ...src.background ? { background: structuredClone(src.background) } : {},
         cues: includeCues ? src.cues.map((c) => structuredClone(c)) : dstExisting.cues,
         shots: includeShots ? src.shots.map((s) => structuredClone(s)) : dstExisting.shots,
         updatedAt: (/* @__PURE__ */ new Date()).toISOString()
@@ -3927,6 +4143,17 @@ var ReelStore = class {
       const current = await this.load(sceneDir, reelName);
       if (typeof input.durationS === "number" && Number.isFinite(input.durationS) && input.durationS > 0) {
         current.durationS = input.durationS;
+      }
+      if (input.background !== void 0) {
+        if (input.backgroundScope === "scene") {
+          await this.setSceneBackgroundUnlocked(sceneDir, input.background);
+          delete current.background;
+        } else if (input.background === null) {
+          delete current.background;
+        } else {
+          const normBg = normalizeBackgroundSpec(input.background);
+          if (normBg) current.background = normBg;
+        }
       }
       const mode = input.mode ?? "merge";
       if (mode === "replace") {
@@ -4787,12 +5014,121 @@ function buildReelRenderPlan(scene, spec, hierarchy, opts) {
       camera: cam
     };
   });
+  const background = resolveBackgroundSpec(spec.background, opts?.background);
   return {
     scene,
     reel: spec.name,
     durationS: spec.durationS,
     size,
+    background,
     frames
+  };
+}
+var REEL_EXPORT_PRESETS = {
+  "720p": { width: 1280, height: 720 },
+  "1080p": { width: 1920, height: 1080 },
+  square: { width: 720, height: 720 }
+};
+function buildReelExportPlan(scene, spec, hierarchy, opts) {
+  const preset = opts?.preset === "1080p" || opts?.preset === "square" ? opts.preset : "720p";
+  const baseDims = REEL_EXPORT_PRESETS[preset];
+  const width = Math.max(256, Math.min(3840, Math.round((opts?.width ?? baseDims.width) / 2) * 2));
+  const height = Math.max(256, Math.min(2160, Math.round((opts?.height ?? baseDims.height) / 2) * 2));
+  const defaultFps = typeof spec.stepFps === "number" && Number.isFinite(spec.stepFps) && spec.stepFps > 0 ? spec.stepFps : 24;
+  const fps = Math.max(6, Math.min(60, Math.round(opts?.fps ?? defaultFps)));
+  const durationS = Math.max(0.1, spec.durationS);
+  const totalFrames = Math.max(1, Math.min(3600, Math.round(durationS * fps)));
+  const cameraMode = opts?.camera ?? (spec.shots.some((s) => !s.muted) ? "director" : "auto");
+  const background = resolveBackgroundSpec(spec.background, opts?.background);
+  const frames = [];
+  for (let i = 0; i < totalFrames; i++) {
+    const tS = Math.min(durationS, i / fps);
+    const frame = evaluateReelAt(spec, hierarchy, tS);
+    const transforms = {};
+    const hiddenSet = /* @__PURE__ */ new Set();
+    for (const [path, pose] of frame.actors) {
+      if (!pose.visible) {
+        hiddenSet.add(path);
+        const node2 = hierarchy.byName.get(path);
+        if (node2) hiddenSet.add(node2.nodeName);
+      }
+      if (!pose.moved) continue;
+      transforms[path] = pose.worldMatrix;
+      const node = hierarchy.byName.get(path);
+      if (node && !(node.nodeName in transforms)) {
+        transforms[node.nodeName] = pose.worldMatrix;
+      }
+    }
+    const lights = {};
+    for (const [name, lp] of frame.lights) {
+      lights[name] = { intensityScale: lp.intensityScale, colorHex: lp.colorHex };
+    }
+    let cam;
+    if (cameraMode === "director" && spec.shots.some((s) => !s.muted)) {
+      const cp = evaluateCameraAt(spec, hierarchy, frame, tS);
+      cam = {
+        eyeMm: cp.eyeMm,
+        targetMm: cp.targetMm,
+        lensMm: cp.lensMm,
+        fovDeg: cp.fovDeg,
+        shotId: cp.shotId
+      };
+    } else {
+      const ov = typeof cameraMode === "object" && cameraMode !== null ? cameraMode : {};
+      const fallbackBox = hierarchy.totalBboxMm ?? { min: [-500, -500, 0], max: [500, 500, 1e3] };
+      const targetMm = Array.isArray(ov.subject) && ov.subject.length === 3 ? [nz(ov.subject[0]), nz(ov.subject[1]), nz(ov.subject[2])] : [
+        nz((fallbackBox.min[0] + fallbackBox.max[0]) / 2),
+        nz((fallbackBox.min[1] + fallbackBox.max[1]) / 2),
+        nz((fallbackBox.min[2] + fallbackBox.max[2]) / 2)
+      ];
+      const diag = Math.max(
+        100,
+        Math.hypot(
+          fallbackBox.max[0] - fallbackBox.min[0],
+          fallbackBox.max[1] - fallbackBox.min[1],
+          fallbackBox.max[2] - fallbackBox.min[2]
+        )
+      );
+      const lensMm = ov.lensMm ?? 38;
+      const fovDeg = lensMmToFovDeg(lensMm);
+      const halfFov = fovDeg * Math.PI / 360;
+      const dist = 0.5 * diag * (ov.framingFactor ?? 0.92) / Math.max(0.1, Math.sin(halfFov));
+      cam = {
+        eyeMm: sphericalEye2(targetMm, dist, ov.azimuthDeg ?? 40, ov.elevationDeg ?? 20),
+        targetMm,
+        lensMm,
+        fovDeg,
+        shotId: null
+      };
+    }
+    frames.push({
+      index: i,
+      tS: frame.tS,
+      tickIndex: frame.tickIndex,
+      label: `f${i}`,
+      transforms,
+      hidden: [...hiddenSet],
+      lights,
+      camera: cam
+    });
+  }
+  return {
+    plan: {
+      scene,
+      reel: spec.name,
+      durationS,
+      size: Math.min(width, height),
+      width,
+      height,
+      zeroPad: true,
+      skipContactSheet: true,
+      background,
+      frames
+    },
+    fps,
+    width,
+    height,
+    preset
   };
 }
 function buildReelPilotMessages(req) {
@@ -4910,12 +5246,17 @@ export {
   PLUGIN_NAME,
   PLUGIN_VERSION,
   REEL_API_TOPICS,
+  REEL_BACKGROUND_PRESETS,
+  REEL_BACKGROUND_PRESET_LIST,
+  REEL_BACKGROUND_PRESET_NAMES,
+  REEL_EXPORT_PRESETS,
   REEL_PILOT_SYSTEM_MESSAGE,
   ReelStore,
   applyEase,
   assertValidReelName,
   beatToSeconds,
   buildCastSheet,
+  buildReelExportPlan,
   buildReelPilotMessages,
   buildReelRenderPlan,
   createEmptyReel,
@@ -4928,6 +5269,7 @@ export {
   extractReelPilotVerdict,
   findActiveShot,
   getReelApiRef,
+  isBackgroundPreset,
   isFootNodeName,
   isHandPresetName,
   lensMmToFovDeg,
@@ -4936,11 +5278,13 @@ export {
   matIdentity,
   matMul,
   matTransformPoint,
+  normalizeBackgroundSpec,
   nz,
   parseGlbHierarchy,
   quantizeReelTime,
   requestReelPilotVerdict,
   resolveAxisSpecToVec,
+  resolveBackgroundSpec,
   resolveCueWindow,
   resolveHandFingerJoints,
   resolveJointAxis,

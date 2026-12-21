@@ -7,10 +7,13 @@ import { join } from 'node:path'
 import {
   DEFAULT_DURATION_S,
   DEFAULT_REEL_NAME,
+  type ReelBackgroundPreset,
+  type ReelBackgroundSpec,
   type ReelCue,
   type ReelShot,
   type ReelSpec,
 } from '../shared/types.ts'
+import { normalizeBackgroundSpec } from './background.ts'
 import { resolveShotWindow } from './camera.ts'
 
 const REEL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
@@ -69,6 +72,7 @@ export interface DirectPatchInput {
   beatsPerBar?: number | null
   jitterMm?: number
   jitterDeg?: number
+  background?: ReelBackgroundSpec | ReelBackgroundPreset | null
   cues?: ReelCue[]
   removeIds?: string[]
   mode?: 'merge' | 'replace'
@@ -92,9 +96,18 @@ export interface CloneReelInput {
 export interface CameraPatchInput {
   reel?: string
   durationS?: number
+  background?: ReelBackgroundSpec | ReelBackgroundPreset | null
+  /** 'reel' (default) sets background on this reel only; 'scene' sets the default for all reels in the scene. */
+  backgroundScope?: 'reel' | 'scene'
   shots?: ReelShot[]
   removeIds?: string[]
   mode?: 'merge' | 'replace'
+}
+
+export interface BackgroundPatchInput {
+  reel?: string
+  background: ReelBackgroundSpec | ReelBackgroundPreset | null
+  scope?: 'reel' | 'scene'
 }
 
 export class ReelStore {
@@ -132,6 +145,79 @@ export class ReelStore {
     return join(this.reelsDir(sceneDir), 'active.json')
   }
 
+  private backgroundFile(sceneDir: string): string {
+    return join(this.reelsDir(sceneDir), 'background.json')
+  }
+
+  async getSceneBackground(sceneDir: string): Promise<ReelBackgroundSpec | null> {
+    try {
+      const raw = await readFile(this.backgroundFile(sceneDir), 'utf8')
+      const parsed = JSON.parse(raw) as unknown
+      return normalizeBackgroundSpec(parsed as Record<string, unknown>) ?? null
+    } catch {
+      return null
+    }
+  }
+
+  private async setSceneBackgroundUnlocked(
+    sceneDir: string,
+    bg: ReelBackgroundSpec | ReelBackgroundPreset | null,
+  ): Promise<ReelBackgroundSpec | null> {
+    const file = this.backgroundFile(sceneDir)
+    if (bg === null) {
+      await rm(file, { force: true }).catch(() => undefined)
+      return null
+    }
+    const norm = normalizeBackgroundSpec(bg)
+    if (!norm) {
+      throw new Error(`dsh-reel: invalid background spec ${JSON.stringify(bg)}`)
+    }
+    await mkdir(this.reelsDir(sceneDir), { recursive: true })
+    await atomicWriteFile(file, JSON.stringify(norm, null, 2))
+    return norm
+  }
+
+  async setSceneBackground(
+    sceneDir: string,
+    bg: ReelBackgroundSpec | ReelBackgroundPreset | null,
+  ): Promise<ReelBackgroundSpec | null> {
+    return this.withSceneLock(sceneDir, () => this.setSceneBackgroundUnlocked(sceneDir, bg))
+  }
+
+  async patchBackground(
+    sceneDir: string,
+    input: BackgroundPatchInput,
+  ): Promise<{ scope: 'reel' | 'scene'; reel: ReelSpec; sceneBackground: ReelBackgroundSpec | null }> {
+    return this.withSceneLock(sceneDir, async () => {
+      const scope = input.scope === 'scene' ? 'scene' : 'reel'
+      const reelName = assertValidReelName(input.reel ?? (await this.getActive(sceneDir)))
+      if (scope === 'scene') {
+        const sceneBg = await this.setSceneBackgroundUnlocked(sceneDir, input.background)
+        const current = await this.load(sceneDir, reelName)
+        // Clear any stale per-reel override on the active reel so the scene-wide choice takes effect immediately
+        if (current.background) {
+          delete current.background
+          const saved = await this.saveUnlocked(sceneDir, current)
+          return { scope, reel: saved, sceneBackground: sceneBg }
+        }
+        return { scope, reel: current, sceneBackground: sceneBg }
+      }
+      const current = await this.load(sceneDir, reelName)
+      if (input.background === null) {
+        delete current.background
+      } else {
+        const norm = normalizeBackgroundSpec(input.background)
+        if (!norm) {
+          throw new Error(`dsh-reel: invalid background spec ${JSON.stringify(input.background)}`)
+        }
+        current.background = norm
+      }
+      const saved = await this.saveUnlocked(sceneDir, current)
+      const sceneBg = await this.getSceneBackground(sceneDir)
+      return { scope, reel: saved, sceneBackground: sceneBg }
+    })
+  }
+
   async getActive(sceneDir: string): Promise<string> {
     try {
       const raw = await readFile(this.activeFile(sceneDir), 'utf8')
@@ -166,7 +252,7 @@ export class ReelStore {
     }
     const summaries: ReelSummary[] = []
     for (const file of files) {
-      if (!file.endsWith('.json') || file === 'active.json') continue
+      if (!file.endsWith('.json') || file === 'active.json' || file === 'background.json') continue
       const name = file.slice(0, -5)
       if (!REEL_NAME_RE.test(name)) continue
       try {
@@ -203,6 +289,7 @@ export class ReelStore {
         ...(typeof parsed.beatsPerBar === 'number' && parsed.beatsPerBar > 0 ? { beatsPerBar: parsed.beatsPerBar } : {}),
         ...(typeof parsed.jitterMm === 'number' && parsed.jitterMm > 0 ? { jitterMm: parsed.jitterMm } : {}),
         ...(typeof parsed.jitterDeg === 'number' && parsed.jitterDeg > 0 ? { jitterDeg: parsed.jitterDeg } : {}),
+        ...(normalizeBackgroundSpec(parsed.background) ? { background: normalizeBackgroundSpec(parsed.background)! } : {}),
         cues: Array.isArray(parsed.cues) ? parsed.cues : [],
         shots: Array.isArray(parsed.shots) ? parsed.shots : [],
         updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
@@ -236,6 +323,7 @@ export class ReelStore {
       ...(typeof spec.jitterDeg === 'number' && Number.isFinite(spec.jitterDeg) && spec.jitterDeg > 0
         ? { jitterDeg: Math.min(15, spec.jitterDeg) }
         : {}),
+      ...(normalizeBackgroundSpec(spec.background) ? { background: normalizeBackgroundSpec(spec.background)! } : {}),
       cues: Array.isArray(spec.cues) ? spec.cues : [],
       shots: Array.isArray(spec.shots) ? spec.shots : [],
       updatedAt: new Date().toISOString(),
@@ -295,6 +383,12 @@ export class ReelStore {
         if (input.jitterDeg <= 0) delete current.jitterDeg
         else current.jitterDeg = input.jitterDeg
       }
+      if (input.background === null) {
+        delete current.background
+      } else if (input.background !== undefined) {
+        const normBg = normalizeBackgroundSpec(input.background)
+        if (normBg) current.background = normBg
+      }
       const mode = input.mode ?? 'merge'
       if (mode === 'replace') {
         current.cues = Array.isArray(input.cues) ? [...input.cues] : []
@@ -347,6 +441,7 @@ export class ReelStore {
         ...(src.beatsPerBar ? { beatsPerBar: src.beatsPerBar } : {}),
         ...(src.jitterMm ? { jitterMm: src.jitterMm } : {}),
         ...(src.jitterDeg ? { jitterDeg: src.jitterDeg } : {}),
+        ...(src.background ? { background: structuredClone(src.background) } : {}),
         cues: includeCues ? src.cues.map((c) => structuredClone(c)) : dstExisting.cues,
         shots: includeShots ? src.shots.map((s) => structuredClone(s)) : dstExisting.shots,
         updatedAt: new Date().toISOString(),
@@ -363,6 +458,17 @@ export class ReelStore {
       const current = await this.load(sceneDir, reelName)
       if (typeof input.durationS === 'number' && Number.isFinite(input.durationS) && input.durationS > 0) {
         current.durationS = input.durationS
+      }
+      if (input.background !== undefined) {
+        if (input.backgroundScope === 'scene') {
+          await this.setSceneBackgroundUnlocked(sceneDir, input.background)
+          delete current.background
+        } else if (input.background === null) {
+          delete current.background
+        } else {
+          const normBg = normalizeBackgroundSpec(input.background)
+          if (normBg) current.background = normBg
+        }
       }
       const mode = input.mode ?? 'merge'
       if (mode === 'replace') {

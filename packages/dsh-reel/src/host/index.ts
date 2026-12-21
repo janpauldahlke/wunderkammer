@@ -11,15 +11,21 @@ import {
   PLUGIN_NAME,
   PLUGIN_VERSION,
   REEL_API_TOPICS,
+  REEL_BACKGROUND_PRESET_NAMES,
   type PreviewCameraOption,
+  type ReelBackgroundPreset,
+  type ReelBackgroundSpec,
   type ReelCue,
+  type ReelExportPreset,
   type ReelShot,
   type ReelSpec,
 } from '../core/index.ts'
 import { ReelService, type ReelServiceConfig, type SpruePeerLike } from './service.ts'
 
 export { ReelService } from './service.ts'
-export type { ReelRenderFn, ReelRenderReceipt, ReelServiceConfig, SpruePeerLike } from './service.ts'
+export { createFfmpegEncoder, encodeFrameSequence, probeFfmpeg, resolveFfmpegBin } from './ffmpeg.ts'
+export type { EncodeFramesInput, EncodeFramesResult, FfmpegHealth, VideoEncoder } from './ffmpeg.ts'
+export type { ExportReelInput, ReelRenderFn, ReelRenderReceipt, ReelServiceConfig, SpruePeerLike } from './service.ts'
 export const name = PLUGIN_NAME
 export const inject: string[] = []
 
@@ -354,7 +360,7 @@ function buildToolDefs(
     {
       name: 'reel_camera',
       description:
-        'Author subject-relative camera shots for Director Cut mode on a named reel. Specify subject (actor name, "__scene__", or [x,y,z] mm), move (static|establishing|orbit|dolly_in|dolly_out|crane_up|crane_down|track|flythrough), framing (extreme_wide|wide|medium|closeup|detail), angle (eye_level|low_hero|high_34|top_down|over_shoulder), azimuthDeg, elevationDeg, and lensMm.',
+        'Author subject-relative camera shots and optional World Skydome background for Director Cut mode on a named reel. Specify subject (actor name, "__scene__", or [x,y,z] mm), move, framing, angle, azimuthDeg, elevationDeg, lensMm, and optional background preset/spec (pure World skydome in Three.js & Blender — never scene geometry).',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -367,6 +373,20 @@ function buildToolDefs(
             type: 'array',
             items: { type: 'string' },
             description: 'Optional shot ids to remove when mode="merge".',
+          },
+          background: {
+            description:
+              'Optional World Skydome backdrop: preset string ("workshop_grid"|"golden_hour"|"daylight_sky"|"overcast_studio"|"twilight"|"night_stars"|"void_dark"), full { mode, showGrid?, sunElevationDeg?, sunAzimuthDeg?, turbidity?, topColor?, horizonColor?, bottomColor?, stars?, hdriPath?, rotationDeg?, strength? }, or null to clear override.',
+            oneOf: [
+              { type: 'string', enum: [...REEL_BACKGROUND_PRESET_NAMES] },
+              { type: 'object', additionalProperties: true },
+              { type: 'null' },
+            ],
+          },
+          backgroundScope: {
+            type: 'string',
+            enum: ['reel', 'scene'],
+            description: '"reel" (default) sets skydome on this reel only; "scene" sets the default skydome for all reels in the scene.',
           },
           shots: {
             type: 'array',
@@ -385,6 +405,13 @@ function buildToolDefs(
             scene: strOpt(args.scene),
             reel: strOpt(args.reel),
             durationS: numOpt(args.durationS),
+            background:
+              args.background === null
+                ? null
+                : typeof args.background === 'string' || (args.background && typeof args.background === 'object')
+                  ? (args.background as ReelBackgroundSpec | ReelBackgroundPreset)
+                  : undefined,
+            backgroundScope: args.backgroundScope === 'scene' ? 'scene' : 'reel',
             mode: args.mode === 'replace' ? 'replace' : 'merge',
             removeIds: Array.isArray(args.removeIds) ? (args.removeIds as string[]) : undefined,
             shots: Array.isArray(args.shots) ? (args.shots as ReelShot[]) : undefined,
@@ -558,6 +585,61 @@ function buildToolDefs(
           }
         }),
     },
+    {
+      name: 'reel_export',
+      description:
+        'Export a Director Cut MP4 video of a named reel via headless Blender EEVEE (including World Skydome) + FFmpeg H.264. Runs asynchronously: call with action="start" (default) to launch, action="status" to poll progress & get outPath/downloadUrl, or action="cancel" to stop.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['start', 'status', 'cancel'],
+            description: 'Export lifecycle action: "start" (default), "status", or "cancel".',
+          },
+          jobId: { type: 'string', description: 'Export job id for action="status" or action="cancel" (defaults to active/latest job).' },
+          scene: { type: 'string', description: 'Optional scene name (defaults to active scene).' },
+          reel: { type: 'string', description: 'Optional reel name (defaults to active reel).' },
+          preset: {
+            type: 'string',
+            enum: ['720p', '1080p', 'square'],
+            description: 'Resolution preset: "720p" (1280x720, default), "1080p" (1920x1080), or "square" (720x720).',
+          },
+          fps: { type: 'integer', description: 'Frames per second (6..60; defaults to reel.stepFps or 24).' },
+          camera: {
+            type: 'string',
+            enum: ['director', 'auto'],
+            description: 'Camera mode: "director" (default when shots exist) or "auto".',
+          },
+          crf: { type: 'integer', description: 'H.264 CRF quality (14..32, lower=sharper, default 18).' },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: renderJson,
+      },
+      execute: (args: Json) =>
+        wrap(async () => {
+          const action = args.action === 'status' || args.action === 'cancel' ? args.action : 'start'
+          if (action === 'status') {
+            return service.getExportStatus(strOpt(args.jobId))
+          }
+          if (action === 'cancel') {
+            return service.cancelExport(strOpt(args.jobId))
+          }
+          const preset =
+            args.preset === '1080p' || args.preset === 'square' ? (args.preset as ReelExportPreset) : '720p'
+          return service.startExport({
+            scene: strOpt(args.scene),
+            reel: strOpt(args.reel),
+            preset,
+            fps: numOpt(args.fps),
+            camera: cameraOpt(args.camera),
+            crf: numOpt(args.crf),
+          })
+        }),
+    },
   ]
 }
 
@@ -571,6 +653,12 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
     storeDir,
     ...(typeof rawConfig?.pythonBin === 'string' && rawConfig.pythonBin.trim()
       ? { pythonBin: rawConfig.pythonBin.trim() }
+      : {}),
+    ...(typeof rawConfig?.ffmpegBin === 'string' && rawConfig.ffmpegBin.trim()
+      ? { ffmpegBin: rawConfig.ffmpegBin.trim() }
+      : {}),
+    ...(rawConfig?.videoEncoder && typeof rawConfig.videoEncoder === 'object'
+      ? { videoEncoder: rawConfig.videoEncoder as ReelServiceConfig['videoEncoder'] }
       : {}),
     ...(typeof rawConfig?.renderScriptPath === 'string' && rawConfig.renderScriptPath.trim()
       ? { renderScriptPath: rawConfig.renderScriptPath.trim() }
@@ -799,9 +887,42 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
                 scene: strOpt(body.scene),
                 reel: strOpt(body.reel),
                 durationS: numOpt(body.durationS),
+                background:
+                  body.background === null
+                    ? null
+                    : typeof body.background === 'string' || (body.background && typeof body.background === 'object')
+                      ? (body.background as ReelBackgroundSpec | ReelBackgroundPreset)
+                      : undefined,
+                backgroundScope: body.backgroundScope === 'scene' ? 'scene' : 'reel',
                 mode: body.mode === 'replace' ? 'replace' : 'merge',
                 removeIds: Array.isArray(body.removeIds) ? (body.removeIds as string[]) : undefined,
                 shots: Array.isArray(body.shots) ? (body.shots as ReelShot[]) : undefined,
+              })
+              sendJson(res, 200, out)
+            } catch (err) {
+              sendJson(res, 400, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/background',
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req)
+              const rawBg =
+                body.background === null
+                  ? null
+                  : typeof body.background === 'string' || (body.background && typeof body.background === 'object')
+                    ? (body.background as ReelBackgroundSpec | ReelBackgroundPreset)
+                    : undefined
+              if (rawBg === undefined) {
+                return sendJson(res, 400, { ok: false, error: 'missing background preset or spec' })
+              }
+              const out = await service.setBackground({
+                scene: strOpt(body.scene),
+                reel: strOpt(body.reel),
+                background: rawBg,
+                scope: body.scope === 'scene' ? 'scene' : 'reel',
               })
               sendJson(res, 200, out)
             } catch (err) {
@@ -856,6 +977,73 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
                 focus: strOpt(body.focus),
               })
               sendJson(res, out.ok ? 200 : 400, out)
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/export',
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req)
+              const preset =
+                body.preset === '1080p' || body.preset === 'square' ? (body.preset as ReelExportPreset) : '720p'
+              const out = await service.startExport({
+                scene: strOpt(body.scene),
+                reel: strOpt(body.reel),
+                preset,
+                width: numOpt(body.width),
+                height: numOpt(body.height),
+                fps: numOpt(body.fps),
+                camera: cameraOpt(body.camera),
+                crf: numOpt(body.crf),
+              })
+              sendJson(res, out.ok ? 202 : 400, out)
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/export/status',
+          handler: async (req, res) => {
+            try {
+              const q = queryParams(req)
+              const out = await service.getExportStatus(q.get('id') ?? undefined)
+              sendJson(res, out.ok ? 200 : 404, out)
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/export/cancel',
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req)
+              const out = service.cancelExport(strOpt(body.id))
+              sendJson(res, out.ok ? 200 : 400, out)
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/export/download',
+          handler: async (req, res) => {
+            try {
+              const q = queryParams(req)
+              const id = q.get('id')?.trim()
+              if (!id) return sendJson(res, 400, { ok: false, error: 'missing export job id' })
+              const file = await service.readExportFile(id)
+              if (!file) return sendJson(res, 404, { ok: false, error: 'export MP4 not found or not finished yet' })
+              res.statusCode = 200
+              res.setHeader('cache-control', 'no-store')
+              res.setHeader('content-type', 'video/mp4')
+              res.setHeader('content-disposition', `attachment; filename="${file.filename.replace(/"/g, '')}"`)
+              res.setHeader('content-length', file.bytes.byteLength)
+              res.end(file.bytes)
             } catch (err) {
               sendJson(res, 500, { ok: false, error: msg(err) })
             }

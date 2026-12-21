@@ -11,10 +11,13 @@ import {
   nz,
   round1,
   type BboxMm,
+  type ReelBackgroundSpec,
+  type ReelExportPreset,
   type ReelPilotVerdict,
   type ReelSpec,
   type Vec3,
 } from '../shared/types.ts'
+import { resolveBackgroundSpec } from './background.ts'
 import type { ParsedGlbHierarchy } from './cast.ts'
 import { evaluateCameraAt, lensMmToFovDeg } from './camera.ts'
 import { evaluateReelAt, type Mat4 } from './kinematics.ts'
@@ -54,6 +57,11 @@ export interface ReelRenderPlan {
   reel: string
   durationS: number
   size: number
+  width?: number
+  height?: number
+  zeroPad?: boolean
+  skipContactSheet?: boolean
+  background?: ReelBackgroundSpec
   frames: PlannedFrame[]
 }
 
@@ -120,6 +128,7 @@ export function buildReelRenderPlan(
     times?: number[]
     camera?: PreviewCameraOption
     size?: number
+    background?: ReelBackgroundSpec | null
   },
 ): ReelRenderPlan {
   const times = resolvePreviewTimes(spec.durationS, opts?.times)
@@ -227,12 +236,152 @@ export function buildReelRenderPlan(
     }
   })
 
+  const background = resolveBackgroundSpec(spec.background, opts?.background)
+
   return {
     scene,
     reel: spec.name,
     durationS: spec.durationS,
     size,
+    background,
     frames,
+  }
+}
+
+export const REEL_EXPORT_PRESETS: Readonly<Record<ReelExportPreset, { width: number; height: number }>> = {
+  '720p': { width: 1280, height: 720 },
+  '1080p': { width: 1920, height: 1080 },
+  square: { width: 720, height: 720 },
+}
+
+export interface BuildExportPlanOptions {
+  preset?: ReelExportPreset
+  width?: number
+  height?: number
+  fps?: number
+  camera?: PreviewCameraOption
+  background?: ReelBackgroundSpec | null
+}
+
+/**
+ * Compile a full-sequence Director's Cut render plan for headless Blender + FFmpeg MP4 export.
+ */
+export function buildReelExportPlan(
+  scene: string,
+  spec: ReelSpec,
+  hierarchy: ParsedGlbHierarchy,
+  opts?: BuildExportPlanOptions,
+): { plan: ReelRenderPlan; fps: number; width: number; height: number; preset: ReelExportPreset } {
+  const preset: ReelExportPreset =
+    opts?.preset === '1080p' || opts?.preset === 'square' ? opts.preset : '720p'
+  const baseDims = REEL_EXPORT_PRESETS[preset]
+  const width = Math.max(256, Math.min(3840, Math.round((opts?.width ?? baseDims.width) / 2) * 2))
+  const height = Math.max(256, Math.min(2160, Math.round((opts?.height ?? baseDims.height) / 2) * 2))
+  const defaultFps =
+    typeof spec.stepFps === 'number' && Number.isFinite(spec.stepFps) && spec.stepFps > 0
+      ? spec.stepFps
+      : 24
+  const fps = Math.max(6, Math.min(60, Math.round(opts?.fps ?? defaultFps)))
+  const durationS = Math.max(0.1, spec.durationS)
+  const totalFrames = Math.max(1, Math.min(3600, Math.round(durationS * fps)))
+  const cameraMode = opts?.camera ?? (spec.shots.some((s) => !s.muted) ? 'director' : 'auto')
+  const background = resolveBackgroundSpec(spec.background, opts?.background)
+
+  const frames: PlannedFrame[] = []
+  for (let i = 0; i < totalFrames; i++) {
+    const tS = Math.min(durationS, i / fps)
+    const frame = evaluateReelAt(spec, hierarchy, tS)
+    const transforms: Record<string, Mat4> = {}
+    const hiddenSet = new Set<string>()
+    for (const [path, pose] of frame.actors) {
+      if (!pose.visible) {
+        hiddenSet.add(path)
+        const node = hierarchy.byName.get(path)
+        if (node) hiddenSet.add(node.nodeName)
+      }
+      if (!pose.moved) continue
+      transforms[path] = pose.worldMatrix
+      const node = hierarchy.byName.get(path)
+      if (node && !(node.nodeName in transforms)) {
+        transforms[node.nodeName] = pose.worldMatrix
+      }
+    }
+
+    const lights: Record<string, { intensityScale: number; colorHex: string | null }> = {}
+    for (const [name, lp] of frame.lights) {
+      lights[name] = { intensityScale: lp.intensityScale, colorHex: lp.colorHex }
+    }
+
+    let cam: PlannedFrame['camera']
+    if (cameraMode === 'director' && spec.shots.some((s) => !s.muted)) {
+      const cp = evaluateCameraAt(spec, hierarchy, frame, tS)
+      cam = {
+        eyeMm: cp.eyeMm,
+        targetMm: cp.targetMm,
+        lensMm: cp.lensMm,
+        fovDeg: cp.fovDeg,
+        shotId: cp.shotId,
+      }
+    } else {
+      const ov = typeof cameraMode === 'object' && cameraMode !== null ? cameraMode : {}
+      const fallbackBox: BboxMm = hierarchy.totalBboxMm ?? { min: [-500, -500, 0], max: [500, 500, 1000] }
+      const targetMm: Vec3 = Array.isArray(ov.subject) && ov.subject.length === 3
+        ? [nz(ov.subject[0]), nz(ov.subject[1]), nz(ov.subject[2])]
+        : [
+            nz((fallbackBox.min[0] + fallbackBox.max[0]) / 2),
+            nz((fallbackBox.min[1] + fallbackBox.max[1]) / 2),
+            nz((fallbackBox.min[2] + fallbackBox.max[2]) / 2),
+          ]
+      const diag = Math.max(
+        100,
+        Math.hypot(
+          fallbackBox.max[0] - fallbackBox.min[0],
+          fallbackBox.max[1] - fallbackBox.min[1],
+          fallbackBox.max[2] - fallbackBox.min[2],
+        ),
+      )
+      const lensMm = ov.lensMm ?? 38
+      const fovDeg = lensMmToFovDeg(lensMm)
+      const halfFov = (fovDeg * Math.PI) / 360
+      const dist = (0.5 * diag * (ov.framingFactor ?? 0.92)) / Math.max(0.1, Math.sin(halfFov))
+      cam = {
+        eyeMm: sphericalEye(targetMm, dist, ov.azimuthDeg ?? 40, ov.elevationDeg ?? 20),
+        targetMm,
+        lensMm,
+        fovDeg,
+        shotId: null,
+      }
+    }
+
+    frames.push({
+      index: i,
+      tS: frame.tS,
+      tickIndex: frame.tickIndex,
+      label: `f${i}`,
+      transforms,
+      hidden: [...hiddenSet],
+      lights,
+      camera: cam,
+    })
+  }
+
+  return {
+    plan: {
+      scene,
+      reel: spec.name,
+      durationS,
+      size: Math.min(width, height),
+      width,
+      height,
+      zeroPad: true,
+      skipContactSheet: true,
+      background,
+      frames,
+    },
+    fps,
+    width,
+    height,
+    preset,
   }
 }
 
