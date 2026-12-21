@@ -55,6 +55,27 @@ interface KitboxAsset {
 
 type StudioMode = 'plan' | 'build' | 'review'
 
+interface WrightHorizon {
+  sessionId: string
+  rev: number
+  phase: string
+  linkedScene: string | null
+  inFlight: { id: string; summary: string; gate: 'auto' | 'dailies'; since: string } | null
+  next: Array<{ id: string; summary: string; gate: 'auto' | 'dailies' }>
+  awaitingHuman: { beatId: string; summary: string; receipt?: string; since: string } | null
+  blocked: { reason: string; since: string } | null
+}
+
+interface WrightSceneResume {
+  sceneId: string
+  lastSessionId: string
+  phase: string
+  inFlightSummary: string | null
+  nextCount: number
+  pendingCount: number
+  awaitingHuman: boolean
+}
+
 interface WrightState {
   brief: {
     mode: StudioMode
@@ -63,7 +84,10 @@ interface WrightState {
     scale?: string
   }
   activeScene?: string | null
+  activeSessionId?: string | null
   compass?: string
+  horizon?: WrightHorizon | null
+  sceneResume?: WrightSceneResume | null
 }
 
 interface SprueState {
@@ -132,6 +156,35 @@ const inputStyle: React.CSSProperties = {
 
 const LAYOUT_RATIOS = [0.7, 0.5, 1.0] as const
 const LAYOUT_LABELS = ['70/30', '50/50', 'Full'] as const
+const SPRUE_UI_PREFS_KEY = 'wunderkammer.sprue.ui.v1'
+
+interface SprueUiPrefs {
+  layoutIdx?: number
+  infoTab?: InfoTab
+  wireframe?: boolean
+  lightMode?: ViewerLightingMode
+  shadows?: boolean
+  exposureEv?: number
+}
+
+function loadSprueUiPrefs(): SprueUiPrefs {
+  try {
+    const raw = globalThis.localStorage?.getItem(SPRUE_UI_PREFS_KEY)
+    if (!raw) return {}
+    const p = JSON.parse(raw) as SprueUiPrefs
+    return p && typeof p === 'object' ? p : {}
+  } catch {
+    return {}
+  }
+}
+
+function saveSprueUiPrefs(prefs: SprueUiPrefs): void {
+  try {
+    globalThis.localStorage?.setItem(SPRUE_UI_PREFS_KEY, JSON.stringify(prefs))
+  } catch {
+    /* ignore storage quota / private mode errors */
+  }
+}
 
 // ------------------------------------------------------- composer insert
 
@@ -184,22 +237,50 @@ export function SpruePane(): React.JSX.Element {
   const [kitboxAssets, setKitboxAssets] = useState<KitboxAsset[] | null>(null)
   const [kitboxFilter, setKitboxFilter] = useState('')
   const [wright, setWright] = useState<WrightState | null>(null)
-  const [infoTab, setInfoTab] = useState<InfoTab>('parts')
+  const initialPrefs = useRef<SprueUiPrefs | null>(null)
+  if (initialPrefs.current === null) initialPrefs.current = loadSprueUiPrefs()
+  const [infoTab, setInfoTab] = useState<InfoTab>(
+    initialPrefs.current.infoTab === 'parts' ||
+      initialPrefs.current.infoTab === 'history' ||
+      initialPrefs.current.infoTab === 'kitbox'
+      ? initialPrefs.current.infoTab
+      : 'parts',
+  )
   const [busy, setBusy] = useState<Busy>(null)
   const [status, setStatus] = useState<string>('')
   const [error, setError] = useState<string | null>(null)
   const [prompt, setPrompt] = useState('')
-  const [wireframe, setWireframe] = useState(false)
-  const [lightMode, setLightMode] = useState<ViewerLightingMode>('auto')
-  const [shadows, setShadows] = useState(true)
-  const [exposureEv, setExposureEv] = useState(0)
+  const [wireframe, setWireframe] = useState(Boolean(initialPrefs.current.wireframe))
+  const [lightMode, setLightMode] = useState<ViewerLightingMode>(
+    initialPrefs.current.lightMode === 'auto' ||
+      initialPrefs.current.lightMode === 'scene' ||
+      initialPrefs.current.lightMode === 'studio'
+      ? initialPrefs.current.lightMode
+      : 'auto',
+  )
+  const [shadows, setShadows] = useState(
+    typeof initialPrefs.current.shadows === 'boolean' ? initialPrefs.current.shadows : true,
+  )
+  const [exposureEv, setExposureEv] = useState(
+    typeof initialPrefs.current.exposureEv === 'number' && Number.isFinite(initialPrefs.current.exposureEv)
+      ? Math.max(-2, Math.min(2, initialPrefs.current.exposureEv))
+      : 0,
+  )
   // Mirror wireframe into a ref so refreshGlb/poll keep stable identities —
   // toggling wireframe must not tear down and restart the poll interval.
   const wireframeRef = useRef(wireframe)
   useEffect(() => {
     wireframeRef.current = wireframe
   }, [wireframe])
-  const [layoutIdx, setLayoutIdx] = useState(0)
+  const [layoutIdx, setLayoutIdx] = useState(() => {
+    const idx = initialPrefs.current?.layoutIdx
+    return typeof idx === 'number' && idx >= 0 && idx < LAYOUT_RATIOS.length ? idx : 0
+  })
+
+  // Persist editor UI settings across tab switches & reloads
+  useEffect(() => {
+    saveSprueUiPrefs({ layoutIdx, infoTab, wireframe, lightMode, shadows, exposureEv })
+  }, [layoutIdx, infoTab, wireframe, lightMode, shadows, exposureEv])
   // Local Selection Pill (no auto-spam into main DSH chat composer).
   // Users send a ref to chat explicitly via the [→ Chat] button, or edit the
   // selected part inline via Sprue's own prompt bar (M7 contextPart).
@@ -219,6 +300,9 @@ export function SpruePane(): React.JSX.Element {
       setSelected(ref ? { partName: pick.partName, ref } : null)
     })
     viewerRef.current = viewer
+    viewer.setLightingMode(lightMode)
+    viewer.setShadows(shadows)
+    viewer.setExposureEv(exposureEv)
     return () => {
       viewerRef.current = null
       viewer.dispose()
@@ -301,9 +385,30 @@ export function SpruePane(): React.JSX.Element {
     const onWake = () => {
       if (!document.hidden) void poll()
     }
+    const snapTimer = window.setInterval(async () => {
+      const viewer = viewerRef.current
+      if (!viewer || !lastSigRef.current || (typeof document !== 'undefined' && document.hidden)) return
+      try {
+        const res = await fetch('/api/sprue/snapshot/pending', { cache: 'no-store' })
+        if (!res.ok) return
+        const data = (await res.json()) as { pending?: { id: string; scene: string; size?: number } | null }
+        if (!data.pending || !lastSigRef.current.startsWith(`${data.pending.scene}:`)) return
+        const image = viewer.renderContactSheet(data.pending.size ?? 448)
+        if (image) {
+          await fetch('/api/sprue/snapshot/submit', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ id: data.pending.id, image }),
+          })
+        }
+      } catch {
+        /* non-fatal */
+      }
+    }, 600)
     document.addEventListener('visibilitychange', onWake)
     window.addEventListener('focus', onWake)
     return () => {
+      window.clearInterval(snapTimer)
       document.removeEventListener('visibilitychange', onWake)
       window.removeEventListener('focus', onWake)
     }
@@ -508,9 +613,24 @@ export function SpruePane(): React.JSX.Element {
     try {
       const res = await fetch('/api/wright/state', { cache: 'no-store' })
       if (!res.ok) return
-      const data = (await res.json()) as { ok?: boolean; brief?: WrightState['brief']; activeScene?: string | null; compass?: string }
+      const data = (await res.json()) as {
+        ok?: boolean
+        brief?: WrightState['brief']
+        activeScene?: string | null
+        activeSessionId?: string | null
+        compass?: string
+        horizon?: WrightHorizon | null
+        sceneResume?: WrightSceneResume | null
+      }
       if (data.ok && data.brief) {
-        const next: WrightState = { brief: data.brief, activeScene: data.activeScene ?? null, compass: data.compass }
+        const next: WrightState = {
+          brief: data.brief,
+          activeScene: data.activeScene ?? null,
+          activeSessionId: data.activeSessionId ?? null,
+          compass: data.compass,
+          horizon: data.horizon ?? null,
+          sceneResume: data.sceneResume ?? null,
+        }
         setWright((prev) => (prev !== null && JSON.stringify(prev) === JSON.stringify(next) ? prev : next))
       }
     } catch {
@@ -603,7 +723,12 @@ export function SpruePane(): React.JSX.Element {
         if (data.ok === false) {
           setError(data.error ?? 'failed to update posture')
         } else if (data.brief) {
-          setWright({ brief: data.brief, activeScene: data.activeScene ?? null, compass: data.compass })
+          setWright((prev) => ({
+            ...prev,
+            brief: data.brief!,
+            activeScene: data.activeScene ?? null,
+            compass: data.compass,
+          }))
           setStatus(`posture: ${data.brief.mode}${data.brief.lockedBy === 'human' ? ' (pinned)' : ' (auto)'}`)
         }
       } catch (err) {
@@ -613,6 +738,36 @@ export function SpruePane(): React.JSX.Element {
       }
     },
     [],
+  )
+
+  const doHorizonAction = useCallback(
+    async (action: 'approve' | 'resume') => {
+      setBusy('wright')
+      setError(null)
+      try {
+        const path = action === 'approve' ? '/api/wright/horizon/approve' : '/api/wright/horizon/resume'
+        const res = await fetch(path, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: wright?.activeSessionId ?? undefined,
+            scene: wright?.sceneResume?.sceneId ?? state?.activeScene ?? undefined,
+          }),
+        })
+        const data = (await res.json()) as { ok?: boolean; error?: string }
+        if (data.ok === false) {
+          setError(data.error ?? `horizon ${action} failed`)
+        } else {
+          setStatus(action === 'approve' ? 'dailies gate approved' : 'resumed scene horizon into active chat')
+          await fetchWright()
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err))
+      } finally {
+        setBusy(null)
+      }
+    },
+    [fetchWright, state?.activeScene, wright?.activeSessionId, wright?.sceneResume?.sceneId],
   )
 
   const doSceneAction = useCallback(
@@ -857,6 +1012,88 @@ export function SpruePane(): React.JSX.Element {
           </div>
         )}
       </div>
+
+      {/* Compact Production Horizon Strip (shown only when chat has active horizon or scene has resumable beats) */}
+      {(wright?.horizon || wright?.sceneResume) && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            padding: '4px 8px',
+            borderBottom: C.border,
+            background: wright.horizon?.awaitingHuman
+              ? 'rgba(212, 161, 76, 0.14)'
+              : wright.horizon?.blocked
+                ? 'rgba(220, 80, 80, 0.12)'
+                : 'transparent',
+            fontSize: 11,
+            flexWrap: 'wrap',
+          }}
+        >
+          {wright.horizon ? (
+            <>
+              {wright.horizon.phase && (
+                <span style={{ fontWeight: 600, opacity: 0.85 }}>{wright.horizon.phase}</span>
+              )}
+              {wright.horizon.awaitingHuman ? (
+                <span>⏸ Dailies: {wright.horizon.awaitingHuman.summary}</span>
+              ) : wright.horizon.blocked ? (
+                <span>⛔ Blocked: {wright.horizon.blocked.reason}</span>
+              ) : wright.horizon.inFlight ? (
+                <span>
+                  ▶ [{wright.horizon.inFlight.gate}] {wright.horizon.inFlight.summary}
+                </span>
+              ) : (
+                <span style={{ color: C.textSecondary }}>
+                  Horizon idle{wright.horizon.next.length > 0 ? ` · ${wright.horizon.next.length} queued` : ''}
+                </span>
+              )}
+              {wright.horizon.next.length > 0 && wright.horizon.inFlight && (
+                <span style={{ color: C.textSecondary }}>
+                  · Next: {wright.horizon.next.length}
+                </span>
+              )}
+              {wright.horizon.linkedScene && state?.activeScene && wright.horizon.linkedScene !== state.activeScene && (
+                <span
+                  style={{ color: C.textSecondary, fontSize: 10 }}
+                  title={`Horizon linked to "${wright.horizon.linkedScene}" while stage shows "${state.activeScene}"`}
+                >
+                  (horizon: {wright.horizon.linkedScene})
+                </span>
+              )}
+              {wright.horizon.awaitingHuman && (
+                <button
+                  style={{ ...btnStyle, marginLeft: 'auto', fontSize: 10, padding: '2px 7px' }}
+                  disabled={busy !== null}
+                  onClick={() => void doHorizonAction('approve')}
+                  title="Approve this dailies beat so the agent may proceed to the next beat"
+                >
+                  ✓ Approve Dailies
+                </button>
+              )}
+            </>
+          ) : (
+            wright.sceneResume && (
+              <>
+                <span style={{ color: C.textSecondary }}>
+                  Resume "{wright.sceneResume.sceneId}" horizon ({wright.sceneResume.pendingCount} beat
+                  {wright.sceneResume.pendingCount === 1 ? '' : 's'}
+                  {wright.sceneResume.awaitingHuman ? ' · dailies' : ''})?
+                </span>
+                <button
+                  style={{ ...btnStyle, marginLeft: 'auto', fontSize: 10, padding: '2px 7px' }}
+                  disabled={busy !== null}
+                  onClick={() => void doHorizonAction('resume')}
+                  title="Adopt unfinished beats from this scene's last chat into the active chat"
+                >
+                  Resume
+                </button>
+              </>
+            )
+          )}
+        </div>
+      )}
 
       {/* Escalating Compression Advisory Strip (never auto-runs; user can compress in 1 click or mute to finish slowly) */}
       {state?.compressionAdvisory && state.compressionAdvisory.tier !== 'none' && (

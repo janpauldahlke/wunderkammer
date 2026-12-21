@@ -10,8 +10,17 @@
  * - 1-click Human-in-the-Loop pins (`📌 Pin @t` + `📷 Angle`) straight to chat composer / clipboard
  * - Live browser WebGL snapshot relay (<300 ms, 0 bytes disk growth) for `reel_preview`
  */
+import { REEL_BACKGROUND_PRESETS, REEL_BACKGROUND_PRESET_LIST, resolveBackgroundSpec } from '../core/background.ts'
 import { resolveShotWindow } from '../core/camera.ts'
-import { round1, type CameraMode, type ReelCheckReport, type ReelStatePayload } from '../shared/types.ts'
+import {
+  round1,
+  type CameraMode,
+  type ReelBackgroundPreset,
+  type ReelBackgroundSpec,
+  type ReelCheckReport,
+  type ReelExportJob,
+  type ReelStatePayload,
+} from '../shared/types.ts'
 import { ReelStage } from './stage.ts'
 
 function sendTextToComposerOrClipboard(text: string): 'composer' | 'clipboard' {
@@ -85,6 +94,13 @@ function mountStandalonePlayer(): void {
         <button id="wk-comp-mute" style="padding:2px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">Mute (finish slow)</button>
       </div>
 
+      <!-- Optional Production Horizon Strip (shown only when active chat has horizon or scene has resumable beats) -->
+      <div id="wk-horizon-bar" style="display:none;align-items:center;gap:8px;padding:4px 10px;background:#191c22;border-bottom:1px solid #2b303c;font-size:11px;">
+        <span id="wk-horizon-text" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
+        <button id="wk-horizon-approve" style="display:none;margin-left:auto;padding:2px 8px;border-radius:4px;border:1px solid #d4a14c;background:rgba(212,161,76,0.22);color:#d4a14c;cursor:pointer;font-size:11px;font-weight:600;">✓ Approve Dailies</button>
+        <button id="wk-horizon-resume" style="display:none;margin-left:auto;padding:2px 8px;border-radius:4px;border:1px solid #5ea3d0;background:rgba(94,163,208,0.16);color:#9ed0f0;cursor:pointer;font-size:11px;font-weight:600;">Resume Horizon</button>
+      </div>
+
       <!-- Main Body: 3D Stage + Optional Structured Logic Sidebar -->
       <div style="display:flex;flex:1 1 0;min-height:0;overflow:hidden;">
         <div id="wk-stage" style="position:relative;flex:1 1 0;min-width:0;min-height:0;">
@@ -110,7 +126,14 @@ function mountStandalonePlayer(): void {
           <span id="wk-time" style="font-variant-numeric:tabular-nums;min-width:86px;text-align:right;">0.0s / 12.0s</span>
           <button id="wk-loop" style="padding:3px 8px;border-radius:4px;border:1px solid #d4a14c;background:rgba(212,161,76,0.2);color:#d4a14c;cursor:pointer;font-size:11px;">Loop</button>
           <button id="wk-tick" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;" title="Toggle Stop-Motion tick">🎞 Smooth</button>
+          <select id="wk-bg" title="World Skydome backdrop (all reels in scene; Three.js & Blender World)" style="background:#14171c;color:#e8e2d5;border:1px solid #343946;border-radius:4px;padding:3px 6px;font-size:11px;cursor:pointer;"></select>
+          <button id="wk-grid" title="Toggle floor matrix grid" style="padding:3px 7px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">▦</button>
+          <input id="wk-bg-file" type="file" accept=".png,.jpg,.jpeg,.webp,.hdr" style="display:none;" />
+          <button id="wk-bg-upload" title="Upload 360° equirectangular panorama (.png/.jpg/.webp/.hdr)" style="padding:3px 7px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">🖼 360°</button>
           <button id="wk-check" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">Check</button>
+          <button id="wk-rec" title="Instant 1× real-time GPU WebGL recording (.webm)" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">⚡ Rec</button>
+          <button id="wk-export" title="Export Director Cut MP4 (720p fast Blender EEVEE + Skydome + FFmpeg)" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">🎬 MP4</button>
+          <a id="wk-export-dl" style="display:none;padding:3px 8px;border-radius:4px;border:1px solid #d4a14c;background:rgba(212,161,76,0.2);color:#d4a14c;text-decoration:none;font-size:11px;font-weight:600;">⬇ MP4</a>
           <button id="wk-reset" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">Reset</button>
         </div>
       </div>
@@ -132,6 +155,12 @@ function mountStandalonePlayer(): void {
   const compText = document.getElementById('wk-comp-text')!
   const compApplyBtn = document.getElementById('wk-comp-apply') as HTMLButtonElement
   const compMuteBtn = document.getElementById('wk-comp-mute') as HTMLButtonElement
+  const horizonBar = document.getElementById('wk-horizon-bar')!
+  const horizonText = document.getElementById('wk-horizon-text')!
+  const horizonApproveBtn = document.getElementById('wk-horizon-approve') as HTMLButtonElement
+  const horizonResumeBtn = document.getElementById('wk-horizon-resume') as HTMLButtonElement
+  let lastWrightSessionId: string | null = null
+  let lastWrightResumeScene: string | null = null
   const drawerEl = document.getElementById('wk-drawer')!
   const drawerBody = document.getElementById('wk-drawer-body')!
   const structBtn = document.getElementById('wk-struct-btn') as HTMLButtonElement
@@ -145,7 +174,14 @@ function mountStandalonePlayer(): void {
   const timeEl = document.getElementById('wk-time')!
   const loopBtn = document.getElementById('wk-loop') as HTMLButtonElement
   const tickBtn = document.getElementById('wk-tick') as HTMLButtonElement
+  const bgSel = document.getElementById('wk-bg') as HTMLSelectElement
+  const gridBtn = document.getElementById('wk-grid') as HTMLButtonElement
+  const bgFileEl = document.getElementById('wk-bg-file') as HTMLInputElement
+  const bgUploadBtn = document.getElementById('wk-bg-upload') as HTMLButtonElement
   const checkBtn = document.getElementById('wk-check') as HTMLButtonElement
+  const recBtn = document.getElementById('wk-rec') as HTMLButtonElement
+  const exportBtn = document.getElementById('wk-export') as HTMLButtonElement
+  const exportDlLink = document.getElementById('wk-export-dl') as HTMLAnchorElement
   const resetBtn = document.getElementById('wk-reset') as HTMLButtonElement
   const freeBtn = document.getElementById('wk-free') as HTMLButtonElement
   const dirBtn = document.getElementById('wk-director') as HTMLButtonElement
@@ -423,6 +459,49 @@ function mountStandalonePlayer(): void {
     showToast('Muted slow-scene reminders for this scene')
   }
 
+  horizonApproveBtn.onclick = async () => {
+    horizonApproveBtn.disabled = true
+    try {
+      const res = await fetch('/api/wright/horizon/approve', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId: lastWrightSessionId ?? undefined }),
+      })
+      const data = (await res.json()) as { ok?: boolean; error?: string }
+      if (data.ok) {
+        showToast('Dailies gate approved')
+        void poll()
+      } else {
+        showToast(data.error ?? 'Approve failed')
+      }
+    } finally {
+      horizonApproveBtn.disabled = false
+    }
+  }
+
+  horizonResumeBtn.onclick = async () => {
+    horizonResumeBtn.disabled = true
+    try {
+      const res = await fetch('/api/wright/horizon/resume', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: lastWrightSessionId ?? undefined,
+          scene: lastWrightResumeScene ?? lastPayload?.scene ?? undefined,
+        }),
+      })
+      const data = (await res.json()) as { ok?: boolean; error?: string }
+      if (data.ok) {
+        showToast('Resumed scene horizon into active chat')
+        void poll()
+      } else {
+        showToast(data.error ?? 'Resume failed')
+      }
+    } finally {
+      horizonResumeBtn.disabled = false
+    }
+  }
+
   playBtn.onclick = () => stage.setPlaying(!playing)
   scrubEl.oninput = () => stage.seek(Number(scrubEl.value))
   loopBtn.onclick = () => {
@@ -464,6 +543,205 @@ function mountStandalonePlayer(): void {
   resetBtn.onclick = () => stage.resetView()
   freeBtn.onclick = () => stage.setCameraMode('free')
   dirBtn.onclick = () => stage.setCameraMode('director')
+
+  bgSel.innerHTML = REEL_BACKGROUND_PRESET_LIST.map((p) => `<option value="${p.id}">☀ ${p.shortLabel}</option>`).join('')
+  let currentBg: ReelBackgroundSpec = { ...REEL_BACKGROUND_PRESETS.workshop_grid }
+  const paintBgControls = (bg: ReelBackgroundSpec) => {
+    currentBg = bg
+    const presetVal = bg.preset ?? (bg.mode === 'grid' ? 'workshop_grid' : '')
+    if (presetVal && [...bgSel.options].some((o) => o.value === presetVal)) {
+      bgSel.value = presetVal
+    }
+    const on = Boolean(bg.showGrid)
+    gridBtn.style.borderColor = on ? '#d4a14c' : '#343946'
+    gridBtn.style.background = on ? 'rgba(212,161,76,0.2)' : 'transparent'
+    gridBtn.style.color = on ? '#d4a14c' : '#e8e2d5'
+  }
+  const persistBg = async (nextBg: ReelBackgroundSpec) => {
+    stage.setBackground(nextBg)
+    paintBgControls(nextBg)
+    if (!lastPayload) return
+    try {
+      await fetch('/api/reel/background', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ scene: lastPayload.scene, reel: lastPayload.activeReel, background: nextBg, scope: 'scene' }),
+      })
+      showToast(`Skydome: ${nextBg.preset ?? nextBg.mode}`)
+    } catch {
+      /* ignore transient error */
+    }
+  }
+  bgSel.onchange = () => {
+    const base = REEL_BACKGROUND_PRESETS[bgSel.value as ReelBackgroundPreset]
+    if (base) void persistBg({ ...base })
+  }
+  gridBtn.onclick = () => {
+    void persistBg({ ...currentBg, showGrid: !currentBg.showGrid })
+  }
+  bgUploadBtn.onclick = () => bgFileEl.click()
+  bgFileEl.onchange = async () => {
+    const file = bgFileEl.files?.[0]
+    bgFileEl.value = ''
+    if (!file || !lastPayload) return
+    showToast(`Uploading 360° skydome (${file.name})…`)
+    try {
+      const buf = await file.arrayBuffer()
+      const bytes = new Uint8Array(buf)
+      let bin = ''
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+      }
+      const res = await fetch('/api/reel/background/upload', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          scene: lastPayload.scene,
+          reel: lastPayload.activeReel,
+          scope: 'scene',
+          filename: file.name,
+          dataBase64: btoa(bin),
+        }),
+      })
+      const data = (await res.json()) as { ok?: boolean; error?: string }
+      if (!data.ok) showToast(data.error ?? '360° upload failed')
+      else {
+        loadedReelKey = ''
+        showToast(`360° Skydome active: ${file.name}`)
+        void poll()
+      }
+    } catch {
+      showToast('360° upload failed')
+    }
+  }
+  paintBgControls(currentBg)
+
+  let recRunning = false
+  recBtn.onclick = async () => {
+    if (recRunning) {
+      stage.cancelRecording()
+      return
+    }
+    if (!lastPayload) return
+    recRunning = true
+    recBtn.textContent = '⏺ 0% ✕'
+    recBtn.style.borderColor = '#d4a14c'
+    recBtn.style.background = 'rgba(212,161,76,0.2)'
+    recBtn.style.color = '#d4a14c'
+    showToast(`Recording live 1× WebGL (${lastPayload.reel.durationS}s)…`)
+    try {
+      const blob = await stage.recordReelWebm({
+        onProgress: (pct) => {
+          recBtn.textContent = `⏺ ${pct}% ✕`
+        },
+      })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `${lastPayload.scene}-${lastPayload.activeReel}-live.webm`
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000)
+      showToast(`Live WebM saved (${(blob.size / (1024 * 1024)).toFixed(1)} MB)`)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Recording stopped')
+    } finally {
+      recRunning = false
+      recBtn.textContent = '⚡ Rec'
+      recBtn.style.borderColor = '#343946'
+      recBtn.style.background = 'transparent'
+      recBtn.style.color = '#e8e2d5'
+    }
+  }
+
+  let activeExportJob: ReelExportJob | null = null
+  let exportPollTimer = 0
+  const paintExportControls = (job: ReelExportJob | null) => {
+    activeExportJob = job
+    const running = Boolean(job && (job.status === 'queued' || job.status === 'rendering' || job.status === 'encoding'))
+    if (running && job) {
+      exportBtn.textContent = `⏳ ${job.progressPct}% ✕`
+      exportBtn.style.borderColor = '#d4a14c'
+      exportBtn.style.background = 'rgba(212,161,76,0.2)'
+      exportBtn.style.color = '#d4a14c'
+      exportDlLink.style.display = 'none'
+    } else {
+      exportBtn.textContent = '🎬 MP4'
+      exportBtn.style.borderColor = '#343946'
+      exportBtn.style.background = 'transparent'
+      exportBtn.style.color = '#e8e2d5'
+      if (job?.status === 'done' && job.downloadUrl) {
+        exportDlLink.href = job.downloadUrl
+        exportDlLink.download = job.filename ?? 'director-cut.mp4'
+        exportDlLink.style.display = 'inline-block'
+      }
+    }
+  }
+  const pollExportJob = async (id: string) => {
+    try {
+      const res = await fetch(`/api/reel/export/status?id=${encodeURIComponent(id)}`, { cache: 'no-store' })
+      if (!res.ok) return
+      const data = (await res.json()) as { ok: boolean; job: ReelExportJob | null }
+      if (!data.job) return
+      paintExportControls(data.job)
+      if (data.job.status === 'done') {
+        window.clearInterval(exportPollTimer)
+        exportPollTimer = 0
+        showToast(`MP4 ready: ${data.job.filename ?? 'director-cut.mp4'}`)
+      } else if (data.job.status === 'error' || data.job.status === 'cancelled') {
+        window.clearInterval(exportPollTimer)
+        exportPollTimer = 0
+        showToast(data.job.error ?? 'Export stopped')
+      }
+    } catch {
+      /* ignore transient poll error */
+    }
+  }
+  exportBtn.onclick = async () => {
+    if (activeExportJob && (activeExportJob.status === 'queued' || activeExportJob.status === 'rendering' || activeExportJob.status === 'encoding')) {
+      try {
+        const res = await fetch('/api/reel/export/cancel', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ id: activeExportJob.id }),
+        })
+        const data = (await res.json()) as { ok: boolean; job?: ReelExportJob }
+        if (exportPollTimer) {
+          window.clearInterval(exportPollTimer)
+          exportPollTimer = 0
+        }
+        paintExportControls(data.job ?? null)
+        showToast('Export cancelled')
+      } catch {
+        /* ignore */
+      }
+      return
+    }
+    if (!lastPayload) return
+    showToast('Starting Director Cut MP4 export (720p)…')
+    try {
+      const res = await fetch('/api/reel/export', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          scene: lastPayload.scene,
+          reel: lastPayload.activeReel,
+          preset: '720p',
+          camera: 'director',
+        }),
+      })
+      const data = (await res.json()) as { ok: boolean; job?: ReelExportJob; error?: string }
+      if (data.job) {
+        paintExportControls(data.job)
+        if (exportPollTimer) window.clearInterval(exportPollTimer)
+        exportPollTimer = window.setInterval(() => void pollExportJob(data.job!.id), 1000)
+      }
+      if (!data.ok) showToast(data.error ?? 'Export failed')
+    } catch {
+      showToast('Export request failed')
+    }
+  }
   fsBtn.onclick = () => {
     if (!document.fullscreenElement) void document.documentElement.requestFullscreen?.()
     else void document.exitFullscreen?.()
@@ -504,10 +782,11 @@ function mountStandalonePlayer(): void {
       const q = new URLSearchParams({ client: 'live' })
       if (!followAgent && pinnedScene) q.set('scene', pinnedScene)
       if (!followAgent && pinnedReel) q.set('reel', pinnedReel)
-      const [reelRes, scenesRes, sprueRes] = await Promise.all([
+      const [reelRes, scenesRes, sprueRes, wrightRes] = await Promise.all([
         fetch(`/api/reel/state?${q.toString()}`, { cache: 'no-store' }),
         fetch('/api/sprue/scenes', { cache: 'no-store' }).catch(() => null),
         fetch('/api/sprue/state', { cache: 'no-store' }).catch(() => null),
+        fetch('/api/wright/state', { cache: 'no-store' }).catch(() => null),
       ])
       if (!reelRes.ok || seq !== pollSeq) return
       const payload = (await reelRes.json()) as ReelStatePayload
@@ -542,6 +821,58 @@ function mountStandalonePlayer(): void {
           compText.textContent = `⚠ ${adv.meshCount ?? sp.partCount} meshes (${adv.tier}) — viewport may slow`
         } else {
           compBar.style.display = 'none'
+        }
+      }
+
+      // Production Horizon strip (follows last active chat automatically)
+      if (wrightRes && wrightRes.ok) {
+        const wr = (await wrightRes.json()) as {
+          ok?: boolean
+          activeSessionId?: string | null
+          horizon?: {
+            phase?: string
+            linkedScene?: string | null
+            inFlight?: { summary: string; gate: string } | null
+            next?: Array<{ summary: string; gate: string }>
+            awaitingHuman?: { summary: string } | null
+            blocked?: { reason: string } | null
+          } | null
+          sceneResume?: { sceneId: string; pendingCount: number; awaitingHuman: boolean } | null
+        }
+        lastWrightSessionId = wr.activeSessionId ?? null
+        lastWrightResumeScene = wr.sceneResume?.sceneId ?? null
+        if (wr.ok && wr.horizon) {
+          const h = wr.horizon
+          const phasePrefix = h.phase ? `${h.phase} · ` : ''
+          const mismatch = h.linkedScene && h.linkedScene !== payload.scene ? ` (horizon: ${h.linkedScene})` : ''
+          horizonBar.style.display = 'flex'
+          horizonResumeBtn.style.display = 'none'
+          if (h.awaitingHuman) {
+            horizonBar.style.background = 'rgba(212,161,76,0.16)'
+            horizonText.textContent = `${phasePrefix}⏸ Dailies Gate: ${h.awaitingHuman.summary}${mismatch}`
+            horizonApproveBtn.style.display = 'inline-block'
+          } else if (h.blocked) {
+            horizonBar.style.background = 'rgba(220,80,80,0.16)'
+            horizonText.textContent = `${phasePrefix}⛔ Blocked: ${h.blocked.reason}${mismatch}`
+            horizonApproveBtn.style.display = 'none'
+          } else if (h.inFlight) {
+            horizonBar.style.background = '#191c22'
+            const nextN = h.next?.length ? ` · Next ${h.next.length}` : ''
+            horizonText.textContent = `${phasePrefix}▶ [${h.inFlight.gate}] ${h.inFlight.summary}${nextN}${mismatch}`
+            horizonApproveBtn.style.display = 'none'
+          } else {
+            horizonBar.style.background = '#191c22'
+            horizonText.textContent = `${phasePrefix}Horizon · ${h.next?.length ?? 0} queued${mismatch}`
+            horizonApproveBtn.style.display = 'none'
+          }
+        } else if (wr.ok && wr.sceneResume) {
+          horizonBar.style.display = 'flex'
+          horizonBar.style.background = '#191c22'
+          horizonText.textContent = `Resume "${wr.sceneResume.sceneId}" horizon (${wr.sceneResume.pendingCount} beat${wr.sceneResume.pendingCount === 1 ? '' : 's'})`
+          horizonApproveBtn.style.display = 'none'
+          horizonResumeBtn.style.display = 'inline-block'
+        } else {
+          horizonBar.style.display = 'none'
         }
       }
 
@@ -583,11 +914,19 @@ function mountStandalonePlayer(): void {
       if (seq !== pollSeq) return
 
       const r = payload.reel
-      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ''}:${r.bpm ?? ''}:${r.jitterMm ?? ''}:${r.jitterDeg ?? ''}`
+      const effBg = payload.effectiveBackground ?? resolveBackgroundSpec(r.background, payload.sceneBackground)
+      const bgImgUrl =
+        effBg.mode === 'hdri' && effBg.hdriPath
+          ? `/api/reel/background/image?scene=${encodeURIComponent(payload.scene)}&reel=${encodeURIComponent(r.name)}&v=${encodeURIComponent(effBg.hdriPath)}`
+          : undefined
+      const bgKey = JSON.stringify(effBg)
+      stage.setBackground(effBg, { imageUrl: bgImgUrl })
+      paintBgControls(effBg)
+      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ''}:${r.bpm ?? ''}:${r.jitterMm ?? ''}:${r.jitterDeg ?? ''}:${bgKey}`
       if (reelKey !== loadedReelKey) {
         durationS = r.durationS
         scrubEl.max = String(durationS)
-        stage.setReel(r)
+        stage.setReel(r, payload.sceneBackground, { backgroundImageUrl: bgImgUrl })
         if (viewKind === 'sprue') {
           stage.setPlaying(false)
           stage.seek(0)

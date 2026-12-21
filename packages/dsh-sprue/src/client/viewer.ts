@@ -1030,6 +1030,92 @@ export class SprueViewer {
     this.requestRender()
   }
 
+  /**
+   * Render a 2x2 canonical contact sheet (3/4 Front, 3/4 Back, Side, Top) directly
+   * from the live Three.js WebGL stage (<200 ms, 0 bytes on disk, WYSIWYG lighting)
+   * and restore camera/controls/viewport size cleanly afterward.
+   */
+  renderContactSheet(tileSize = 448): string | null {
+    if (this.disposed || this.modelRoot.children.length === 0) return null
+    const box = new THREE.Box3().setFromObject(this.modelRoot)
+    if (box.isEmpty()) return null
+
+    const center = box.getCenter(new THREE.Vector3())
+    const size = box.getSize(new THREE.Vector3())
+    const maxDim = Math.max(size.x, size.y, size.z, 20)
+    const dist = maxDim * 1.95
+    const dim = Math.max(256, Math.min(512, Math.trunc(tileSize)))
+    const gap = 4
+
+    const views: Array<{ label: string; offset: [number, number, number] }> = [
+      { label: '3/4 Front', offset: [dist * 0.72, dist * 0.52, dist * 0.72] },
+      { label: '3/4 Back', offset: [-dist * 0.72, dist * 0.52, -dist * 0.72] },
+      { label: 'Side', offset: [dist * 1.05, dist * 0.25, 0] },
+      { label: 'Top', offset: [0, dist * 1.15, dist * 0.08] },
+    ]
+
+    const prevPos = this.camera.position.clone()
+    const prevQuat = this.camera.quaternion.clone()
+    const prevTarget = this.controls.target.clone()
+    const prevFov = this.camera.fov
+    const prevAspect = this.camera.aspect
+    const prevNear = this.camera.near
+    const prevFar = this.camera.far
+    const prevSize = new THREE.Vector2()
+    this.renderer.getSize(prevSize)
+    const prevPixelRatio = this.renderer.getPixelRatio()
+
+    if (typeof document === 'undefined') return null
+    const sheet = document.createElement('canvas')
+    sheet.width = dim * 2 + gap
+    sheet.height = dim * 2 + gap
+    const sctx = sheet.getContext('2d')
+    if (!sctx) return null
+    sctx.fillStyle = '#14171c'
+    sctx.fillRect(0, 0, sheet.width, sheet.height)
+
+    try {
+      this.renderer.setPixelRatio(1)
+      this.renderer.setSize(dim, dim, false)
+      this.camera.aspect = 1
+      this.camera.fov = 42
+      this.camera.near = Math.max(0.2, maxDim * 0.002)
+      this.camera.far = Math.max(20_000, maxDim * 30)
+      this.camera.updateProjectionMatrix()
+
+      for (let i = 0; i < views.length; i++) {
+        const v = views[i]!
+        this.camera.position.set(center.x + v.offset[0], center.y + v.offset[1], center.z + v.offset[2])
+        this.camera.lookAt(center)
+        this.renderer.render(this.scene, this.camera)
+        const r = Math.floor(i / 2)
+        const c = i % 2
+        const x = c * (dim + gap)
+        const y = r * (dim + gap)
+        sctx.drawImage(this.renderer.domElement, x, y, dim, dim)
+        sctx.font = 'bold 14px ui-monospace, monospace'
+        const tw = sctx.measureText(v.label).width
+        sctx.fillStyle = 'rgba(20, 23, 28, 0.78)'
+        sctx.fillRect(x + 8, y + 8, tw + 12, 22)
+        sctx.fillStyle = '#e8e2d5'
+        sctx.fillText(v.label, x + 14, y + 24)
+      }
+      return sheet.toDataURL('image/jpeg', 0.80)
+    } finally {
+      this.renderer.setPixelRatio(prevPixelRatio)
+      this.renderer.setSize(Math.max(1, prevSize.x), Math.max(1, prevSize.y), false)
+      this.camera.aspect = prevAspect
+      this.camera.fov = prevFov
+      this.camera.near = prevNear
+      this.camera.far = prevFar
+      this.camera.updateProjectionMatrix()
+      this.camera.position.copy(prevPos)
+      this.camera.quaternion.copy(prevQuat)
+      this.controls.target.copy(prevTarget)
+      this.renderer.render(this.scene, this.camera)
+    }
+  }
+
   // ----------------------------------------------------------------- dispose
 
   dispose(): void {

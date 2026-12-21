@@ -33,6 +33,36 @@ export interface KitboxIndex {
 const SLUG_RE = /^[a-z][a-z0-9_-]{0,63}$/
 const DEF_SIG_RE = /^def\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?:->[^:]+)?:/gm
 const PREFERRED_ROOTS = new Set(['scene', 'main', 'root'])
+const ALLOWED_IMPORTS = new Set(['sand3d', 'numpy', 'math', 'random'])
+const BANNED_CALL_RE = /\b(eval|exec|open|__import__|compile|globals|locals)\s*\(/
+
+/**
+ * Fast lightweight Sand3D safety guard for `kitbox_save(source=...)` so parallel
+ * subagents catch forbidden imports or bare exec calls before assets hit the vault.
+ */
+export function validateKitboxSource(slug: string, source: string): void {
+  const lines = source.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i]!
+    const trimmed = raw.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const impM = /^(?:import\s+([A-Za-z_][\w.]*)|from\s+([A-Za-z_][\w.]*)\s+import\b)/.exec(trimmed)
+    if (impM) {
+      const mod = (impM[1] ?? impM[2] ?? '').split('.')[0]!
+      if (!ALLOWED_IMPORTS.has(mod)) {
+        throw new Error(
+          `kitbox: asset "${slug}" line ${i + 1} imports forbidden module "${mod}" (only sand3d, numpy, math, and random are allowed)`,
+        )
+      }
+    }
+    const callM = BANNED_CALL_RE.exec(trimmed)
+    if (callM && !trimmed.includes(`.${callM[1]}`)) {
+      throw new Error(
+        `kitbox: asset "${slug}" line ${i + 1} uses forbidden call "${callM[1]}(...)"`,
+      )
+    }
+  }
+}
 
 let tmpSeq = 0
 
@@ -53,6 +83,84 @@ export function normalizeSlug(raw: string): string {
     throw new Error(`kitbox: invalid asset slug ${JSON.stringify(raw)} (must start with a-z, allowed a-z0-9_-, max 64 chars)`)
   }
   return s
+}
+
+/**
+ * Extract one top-level `def <partName>():` (plus module-level imports, constants,
+ * and transitively called helper defs) from a multi-def Sand3D program so
+ * `kitbox_stash_current(part=...)` stashes a hero doll cleanly without manual retyping.
+ */
+export function extractPartStandaloneSource(fullSource: string, partName: string): { source: string; defName: string; includedDefs: string[] } {
+  const lines = fullSource.split(/\r?\n/)
+  const blocks: Array<{ kind: 'preamble' | 'def'; name?: string; text: string }> = []
+  let i = 0
+  while (i < lines.length) {
+    const line = lines[i]!
+    const defM = /^def\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?:->[^:]+)?:/.exec(line)
+    if (defM) {
+      const start = i
+      i++
+      while (i < lines.length) {
+        const cur = lines[i]!
+        if (cur.trim() === '' || /^\s/.test(cur)) {
+          i++
+        } else {
+          break
+        }
+      }
+      blocks.push({ kind: 'def', name: defM[1]!, text: lines.slice(start, i).join('\n').trimEnd() })
+    } else {
+      const start = i
+      i++
+      while (i < lines.length && !/^def\s+[A-Za-z_]\w*\s*\(/.test(lines[i]!)) {
+        i++
+      }
+      const chunk = lines.slice(start, i).join('\n').trimEnd()
+      if (chunk.trim()) blocks.push({ kind: 'preamble', text: chunk })
+    }
+  }
+
+  const defMap = new Map<string, string>()
+  const defOrder: string[] = []
+  for (const b of blocks) {
+    if (b.kind === 'def' && b.name) {
+      defMap.set(b.name, b.text)
+      defOrder.push(b.name)
+    }
+  }
+
+  const needle = partName.trim()
+  const exact = defOrder.find((d) => d === needle) ?? defOrder.find((d) => d.toLowerCase() === needle.toLowerCase()) ?? defOrder.find((d) => d.replace(/^_+/, '').toLowerCase() === needle.replace(/^_+/, '').toLowerCase())
+  if (!exact) {
+    throw new Error(`kitbox: def "${partName}" not found in active program (defined: ${defOrder.join(', ') || '(none)'})`)
+  }
+
+  // BFS transitive helper defs referenced inside the target def
+  const needed = new Set<string>([exact])
+  const queue = [exact]
+  while (queue.length > 0) {
+    const cur = queue.shift()!
+    const body = defMap.get(cur) ?? ''
+    for (const candidate of defOrder) {
+      if (needed.has(candidate)) continue
+      const re = new RegExp(`\\b${candidate.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`)
+      if (re.test(body)) {
+        needed.add(candidate)
+        queue.push(candidate)
+      }
+    }
+  }
+
+  const preamble = blocks.filter((b) => b.kind === 'preamble').map((b) => b.text).join('\n\n')
+  const includedDefs = defOrder.filter((d) => needed.has(d))
+  const defsCode = includedDefs.map((d) => defMap.get(d)!).join('\n\n')
+  const wrapper = needed.has('scene') ? '' : `\ndef scene():\n    return ${exact}()\n`
+  const parts = [preamble, wrapper.trim(), defsCode].filter(Boolean)
+  return {
+    source: parts.join('\n\n') + '\n',
+    defName: exact,
+    includedDefs,
+  }
 }
 
 /** True when a Python parameter list can be invoked with 0 positional arguments. */
@@ -150,9 +258,12 @@ export class KitboxStore {
     return this.withLock(async () => {
       const slug = normalizeSlug(input.slug)
       const source = input.source.trimEnd() + '\n'
+      validateKitboxSource(slug, source)
       const defs = extractTopLevelDefs(source)
       if (defs.length === 0) {
-        throw new Error(`kitbox: asset "${slug}" contains no top-level def blocks`)
+        throw new Error(
+          `kitbox: asset "${slug}" contains no top-level def blocks — wrap your Sand3D geometry in a zero-arg function like: import sand3d as s3d / def ${slug}(): return s3d.group("${slug}", ...)`,
+        )
       }
       await mkdir(join(this.rootDir, 'assets'), { recursive: true })
       await atomicWrite(this.assetPath(slug), source)

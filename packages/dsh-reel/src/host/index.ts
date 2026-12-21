@@ -11,15 +11,22 @@ import {
   PLUGIN_NAME,
   PLUGIN_VERSION,
   REEL_API_TOPICS,
+  REEL_BACKGROUND_PRESET_NAMES,
   type PreviewCameraOption,
+  type ReelBackgroundPreset,
+  type ReelBackgroundSpec,
   type ReelCue,
+  type ReelExportPreset,
+  type ReelExportQuality,
   type ReelShot,
   type ReelSpec,
 } from '../core/index.ts'
 import { ReelService, type ReelServiceConfig, type SpruePeerLike } from './service.ts'
 
 export { ReelService } from './service.ts'
-export type { ReelRenderFn, ReelRenderReceipt, ReelServiceConfig, SpruePeerLike } from './service.ts'
+export { createFfmpegEncoder, encodeFrameSequence, probeFfmpeg, resolveFfmpegBin } from './ffmpeg.ts'
+export type { EncodeFramesInput, EncodeFramesResult, FfmpegHealth, VideoEncoder } from './ffmpeg.ts'
+export type { ExportReelInput, ReelRenderFn, ReelRenderReceipt, ReelServiceConfig, SpruePeerLike } from './service.ts'
 export const name = PLUGIN_NAME
 export const inject: string[] = []
 
@@ -31,6 +38,93 @@ function msg(err: unknown): string {
 
 function renderJson(_args: unknown, value: unknown) {
   return [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }]
+}
+
+const DEFAULT_VISION_PROVIDERS = ['llama-local', 'akqui-litellm'] as const
+const DEFAULT_MAX_VISUAL_PER_TURN = 2
+
+interface VisionGateResult {
+  allowed: boolean
+  reason?: string
+  attachments?: any
+  turnKey?: string
+}
+
+function parseDataUrl(dataUrl: string): { mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'; bytes: Uint8Array } | null {
+  const m = /^data:(image\/(?:png|jpeg|webp|gif));base64,(.+)$/i.exec(dataUrl.trim())
+  if (!m) return null
+  const mediaType = m[1]!.toLowerCase() as 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
+  return { mediaType, bytes: Uint8Array.from(Buffer.from(m[2]!, 'base64')) }
+}
+
+function getOptionalCtxService(ctx: any, key: string): any {
+  try {
+    if (typeof ctx?.get === 'function') return ctx.get(key)
+  } catch {
+    /* Cordis proxy may throw when unmounted */
+  }
+  try {
+    return ctx?.[key]
+  } catch {
+    return undefined
+  }
+}
+
+async function resolveNativeVisionGate(
+  ctx: any,
+  exec: any,
+  allowedProviders: readonly string[],
+  turnCounts: Map<string, number>,
+  maxPerTurn: number,
+): Promise<VisionGateResult> {
+  const attachments = getOptionalCtxService(ctx, 'attachments')
+  if (!attachments || typeof attachments.saveImage !== 'function') {
+    return { allowed: false, reason: 'attachment service not mounted' }
+  }
+  const routed = exec?.agent?.session?.requestHeader?.()?.config
+  const provider: string | undefined = routed?.provider ?? exec?.agent?.options?.provider
+  const model: string | undefined = routed?.model ?? exec?.agent?.options?.model
+  if (provider && !allowedProviders.includes(provider)) {
+    return {
+      allowed: false,
+      reason: `native vision disabled for provider "${provider}" (allowed: ${allowedProviders.join(', ')})`,
+    }
+  }
+  const llm = getOptionalCtxService(ctx, 'llm')
+  if (provider && model && llm && typeof llm.resolveModelInfo === 'function') {
+    try {
+      const info = await llm.resolveModelInfo(provider, model, exec?.signal)
+      if (!Array.isArray(info?.inputModalities) || !info.inputModalities.includes('image')) {
+        return {
+          allowed: false,
+          reason: `model "${model}" does not declare image input`,
+        }
+      }
+    } catch {
+      return { allowed: false, reason: `could not verify image capability for "${provider}/${model}"` }
+    }
+  }
+  const sessionId = exec?.agent?.session?.id ?? 'default'
+  const turnNum = exec?.agent?.session?.turn ?? exec?.turn ?? 0
+  const turnKey = `${sessionId}:t${turnNum}`
+  const used = turnCounts.get(turnKey) ?? 0
+  if (used >= maxPerTurn) {
+    return {
+      allowed: false,
+      reason: `per-turn visual preview cap reached (${maxPerTurn}/${maxPerTurn}) — mutate or ask the operator before inspecting again`,
+    }
+  }
+  return { allowed: true, attachments, turnKey }
+}
+
+function renderPreviewOutput(_args: unknown, value: any) {
+  if (!value || typeof value !== 'object') return renderJson(_args, value)
+  const { image, imageDataUrl: _drop, ...rest } = value
+  const blocks: any[] = [{ type: 'text', text: JSON.stringify(rest) }]
+  if (image && typeof image === 'object' && typeof image.attachmentId === 'string') {
+    blocks.push({ type: 'image', attachment: image })
+  }
+  return blocks
 }
 
 function sendJson(res: any, status: number, value: unknown): void {
@@ -138,7 +232,12 @@ const STANDALONE_PLAYER_HTML = `<!doctype html>
 </html>
 `
 
-function buildToolDefs(service: ReelService) {
+function buildToolDefs(
+  service: ReelService,
+  ctx: any,
+  visionProviders: readonly string[],
+  maxVisualPerTurn: number,
+) {
   const wrap = async (run: () => Promise<unknown>) => {
     try {
       return await run()
@@ -146,6 +245,7 @@ function buildToolDefs(service: ReelService) {
       return { ok: false, error: msg(err) }
     }
   }
+  const visualTurnCounts = new Map<string, number>()
 
   return [
     {
@@ -172,15 +272,20 @@ function buildToolDefs(service: ReelService) {
     {
       name: 'reel_cast',
       description:
-        'Return the compact Director\'s Cast Sheet (<600 tokens) for the active (or named) scene\'s immutable asset.glb: top-level actors, world bboxes (z-up mm), pivots, s3d_joint names/roles/axes/ranges, IK/contact anchors (grip/sole), and lights. Pass `expand` to inspect sub-dolls inside one hero actor.',
+        'Return the compact Director\'s Cast Sheet (<600 tokens) for the active (or named) scene\'s asset.glb: top-level actors, world bboxes (z-up mm), pivots, resolved Sand3D z-up s3d_joint tree (parent, pivot, axisVec, axisLabel, frameTiltDeg, range), IK/contact anchors, lights, and active reel cues summary. Pass `expand` to inspect sub-dolls inside one hero actor.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
           scene: { type: 'string', description: 'Optional scene name (defaults to active scene).' },
+          reel: { type: 'string', description: 'Optional reel name whose cues summary to include (defaults to active reel).' },
           expand: {
             type: 'string',
             description: 'Optional actor name/path to expand into its direct sub-dolls (e.g. "orr_celestial_orrery_2").',
+          },
+          includeCues: {
+            type: 'boolean',
+            description: 'Include compact summary of current cues on the active/named reel (default true).',
           },
         },
       },
@@ -190,7 +295,12 @@ function buildToolDefs(service: ReelService) {
       },
       execute: (args: Json) =>
         wrap(async () => {
-          const sheet = await service.cast(strOpt(args.scene), strOpt(args.expand))
+          const sheet = await service.cast(
+            strOpt(args.scene),
+            strOpt(args.expand),
+            strOpt(args.reel),
+            args.includeCues !== false,
+          )
           return { ok: true, ...sheet }
         }),
     },
@@ -251,7 +361,7 @@ function buildToolDefs(service: ReelService) {
     {
       name: 'reel_camera',
       description:
-        'Author subject-relative camera shots for Director Cut mode on a named reel. Specify subject (actor name, "__scene__", or [x,y,z] mm), move (static|establishing|orbit|dolly_in|dolly_out|crane_up|crane_down|track|flythrough), framing (extreme_wide|wide|medium|closeup|detail), angle (eye_level|low_hero|high_34|top_down|over_shoulder), azimuthDeg, elevationDeg, and lensMm.',
+        'Author subject-relative camera shots and optional World Skydome background for Director Cut mode on a named reel. Specify subject (actor name, "__scene__", or [x,y,z] mm), move, framing, angle, azimuthDeg, elevationDeg, lensMm, and optional background preset/spec (pure World skydome in Three.js & Blender — never scene geometry).',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -264,6 +374,20 @@ function buildToolDefs(service: ReelService) {
             type: 'array',
             items: { type: 'string' },
             description: 'Optional shot ids to remove when mode="merge".',
+          },
+          background: {
+            description:
+              'Optional World Skydome backdrop: preset string ("workshop_grid"|"golden_hour"|"daylight_sky"|"overcast_studio"|"twilight"|"night_stars"|"void_dark"), full { mode, showGrid?, sunElevationDeg?, sunAzimuthDeg?, turbidity?, topColor?, horizonColor?, bottomColor?, stars?, milkyWay?, starDensity?, clouds?, horizonSilhouette?, hdriPath?, rotationDeg?, strength? }, or null to clear override.',
+            oneOf: [
+              { type: 'string', enum: [...REEL_BACKGROUND_PRESET_NAMES] },
+              { type: 'object', additionalProperties: true },
+              { type: 'null' },
+            ],
+          },
+          backgroundScope: {
+            type: 'string',
+            enum: ['reel', 'scene'],
+            description: '"reel" (default) sets skydome on this reel only; "scene" sets the default skydome for all reels in the scene.',
           },
           shots: {
             type: 'array',
@@ -282,6 +406,13 @@ function buildToolDefs(service: ReelService) {
             scene: strOpt(args.scene),
             reel: strOpt(args.reel),
             durationS: numOpt(args.durationS),
+            background:
+              args.background === null
+                ? null
+                : typeof args.background === 'string' || (args.background && typeof args.background === 'object')
+                  ? (args.background as ReelBackgroundSpec | ReelBackgroundPreset)
+                  : undefined,
+            backgroundScope: args.backgroundScope === 'scene' ? 'scene' : 'reel',
             mode: args.mode === 'replace' ? 'replace' : 'merge',
             removeIds: Array.isArray(args.removeIds) ? (args.removeIds as string[]) : undefined,
             shots: Array.isArray(args.shots) ? (args.shots as ReelShot[]) : undefined,
@@ -348,7 +479,7 @@ function buildToolDefs(service: ReelService) {
     {
       name: 'reel_preview',
       description:
-        'Optional 1-shot advisory visual sanity check (at most 1 call per reel mutation — reel_check is the hard gate and the human operator in the live 60 FPS stage is the visual gate). Uses the open browser Three.js WebGL stage when available (<400 ms, 1:1 parity, 0 bytes disk growth) and falls back to headless Blender.',
+        'Render a 2x2 animated contact sheet (up to 4 timestamps) via the live browser WebGL stage (<300 ms, 0 bytes disk growth, 1:1 viewport parity) or headless Blender fallback. On vision-capable local models, attaches the 2x2 sheet natively so you can visually verify poses, framing, and motion directly (capped to 1 shot per unchanged reel state).',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -358,7 +489,7 @@ function buildToolDefs(service: ReelService) {
           times: {
             type: 'array',
             items: { type: 'number' },
-            description: 'Up to 6 timestamps in seconds to render (default: 4 evenly spread timestamps).',
+            description: 'Up to 4 timestamps in seconds to render into the 2x2 sheet (default: 4 evenly spread timestamps).',
           },
           camera: {
             description: 'Camera mode: "director" (default when shots exist), "auto" (studio 3/4 framing), or { azimuthDeg, elevationDeg, subject?, lensMm? }.',
@@ -377,24 +508,24 @@ function buildToolDefs(service: ReelService) {
               },
             ],
           },
-          size: { type: 'integer', description: 'Per-frame render resolution in px (256..1024, default 512).' },
-          pilot: { type: 'boolean', description: 'Send rendered frames to pilotProvider VLM for advisory observations (default true).' },
-          focus: { type: 'string', description: 'Optional observation focus hint for the VLM.' },
+          size: { type: 'integer', description: 'Per-tile render resolution in px (256..512, default 448).' },
+          pilot: { type: 'boolean', description: 'Optional legacy external VLM critique (default false — native vision attaches the image directly).' },
+          focus: { type: 'string', description: 'Optional focus hint when pilot: true.' },
           source: {
             type: 'string',
             enum: ['auto', 'browser', 'blender'],
             description: 'Snapshot source: "auto" (default: live browser WebGL canvas if open, else Blender), "browser", or "blender".',
           },
-          force: { type: 'boolean', description: 'Bypass 1-shot advisory cap on an unchanged reel (use only if explicitly requested).' },
+          force: { type: 'boolean', description: 'Bypass 1-shot-per-reel cap on an unchanged reel.' },
         },
       },
       output: {
         schema: { type: 'object', additionalProperties: true },
-        render: renderJson,
+        render: renderPreviewOutput,
       },
-      execute: (args: Json) =>
-        wrap(() =>
-          service.preview({
+      execute: (args: Json, exec?: any) =>
+        wrap(async () => {
+          const report = await service.preview({
             scene: strOpt(args.scene),
             reel: strOpt(args.reel),
             times: numArrayOpt(args.times),
@@ -407,8 +538,117 @@ function buildToolDefs(service: ReelService) {
                 ? args.source
                 : undefined,
             force: typeof args.force === 'boolean' ? args.force : undefined,
-          }),
-        ),
+          })
+          const { imageDataUrl, ...clean } = report
+          if (!report.ok || report.skipped || !imageDataUrl) {
+            return { ...clean, visualAttached: false }
+          }
+          const gate = await resolveNativeVisionGate(ctx, exec, visionProviders, visualTurnCounts, maxVisualPerTurn)
+          if (!gate.allowed || !gate.attachments) {
+            return {
+              ...clean,
+              visualAttached: false,
+              visionBlockedReason: gate.reason ?? 'native vision unavailable',
+            }
+          }
+          const parsed = parseDataUrl(imageDataUrl)
+          if (!parsed) {
+            return { ...clean, visualAttached: false, visionBlockedReason: 'invalid snapshot image encoding' }
+          }
+          try {
+            const ref = await gate.attachments.saveImage({
+              data: parsed.bytes,
+              mediaType: parsed.mediaType,
+              name: `${report.scene}-${report.reel}-preview.${parsed.mediaType === 'image/png' ? 'png' : 'jpg'}`,
+            })
+            if (gate.turnKey) {
+              visualTurnCounts.set(gate.turnKey, (visualTurnCounts.get(gate.turnKey) ?? 0) + 1)
+            }
+            return {
+              ...clean,
+              visualAttached: true,
+              image: {
+                attachmentId: ref.attachmentId,
+                mediaType: ref.mediaType,
+                bytes: ref.bytes,
+                width: ref.width,
+                height: ref.height,
+                ...(ref.name !== undefined ? { name: ref.name } : {}),
+                ...(ref.originalDimensions !== undefined ? { originalDimensions: { ...ref.originalDimensions } } : {}),
+              },
+            }
+          } catch (err) {
+            return {
+              ...clean,
+              visualAttached: false,
+              visionBlockedReason: `attachment save failed: ${msg(err)}`,
+            }
+          }
+        }),
+    },
+    {
+      name: 'reel_export',
+      description:
+        'Export a Director Cut MP4 video of a named reel via headless Blender EEVEE (including World Skydome) + FFmpeg H.264. Runs asynchronously: call with action="start" (default) to launch, action="status" to poll progress & get outPath/downloadUrl, or action="cancel" to stop.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['start', 'status', 'cancel'],
+            description: 'Export lifecycle action: "start" (default), "status", or "cancel".',
+          },
+          jobId: { type: 'string', description: 'Export job id for action="status" or action="cancel" (defaults to active/latest job).' },
+          scene: { type: 'string', description: 'Optional scene name (defaults to active scene).' },
+          reel: { type: 'string', description: 'Optional reel name (defaults to active reel).' },
+          preset: {
+            type: 'string',
+            enum: ['720p', '1080p', 'square'],
+            description: 'Resolution preset: "720p" (1280x720, default), "1080p" (1920x1080), or "square" (720x720).',
+          },
+          quality: {
+            type: 'string',
+            enum: ['draft', 'standard', 'cinema'],
+            description:
+              'Render speed/quality: "draft" (8 EEVEE samples, 15fps default, fastest), "standard" (16 samples, raytracing off, default), or "cinema" (48 samples, full EEVEE).',
+          },
+          fps: { type: 'integer', description: 'Frames per second (6..60; defaults to reel.stepFps or 24; 15 for draft).' },
+          camera: {
+            type: 'string',
+            enum: ['director', 'auto'],
+            description: 'Camera mode: "director" (default when shots exist) or "auto".',
+          },
+          crf: { type: 'integer', description: 'H.264 CRF quality (14..32, lower=sharper, default 18).' },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: renderJson,
+      },
+      execute: (args: Json) =>
+        wrap(async () => {
+          const action = args.action === 'status' || args.action === 'cancel' ? args.action : 'start'
+          if (action === 'status') {
+            return service.getExportStatus(strOpt(args.jobId))
+          }
+          if (action === 'cancel') {
+            return service.cancelExport(strOpt(args.jobId))
+          }
+          const preset =
+            args.preset === '1080p' || args.preset === 'square' ? (args.preset as ReelExportPreset) : '720p'
+          const quality: ReelExportQuality =
+            args.quality === 'draft' || args.quality === 'cinema' ? (args.quality as ReelExportQuality) : 'standard'
+          return service.startExport({
+            scene: strOpt(args.scene),
+            reel: strOpt(args.reel),
+            preset,
+            quality,
+            fps: numOpt(args.fps),
+            camera: cameraOpt(args.camera),
+            crf: numOpt(args.crf),
+          })
+        }),
     },
   ]
 }
@@ -423,6 +663,12 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
     storeDir,
     ...(typeof rawConfig?.pythonBin === 'string' && rawConfig.pythonBin.trim()
       ? { pythonBin: rawConfig.pythonBin.trim() }
+      : {}),
+    ...(typeof rawConfig?.ffmpegBin === 'string' && rawConfig.ffmpegBin.trim()
+      ? { ffmpegBin: rawConfig.ffmpegBin.trim() }
+      : {}),
+    ...(rawConfig?.videoEncoder && typeof rawConfig.videoEncoder === 'object'
+      ? { videoEncoder: rawConfig.videoEncoder as ReelServiceConfig['videoEncoder'] }
       : {}),
     ...(typeof rawConfig?.renderScriptPath === 'string' && rawConfig.renderScriptPath.trim()
       ? { renderScriptPath: rawConfig.renderScriptPath.trim() }
@@ -460,13 +706,21 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
     },
   )
 
+  const visionProviders: string[] = Array.isArray(rawConfig?.visionProviders)
+    ? (rawConfig.visionProviders as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+    : [...DEFAULT_VISION_PROVIDERS]
+  const maxVisualPerTurn =
+    typeof rawConfig?.maxVisualPerTurn === 'number' && Number.isFinite(rawConfig.maxVisualPerTurn) && rawConfig.maxVisualPerTurn >= 1
+      ? Math.trunc(rawConfig.maxVisualPerTurn)
+      : DEFAULT_MAX_VISUAL_PER_TURN
+
   // Register 7 closed-schema agent tools
   withOptionalService<{ register: (def: any) => () => void }>(
     ctx,
     'tools',
     (v): v is { register: (def: any) => () => void } => Boolean(v && typeof (v as any).register === 'function'),
     (innerCtx, tools) => {
-      const defs = buildToolDefs(service)
+      const defs = buildToolDefs(service, innerCtx, visionProviders, maxVisualPerTurn)
       const disposers = defs.map((def) => tools.register(def))
       if (typeof innerCtx.effect === 'function') {
         innerCtx.effect(() => () => {
@@ -643,9 +897,84 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
                 scene: strOpt(body.scene),
                 reel: strOpt(body.reel),
                 durationS: numOpt(body.durationS),
+                background:
+                  body.background === null
+                    ? null
+                    : typeof body.background === 'string' || (body.background && typeof body.background === 'object')
+                      ? (body.background as ReelBackgroundSpec | ReelBackgroundPreset)
+                      : undefined,
+                backgroundScope: body.backgroundScope === 'scene' ? 'scene' : 'reel',
                 mode: body.mode === 'replace' ? 'replace' : 'merge',
                 removeIds: Array.isArray(body.removeIds) ? (body.removeIds as string[]) : undefined,
                 shots: Array.isArray(body.shots) ? (body.shots as ReelShot[]) : undefined,
+              })
+              sendJson(res, 200, out)
+            } catch (err) {
+              sendJson(res, 400, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/background',
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req)
+              const rawBg =
+                body.background === null
+                  ? null
+                  : typeof body.background === 'string' || (body.background && typeof body.background === 'object')
+                    ? (body.background as ReelBackgroundSpec | ReelBackgroundPreset)
+                    : undefined
+              if (rawBg === undefined) {
+                return sendJson(res, 400, { ok: false, error: 'missing background preset or spec' })
+              }
+              const out = await service.setBackground({
+                scene: strOpt(body.scene),
+                reel: strOpt(body.reel),
+                background: rawBg,
+                scope: body.scope === 'scene' ? 'scene' : 'reel',
+              })
+              sendJson(res, 200, out)
+            } catch (err) {
+              sendJson(res, 400, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/background/image',
+          handler: async (req, res) => {
+            try {
+              const q = queryParams(req)
+              const img = await service.readBackgroundImage(q.get('scene') ?? undefined, q.get('reel') ?? undefined)
+              if (!img) {
+                return sendJson(res, 404, { ok: false, error: 'no 360° skydome image configured for this scene/reel' })
+              }
+              res.statusCode = 200
+              res.setHeader('cache-control', 'no-store')
+              res.setHeader('content-type', img.contentType)
+              res.setHeader('content-length', img.buffer.length)
+              res.end(img.buffer)
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/background/upload',
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req, 48 * 1024 * 1024)
+              const filename = strOpt(body.filename) ?? 'skydome.png'
+              const dataBase64 = strOpt(body.dataBase64)
+              if (!dataBase64) return sendJson(res, 400, { ok: false, error: 'missing dataBase64' })
+              const out = await service.uploadBackgroundImage({
+                scene: strOpt(body.scene),
+                reel: strOpt(body.reel),
+                scope: body.scope === 'reel' ? 'reel' : 'scene',
+                filename,
+                dataBase64,
+                rotationDeg: numOpt(body.rotationDeg),
+                strength: numOpt(body.strength),
               })
               sendJson(res, 200, out)
             } catch (err) {
@@ -700,6 +1029,76 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
                 focus: strOpt(body.focus),
               })
               sendJson(res, out.ok ? 200 : 400, out)
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/export',
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req)
+              const preset =
+                body.preset === '1080p' || body.preset === 'square' ? (body.preset as ReelExportPreset) : '720p'
+              const quality: ReelExportQuality =
+                body.quality === 'draft' || body.quality === 'cinema' ? (body.quality as ReelExportQuality) : 'standard'
+              const out = await service.startExport({
+                scene: strOpt(body.scene),
+                reel: strOpt(body.reel),
+                preset,
+                quality,
+                width: numOpt(body.width),
+                height: numOpt(body.height),
+                fps: numOpt(body.fps),
+                camera: cameraOpt(body.camera),
+                crf: numOpt(body.crf),
+              })
+              sendJson(res, out.ok ? 202 : 400, out)
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/export/status',
+          handler: async (req, res) => {
+            try {
+              const q = queryParams(req)
+              const out = await service.getExportStatus(q.get('id') ?? undefined)
+              sendJson(res, out.ok ? 200 : 404, out)
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/export/cancel',
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req)
+              const out = service.cancelExport(strOpt(body.id))
+              sendJson(res, out.ok ? 200 : 400, out)
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/export/download',
+          handler: async (req, res) => {
+            try {
+              const q = queryParams(req)
+              const id = q.get('id')?.trim()
+              if (!id) return sendJson(res, 400, { ok: false, error: 'missing export job id' })
+              const file = await service.readExportFile(id)
+              if (!file) return sendJson(res, 404, { ok: false, error: 'export MP4 not found or not finished yet' })
+              res.statusCode = 200
+              res.setHeader('cache-control', 'no-store')
+              res.setHeader('content-type', 'video/mp4')
+              res.setHeader('content-disposition', `attachment; filename="${file.filename.replace(/"/g, '')}"`)
+              res.setHeader('content-length', file.bytes.byteLength)
+              res.end(file.bytes)
             } catch (err) {
               sendJson(res, 500, { ok: false, error: msg(err) })
             }

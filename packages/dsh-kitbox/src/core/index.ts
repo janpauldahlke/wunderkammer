@@ -1,8 +1,10 @@
 export {
   KitboxStore,
+  extractPartStandaloneSource,
   extractTopLevelDefs,
   normalizeSlug,
   resolveEntryDef,
+  validateKitboxSource,
   type KitboxAssetMeta,
   type KitboxBboxMm,
   type KitboxIndex,

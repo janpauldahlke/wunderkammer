@@ -19,6 +19,7 @@
 import {
   nz,
   type AxisName,
+  type AxisSpec,
   type BboxMm,
   type CastJoint,
   type EaseKind,
@@ -55,6 +56,8 @@ export interface ActorPose {
   offsetMm: Vec3
   /** Local Euler rotation in degrees around [X, Y, Z] (Sand3D z-up) about pivotMm. */
   rotationDeg: Vec3
+  /** Optional arbitrary-axis rotations in Sand3D z-up (used for inclined/oblique s3d_joint axes). */
+  axisRotations?: Array<{ axis: Vec3; deg: number }>
   /** Local pivot point in Sand3D rest world mm. */
   pivotMm: Vec3
   /** Propagated 4x4 FK world delta matrix in Sand3D mm (column-major). */
@@ -236,12 +239,56 @@ function matRotateEulerDeg(rotDeg: Vec3): Mat4 {
   return m
 }
 
-export function makeLocalTransformMatrix(pivot: Vec3, rotDeg: Vec3, offset: Vec3): Mat4 {
-  const hasRot = rotDeg[0] !== 0 || rotDeg[1] !== 0 || rotDeg[2] !== 0
+function matRotateAxisAngleDeg(axis: Vec3, deg: number): Mat4 {
+  if (deg === 0) return matIdentity()
+  const len = Math.hypot(axis[0], axis[1], axis[2])
+  if (!Number.isFinite(len) || len < 1e-8) return matIdentity()
+  const ux = axis[0] / len
+  const uy = axis[1] / len
+  const uz = axis[2] / len
+  const rad = (deg * Math.PI) / 180
+  const c = Math.cos(rad)
+  const s = Math.sin(rad)
+  const t = 1 - c
+  // Column-major Rodrigues rotation matrix
+  return [
+    nz(t * ux * ux + c),
+    nz(t * ux * uy + s * uz),
+    nz(t * ux * uz - s * uy),
+    0,
+    nz(t * ux * uy - s * uz),
+    nz(t * uy * uy + c),
+    nz(t * uy * uz + s * ux),
+    0,
+    nz(t * ux * uz + s * uy),
+    nz(t * uy * uz - s * ux),
+    nz(t * uz * uz + c),
+    0,
+    0,
+    0,
+    0,
+    1,
+  ]
+}
+
+export function makeLocalTransformMatrix(
+  pivot: Vec3,
+  rotDeg: Vec3,
+  offset: Vec3,
+  axisRotations?: Array<{ axis: Vec3; deg: number }>,
+): Mat4 {
+  const hasEuler = rotDeg[0] !== 0 || rotDeg[1] !== 0 || rotDeg[2] !== 0
+  const hasAxis = Boolean(axisRotations && axisRotations.some((r) => r.deg !== 0))
+  const hasRot = hasEuler || hasAxis
   const hasOff = offset[0] !== 0 || offset[1] !== 0 || offset[2] !== 0
   if (!hasRot && !hasOff) return matIdentity()
   if (!hasRot) return matTranslate(offset[0], offset[1], offset[2])
-  const r = matRotateEulerDeg(rotDeg)
+  let r = hasEuler ? matRotateEulerDeg(rotDeg) : matIdentity()
+  if (hasAxis && axisRotations) {
+    for (const ar of axisRotations) {
+      if (ar.deg !== 0) r = matMul(r, matRotateAxisAngleDeg(ar.axis, ar.deg))
+    }
+  }
   // M = T(offset + pivot) * R * T(-pivot)
   const tp = matTranslate(offset[0] + pivot[0], offset[1] + pivot[1], offset[2] + pivot[2])
   const tm = matTranslate(-pivot[0], -pivot[1], -pivot[2])
@@ -610,30 +657,53 @@ function evalWave(
 
 // ------------------------------------------------------------------ Joint Resolution
 
+export function resolveAxisSpecToVec(spec: AxisSpec | Vec3 | string | null | undefined): Vec3 | null {
+  if (typeof spec === 'string') {
+    const clean = spec.trim().toUpperCase()
+    const sign = clean.startsWith('-') ? -1 : 1
+    const ch = clean.replace(/^[+-]/, '')
+    if (ch === 'X') return [sign, 0, 0]
+    if (ch === 'Y') return [0, sign, 0]
+    if (ch === 'Z') return [0, 0, sign]
+    return null
+  }
+  if (Array.isArray(spec) && spec.length >= 3) {
+    const x = Number(spec[0])
+    const y = Number(spec[1])
+    const z = Number(spec[2])
+    const len = Math.hypot(x, y, z)
+    if (Number.isFinite(len) && len > 1e-8) {
+      return [nz(x / len), nz(y / len), nz(z / len)]
+    }
+  }
+  return null
+}
+
+function cardinalFromUnitVec(v: Vec3): { idx: 0 | 1 | 2; sign: 1 | -1 } | null {
+  const ax = Math.abs(v[0])
+  const ay = Math.abs(v[1])
+  const az = Math.abs(v[2])
+  if (ax >= 0.9995 && ay < 0.01 && az < 0.01) return { idx: 0, sign: v[0] < 0 ? -1 : 1 }
+  if (ay >= 0.9995 && ax < 0.01 && az < 0.01) return { idx: 1, sign: v[1] < 0 ? -1 : 1 }
+  if (az >= 0.9995 && ax < 0.01 && ay < 0.01) return { idx: 2, sign: v[2] < 0 ? -1 : 1 }
+  return null
+}
+
 export function resolveJointAxis(
   jointMeta: CastJoint | null,
-  explicitAxis?: AxisName,
+  explicitAxis?: AxisSpec,
 ): { idx: 0 | 1 | 2; sign: 1 | -1 } {
-  if (explicitAxis === 'X') return { idx: 0, sign: 1 }
-  if (explicitAxis === 'Y') return { idx: 1, sign: 1 }
-  if (explicitAxis === 'Z') return { idx: 2, sign: 1 }
-  const ax = jointMeta?.axis
-  if (typeof ax === 'string') {
-    const clean = ax.trim().toUpperCase()
-    const sign: 1 | -1 = clean.startsWith('-') ? -1 : 1
-    const ch = clean.replace(/^[+-]/, '')
-    if (ch === 'X') return { idx: 0, sign }
-    if (ch === 'Y') return { idx: 1, sign }
-    if (ch === 'Z') return { idx: 2, sign }
-  } else if (Array.isArray(ax) && ax.length >= 3) {
-    const abs = [Math.abs(ax[0]!), Math.abs(ax[1]!), Math.abs(ax[2]!)]
-    let best: 0 | 1 | 2 = 2
-    if (abs[0]! >= abs[1]! && abs[0]! >= abs[2]!) best = 0
-    else if (abs[1]! >= abs[0]! && abs[1]! >= abs[2]!) best = 1
-    else best = 2
-    return { idx: best, sign: ax[best]! < 0 ? -1 : 1 }
-  }
-  return { idx: 2, sign: 1 }
+  const vec =
+    resolveAxisSpecToVec(explicitAxis) ??
+    resolveAxisSpecToVec(jointMeta?.axisVec) ??
+    resolveAxisSpecToVec(jointMeta?.axis) ??
+    [0, 0, 1]
+  const abs = [Math.abs(vec[0]), Math.abs(vec[1]), Math.abs(vec[2])]
+  let best: 0 | 1 | 2 = 2
+  if (abs[0]! >= abs[1]! && abs[0]! >= abs[2]!) best = 0
+  else if (abs[1]! >= abs[0]! && abs[1]! >= abs[2]!) best = 1
+  else best = 2
+  return { idx: best, sign: vec[best]! < 0 ? -1 : 1 }
 }
 
 export function resolvePoseTarget(
@@ -851,7 +921,7 @@ export function evaluateReelAt(
     node: ParsedActorNode,
     jointMeta: CastJoint | null,
     rawAngleDeg: number,
-    explicitAxis?: AxisName,
+    explicitAxis?: AxisSpec,
   ) => {
     const res = ensureActor(node.path)
     if (!res) return
@@ -859,10 +929,20 @@ export function evaluateReelAt(
     if (jointMeta?.range) {
       angle = Math.max(jointMeta.range[0], Math.min(jointMeta.range[1], angle))
     }
-    const { idx, sign } = resolveJointAxis(jointMeta, explicitAxis)
+    const axisVec =
+      resolveAxisSpecToVec(explicitAxis) ??
+      resolveAxisSpecToVec(jointMeta?.axisVec) ??
+      resolveAxisSpecToVec(jointMeta?.axis) ??
+      [0, 0, 1]
     if (jointMeta) res.pose.pivotMm = [...jointMeta.positionMm]
     else res.pose.pivotMm = [...node.originMm]
-    res.pose.rotationDeg[idx] = nz(res.pose.rotationDeg[idx]! + angle * sign)
+    const cardinal = cardinalFromUnitVec(axisVec)
+    if (cardinal) {
+      res.pose.rotationDeg[cardinal.idx] = nz(res.pose.rotationDeg[cardinal.idx]! + angle * cardinal.sign)
+    } else {
+      if (!res.pose.axisRotations) res.pose.axisRotations = []
+      res.pose.axisRotations.push({ axis: axisVec, deg: nz(angle) })
+    }
     res.pose.moved = true
     res.pose.localMoved = true
   }
@@ -1379,10 +1459,15 @@ export function evaluateReelAt(
         const u = Math.max(0, Math.min(1, elapsed / span))
         angleDeg = cue.deg * applyEase(u, cue.ease ?? 'linear')
       }
-      const axis = cue.axis ?? 'Z'
-      const idx = axis === 'X' ? 0 : axis === 'Y' ? 1 : 2
+      const axisVec = resolveAxisSpecToVec(cue.axis) ?? [0, 0, 1]
+      const cardinal = cardinalFromUnitVec(axisVec)
       pose.pivotMm = resolvePivot(node, cue.pivot ?? 'center')
-      pose.rotationDeg[idx] = nz(pose.rotationDeg[idx]! + angleDeg)
+      if (cardinal) {
+        pose.rotationDeg[cardinal.idx] = nz(pose.rotationDeg[cardinal.idx]! + angleDeg * cardinal.sign)
+      } else {
+        if (!pose.axisRotations) pose.axisRotations = []
+        pose.axisRotations.push({ axis: axisVec, deg: nz(angleDeg) })
+      }
       pose.moved = true
       pose.localMoved = true
       spinDegByCueTarget.set(cueTarget, angleDeg)
@@ -1396,9 +1481,11 @@ export function evaluateReelAt(
       const phase = typeof cue.phaseDeg === 'number' ? (cue.phaseDeg * Math.PI) / 180 : (cue.phase ?? 0)
       const theta = (2 * Math.PI * (tS - t0)) / period + phase
       const amp = cue.ampMm ?? 40
-      const axis = cue.axis ?? 'Z'
-      const idx = axis === 'X' ? 0 : axis === 'Y' ? 1 : 2
-      pose.offsetMm[idx] = nz(pose.offsetMm[idx]! + amp * Math.sin(theta))
+      const axisVec = resolveAxisSpecToVec(cue.axis) ?? [0, 0, 1]
+      const delta = amp * Math.sin(theta)
+      pose.offsetMm[0] = nz(pose.offsetMm[0] + axisVec[0] * delta)
+      pose.offsetMm[1] = nz(pose.offsetMm[1] + axisVec[1] * delta)
+      pose.offsetMm[2] = nz(pose.offsetMm[2] + axisVec[2] * delta)
       if (typeof cue.pitchDeg === 'number') {
         pose.rotationDeg[0] = nz(pose.rotationDeg[0]! + cue.pitchDeg * Math.cos(theta))
       }
@@ -1634,7 +1721,7 @@ export function evaluateReelAt(
     parentVisible: boolean,
   ): BboxMm => {
     const pose = actors.get(node.path)!
-    const localMat = makeLocalTransformMatrix(pose.pivotMm, pose.rotationDeg, pose.offsetMm)
+    const localMat = makeLocalTransformMatrix(pose.pivotMm, pose.rotationDeg, pose.offsetMm, pose.axisRotations)
     const worldMat = matMul(parentMatrix, localMat)
     const moved = pose.moved || parentMoved
     const visible = pose.visible && parentVisible

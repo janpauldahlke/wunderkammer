@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { EventEmitter } from 'node:events'
 import {
   buildCastSheet,
+  buildReelExportPlan,
   buildReelRenderPlan,
   decomposeThreeAxisGimbal,
   discoverArmChain,
@@ -15,11 +16,14 @@ import {
   HAND_PRESETS,
   lensMmToFovDeg,
   lintReel,
+  normalizeBackgroundSpec,
   parseGlbHierarchy,
   quantizeReelTime,
   REEL_API_TOPICS,
+  REEL_BACKGROUND_PRESETS,
   ReelStore,
   requestReelPilotVerdict,
+  resolveBackgroundSpec,
   resolveCueWindow,
   resolveShotWindow,
 } from '../lib/core.mjs'
@@ -899,7 +903,7 @@ test('stop-motion master tick (stepFps), BPM beat sync, deterministic jitter, an
   assert.equal(lintReel('demo', badSwap, h, 8).ok, false)
 })
 
-test('dsh-reel host plugin registers 7 closed-schema tools + HTTP routes including /api/reel/player', async () => {
+test('dsh-reel host plugin registers 8 closed-schema tools + HTTP routes including /api/reel/player and /api/reel/export', async () => {
   const storeDir = await mkdtemp(join(tmpdir(), 'dsh-reel-host-'))
   try {
     await mkdir(join(storeDir, 'demo', 'build'), { recursive: true })
@@ -928,7 +932,7 @@ test('dsh-reel host plugin registers 7 closed-schema tools + HTTP routes includi
     apply(ctx, { storeDir })
     assert.deepEqual(
       [...tools.keys()].sort(),
-      ['reel_api', 'reel_camera', 'reel_cast', 'reel_check', 'reel_clone', 'reel_direct', 'reel_preview'],
+      ['reel_api', 'reel_camera', 'reel_cast', 'reel_check', 'reel_clone', 'reel_direct', 'reel_export', 'reel_preview'],
     )
 
     const apiRes = await tools.get('reel_api').execute({ topic: 'verbs' })
@@ -1827,6 +1831,406 @@ test('Wave 6: core-anchor steady camera, sightline pullback, in-place turn, Leg-
     assert.equal(res2.ok, true)
     assert.equal(res2.skipped, true)
     assert.equal(pilotCalls, 1, 'should not burn a second VLM call on unchanged reel')
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('Wave 7 stabilization: glTF->Sand3D joint axis conversion, inclined Rodrigues rotation, merged-bucket skip, machine footContact skip & OpenRouter vision block', async () => {
+  // Build a mechanical orrery-like GLB using real Sand3D glTF y-up axis exports:
+  // - gear_spin: glTF axis [0,1,0] -> Sand3D +Z [0,0,1]
+  // - moon_joint: rx=+15° in glTF + axis="normal" ([0,1,0] node-local) -> Sand3D tilted axis [0, -sin15, cos15]
+  // - __static_merged_mat_0: huge merged background bucket overlapping everything
+  const sin7_5 = Math.sin((7.5 * Math.PI) / 180)
+  const cos7_5 = Math.cos((7.5 * Math.PI) / 180)
+  const gltf = {
+    asset: { version: '2.0' },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    accessors: [
+      { min: [-0.04, -0.005, -0.04], max: [0.04, 0.005, 0.04] }, // gear disc (80mm x 80mm x 10mm)
+      { min: [0.03, -0.005, -0.005], max: [0.04, 0.005, 0.005] }, // moon sphere at x=+35mm
+      { min: [-0.2, 0, -0.2], max: [0.2, 0.2, 0.2] }, // giant merged static bucket
+    ],
+    meshes: [
+      { name: 'gear_mesh', primitives: [{ attributes: { POSITION: 0 } }] },
+      { name: 'moon_mesh', primitives: [{ attributes: { POSITION: 1 } }] },
+      { name: 'merged_mesh', primitives: [{ attributes: { POSITION: 2 } }] },
+    ],
+    nodes: [
+      { name: 'scene', children: [1, 2, 4] },
+      {
+        name: 'gear_spin',
+        mesh: 0,
+        translation: [0, 0.05, 0], // Sand3D (0, 0, 50)
+        extras: { s3d_joint: { name: 'gear_spin', type: 'continuous', axis: [0, 1, 0] } },
+      },
+      {
+        name: 'moon_joint',
+        translation: [0.1, 0.14, 0], // Sand3D (100, 0, 140)
+        rotation: [sin7_5, 0, 0, cos7_5], // +15 deg around X
+        extras: { s3d_joint: { name: 'moon_joint', type: 'continuous', axis: [0, 1, 0] } },
+        children: [3],
+      },
+      { name: 'moon_body', mesh: 1, rotation: [sin7_5, 0, 0, cos7_5] }, // pre-rotated child -> triggers double_rotation warn
+      { name: '__static_merged_mat_0', mesh: 2 },
+    ],
+  }
+  const glb = makeGlb(gltf)
+  const h = parseGlbHierarchy(glb)
+
+  // 1. glTF [0,1,0] resolves to Sand3D +Z [0,0,1] (NOT Y!)
+  const gearJ = h.jointByName.get('gear_spin')
+  assert.ok(gearJ)
+  assert.deepEqual(gearJ.axis, [0, 0, 1])
+  assert.equal(gearJ.axisLabel, '+Z')
+
+  // 2. Tilted moon_joint (rx=+15°, axis="normal"=[0,1,0] local) resolves to Sand3D [0, -sin15, cos15]
+  const moonJ = h.jointByName.get('moon_joint')
+  assert.ok(moonJ)
+  assert.ok(Math.abs(moonJ.axisVec[1] - -Math.sin((15 * Math.PI) / 180)) < 0.002)
+  assert.ok(Math.abs(moonJ.axisVec[2] - Math.cos((15 * Math.PI) / 180)) < 0.002)
+  assert.equal(moonJ.frameTiltDeg, 15)
+
+  // 3. Rotating moon_joint by 90° around its 15°-tilted axis uses axisRotations (Rodrigues) & tilts Z properly
+  const spec = {
+    version: 1,
+    name: 'idle',
+    durationS: 12,
+    loop: true,
+    cues: [
+      { id: 'c_gear', verb: 'pose', target: 'gear_spin', ease: 'linear', keys: [[0, 0], [12, 360]] },
+      { id: 'c_moon', verb: 'pose', target: 'moon_joint', ease: 'linear', keys: [[0, 0], [12, 360]] },
+    ],
+    shots: [],
+    updatedAt: new Date().toISOString(),
+  }
+  const f3 = evaluateReelAt(spec, h, 3) // 90 deg rotation
+  const gearPose = f3.actors.get('gear_spin')
+  assert.equal(gearPose.rotationDeg[2], 90, 'gear_spin rotates around Sand3D Z, NOT Y!')
+  assert.equal(gearPose.rotationDeg[1], 0)
+  const moonPose = f3.actors.get('moon_joint')
+  assert.ok(Array.isArray(moonPose.axisRotations) && moonPose.axisRotations.length === 1)
+  assert.equal(moonPose.axisRotations[0].deg, 90)
+
+  // 4. Linter ignores __static_merged_mat_0 collisions, skips machine foot_contact, and flags double_rotation
+  const report = lintReel('orrery', spec, h, 4)
+  assert.equal(report.errorCount, 0)
+  assert.equal(
+    report.findings.some((f) => f.kind === 'collision' && f.message.includes('__static_merged_')),
+    false,
+    'merged static buckets must not spam collisions',
+  )
+  assert.equal(
+    report.findings.some((f) => f.kind === 'foot_contact'),
+    false,
+    'mechanical rigs with no feet must not emit foot_contact warnings',
+  )
+  assert.equal(
+    report.findings.some((f) => f.kind === 'double_rotation' && f.id === 'moon_joint'),
+    true,
+    'pre-rotated child inside tilted joint frame must emit double_rotation warning',
+  )
+
+  // 5. Native vision tool gate: allows llama-local image route, hard-blocks openrouter!
+  const tmpDir = await mkdtemp(join(tmpdir(), 'dsh-reel-vision-gate-'))
+  try {
+    await mkdir(join(tmpDir, 'vscene', 'build'), { recursive: true })
+    await writeFile(join(tmpDir, 'vscene', 'build', 'asset.glb'), glb)
+    await writeFile(join(tmpDir, 'active-scene.json'), JSON.stringify({ activeScene: 'vscene' }))
+    const registeredTools = new Map()
+    let savedImages = 0
+    const fakeCtx = {
+      get: (k) => {
+        if (k === 'attachments') {
+          return {
+            saveImage: async () => ({
+              attachmentId: `att-${++savedImages}`,
+              mediaType: 'image/jpeg',
+              bytes: 1234,
+              width: 896,
+              height: 896,
+            }),
+          }
+        }
+        if (k === 'llm') {
+          return {
+            resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }),
+          }
+        }
+        return undefined
+      },
+      tools: {
+        register: (def) => {
+          registeredTools.set(def.name, def)
+          return () => {}
+        },
+      },
+      provide: () => {},
+      effect: () => {},
+    }
+    const { apply: applyReel } = await import('../lib/index.js')
+    applyReel(fakeCtx, {
+      storeDir: tmpDir,
+      renderFramesFn: async ({ outDir }) => {
+        await mkdir(outDir, { recursive: true })
+        const sheet = join(outDir, 'contact-sheet.png')
+        await writeFile(sheet, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+        return { ok: true, frames: [], contactSheet: sheet }
+      },
+    })
+    const previewTool = registeredTools.get('reel_preview')
+    // Blocked on openrouter!
+    const orRes = await previewTool.execute(
+      { reel: 'idle', force: true },
+      { agent: { session: { id: 's1', turn: 1, requestHeader: () => ({ config: { provider: 'openrouter', model: 'deepseek/deepseek-v4.1-flash-1017' } }) } } },
+    )
+    assert.equal(orRes.ok, true)
+    assert.equal(orRes.visualAttached, false)
+    assert.match(orRes.visionBlockedReason, /openrouter/)
+    assert.equal(savedImages, 0)
+
+    // Allowed on llama-local!
+    const localRes = await previewTool.execute(
+      { reel: 'idle', force: true },
+      { agent: { session: { id: 's1', turn: 1, requestHeader: () => ({ config: { provider: 'llama-local', model: 'Muse-Glimmer-1.5' } }) } } },
+    )
+    assert.equal(localRes.ok, true)
+    assert.equal(localRes.visualAttached, true)
+    assert.equal(savedImages, 1)
+    const rendered = previewTool.output.render({}, localRes)
+    assert.equal(rendered.length, 2)
+    assert.equal(rendered[1].type, 'image')
+    assert.equal(rendered[1].attachment.attachmentId, 'att-1')
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('World Skydome background: presets, scene-wide & per-reel persistence, render plan pass-through, and reel_camera/HTTP route', async () => {
+  // 1. Preset normalization & fallback
+  const gh = normalizeBackgroundSpec('golden_hour')
+  assert.equal(gh.mode, 'sky')
+  assert.equal(gh.preset, 'golden_hour')
+  assert.equal(gh.showGrid, false)
+  assert.equal(gh.sunElevationDeg, 10)
+
+  const customGrad = normalizeBackgroundSpec({
+    mode: 'gradient',
+    topColor: '112233',
+    horizonColor: '#AABBCC',
+    bottomColor: '#050607',
+    stars: true,
+    showGrid: false,
+  })
+  assert.equal(customGrad.topColor, '#112233')
+  assert.equal(customGrad.horizonColor, '#aabbcc')
+  assert.equal(customGrad.stars, true)
+  assert.equal(customGrad.showGrid, false)
+
+  const defaultBg = resolveBackgroundSpec(undefined, undefined)
+  assert.equal(defaultBg.preset, 'workshop_grid')
+  assert.equal(defaultBg.showGrid, true)
+
+  const tmpDir = await mkdtemp(join(tmpdir(), 'dsh-reel-sky-'))
+  try {
+    const sceneDir = join(tmpDir, 'diorama')
+    await mkdir(join(sceneDir, 'build'), { recursive: true })
+    const glb = makeGlb({
+      asset: { version: '2.0' },
+      scene: 0,
+      scenes: [{ nodes: [0] }],
+      accessors: [{ min: [-0.2, 0, -0.2], max: [0.2, 0.4, 0.2] }],
+      meshes: [{ name: 'box', primitives: [{ attributes: { POSITION: 0 } }] }],
+      nodes: [{ name: 'house', mesh: 0 }],
+    })
+    await writeFile(join(sceneDir, 'build', 'asset.glb'), glb)
+
+    let capturedPlan = null
+    const svc = new ReelService({
+      storeDir: tmpDir,
+      renderFramesFn: async ({ plan, outDir }) => {
+        capturedPlan = plan
+        await mkdir(outDir, { recursive: true })
+        const sheet = join(outDir, 'contact-sheet.png')
+        await writeFile(sheet, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+        return { ok: true, frames: [], contactSheet: sheet }
+      },
+    })
+
+    // 2. Scene-wide background applies to ALL reels (idle + trailer) and does NOT pollute reels list
+    const setSceneRes = await svc.setBackground({ scene: 'diorama', background: 'twilight', scope: 'scene' })
+    assert.equal(setSceneRes.ok, true)
+    assert.equal(setSceneRes.effectiveBackground.preset, 'twilight')
+    assert.equal(setSceneRes.effectiveBackground.stars, true)
+
+    await svc.direct({ scene: 'diorama', reel: 'trailer', durationS: 8, cues: [] })
+    const trailerState = await svc.state('diorama', 'trailer')
+    assert.equal(trailerState.sceneBackground?.preset, 'twilight')
+    assert.equal(trailerState.effectiveBackground?.preset, 'twilight')
+    assert.ok(!trailerState.reels.some((r) => r.name === 'background'), 'background.json must not appear as a reel')
+
+    // 3. Per-reel override via reel_camera takes precedence over scene default & propagates to Blender render plan
+    await svc.camera({ scene: 'diorama', reel: 'trailer', background: 'golden_hour', shots: [] })
+    const trailerOverrideState = await svc.state('diorama', 'trailer')
+    assert.equal(trailerOverrideState.reel.background?.preset, 'golden_hour')
+    assert.equal(trailerOverrideState.effectiveBackground?.preset, 'golden_hour')
+
+    const idleStillInherits = await svc.state('diorama', 'idle')
+    assert.equal(idleStillInherits.effectiveBackground?.preset, 'twilight')
+
+    // 4. Preview render plan includes the resolved skydome for headless Blender sidecar/render-reel.py
+    const prev = await svc.preview({ scene: 'diorama', reel: 'trailer', times: [1, 4], source: 'blender', force: true })
+    assert.equal(prev.ok, true)
+    assert.equal(capturedPlan?.background?.mode, 'sky')
+    assert.equal(capturedPlan?.background?.preset, 'golden_hour')
+    assert.equal(capturedPlan?.background?.showGrid, false)
+
+    // 5. Cloning preserves per-reel background
+    await svc.clone({ scene: 'diorama', from: 'trailer', to: 'trailer_v2' })
+    const clonedState = await svc.state('diorama', 'trailer_v2')
+    assert.equal(clonedState.reel.background?.preset, 'golden_hour')
+
+    // 6. All presets exist & normalize cleanly
+    for (const key of Object.keys(REEL_BACKGROUND_PRESETS)) {
+      const norm = normalizeBackgroundSpec(key)
+      assert.ok(norm, `preset ${key} must normalize`)
+      assert.equal(norm.preset, key)
+    }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('Director Cut MP4 export: buildReelExportPlan, reel_export tool lifecycle, VideoEncoder contract & temp frame cleanup', async () => {
+  const glb = makeDioramaGlb()
+  const h = parseGlbHierarchy(glb)
+
+  // 1. Export planner generates exact frame count, 16:9 720p dimensions, zeroPad, skipContactSheet & Skydome
+  const spec = {
+    version: 1,
+    name: 'trailer',
+    durationS: 2,
+    loop: false,
+    stepFps: 12,
+    background: normalizeBackgroundSpec('golden_hour'),
+    cues: [],
+    shots: [{ id: 's1', t: [0, 2], move: 'orbit', subject: '__scene__', framing: 'wide', lensMm: 35 }],
+    updatedAt: new Date().toISOString(),
+  }
+  const built = buildReelExportPlan('demo', spec, h, { preset: '720p' })
+  assert.equal(built.width, 1280)
+  assert.equal(built.height, 720)
+  assert.equal(built.fps, 12)
+  assert.equal(built.quality, 'standard')
+  assert.equal(built.plan.samples, 16)
+  assert.equal(built.plan.frames.length, 24)
+  assert.equal(built.plan.zeroPad, true)
+  assert.equal(built.plan.skipContactSheet, true)
+  assert.equal(built.plan.background?.preset, 'golden_hour')
+
+  // Draft quality defaults to 8 samples & 15 fps when stepFps is not set
+  const builtDraft = buildReelExportPlan('demo', { ...spec, stepFps: null }, h, { preset: '720p', quality: 'draft' })
+  assert.equal(builtDraft.quality, 'draft')
+  assert.equal(builtDraft.plan.samples, 8)
+  assert.equal(builtDraft.fps, 15)
+
+  // Rich 360° skydome fields (milkyWay, starDensity, clouds, horizonSilhouette) normalize cleanly
+  const richNight = normalizeBackgroundSpec({
+    mode: 'gradient',
+    stars: true,
+    milkyWay: true,
+    starDensity: 2.2,
+    clouds: 0.4,
+    horizonSilhouette: 'observatory',
+    rotationDeg: 45,
+  })
+  assert.equal(richNight?.milkyWay, true)
+  assert.equal(richNight?.starDensity, 2.2)
+  assert.equal(richNight?.clouds, 0.4)
+  assert.equal(richNight?.horizonSilhouette, 'observatory')
+  assert.equal(richNight?.rotationDeg, 45)
+
+  // 2. End-to-end reel_export closed-schema agent tool + mocked Blender + mocked VideoEncoder
+  const tmpDir = await mkdtemp(join(tmpdir(), 'dsh-reel-export-'))
+  try {
+    await mkdir(join(tmpDir, 'demo', 'build'), { recursive: true })
+    await writeFile(join(tmpDir, 'active-scene.json'), JSON.stringify({ active: 'demo' }))
+    await writeFile(join(tmpDir, 'demo', 'build', 'asset.glb'), glb)
+
+    let encodedArgs = null
+    let renderedTmpDir = null
+    const tools = new Map()
+    const fakeCtx = {
+      provide: () => {},
+      effect: (fn) => fn(),
+      tools: {
+        register: (def) => {
+          tools.set(def.name, def)
+          return () => {}
+        },
+      },
+    }
+
+    apply(fakeCtx, {
+      storeDir: tmpDir,
+      renderFramesFn: async ({ plan, outDir, onProgress }) => {
+        renderedTmpDir = outDir
+        await mkdir(outDir, { recursive: true })
+        for (let i = 0; i < plan.frames.length; i++) {
+          await writeFile(join(outDir, `frame-${String(i).padStart(5, '0')}.png`), Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+          onProgress?.(i + 1, plan.frames.length)
+        }
+        return { ok: true, frames: [], contactSheet: null }
+      },
+      videoEncoder: {
+        probe: async () => ({ available: true, bin: 'ffmpeg', version: 'ffmpeg mock 7.0' }),
+        encodeFrames: async (input) => {
+          encodedArgs = input
+          input.onProgress?.({ frame: input.totalFrames ?? 1, totalFrames: input.totalFrames ?? 1, pct: 100 })
+          const fakeMp4 = Buffer.from('ftypisom-mock-mp4-bytes')
+          await writeFile(input.outPath, fakeMp4)
+          return { ok: true, outPath: input.outPath, bytes: fakeMp4.byteLength, elapsedMs: 12 }
+        },
+      },
+    })
+
+    // Author a short reel with skydome + director shot
+    await tools.get('reel_direct').execute({ reel: 'trailer', durationS: 1, stepFps: 12, cues: [] })
+    await tools.get('reel_camera').execute({
+      reel: 'trailer',
+      background: 'twilight',
+      shots: [{ id: 's1', t: [0, 1], move: 'establishing', subject: '__scene__' }],
+    })
+
+    const exportTool = tools.get('reel_export')
+    assert.ok(exportTool)
+    assert.equal(exportTool.parameters.additionalProperties, false)
+
+    const startRes = await exportTool.execute({ action: 'start', reel: 'trailer', preset: '720p', fps: 12 })
+    assert.equal(startRes.ok, true)
+    assert.ok(startRes.job.id.startsWith('exp-'))
+    assert.equal(startRes.job.totalFrames, 12)
+
+    // Poll until background export completes
+    let statusRes = null
+    for (let i = 0; i < 40; i++) {
+      statusRes = await exportTool.execute({ action: 'status', jobId: startRes.job.id })
+      if (statusRes.job?.status === 'done' || statusRes.job?.status === 'error') break
+      await new Promise((r) => setTimeout(r, 15))
+    }
+
+    assert.equal(statusRes.ok, true)
+    assert.equal(statusRes.job.status, 'done')
+    assert.equal(statusRes.job.progressPct, 100)
+    assert.ok(statusRes.job.bytes > 0)
+    assert.ok(statusRes.job.downloadUrl.includes(startRes.job.id))
+    assert.equal(encodedArgs.fps, 12)
+    assert.equal(encodedArgs.framePattern, 'frame-%05d.png')
+
+    // Verify temp PNG frame directory was cleanly swept after encode
+    const { existsSync } = await import('node:fs')
+    assert.equal(existsSync(renderedTmpDir), false, 'temp frame dir must be swept after export')
   } finally {
     await rm(tmpDir, { recursive: true, force: true })
   }

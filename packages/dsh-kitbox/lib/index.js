@@ -166,6 +166,31 @@ var BUILTIN_PATTERN_MAP = new Map(
 var SLUG_RE = /^[a-z][a-z0-9_-]{0,63}$/;
 var DEF_SIG_RE = /^def\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?:->[^:]+)?:/gm;
 var PREFERRED_ROOTS = /* @__PURE__ */ new Set(["scene", "main", "root"]);
+var ALLOWED_IMPORTS = /* @__PURE__ */ new Set(["sand3d", "numpy", "math", "random"]);
+var BANNED_CALL_RE = /\b(eval|exec|open|__import__|compile|globals|locals)\s*\(/;
+function validateKitboxSource(slug, source) {
+  const lines = source.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const impM = /^(?:import\s+([A-Za-z_][\w.]*)|from\s+([A-Za-z_][\w.]*)\s+import\b)/.exec(trimmed);
+    if (impM) {
+      const mod = (impM[1] ?? impM[2] ?? "").split(".")[0];
+      if (!ALLOWED_IMPORTS.has(mod)) {
+        throw new Error(
+          `kitbox: asset "${slug}" line ${i + 1} imports forbidden module "${mod}" (only sand3d, numpy, math, and random are allowed)`
+        );
+      }
+    }
+    const callM = BANNED_CALL_RE.exec(trimmed);
+    if (callM && !trimmed.includes(`.${callM[1]}`)) {
+      throw new Error(
+        `kitbox: asset "${slug}" line ${i + 1} uses forbidden call "${callM[1]}(...)"`
+      );
+    }
+  }
+}
 var tmpSeq = 0;
 async function atomicWrite(path, content) {
   const tmp = `${path}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
@@ -183,6 +208,76 @@ function normalizeSlug(raw) {
     throw new Error(`kitbox: invalid asset slug ${JSON.stringify(raw)} (must start with a-z, allowed a-z0-9_-, max 64 chars)`);
   }
   return s;
+}
+function extractPartStandaloneSource(fullSource, partName) {
+  const lines = fullSource.split(/\r?\n/);
+  const blocks = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const defM = /^def\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?:->[^:]+)?:/.exec(line);
+    if (defM) {
+      const start = i;
+      i++;
+      while (i < lines.length) {
+        const cur = lines[i];
+        if (cur.trim() === "" || /^\s/.test(cur)) {
+          i++;
+        } else {
+          break;
+        }
+      }
+      blocks.push({ kind: "def", name: defM[1], text: lines.slice(start, i).join("\n").trimEnd() });
+    } else {
+      const start = i;
+      i++;
+      while (i < lines.length && !/^def\s+[A-Za-z_]\w*\s*\(/.test(lines[i])) {
+        i++;
+      }
+      const chunk = lines.slice(start, i).join("\n").trimEnd();
+      if (chunk.trim()) blocks.push({ kind: "preamble", text: chunk });
+    }
+  }
+  const defMap = /* @__PURE__ */ new Map();
+  const defOrder = [];
+  for (const b of blocks) {
+    if (b.kind === "def" && b.name) {
+      defMap.set(b.name, b.text);
+      defOrder.push(b.name);
+    }
+  }
+  const needle = partName.trim();
+  const exact = defOrder.find((d) => d === needle) ?? defOrder.find((d) => d.toLowerCase() === needle.toLowerCase()) ?? defOrder.find((d) => d.replace(/^_+/, "").toLowerCase() === needle.replace(/^_+/, "").toLowerCase());
+  if (!exact) {
+    throw new Error(`kitbox: def "${partName}" not found in active program (defined: ${defOrder.join(", ") || "(none)"})`);
+  }
+  const needed = /* @__PURE__ */ new Set([exact]);
+  const queue = [exact];
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    const body = defMap.get(cur) ?? "";
+    for (const candidate of defOrder) {
+      if (needed.has(candidate)) continue;
+      const re = new RegExp(`\\b${candidate.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
+      if (re.test(body)) {
+        needed.add(candidate);
+        queue.push(candidate);
+      }
+    }
+  }
+  const preamble = blocks.filter((b) => b.kind === "preamble").map((b) => b.text).join("\n\n");
+  const includedDefs = defOrder.filter((d) => needed.has(d));
+  const defsCode = includedDefs.map((d) => defMap.get(d)).join("\n\n");
+  const wrapper = needed.has("scene") ? "" : `
+def scene():
+    return ${exact}()
+`;
+  const parts = [preamble, wrapper.trim(), defsCode].filter(Boolean);
+  return {
+    source: parts.join("\n\n") + "\n",
+    defName: exact,
+    includedDefs
+  };
 }
 function isCallableZeroArg(rawParams) {
   const cleaned = rawParams.replace(/#[^\n]*/g, "").trim();
@@ -256,9 +351,12 @@ var KitboxStore = class {
     return this.withLock(async () => {
       const slug = normalizeSlug(input.slug);
       const source = input.source.trimEnd() + "\n";
+      validateKitboxSource(slug, source);
       const defs = extractTopLevelDefs(source);
       if (defs.length === 0) {
-        throw new Error(`kitbox: asset "${slug}" contains no top-level def blocks`);
+        throw new Error(
+          `kitbox: asset "${slug}" contains no top-level def blocks \u2014 wrap your Sand3D geometry in a zero-arg function like: import sand3d as s3d / def ${slug}(): return s3d.group("${slug}", ...)`
+        );
       }
       await mkdir(join(this.rootDir, "assets"), { recursive: true });
       await atomicWrite(this.assetPath(slug), source);
@@ -483,11 +581,47 @@ function apply(ctx, rawConfig) {
       execute: (args) => guard("kitbox_save", async () => {
         const explicitSource = typeof args.source === "string" && args.source.trim().length > 0 ? args.source : null;
         if (explicitSource) {
+          const slug = normalizeSlug(String(args.slug ?? ""));
+          validateKitboxSource(slug, explicitSource);
+          if (!resolveEntryDef(explicitSource)) {
+            throw new Error(
+              `kitbox: asset "${slug}" has no top-level def \u2014 wrap the Sand3D geometry in a zero-arg \`def ${slug}():\` (or \`def scene():\`) returning \`s3d.group(...)\``
+            );
+          }
+          let compiled = false;
+          let bboxMm = null;
+          let partCount;
+          let buildMs;
+          let warnings;
+          if (spruePeer && typeof spruePeer.compileCheck === "function") {
+            const check = await spruePeer.compileCheck(explicitSource);
+            if (!check?.ok) {
+              return {
+                ok: false,
+                compiled: false,
+                stage: check?.stage ?? "compile",
+                error: check?.error ?? "Sand3D compile check failed \u2014 fix the script and retry kitbox_save",
+                ...check?.line !== void 0 ? { line: check.line } : {},
+                ...check?.def !== void 0 ? { def: check.def } : {},
+                ...check?.buildMs !== void 0 ? { buildMs: check.buildMs } : {}
+              };
+            }
+            compiled = true;
+            bboxMm = check.totalBboxMm ?? null;
+            partCount = check.partCount;
+            buildMs = check.buildMs;
+            warnings = check.warnings;
+          }
           return {
             ok: true,
+            compiled,
+            ...partCount !== void 0 ? { partCount } : {},
+            ...buildMs !== void 0 ? { buildMs } : {},
+            ...warnings && warnings.length > 0 ? { warnings } : {},
             asset: await store.save({
-              slug: String(args.slug ?? ""),
+              slug,
               source: explicitSource,
+              ...compiled ? { bboxMm } : {},
               ...Array.isArray(args.tags) ? { tags: args.tags.map(String) } : {},
               ...typeof args.notes === "string" ? { notes: args.notes } : {}
             })
@@ -498,6 +632,13 @@ function apply(ctx, rawConfig) {
         }
         const loaded = await spruePeer.load();
         if (!loaded?.ok || typeof loaded.source !== "string") {
+          const stCheck = await spruePeer.state().catch(() => null);
+          if (stCheck?.hasBuild) {
+            return {
+              ok: false,
+              error: "Active sprue scene is a frozen imported mesh (no parametric program.py) \u2014 Kitbox only stores parametric Sand3D scripts. Re-draft it as a Sand3D def first, or pass explicit source to kitbox_save."
+            };
+          }
           return { ok: false, error: loaded?.error ?? "no active sprue program to stash" };
         }
         const st = await spruePeer.state().catch(() => ({ totalBboxMm: null }));
@@ -513,12 +654,16 @@ function apply(ctx, rawConfig) {
     },
     {
       name: "kitbox_stash_current",
-      description: "[kitbox \xB7 vault] Stash the current active dsh-sprue single-object draft straight into the Kitbox vault by slug (captures program.py + measured bboxMm with zero manual copy-paste).",
+      description: "[kitbox \xB7 vault] Stash the current active dsh-sprue scene (or a single named `def` via `part`) straight into the Kitbox vault by slug \u2014 extracts imports/constants/helper defs, compile-checks standalone, and captures measured bboxMm with zero manual copy-paste.",
       parameters: {
         type: "object",
         additionalProperties: false,
         properties: {
-          slug: { type: "string", description: 'Asset slug to save under (e.g. "gift_sled", "cafe_chair").' },
+          slug: { type: "string", description: 'Asset slug to save under (e.g. "gift_sled", "cafe_chair", "hero_moth").' },
+          part: {
+            type: "string",
+            description: "Optional top-level def name to extract standalone from a multi-part scene (includes transitive helpers & constants)."
+          },
           tags: { type: "array", items: { type: "string" }, description: "Optional theme/zone tags." },
           notes: { type: "string", description: "Optional note." }
         },
@@ -531,17 +676,53 @@ function apply(ctx, rawConfig) {
         }
         const loaded = await spruePeer.load();
         if (!loaded?.ok || typeof loaded.source !== "string") {
+          const stCheck = await spruePeer.state().catch(() => null);
+          if (stCheck?.hasBuild) {
+            return {
+              ok: false,
+              error: "Active sprue scene is a frozen imported mesh (no parametric program.py) \u2014 Kitbox only stores parametric Sand3D scripts. Re-draft it as a Sand3D def first, or pass explicit source to kitbox_save."
+            };
+          }
           return { ok: false, error: loaded?.error ?? "no active sprue program to stash" };
         }
-        const st = await spruePeer.state().catch(() => ({ totalBboxMm: null }));
+        const partName = typeof args.part === "string" && args.part.trim() ? args.part.trim() : null;
+        let sourceToSave = loaded.source;
+        let bboxMm = null;
+        let extractedDefs;
+        if (partName) {
+          const extracted = extractPartStandaloneSource(loaded.source, partName);
+          sourceToSave = extracted.source;
+          extractedDefs = extracted.includedDefs;
+          if (typeof spruePeer.compileCheck === "function") {
+            const check = await spruePeer.compileCheck(sourceToSave);
+            if (!check.ok) {
+              return {
+                ok: false,
+                stage: check.stage ?? "build",
+                error: `extracted def "${extracted.defName}" failed standalone compileCheck: ${check.error ?? "build error"}`,
+                ...check.line !== void 0 ? { line: check.line } : {},
+                ...check.def !== void 0 ? { def: check.def } : {}
+              };
+            }
+            bboxMm = check.totalBboxMm ?? null;
+          }
+        } else {
+          const st = await spruePeer.state().catch(() => ({ totalBboxMm: null }));
+          bboxMm = st?.totalBboxMm ?? null;
+        }
         const asset = await store.save({
           slug: String(args.slug ?? ""),
-          source: loaded.source,
-          bboxMm: st?.totalBboxMm ?? null,
+          source: sourceToSave,
+          bboxMm,
           ...Array.isArray(args.tags) ? { tags: args.tags.map(String) } : {},
           ...typeof args.notes === "string" ? { notes: args.notes } : {}
         });
-        return { ok: true, fromRev: loaded.rev ?? null, asset };
+        return {
+          ok: true,
+          fromRev: loaded.rev ?? null,
+          ...extractedDefs ? { extractedPart: partName, includedDefs: extractedDefs } : {},
+          asset
+        };
       })
     },
     {

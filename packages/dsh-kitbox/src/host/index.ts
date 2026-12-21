@@ -5,7 +5,14 @@
  */
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { KitboxStore, type KitboxBboxMm } from '../core/index.ts'
+import {
+  KitboxStore,
+  extractPartStandaloneSource,
+  normalizeSlug,
+  resolveEntryDef,
+  validateKitboxSource,
+  type KitboxBboxMm,
+} from '../core/index.ts'
 
 export { KitboxStore } from '../core/index.ts'
 
@@ -56,10 +63,23 @@ function readJsonBody(req: any, limit = 64 * 1024): Promise<Json> {
   })
 }
 
+interface SprueCompileCheckResult {
+  ok: boolean
+  stage?: string
+  error?: string
+  line?: number
+  def?: string
+  partCount?: number
+  totalBboxMm?: KitboxBboxMm | null
+  buildMs?: number
+  warnings?: string[]
+}
+
 interface SprueLike {
   load(): Promise<{ ok?: boolean; source?: string; rev?: number; error?: string }>
-  state(): Promise<{ totalBboxMm?: KitboxBboxMm | null }>
+  state(): Promise<{ totalBboxMm?: KitboxBboxMm | null; hasBuild?: boolean; buildKind?: string | null }>
   patch?(input: { source: string; note?: string }): Promise<Record<string, unknown>>
+  compileCheck?(source: string): Promise<SprueCompileCheckResult>
 }
 
 const KITBOX_PARTS_CAP = 60
@@ -159,11 +179,51 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
         guard('kitbox_save', async () => {
           const explicitSource = typeof args.source === 'string' && args.source.trim().length > 0 ? args.source : null
           if (explicitSource) {
+            const slug = normalizeSlug(String(args.slug ?? ''))
+            // Fast static guard before invoking Sand3D compiler (<1 ms)
+            validateKitboxSource(slug, explicitSource)
+            if (!resolveEntryDef(explicitSource)) {
+              throw new Error(
+                `kitbox: asset "${slug}" has no top-level def — wrap the Sand3D geometry in a zero-arg \`def ${slug}():\` (or \`def scene():\`) returning \`s3d.group(...)\``,
+              )
+            }
+
+            let compiled = false
+            let bboxMm: KitboxBboxMm | null = null
+            let partCount: number | undefined
+            let buildMs: number | undefined
+            let warnings: string[] | undefined
+
+            if (spruePeer && typeof spruePeer.compileCheck === 'function') {
+              const check = await spruePeer.compileCheck(explicitSource)
+              if (!check?.ok) {
+                return {
+                  ok: false,
+                  compiled: false,
+                  stage: check?.stage ?? 'compile',
+                  error: check?.error ?? 'Sand3D compile check failed — fix the script and retry kitbox_save',
+                  ...(check?.line !== undefined ? { line: check.line } : {}),
+                  ...(check?.def !== undefined ? { def: check.def } : {}),
+                  ...(check?.buildMs !== undefined ? { buildMs: check.buildMs } : {}),
+                }
+              }
+              compiled = true
+              bboxMm = check.totalBboxMm ?? null
+              partCount = check.partCount
+              buildMs = check.buildMs
+              warnings = check.warnings
+            }
+
             return {
               ok: true,
+              compiled,
+              ...(partCount !== undefined ? { partCount } : {}),
+              ...(buildMs !== undefined ? { buildMs } : {}),
+              ...(warnings && warnings.length > 0 ? { warnings } : {}),
               asset: await store.save({
-                slug: String(args.slug ?? ''),
+                slug,
                 source: explicitSource,
+                ...(compiled ? { bboxMm } : {}),
                 ...(Array.isArray(args.tags) ? { tags: args.tags.map(String) } : {}),
                 ...(typeof args.notes === 'string' ? { notes: args.notes } : {}),
               }),
@@ -174,6 +234,14 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
           }
           const loaded = await spruePeer.load()
           if (!loaded?.ok || typeof loaded.source !== 'string') {
+            const stCheck = await spruePeer.state().catch(() => null)
+            if (stCheck?.hasBuild) {
+              return {
+                ok: false,
+                error:
+                  'Active sprue scene is a frozen imported mesh (no parametric program.py) — Kitbox only stores parametric Sand3D scripts. Re-draft it as a Sand3D def first, or pass explicit source to kitbox_save.',
+              }
+            }
             return { ok: false, error: loaded?.error ?? 'no active sprue program to stash' }
           }
           const st = await spruePeer.state().catch(() => ({ totalBboxMm: null }))
@@ -190,12 +258,16 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
     {
       name: 'kitbox_stash_current',
       description:
-        '[kitbox · vault] Stash the current active dsh-sprue single-object draft straight into the Kitbox vault by slug (captures program.py + measured bboxMm with zero manual copy-paste).',
+        '[kitbox · vault] Stash the current active dsh-sprue scene (or a single named `def` via `part`) straight into the Kitbox vault by slug — extracts imports/constants/helper defs, compile-checks standalone, and captures measured bboxMm with zero manual copy-paste.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
-          slug: { type: 'string', description: 'Asset slug to save under (e.g. "gift_sled", "cafe_chair").' },
+          slug: { type: 'string', description: 'Asset slug to save under (e.g. "gift_sled", "cafe_chair", "hero_moth").' },
+          part: {
+            type: 'string',
+            description: 'Optional top-level def name to extract standalone from a multi-part scene (includes transitive helpers & constants).',
+          },
           tags: { type: 'array', items: { type: 'string' }, description: 'Optional theme/zone tags.' },
           notes: { type: 'string', description: 'Optional note.' },
         },
@@ -209,17 +281,54 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
           }
           const loaded = await spruePeer.load()
           if (!loaded?.ok || typeof loaded.source !== 'string') {
+            const stCheck = await spruePeer.state().catch(() => null)
+            if (stCheck?.hasBuild) {
+              return {
+                ok: false,
+                error:
+                  'Active sprue scene is a frozen imported mesh (no parametric program.py) — Kitbox only stores parametric Sand3D scripts. Re-draft it as a Sand3D def first, or pass explicit source to kitbox_save.',
+              }
+            }
             return { ok: false, error: loaded?.error ?? 'no active sprue program to stash' }
           }
-          const st = await spruePeer.state().catch(() => ({ totalBboxMm: null }))
+          const partName = typeof args.part === 'string' && args.part.trim() ? args.part.trim() : null
+          let sourceToSave = loaded.source
+          let bboxMm: KitboxBboxMm | null = null
+          let extractedDefs: string[] | undefined
+          if (partName) {
+            const extracted = extractPartStandaloneSource(loaded.source, partName)
+            sourceToSave = extracted.source
+            extractedDefs = extracted.includedDefs
+            if (typeof spruePeer.compileCheck === 'function') {
+              const check = await spruePeer.compileCheck(sourceToSave)
+              if (!check.ok) {
+                return {
+                  ok: false,
+                  stage: check.stage ?? 'build',
+                  error: `extracted def "${extracted.defName}" failed standalone compileCheck: ${check.error ?? 'build error'}`,
+                  ...(check.line !== undefined ? { line: check.line } : {}),
+                  ...(check.def !== undefined ? { def: check.def } : {}),
+                }
+              }
+              bboxMm = check.totalBboxMm ?? null
+            }
+          } else {
+            const st = await spruePeer.state().catch(() => ({ totalBboxMm: null }))
+            bboxMm = st?.totalBboxMm ?? null
+          }
           const asset = await store.save({
             slug: String(args.slug ?? ''),
-            source: loaded.source,
-            bboxMm: st?.totalBboxMm ?? null,
+            source: sourceToSave,
+            bboxMm,
             ...(Array.isArray(args.tags) ? { tags: args.tags.map(String) } : {}),
             ...(typeof args.notes === 'string' ? { notes: args.notes } : {}),
           })
-          return { ok: true, fromRev: loaded.rev ?? null, asset }
+          return {
+            ok: true,
+            fromRev: loaded.rev ?? null,
+            ...(extractedDefs ? { extractedPart: partName, includedDefs: extractedDefs } : {}),
+            asset,
+          }
         }),
     },
     {

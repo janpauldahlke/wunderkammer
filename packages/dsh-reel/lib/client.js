@@ -52,6 +52,169 @@ function round1(v) {
 // src/client/ReelPane.tsx
 var React = __toESM(require("react"), 1);
 
+// src/core/background.ts
+var REEL_BACKGROUND_PRESETS = {
+  workshop_grid: {
+    mode: "grid",
+    preset: "workshop_grid",
+    showGrid: true,
+    topColor: "#14171c",
+    strength: 1
+  },
+  golden_hour: {
+    mode: "sky",
+    preset: "golden_hour",
+    showGrid: false,
+    sunElevationDeg: 10,
+    sunAzimuthDeg: 235,
+    turbidity: 4.5,
+    clouds: 0.28,
+    strength: 0.95
+  },
+  daylight_sky: {
+    mode: "sky",
+    preset: "daylight_sky",
+    showGrid: false,
+    sunElevationDeg: 42,
+    sunAzimuthDeg: 145,
+    turbidity: 2.2,
+    clouds: 0.38,
+    strength: 1
+  },
+  overcast_studio: {
+    mode: "gradient",
+    preset: "overcast_studio",
+    showGrid: false,
+    topColor: "#c4cdd8",
+    horizonColor: "#e2e6ec",
+    bottomColor: "#8d939c",
+    strength: 0.78
+  },
+  twilight: {
+    mode: "gradient",
+    preset: "twilight",
+    showGrid: false,
+    topColor: "#152042",
+    horizonColor: "#d97b54",
+    bottomColor: "#1a1824",
+    stars: true,
+    horizonSilhouette: "mountains",
+    strength: 0.82
+  },
+  night_stars: {
+    mode: "gradient",
+    preset: "night_stars",
+    showGrid: false,
+    topColor: "#050814",
+    horizonColor: "#131d36",
+    bottomColor: "#07090f",
+    stars: true,
+    milkyWay: true,
+    starDensity: 1.25,
+    strength: 0.65
+  },
+  void_dark: {
+    mode: "solid",
+    preset: "void_dark",
+    showGrid: false,
+    topColor: "#14171c",
+    strength: 0.85
+  }
+};
+var REEL_BACKGROUND_PRESET_LIST = [
+  { id: "workshop_grid", label: "Workshop Grid", shortLabel: "Grid", spec: REEL_BACKGROUND_PRESETS.workshop_grid },
+  { id: "golden_hour", label: "Golden Hour Sky", shortLabel: "Golden Hour", spec: REEL_BACKGROUND_PRESETS.golden_hour },
+  { id: "daylight_sky", label: "Daylight Sky", shortLabel: "Daylight", spec: REEL_BACKGROUND_PRESETS.daylight_sky },
+  { id: "overcast_studio", label: "Overcast Studio", shortLabel: "Overcast", spec: REEL_BACKGROUND_PRESETS.overcast_studio },
+  { id: "twilight", label: "Twilight Dusk", shortLabel: "Twilight", spec: REEL_BACKGROUND_PRESETS.twilight },
+  { id: "night_stars", label: "Night Stars", shortLabel: "Night", spec: REEL_BACKGROUND_PRESETS.night_stars },
+  { id: "void_dark", label: "Dark Cinema Void", shortLabel: "Void", spec: REEL_BACKGROUND_PRESETS.void_dark }
+];
+var REEL_BACKGROUND_PRESET_NAMES = Object.keys(REEL_BACKGROUND_PRESETS);
+var VALID_MODES = /* @__PURE__ */ new Set(["grid", "sky", "gradient", "solid", "hdri"]);
+var VALID_SILHOUETTES = /* @__PURE__ */ new Set(["none", "mountains", "hills", "observatory"]);
+var HEX_COLOR_RE = /^#?[0-9a-fA-F]{6}$/;
+function isBackgroundPreset(v) {
+  return typeof v === "string" && v in REEL_BACKGROUND_PRESETS;
+}
+function cleanHex(v) {
+  if (typeof v !== "string") return void 0;
+  const s2 = v.trim();
+  if (!HEX_COLOR_RE.test(s2)) return void 0;
+  return s2.startsWith("#") ? s2.toLowerCase() : `#${s2.toLowerCase()}`;
+}
+function clampNum(v, min, max) {
+  if (typeof v !== "number" || !Number.isFinite(v)) return void 0;
+  return Math.max(min, Math.min(max, v));
+}
+function normalizeBackgroundSpec(raw) {
+  if (raw === null || raw === void 0) return void 0;
+  if (typeof raw === "string") {
+    const key = raw.trim();
+    if (isBackgroundPreset(key)) {
+      return { ...REEL_BACKGROUND_PRESETS[key] };
+    }
+    if (VALID_MODES.has(key)) {
+      return normalizeBackgroundSpec({ mode: key });
+    }
+    return void 0;
+  }
+  if (typeof raw !== "object" || Array.isArray(raw)) return void 0;
+  const obj = raw;
+  const presetKey = isBackgroundPreset(obj.preset) ? obj.preset : void 0;
+  const base = presetKey ? { ...REEL_BACKGROUND_PRESETS[presetKey] } : {};
+  const rawMode = typeof obj.mode === "string" && VALID_MODES.has(obj.mode) ? obj.mode : base.mode;
+  if (!rawMode) return void 0;
+  const mode = rawMode;
+  const showGrid = typeof obj.showGrid === "boolean" ? obj.showGrid : typeof base.showGrid === "boolean" ? base.showGrid : mode === "grid";
+  const out = {
+    mode,
+    ...presetKey ? { preset: presetKey } : {},
+    showGrid
+  };
+  const strength = clampNum(obj.strength, 0.1, 4) ?? base.strength;
+  if (strength !== void 0) out.strength = Math.round(strength * 100) / 100;
+  const rawSil = typeof obj.horizonSilhouette === "string" && VALID_SILHOUETTES.has(obj.horizonSilhouette) ? obj.horizonSilhouette : base.horizonSilhouette;
+  if (rawSil && rawSil !== "none" && (mode === "sky" || mode === "gradient")) {
+    out.horizonSilhouette = rawSil;
+  }
+  if (mode === "sky") {
+    out.sunElevationDeg = clampNum(obj.sunElevationDeg, -5, 90) ?? base.sunElevationDeg ?? 28;
+    out.sunAzimuthDeg = clampNum(obj.sunAzimuthDeg, 0, 360) ?? base.sunAzimuthDeg ?? 210;
+    out.turbidity = clampNum(obj.turbidity, 1, 12) ?? base.turbidity ?? 3;
+    const clouds = clampNum(obj.clouds, 0, 1) ?? base.clouds;
+    if (clouds !== void 0 && clouds > 0) out.clouds = Math.round(clouds * 100) / 100;
+    const rot = clampNum(obj.rotationDeg, -360, 360) ?? base.rotationDeg;
+    if (rot !== void 0) out.rotationDeg = rot;
+  } else if (mode === "gradient") {
+    out.topColor = cleanHex(obj.topColor) ?? base.topColor ?? "#1b2b4a";
+    out.horizonColor = cleanHex(obj.horizonColor) ?? base.horizonColor ?? "#d49a6a";
+    out.bottomColor = cleanHex(obj.bottomColor) ?? base.bottomColor ?? "#1a1c22";
+    const stars = typeof obj.stars === "boolean" ? obj.stars : base.stars;
+    if (stars) out.stars = true;
+    const milkyWay = typeof obj.milkyWay === "boolean" ? obj.milkyWay : base.milkyWay;
+    if (milkyWay) out.milkyWay = true;
+    const starDensity = clampNum(obj.starDensity, 0.1, 3) ?? base.starDensity;
+    if (starDensity !== void 0 && (stars || milkyWay)) out.starDensity = Math.round(starDensity * 100) / 100;
+    const clouds = clampNum(obj.clouds, 0, 1) ?? base.clouds;
+    if (clouds !== void 0 && clouds > 0) out.clouds = Math.round(clouds * 100) / 100;
+    const rot = clampNum(obj.rotationDeg, -360, 360) ?? base.rotationDeg;
+    if (rot !== void 0) out.rotationDeg = rot;
+  } else if (mode === "solid" || mode === "grid") {
+    const c = cleanHex(obj.topColor) ?? base.topColor;
+    if (c) out.topColor = c;
+  } else if (mode === "hdri") {
+    const hdriPath = typeof obj.hdriPath === "string" && obj.hdriPath.trim() ? obj.hdriPath.trim() : base.hdriPath;
+    if (hdriPath) out.hdriPath = hdriPath;
+    const rot = clampNum(obj.rotationDeg, -360, 360) ?? base.rotationDeg;
+    if (rot !== void 0) out.rotationDeg = rot;
+  }
+  return out;
+}
+function resolveBackgroundSpec(reelBg, sceneBg) {
+  return normalizeBackgroundSpec(reelBg) ?? normalizeBackgroundSpec(sceneBg) ?? { ...REEL_BACKGROUND_PRESETS.workshop_grid };
+}
+
 // src/core/ik.ts
 var HAND_PRESETS = {
   open: { fingersCurlDeg: -12, thumbCurlDeg: -8 },
@@ -1056,12 +1219,49 @@ function matRotateEulerDeg(rotDeg) {
   }
   return m;
 }
-function makeLocalTransformMatrix(pivot, rotDeg, offset) {
-  const hasRot = rotDeg[0] !== 0 || rotDeg[1] !== 0 || rotDeg[2] !== 0;
+function matRotateAxisAngleDeg(axis, deg) {
+  if (deg === 0) return matIdentity();
+  const len = Math.hypot(axis[0], axis[1], axis[2]);
+  if (!Number.isFinite(len) || len < 1e-8) return matIdentity();
+  const ux = axis[0] / len;
+  const uy = axis[1] / len;
+  const uz = axis[2] / len;
+  const rad = deg * Math.PI / 180;
+  const c = Math.cos(rad);
+  const s2 = Math.sin(rad);
+  const t = 1 - c;
+  return [
+    nz(t * ux * ux + c),
+    nz(t * ux * uy + s2 * uz),
+    nz(t * ux * uz - s2 * uy),
+    0,
+    nz(t * ux * uy - s2 * uz),
+    nz(t * uy * uy + c),
+    nz(t * uy * uz + s2 * ux),
+    0,
+    nz(t * ux * uz + s2 * uy),
+    nz(t * uy * uz - s2 * ux),
+    nz(t * uz * uz + c),
+    0,
+    0,
+    0,
+    0,
+    1
+  ];
+}
+function makeLocalTransformMatrix(pivot, rotDeg, offset, axisRotations) {
+  const hasEuler = rotDeg[0] !== 0 || rotDeg[1] !== 0 || rotDeg[2] !== 0;
+  const hasAxis = Boolean(axisRotations && axisRotations.some((r2) => r2.deg !== 0));
+  const hasRot = hasEuler || hasAxis;
   const hasOff = offset[0] !== 0 || offset[1] !== 0 || offset[2] !== 0;
   if (!hasRot && !hasOff) return matIdentity();
   if (!hasRot) return matTranslate(offset[0], offset[1], offset[2]);
-  const r = matRotateEulerDeg(rotDeg);
+  let r = hasEuler ? matRotateEulerDeg(rotDeg) : matIdentity();
+  if (hasAxis && axisRotations) {
+    for (const ar of axisRotations) {
+      if (ar.deg !== 0) r = matMul(r, matRotateAxisAngleDeg(ar.axis, ar.deg));
+    }
+  }
   const tp = matTranslate(offset[0] + pivot[0], offset[1] + pivot[1], offset[2] + pivot[2]);
   const tm = matTranslate(-pivot[0], -pivot[1], -pivot[2]);
   return matMul(matMul(tp, r), tm);
@@ -1336,27 +1536,35 @@ function evalWave(wave, ampDeg, periodS, elapsedS, span, phaseDeg, phaseRad, off
   }
   return nz(offsetDeg + ampDeg * s2 * env);
 }
-function resolveJointAxis(jointMeta, explicitAxis) {
-  if (explicitAxis === "X") return { idx: 0, sign: 1 };
-  if (explicitAxis === "Y") return { idx: 1, sign: 1 };
-  if (explicitAxis === "Z") return { idx: 2, sign: 1 };
-  const ax = jointMeta?.axis;
-  if (typeof ax === "string") {
-    const clean = ax.trim().toUpperCase();
+function resolveAxisSpecToVec(spec) {
+  if (typeof spec === "string") {
+    const clean = spec.trim().toUpperCase();
     const sign = clean.startsWith("-") ? -1 : 1;
     const ch = clean.replace(/^[+-]/, "");
-    if (ch === "X") return { idx: 0, sign };
-    if (ch === "Y") return { idx: 1, sign };
-    if (ch === "Z") return { idx: 2, sign };
-  } else if (Array.isArray(ax) && ax.length >= 3) {
-    const abs = [Math.abs(ax[0]), Math.abs(ax[1]), Math.abs(ax[2])];
-    let best = 2;
-    if (abs[0] >= abs[1] && abs[0] >= abs[2]) best = 0;
-    else if (abs[1] >= abs[0] && abs[1] >= abs[2]) best = 1;
-    else best = 2;
-    return { idx: best, sign: ax[best] < 0 ? -1 : 1 };
+    if (ch === "X") return [sign, 0, 0];
+    if (ch === "Y") return [0, sign, 0];
+    if (ch === "Z") return [0, 0, sign];
+    return null;
   }
-  return { idx: 2, sign: 1 };
+  if (Array.isArray(spec) && spec.length >= 3) {
+    const x = Number(spec[0]);
+    const y = Number(spec[1]);
+    const z = Number(spec[2]);
+    const len = Math.hypot(x, y, z);
+    if (Number.isFinite(len) && len > 1e-8) {
+      return [nz(x / len), nz(y / len), nz(z / len)];
+    }
+  }
+  return null;
+}
+function cardinalFromUnitVec(v) {
+  const ax = Math.abs(v[0]);
+  const ay = Math.abs(v[1]);
+  const az = Math.abs(v[2]);
+  if (ax >= 0.9995 && ay < 0.01 && az < 0.01) return { idx: 0, sign: v[0] < 0 ? -1 : 1 };
+  if (ay >= 0.9995 && ax < 0.01 && az < 0.01) return { idx: 1, sign: v[1] < 0 ? -1 : 1 };
+  if (az >= 0.9995 && ax < 0.01 && ay < 0.01) return { idx: 2, sign: v[2] < 0 ? -1 : 1 };
+  return null;
 }
 function resolvePoseTarget(hierarchy, targetName, explicitJoint) {
   if (explicitJoint) {
@@ -1523,10 +1731,16 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
     if (jointMeta?.range) {
       angle = Math.max(jointMeta.range[0], Math.min(jointMeta.range[1], angle));
     }
-    const { idx, sign } = resolveJointAxis(jointMeta, explicitAxis);
+    const axisVec = resolveAxisSpecToVec(explicitAxis) ?? resolveAxisSpecToVec(jointMeta?.axisVec) ?? resolveAxisSpecToVec(jointMeta?.axis) ?? [0, 0, 1];
     if (jointMeta) res.pose.pivotMm = [...jointMeta.positionMm];
     else res.pose.pivotMm = [...node.originMm];
-    res.pose.rotationDeg[idx] = nz(res.pose.rotationDeg[idx] + angle * sign);
+    const cardinal = cardinalFromUnitVec(axisVec);
+    if (cardinal) {
+      res.pose.rotationDeg[cardinal.idx] = nz(res.pose.rotationDeg[cardinal.idx] + angle * cardinal.sign);
+    } else {
+      if (!res.pose.axisRotations) res.pose.axisRotations = [];
+      res.pose.axisRotations.push({ axis: axisVec, deg: nz(angle) });
+    }
     res.pose.moved = true;
     res.pose.localMoved = true;
   };
@@ -1959,10 +2173,15 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
         const u = Math.max(0, Math.min(1, elapsed / span));
         angleDeg = cue.deg * applyEase(u, cue.ease ?? "linear");
       }
-      const axis = cue.axis ?? "Z";
-      const idx = axis === "X" ? 0 : axis === "Y" ? 1 : 2;
+      const axisVec = resolveAxisSpecToVec(cue.axis) ?? [0, 0, 1];
+      const cardinal = cardinalFromUnitVec(axisVec);
       pose.pivotMm = resolvePivot(node, cue.pivot ?? "center");
-      pose.rotationDeg[idx] = nz(pose.rotationDeg[idx] + angleDeg);
+      if (cardinal) {
+        pose.rotationDeg[cardinal.idx] = nz(pose.rotationDeg[cardinal.idx] + angleDeg * cardinal.sign);
+      } else {
+        if (!pose.axisRotations) pose.axisRotations = [];
+        pose.axisRotations.push({ axis: axisVec, deg: nz(angleDeg) });
+      }
       pose.moved = true;
       pose.localMoved = true;
       spinDegByCueTarget.set(cueTarget, angleDeg);
@@ -1975,9 +2194,11 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
       const phase = typeof cue.phaseDeg === "number" ? cue.phaseDeg * Math.PI / 180 : cue.phase ?? 0;
       const theta = 2 * Math.PI * (tS - t0) / period + phase;
       const amp = cue.ampMm ?? 40;
-      const axis = cue.axis ?? "Z";
-      const idx = axis === "X" ? 0 : axis === "Y" ? 1 : 2;
-      pose.offsetMm[idx] = nz(pose.offsetMm[idx] + amp * Math.sin(theta));
+      const axisVec = resolveAxisSpecToVec(cue.axis) ?? [0, 0, 1];
+      const delta = amp * Math.sin(theta);
+      pose.offsetMm[0] = nz(pose.offsetMm[0] + axisVec[0] * delta);
+      pose.offsetMm[1] = nz(pose.offsetMm[1] + axisVec[1] * delta);
+      pose.offsetMm[2] = nz(pose.offsetMm[2] + axisVec[2] * delta);
       if (typeof cue.pitchDeg === "number") {
         pose.rotationDeg[0] = nz(pose.rotationDeg[0] + cue.pitchDeg * Math.cos(theta));
       }
@@ -2183,7 +2404,7 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
   }
   const propagateSubtree = (node, parentMatrix, parentMoved, parentVisible) => {
     const pose = actors.get(node.path);
-    const localMat = makeLocalTransformMatrix(pose.pivotMm, pose.rotationDeg, pose.offsetMm);
+    const localMat = makeLocalTransformMatrix(pose.pivotMm, pose.rotationDeg, pose.offsetMm, pose.axisRotations);
     const worldMat = matMul(parentMatrix, localMat);
     const moved = pose.moved || parentMoved;
     const visible = pose.visible && parentVisible;
@@ -12310,6 +12531,118 @@ function satForAxes(axes, v0, v1, v2, extents) {
   }
   return true;
 }
+var _tables = /* @__PURE__ */ _generateTables();
+function _generateTables() {
+  const buffer = new ArrayBuffer(4);
+  const floatView = new Float32Array(buffer);
+  const uint32View = new Uint32Array(buffer);
+  const baseTable = new Uint32Array(512);
+  const shiftTable = new Uint32Array(512);
+  for (let i = 0; i < 256; ++i) {
+    const e = i - 127;
+    if (e < -27) {
+      baseTable[i] = 0;
+      baseTable[i | 256] = 32768;
+      shiftTable[i] = 24;
+      shiftTable[i | 256] = 24;
+    } else if (e < -14) {
+      baseTable[i] = 1024 >> -e - 14;
+      baseTable[i | 256] = 1024 >> -e - 14 | 32768;
+      shiftTable[i] = -e - 1;
+      shiftTable[i | 256] = -e - 1;
+    } else if (e <= 15) {
+      baseTable[i] = e + 15 << 10;
+      baseTable[i | 256] = e + 15 << 10 | 32768;
+      shiftTable[i] = 13;
+      shiftTable[i | 256] = 13;
+    } else if (e < 128) {
+      baseTable[i] = 31744;
+      baseTable[i | 256] = 64512;
+      shiftTable[i] = 24;
+      shiftTable[i | 256] = 24;
+    } else {
+      baseTable[i] = 31744;
+      baseTable[i | 256] = 64512;
+      shiftTable[i] = 13;
+      shiftTable[i | 256] = 13;
+    }
+  }
+  const mantissaTable = new Uint32Array(2048);
+  const exponentTable = new Uint32Array(64);
+  const offsetTable = new Uint32Array(64);
+  for (let i = 1; i < 1024; ++i) {
+    let m = i << 13;
+    let e = 0;
+    while ((m & 8388608) === 0) {
+      m <<= 1;
+      e -= 8388608;
+    }
+    m &= -8388609;
+    e += 947912704;
+    mantissaTable[i] = m | e;
+  }
+  for (let i = 1024; i < 2048; ++i) {
+    mantissaTable[i] = 939524096 + (i - 1024 << 13);
+  }
+  for (let i = 1; i < 31; ++i) {
+    exponentTable[i] = i << 23;
+  }
+  exponentTable[31] = 1199570944;
+  exponentTable[32] = 2147483648;
+  for (let i = 33; i < 63; ++i) {
+    exponentTable[i] = 2147483648 + (i - 32 << 23);
+  }
+  exponentTable[63] = 3347054592;
+  for (let i = 1; i < 64; ++i) {
+    if (i !== 32) {
+      offsetTable[i] = 1024;
+    }
+  }
+  return {
+    floatView,
+    uint32View,
+    baseTable,
+    shiftTable,
+    mantissaTable,
+    exponentTable,
+    offsetTable
+  };
+}
+function toHalfFloat(val) {
+  if (Math.abs(val) > 65504) warn("DataUtils.toHalfFloat(): Value out of range.");
+  val = clamp2(val, -65504, 65504);
+  _tables.floatView[0] = val;
+  const f = _tables.uint32View[0];
+  const e = f >> 23 & 511;
+  return _tables.baseTable[e] + ((f & 8388607) >> _tables.shiftTable[e]);
+}
+function fromHalfFloat(val) {
+  const m = val >> 10;
+  _tables.uint32View[0] = _tables.mantissaTable[_tables.offsetTable[m] + (val & 1023)] + _tables.exponentTable[m];
+  return _tables.floatView[0];
+}
+var DataUtils = class {
+  /**
+   * Returns a half precision floating point value (FP16) from the given single
+   * precision floating point value (FP32).
+   *
+   * @param {number} val - A single precision floating point value.
+   * @return {number} The FP16 value.
+   */
+  static toHalfFloat(val) {
+    return toHalfFloat(val);
+  }
+  /**
+   * Returns a single precision floating point value (FP32) from the given half
+   * precision floating point value (FP16).
+   *
+   * @param {number} val - A half precision floating point value.
+   * @return {number} The FP32 value.
+   */
+  static fromHalfFloat(val) {
+    return fromHalfFloat(val);
+  }
+};
 var _vector$a = /* @__PURE__ */ new Vector3();
 var _vector2$1 = /* @__PURE__ */ new Vector2();
 var _id$2 = 0;
@@ -17401,6 +17734,26 @@ var CubeTexture = class extends Texture {
     this.image = value;
   }
 };
+var CanvasTexture = class extends Texture {
+  /**
+   * Constructs a new texture.
+   *
+   * @param {HTMLCanvasElement} [canvas] - The HTML canvas element.
+   * @param {number} [mapping=Texture.DEFAULT_MAPPING] - The texture mapping.
+   * @param {number} [wrapS=ClampToEdgeWrapping] - The wrapS value.
+   * @param {number} [wrapT=ClampToEdgeWrapping] - The wrapT value.
+   * @param {number} [magFilter=LinearFilter] - The mag filter value.
+   * @param {number} [minFilter=LinearMipmapLinearFilter] - The min filter value.
+   * @param {number} [format=RGBAFormat] - The texture format.
+   * @param {number} [type=UnsignedByteType] - The texture type.
+   * @param {number} [anisotropy=Texture.DEFAULT_ANISOTROPY] - The anisotropy value.
+   */
+  constructor(canvas, mapping, wrapS, wrapT, magFilter, minFilter, format, type, anisotropy) {
+    super(canvas, mapping, wrapS, wrapT, magFilter, minFilter, format, type, anisotropy);
+    this.isCanvasTexture = true;
+    this.needsUpdate = true;
+  }
+};
 var DepthTexture = class extends Texture {
   /**
    * Constructs a new depth texture.
@@ -20145,6 +20498,112 @@ var ImageLoader = class extends Loader {
     image.fetchPriority = this.priority;
     image.src = url;
     return image;
+  }
+};
+var DataTextureLoader = class extends Loader {
+  /**
+   * Constructs a new data texture loader.
+   *
+   * @param {LoadingManager} [manager] - The loading manager.
+   */
+  constructor(manager) {
+    super(manager);
+  }
+  /**
+   * Starts loading from the given URL and passes the loaded data texture
+   * to the `onLoad()` callback. The method also returns a new texture object which can
+   * directly be used for material creation. If you do it this way, the texture
+   * may pop up in your scene once the respective loading process is finished.
+   *
+   * @param {string} url - The path/URL of the file to be loaded. This can also be a data URI.
+   * @param {function(DataTexture)} onLoad - Executed when the loading process has been finished.
+   * @param {onProgressCallback} onProgress - Executed while the loading is in progress.
+   * @param {onErrorCallback} onError - Executed when errors occur.
+   * @return {DataTexture} The data texture.
+   */
+  load(url, onLoad, onProgress, onError) {
+    const scope = this;
+    const texture = new DataTexture();
+    const loader = new FileLoader(this.manager);
+    loader.setPriority(this.priority);
+    loader.setCache(this.cache);
+    loader.setResponseType("arraybuffer");
+    loader.setRequestHeader(this.requestHeader);
+    loader.setPath(this.path);
+    loader.setWithCredentials(scope.withCredentials);
+    loader.load(url, function(buffer) {
+      let texData;
+      try {
+        texData = scope.parse(buffer);
+      } catch (e) {
+        if (onError !== void 0) {
+          onError(e);
+        } else {
+          error(e);
+        }
+        return;
+      }
+      scope._applyTexData(texture, texData);
+      if (onLoad) onLoad(texture, texData);
+    }, onProgress, onError);
+    return texture;
+  }
+  /**
+   * Parses the given buffer and returns a configured data texture. Use this method
+   * for parsing texture data that is already in memory (e.g. drag and drop or data
+   * loaded from a server) without going through {@link DataTextureLoader#load}.
+   *
+   * @param {ArrayBuffer} buffer - The raw texture data.
+   * @return {DataTexture} The data texture.
+   */
+  createDataTexture(buffer) {
+    const texture = new DataTexture();
+    this._applyTexData(texture, this.parse(buffer));
+    return texture;
+  }
+  /**
+   * Applies the given parsed texture data to the given data texture.
+   *
+   * @private
+   * @param {DataTexture} texture - The data texture.
+   * @param {DataTextureLoader~TexData} texData - The parsed texture data.
+   */
+  _applyTexData(texture, texData) {
+    if (texData.image !== void 0) {
+      texture.image = texData.image;
+    } else if (texData.data !== void 0) {
+      texture.image.width = texData.width;
+      texture.image.height = texData.height;
+      texture.image.data = texData.data;
+    }
+    texture.wrapS = texData.wrapS !== void 0 ? texData.wrapS : ClampToEdgeWrapping;
+    texture.wrapT = texData.wrapT !== void 0 ? texData.wrapT : ClampToEdgeWrapping;
+    texture.magFilter = texData.magFilter !== void 0 ? texData.magFilter : LinearFilter;
+    texture.minFilter = texData.minFilter !== void 0 ? texData.minFilter : LinearFilter;
+    texture.anisotropy = texData.anisotropy !== void 0 ? texData.anisotropy : 1;
+    if (texData.colorSpace !== void 0) {
+      texture.colorSpace = texData.colorSpace;
+    }
+    if (texData.flipY !== void 0) {
+      texture.flipY = texData.flipY;
+    }
+    if (texData.format !== void 0) {
+      texture.format = texData.format;
+    }
+    if (texData.type !== void 0) {
+      texture.type = texData.type;
+    }
+    if (texData.mipmaps !== void 0) {
+      texture.mipmaps = texData.mipmaps;
+      texture.minFilter = LinearMipmapLinearFilter;
+    }
+    if (texData.mipmapCount === 1) {
+      texture.minFilter = LinearFilter;
+    }
+    if (texData.generateMipmaps !== void 0) {
+      texture.generateMipmaps = texData.generateMipmaps;
+    }
+    texture.needsUpdate = true;
   }
 };
 var TextureLoader = class extends Loader {
@@ -38391,9 +38850,596 @@ function addPrimitiveAttributes(geometry, primitiveDef, parser) {
   });
 }
 
+// ../../node_modules/.pnpm/three@0.187.0/node_modules/three/examples/jsm/loaders/HDRLoader.js
+var HDRLoader = class extends DataTextureLoader {
+  /**
+      * Constructs a new RGBE/HDR loader.
+      *
+      * @param {LoadingManager} [manager] - The loading manager.
+      */
+  constructor(manager) {
+    super(manager);
+    this.type = HalfFloatType;
+  }
+  /**
+      * Parses the given RGBE texture data.
+      *
+      * @param {ArrayBuffer} buffer - The raw texture data.
+      * @return {DataTextureLoader~TexData} An object representing the parsed texture data.
+      */
+  parse(buffer) {
+    const rgbe_read_error = 1, rgbe_write_error = 2, rgbe_format_error = 3, rgbe_memory_error = 4, rgbe_error = function(rgbe_error_code, msg) {
+      switch (rgbe_error_code) {
+        case rgbe_read_error:
+          throw new Error("THREE.HDRLoader: Read Error: " + (msg || ""));
+        case rgbe_write_error:
+          throw new Error("THREE.HDRLoader: Write Error: " + (msg || ""));
+        case rgbe_format_error:
+          throw new Error("THREE.HDRLoader: Bad File Format: " + (msg || ""));
+        default:
+        case rgbe_memory_error:
+          throw new Error("THREE.HDRLoader: Memory Error: " + (msg || ""));
+      }
+    }, RGBE_VALID_PROGRAMTYPE = 1, RGBE_VALID_FORMAT = 2, RGBE_VALID_DIMENSIONS = 4, NEWLINE = "\n", fgets = function(buffer2, lineLimit, consume) {
+      const chunkSize = 128;
+      lineLimit = !lineLimit ? 1024 : lineLimit;
+      let p = buffer2.pos, i = -1, len = 0, s2 = "", chunk = String.fromCharCode.apply(null, new Uint16Array(buffer2.subarray(p, p + chunkSize)));
+      while (0 > (i = chunk.indexOf(NEWLINE)) && len < lineLimit && p < buffer2.byteLength) {
+        s2 += chunk;
+        len += chunk.length;
+        p += chunkSize;
+        chunk = String.fromCharCode.apply(null, new Uint16Array(buffer2.subarray(p, p + chunkSize)));
+      }
+      if (-1 < i) {
+        if (false !== consume) buffer2.pos += len + i + 1;
+        return s2 + chunk.slice(0, i);
+      }
+      return false;
+    }, RGBE_ReadHeader = function(buffer2) {
+      const magic_token_re = /^#\?(\S+)/, gamma_re = /^\s*GAMMA\s*=\s*(\d+(\.\d+)?)\s*$/, exposure_re = /^\s*EXPOSURE\s*=\s*(\d+(\.\d+)?)\s*$/, format_re = /^\s*FORMAT=(\S+)\s*$/, dimensions_re = /^\s*\-Y\s+(\d+)\s+\+X\s+(\d+)\s*$/, header = {
+        valid: 0,
+        /* indicate which fields are valid */
+        string: "",
+        /* the actual header string */
+        comments: "",
+        /* comments found in header */
+        programtype: "RGBE",
+        /* listed at beginning of file to identify it after "#?". defaults to "RGBE" */
+        format: "",
+        /* RGBE format, default 32-bit_rle_rgbe */
+        gamma: 1,
+        /* image has already been gamma corrected with given gamma. defaults to 1.0 (no correction) */
+        exposure: 1,
+        /* a value of 1.0 in an image corresponds to <exposure> watts/steradian/m^2. defaults to 1.0 */
+        width: 0,
+        height: 0
+        /* image dimensions, width/height */
+      };
+      let line, match;
+      if (buffer2.pos >= buffer2.byteLength || !(line = fgets(buffer2))) {
+        rgbe_error(rgbe_read_error, "no header found");
+      }
+      if (!(match = line.match(magic_token_re))) {
+        rgbe_error(rgbe_format_error, "bad initial token");
+      }
+      header.valid |= RGBE_VALID_PROGRAMTYPE;
+      header.programtype = match[1];
+      header.string += line + "\n";
+      while (true) {
+        line = fgets(buffer2);
+        if (false === line) break;
+        header.string += line + "\n";
+        if ("#" === line.charAt(0)) {
+          header.comments += line + "\n";
+          continue;
+        }
+        if (match = line.match(gamma_re)) {
+          header.gamma = parseFloat(match[1]);
+        }
+        if (match = line.match(exposure_re)) {
+          header.exposure = parseFloat(match[1]);
+        }
+        if (match = line.match(format_re)) {
+          header.valid |= RGBE_VALID_FORMAT;
+          header.format = match[1];
+        }
+        if (match = line.match(dimensions_re)) {
+          header.valid |= RGBE_VALID_DIMENSIONS;
+          header.height = parseInt(match[1], 10);
+          header.width = parseInt(match[2], 10);
+        }
+        if (header.valid & RGBE_VALID_FORMAT && header.valid & RGBE_VALID_DIMENSIONS) break;
+      }
+      if (!(header.valid & RGBE_VALID_FORMAT)) {
+        rgbe_error(rgbe_format_error, "missing format specifier");
+      }
+      if (!(header.valid & RGBE_VALID_DIMENSIONS)) {
+        rgbe_error(rgbe_format_error, "missing image size specifier");
+      }
+      return header;
+    }, RGBE_ReadPixels_RLE = function(buffer2, w2, h2) {
+      const scanline_width = w2;
+      if (
+        // run length encoding is not allowed so read flat
+        scanline_width < 8 || scanline_width > 32767 || // this file is not run length encoded
+        (2 !== buffer2[0] || 2 !== buffer2[1] || buffer2[2] & 128)
+      ) {
+        return new Uint8Array(buffer2);
+      }
+      if (scanline_width !== (buffer2[2] << 8 | buffer2[3])) {
+        rgbe_error(rgbe_format_error, "wrong scanline width");
+      }
+      const data_rgba = new Uint8Array(4 * w2 * h2);
+      if (!data_rgba.length) {
+        rgbe_error(rgbe_memory_error, "unable to allocate buffer space");
+      }
+      let offset = 0, pos = 0;
+      const ptr_end = 4 * scanline_width;
+      const rgbeStart = new Uint8Array(4);
+      const scanline_buffer = new Uint8Array(ptr_end);
+      let num_scanlines = h2;
+      while (num_scanlines > 0 && pos < buffer2.byteLength) {
+        if (pos + 4 > buffer2.byteLength) {
+          rgbe_error(rgbe_read_error);
+        }
+        rgbeStart[0] = buffer2[pos++];
+        rgbeStart[1] = buffer2[pos++];
+        rgbeStart[2] = buffer2[pos++];
+        rgbeStart[3] = buffer2[pos++];
+        if (2 != rgbeStart[0] || 2 != rgbeStart[1] || (rgbeStart[2] << 8 | rgbeStart[3]) != scanline_width) {
+          rgbe_error(rgbe_format_error, "bad rgbe scanline format");
+        }
+        let ptr = 0, count;
+        while (ptr < ptr_end && pos < buffer2.byteLength) {
+          count = buffer2[pos++];
+          const isEncodedRun = count > 128;
+          if (isEncodedRun) count -= 128;
+          if (0 === count || ptr + count > ptr_end) {
+            rgbe_error(rgbe_format_error, "bad scanline data");
+          }
+          if (isEncodedRun) {
+            const byteValue = buffer2[pos++];
+            for (let i = 0; i < count; i++) {
+              scanline_buffer[ptr++] = byteValue;
+            }
+          } else {
+            scanline_buffer.set(buffer2.subarray(pos, pos + count), ptr);
+            ptr += count;
+            pos += count;
+          }
+        }
+        const l = scanline_width;
+        for (let i = 0; i < l; i++) {
+          let off = 0;
+          data_rgba[offset] = scanline_buffer[i + off];
+          off += scanline_width;
+          data_rgba[offset + 1] = scanline_buffer[i + off];
+          off += scanline_width;
+          data_rgba[offset + 2] = scanline_buffer[i + off];
+          off += scanline_width;
+          data_rgba[offset + 3] = scanline_buffer[i + off];
+          offset += 4;
+        }
+        num_scanlines--;
+      }
+      return data_rgba;
+    };
+    const RGBEByteToRGBFloat = function(sourceArray, sourceOffset, destArray, destOffset) {
+      const e = sourceArray[sourceOffset + 3];
+      const scale = Math.pow(2, e - 128) / 255;
+      destArray[destOffset + 0] = sourceArray[sourceOffset + 0] * scale;
+      destArray[destOffset + 1] = sourceArray[sourceOffset + 1] * scale;
+      destArray[destOffset + 2] = sourceArray[sourceOffset + 2] * scale;
+      destArray[destOffset + 3] = 1;
+    };
+    const RGBEByteToRGBHalf = function(sourceArray, sourceOffset, destArray, destOffset) {
+      const e = sourceArray[sourceOffset + 3];
+      const scale = Math.pow(2, e - 128) / 255;
+      destArray[destOffset + 0] = DataUtils.toHalfFloat(Math.min(sourceArray[sourceOffset + 0] * scale, 65504));
+      destArray[destOffset + 1] = DataUtils.toHalfFloat(Math.min(sourceArray[sourceOffset + 1] * scale, 65504));
+      destArray[destOffset + 2] = DataUtils.toHalfFloat(Math.min(sourceArray[sourceOffset + 2] * scale, 65504));
+      destArray[destOffset + 3] = DataUtils.toHalfFloat(1);
+    };
+    const byteArray = new Uint8Array(buffer);
+    byteArray.pos = 0;
+    const rgbe_header_info = RGBE_ReadHeader(byteArray);
+    const w = rgbe_header_info.width, h = rgbe_header_info.height, image_rgba_data = RGBE_ReadPixels_RLE(byteArray.subarray(byteArray.pos), w, h);
+    let data, type;
+    let numElements;
+    switch (this.type) {
+      case FloatType:
+        numElements = image_rgba_data.length / 4;
+        const floatArray = new Float32Array(numElements * 4);
+        for (let j = 0; j < numElements; j++) {
+          RGBEByteToRGBFloat(image_rgba_data, j * 4, floatArray, j * 4);
+        }
+        data = floatArray;
+        type = FloatType;
+        break;
+      case HalfFloatType:
+        numElements = image_rgba_data.length / 4;
+        const halfArray = new Uint16Array(numElements * 4);
+        for (let j = 0; j < numElements; j++) {
+          RGBEByteToRGBHalf(image_rgba_data, j * 4, halfArray, j * 4);
+        }
+        data = halfArray;
+        type = HalfFloatType;
+        break;
+      default:
+        throw new Error("THREE.HDRLoader: Unsupported type: " + this.type);
+    }
+    return {
+      width: w,
+      height: h,
+      data,
+      header: rgbe_header_info.string,
+      gamma: rgbe_header_info.gamma,
+      exposure: rgbe_header_info.exposure,
+      type,
+      colorSpace: LinearSRGBColorSpace,
+      minFilter: LinearFilter,
+      magFilter: LinearFilter,
+      generateMipmaps: false,
+      flipY: true
+    };
+  }
+  /**
+      * Sets the texture type.
+      *
+      * @param {(HalfFloatType|FloatType)} value - The texture type to set.
+      * @return {HDRLoader} A reference to this loader.
+      */
+  setDataType(value) {
+    this.type = value;
+    return this;
+  }
+};
+
+// ../../node_modules/.pnpm/three@0.187.0/node_modules/three/examples/jsm/loaders/RGBELoader.js
+var RGBELoader = class extends HDRLoader {
+  constructor(manager) {
+    console.warn("RGBELoader has been deprecated. Please use HDRLoader instead.");
+    super(manager);
+  }
+};
+
+// ../../node_modules/.pnpm/three@0.187.0/node_modules/three/examples/jsm/objects/Sky.js
+var Sky = class _Sky extends Mesh {
+  /**
+   * Constructs a new skydome.
+   */
+  constructor() {
+    const shader = _Sky.SkyShader;
+    const material = new ShaderMaterial({
+      name: shader.name,
+      uniforms: UniformsUtils.clone(shader.uniforms),
+      vertexShader: shader.vertexShader,
+      fragmentShader: shader.fragmentShader,
+      side: BackSide,
+      depthWrite: false
+    });
+    super(new BoxGeometry(1, 1, 1), material);
+    this.isSky = true;
+  }
+};
+Sky.SkyShader = {
+  name: "SkyShader",
+  uniforms: {
+    "turbidity": { value: 2 },
+    "rayleigh": { value: 1 },
+    "mieCoefficient": { value: 5e-3 },
+    "mieDirectionalG": { value: 0.8 },
+    "sunPosition": { value: new Vector3() },
+    "cloudScale": { value: 2e-4 },
+    "cloudSpeed": { value: 2e-5 },
+    "cloudCoverage": { value: 0.4 },
+    "cloudDensity": { value: 0.4 },
+    "cloudElevation": { value: 0.5 },
+    "showSunDisc": { value: 1 },
+    "time": { value: 0 }
+  },
+  vertexShader: (
+    /* glsl */
+    `
+		uniform vec3 sunPosition;
+		uniform float rayleigh;
+		uniform float turbidity;
+		uniform float mieCoefficient;
+
+		varying vec3 vWorldPosition;
+		varying vec3 vSunDirection;
+		varying float vSunfade;
+		varying vec3 vBetaR;
+		varying vec3 vBetaM;
+		varying float vSunE;
+
+		// constants for atmospheric scattering
+		const float e = 2.71828182845904523536028747135266249775724709369995957;
+		const float pi = 3.141592653589793238462643383279502884197169;
+
+		// wavelength of used primaries, according to preetham
+		const vec3 lambda = vec3( 680E-9, 550E-9, 450E-9 );
+		// this pre-calculation replaces older TotalRayleigh(vec3 lambda) function:
+		// (8.0 * pow(pi, 3.0) * pow(pow(n, 2.0) - 1.0, 2.0) * (6.0 + 3.0 * pn)) / (3.0 * N * pow(lambda, vec3(4.0)) * (6.0 - 7.0 * pn))
+		const vec3 totalRayleigh = vec3( 5.804542996261093E-6, 1.3562911419845635E-5, 3.0265902468824876E-5 );
+
+		// mie stuff
+		// K coefficient for the primaries
+		const float v = 4.0;
+		const vec3 K = vec3( 0.686, 0.678, 0.666 );
+		// MieConst = pi * pow( ( 2.0 * pi ) / lambda, vec3( v - 2.0 ) ) * K
+		const vec3 MieConst = vec3( 1.8399918514433978E14, 2.7798023919660528E14, 4.0790479543861094E14 );
+
+		// earth shadow hack
+		// cutoffAngle = pi / 1.95;
+		const float cutoffAngle = 1.6110731556870734;
+		const float steepness = 1.5;
+		const float EE = 1000.0;
+
+		float sunIntensity( float zenithAngleCos ) {
+			zenithAngleCos = clamp( zenithAngleCos, -1.0, 1.0 );
+			return EE * max( 0.0, 1.0 - pow( e, -( ( cutoffAngle - acos( zenithAngleCos ) ) / steepness ) ) );
+		}
+
+		vec3 totalMie( float T ) {
+			float c = ( 0.2 * T ) * 10E-18;
+			return 0.434 * c * MieConst;
+		}
+
+		void main() {
+
+			vec4 worldPosition = modelMatrix * vec4( position, 1.0 );
+			vWorldPosition = worldPosition.xyz;
+
+			gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );
+			gl_Position.z = gl_Position.w; // set z to camera.far
+
+			vSunDirection = normalize( sunPosition );
+
+			vSunE = sunIntensity( vSunDirection.y );
+
+			vSunfade = 1.0 - clamp( 1.0 - exp( ( sunPosition.y / 450000.0 ) ), 0.0, 1.0 );
+
+			float rayleighCoefficient = rayleigh - ( 1.0 * ( 1.0 - vSunfade ) );
+
+			// extinction (absorption + out scattering)
+			// rayleigh coefficients
+			vBetaR = totalRayleigh * rayleighCoefficient;
+
+			// mie coefficients
+			vBetaM = totalMie( turbidity ) * mieCoefficient;
+
+		}`
+  ),
+  fragmentShader: (
+    /* glsl */
+    `
+		varying vec3 vWorldPosition;
+		varying vec3 vSunDirection;
+		varying vec3 vBetaR;
+		varying vec3 vBetaM;
+		varying float vSunE;
+
+		uniform float mieDirectionalG;
+		uniform float cloudScale;
+		uniform float cloudSpeed;
+		uniform float cloudCoverage;
+		uniform float cloudDensity;
+		uniform float cloudElevation;
+		uniform float showSunDisc;
+		uniform float time;
+
+		// gradient at a lattice corner; sinless hash so every GPU produces the same clouds
+		vec2 gradient( vec2 i ) {
+			vec3 p = fract( i.xyx * vec3( 0.1031, 0.1030, 0.0973 ) );
+			p += dot( p, p.yzx + 33.33 );
+			return fract( ( p.xx + p.yz ) * p.zy ) * 2.0 - 1.0;
+		}
+
+		// 2D gradient noise: isotropic lobes like Perlin at value-noise cost
+		float noise( vec2 p ) {
+			vec2 i = floor( p );
+			vec2 f = fract( p );
+			vec2 u = f * f * f * ( f * ( f * 6.0 - 15.0 ) + 10.0 ); // quintic fade
+			float a = dot( gradient( i ), f );
+			float b = dot( gradient( i + vec2( 1.0, 0.0 ) ), f - vec2( 1.0, 0.0 ) );
+			float c = dot( gradient( i + vec2( 0.0, 1.0 ) ), f - vec2( 0.0, 1.0 ) );
+			float d = dot( gradient( i + vec2( 1.0, 1.0 ) ), f - vec2( 1.0, 1.0 ) );
+			return mix( mix( a, b, u.x ), mix( c, d, u.x ), u.y ) * 1.6; // ~[-1,1]
+		}
+
+		// fbm; per-octave drift makes clouds billow instead of scrolling as a rigid stamp
+		float fbm( vec2 p, float drift ) {
+			float result = 0.0;
+			float amplitude = 1.0;
+			for ( int i = 0; i < 4; i ++ ) {
+				result += amplitude * noise( p );
+				amplitude *= 0.5;
+				p = p * 2.0 + drift;
+			}
+			return result;
+		}
+
+		// constants for atmospheric scattering
+		const float pi = 3.141592653589793238462643383279502884197169;
+
+		const float n = 1.0003; // refractive index of air
+		const float N = 2.545E25; // number of molecules per unit volume for air at 288.15K and 1013mb (sea level -45 celsius)
+
+		// optical length at zenith for molecules
+		const float rayleighZenithLength = 8.4E3;
+		const float mieZenithLength = 1.25E3;
+		// 66 arc seconds -> degrees, and the cosine of that
+		const float sunAngularDiameterCos = 0.999956676946448443553574619906976478926848692873900859324;
+
+		// 3.0 / ( 16.0 * pi )
+		const float THREE_OVER_SIXTEENPI = 0.05968310365946075;
+		// 1.0 / ( 4.0 * pi )
+		const float ONE_OVER_FOURPI = 0.07957747154594767;
+
+		float rayleighPhase( float cosTheta ) {
+			return THREE_OVER_SIXTEENPI * ( 1.0 + pow( cosTheta, 2.0 ) );
+		}
+
+		float hgPhase( float cosTheta, float g ) {
+			float g2 = pow( g, 2.0 );
+			float inverse = 1.0 / pow( 1.0 - 2.0 * g * cosTheta + g2, 1.5 );
+			return ONE_OVER_FOURPI * ( ( 1.0 - g2 ) * inverse );
+		}
+
+		void main() {
+
+			vec3 direction = normalize( vWorldPosition - cameraPosition );
+
+			// optical length
+			// cutoff angle at 90 to avoid singularity in next formula.
+			float zenithAngle = acos( max( 0.0, direction.y ) );
+			float inverse = 1.0 / ( cos( zenithAngle ) + 0.15 * pow( 93.885 - ( ( zenithAngle * 180.0 ) / pi ), -1.253 ) );
+			float sR = rayleighZenithLength * inverse;
+			float sM = mieZenithLength * inverse;
+
+			// combined extinction factor
+			vec3 Fex = exp( -( vBetaR * sR + vBetaM * sM ) );
+
+			// in scattering
+			float cosTheta = dot( direction, vSunDirection );
+
+			float rPhase = rayleighPhase( cosTheta * 0.5 + 0.5 );
+			vec3 betaRTheta = vBetaR * rPhase;
+
+			float mPhase = hgPhase( cosTheta, mieDirectionalG );
+			vec3 betaMTheta = vBetaM * mPhase;
+
+			vec3 Lin = pow( vSunE * ( ( betaRTheta + betaMTheta ) / ( vBetaR + vBetaM ) ) * ( 1.0 - Fex ), vec3( 1.5 ) );
+			Lin *= mix( vec3( 1.0 ), pow( vSunE * ( ( betaRTheta + betaMTheta ) / ( vBetaR + vBetaM ) ) * Fex, vec3( 1.0 / 2.0 ) ), clamp( pow( 1.0 - vSunDirection.y, 5.0 ), 0.0, 1.0 ) );
+
+			// nightsky
+			float theta = acos( direction.y ); // elevation --> y-axis, [-pi/2, pi/2]
+			float phi = atan( direction.z, direction.x ); // azimuth --> x-axis [-pi/2, pi/2]
+			vec2 uv = vec2( phi, theta ) / vec2( 2.0 * pi, pi ) + vec2( 0.5, 0.0 );
+			vec3 L0 = vec3( 0.1 ) * Fex;
+
+			// composition + solar disc
+			float sundisc = clamp( ( cosTheta - sunAngularDiameterCos ) * 50000.0, 0.0, 1.0 ) * showSunDisc;
+			vec3 sundiscColor = ( 760.0 * sundisc ) * min( vSunE * Fex, 80.0 );
+
+			vec3 texColor = ( Lin + L0 ) * 0.04 + sundiscColor + vec3( 0.0, 0.0003, 0.00075 );
+
+			// Clouds
+			if ( direction.y > 0.0 && cloudCoverage > 0.0 ) {
+
+				// Project to cloud plane (higher elevation = clouds appear lower/closer)
+				float elevation = mix( 1.0, 0.1, cloudElevation );
+				vec2 cloudUV = direction.xz / ( direction.y * elevation );
+				cloudUV *= cloudScale;
+				cloudUV += time * cloudSpeed;
+
+				// Cloud density field
+				float evolve = time * cloudSpeed * 300.0;
+				float cloudNoise = clamp( fbm( cloudUV * 1000.0, evolve ) * 0.7 + 0.5, 0.0, 1.0 );
+
+				// Large-scale coverage variation: clear gaps next to dense banks
+				float region = noise( cloudUV * 300.0 ) * 0.37 + 0.5;
+				float cov = clamp( cloudCoverage + ( region - 0.5 ) * 0.6, 0.0, 1.0 );
+
+				// Carve clouds where noise rises above the coverage level
+				float threshold = 1.0 - cov;
+				float cloudMask = smoothstep( threshold, threshold + 0.3, cloudNoise );
+
+				// Fade clouds near horizon (adjusted by elevation)
+				float horizonFade = smoothstep( 0.0, 0.03 + 0.06 * cloudElevation, direction.y );
+				cloudMask *= horizonFade;
+
+				// Cloud lighting from the sky's own radiance
+				float dayFactor = smoothstep( -0.08, 0.3, vSunDirection.y );
+				vec3 sunColor = vSunE * Fex * 0.22 * 0.04; // 0.22 ~ albedo/pi, 0.04 = exposure; the aerial composite adds the eye-leg extinction
+				vec3 skyAmbient = Lin * 0.04 + vec3( 0.0, 0.0003, 0.00075 );
+
+				// Beer-powder self-shadow from the sampled density
+				float depth = max( 0.0, cloudNoise - threshold );
+				float beer = exp( depth * -4.0 );
+				float powder = 1.0 - beer * beer; // beer*beer == exp(-8*depth)
+				float shade = mix( 0.45, 1.0, clamp( beer * powder * 2.6, 0.0, 1.0 ) ); // 2.6 = 1/0.385, normalizes beer*powder peak to 1
+
+				// Henyey-Greenstein forward lobe ( g = 0.7 ): silver lining on rims toward the sun
+				float silver = clamp( 0.51 / pow( 1.49 - cosTheta * 1.4, 1.5 ), 0.0, 3.0 ); // 0.51=1-g^2, 1.49=1+g^2, 1.4=2g
+				float edge = cloudMask * ( 1.0 - cloudMask ) * 4.0;
+
+				vec3 cloudColor = skyAmbient + sunColor * shade;
+				cloudColor += sunColor * silver * edge * 0.6;
+				cloudColor *= max( dayFactor, 0.03 );
+
+				// Cloud opacity via Beer's law: density sets how solid the clouds get
+				float alpha = ( 1.0 - exp( depth * cloudDensity * -12.0 ) ) * horizonFade;
+
+				// Occlude the sun disc/glow behind opaque cloud
+				texColor -= L0 * 0.04 * alpha;
+
+				// Composite through the atmosphere so distant clouds dissolve into haze
+				vec3 cloudAerial = mix( texColor, cloudColor, Fex );
+				texColor = mix( texColor, cloudAerial, alpha );
+
+			}
+
+			gl_FragColor = vec4( texColor, 1.0 );
+
+			#include <tonemapping_fragment>
+			#include <colorspace_fragment>
+
+		}`
+  )
+};
+
 // src/core/cast.ts
 var ANCHOR_NODE_NAME_RE = /(?:^|[_/-])(grip|sole|anchor|socket|palm_anchor)(?:$|[_/-]|[lr0-9])/i;
 var EXPLICIT_RIG_ANCHOR_RE = /(?:^|[_/-])(grip|sole)_[lr]$/i;
+function round4(v) {
+  const r = Math.round(v * 1e4) / 1e4;
+  return r === 0 ? 0 : r;
+}
+function gltfLocalAxisToSand3dWorld(world, localAxis) {
+  const [lx, ly, lz] = localAxis;
+  const wx = world[0] * lx + world[4] * ly + world[8] * lz;
+  const wy = world[1] * lx + world[5] * ly + world[9] * lz;
+  const wz = world[2] * lx + world[6] * ly + world[10] * lz;
+  const len = Math.hypot(wx, wy, wz);
+  if (!Number.isFinite(len) || len < 1e-8) return [0, 0, 1];
+  return [round4(wx / len), round4(-wz / len), round4(wy / len)];
+}
+function axisStringToVec3(s2) {
+  const clean = s2.trim().toUpperCase();
+  const sign = clean.startsWith("-") ? -1 : 1;
+  const ch = clean.replace(/^[+-]/, "");
+  if (ch === "X") return [sign, 0, 0];
+  if (ch === "Y") return [0, sign, 0];
+  return [0, 0, sign];
+}
+function formatAxisLabel(axis, axisVec) {
+  if (typeof axis === "string") {
+    const clean = axis.trim().toUpperCase();
+    if (!clean) return null;
+    return /^[+-]/.test(clean) ? clean : `+${clean}`;
+  }
+  const [x, y, z] = axisVec;
+  const ax = Math.abs(x);
+  const ay = Math.abs(y);
+  const az = Math.abs(z);
+  const best = ax >= ay && ax >= az ? 0 : ay >= ax && ay >= az ? 1 : 2;
+  const dom = best === 0 ? x : best === 1 ? y : z;
+  const name2 = best === 0 ? "X" : best === 1 ? "Y" : "Z";
+  const sign = dom < 0 ? "-" : "+";
+  const tiltDeg = round1(Math.acos(Math.min(1, Math.abs(dom))) * 180 / Math.PI);
+  return tiltDeg <= 0.2 ? `${sign}${name2}` : `${tiltDeg}\xB0 from ${sign}${name2}`;
+}
+function nodeLocalTiltDeg(node) {
+  const r = node.rotation;
+  if (Array.isArray(r) && r.length >= 4) {
+    const qw = Math.min(1, Math.abs(Number(r[3]) || 1));
+    const deg = 2 * Math.acos(qw) * 180 / Math.PI;
+    return deg >= 0.5 ? round1(deg) : 0;
+  }
+  return 0;
+}
 function parseNormalVec3(raw) {
   if (Array.isArray(raw) && raw.length >= 3) {
     const x = Number(raw[0]);
@@ -38605,6 +39651,7 @@ function parseGlbHierarchy(input) {
     const world = mul(parentWorld, nodeMatrix(node));
     const nodeName = node.name && node.name.trim() || `node_${nodeIdx}`;
     const originMm = gltfPointToSand3dMm(transformPoint(world, [0, 0, 0]));
+    const tiltDeg = nodeLocalTiltDeg(node);
     const lightIdx = node.extensions?.KHR_lights_punctual?.light;
     if (typeof lightIdx === "number") {
       const def = lightDefs[lightIdx];
@@ -38629,20 +39676,32 @@ function parseGlbHierarchy(input) {
     const jointArr = Array.isArray(rawJoints) ? rawJoints : rawJoints ? [rawJoints] : [];
     for (const j of jointArr) {
       const jName = j.name && j.name.trim() || `${nodeName}_joint`;
+      const kind = j.kind ?? j.type ?? null;
       const rangeRaw = j.range ?? j.limits;
-      const range = Array.isArray(rangeRaw) && rangeRaw.length >= 2 ? [nz(Number(rangeRaw[0])), nz(Number(rangeRaw[1]))] : null;
-      const axis = Array.isArray(j.axis) && j.axis.length >= 3 ? [nz(Number(j.axis[0])), nz(Number(j.axis[1])), nz(Number(j.axis[2]))] : typeof j.axis === "string" ? j.axis : null;
+      let range = Array.isArray(rangeRaw) && rangeRaw.length >= 2 ? [nz(Number(rangeRaw[0])), nz(Number(rangeRaw[1]))] : null;
+      if (range === null && typeof j.lower === "number" && typeof j.upper === "number" && Number.isFinite(j.lower) && Number.isFinite(j.upper)) {
+        const scale = kind === "prismatic" ? 1e3 : 180 / Math.PI;
+        range = [round1(j.lower * scale), round1(j.upper * scale)];
+      }
+      const axis = Array.isArray(j.axis) && j.axis.length >= 3 ? gltfLocalAxisToSand3dWorld(world, [Number(j.axis[0]), Number(j.axis[1]), Number(j.axis[2])]) : typeof j.axis === "string" ? j.axis : null;
+      const axisVec = Array.isArray(axis) ? axis : typeof axis === "string" ? axisStringToVec3(axis) : [0, 0, 1];
+      const axisLabel = formatAxisLabel(axis, axisVec);
       const role2 = typeof j.role === "string" && j.role.trim() ? j.role.trim() : null;
+      const follows = typeof j.follows === "string" ? j.follows : typeof j.mimic?.joint === "string" ? j.mimic.joint : null;
+      const ratio = typeof j.ratio === "number" && Number.isFinite(j.ratio) ? nz(j.ratio) : typeof j.mimic?.multiplier === "number" && Number.isFinite(j.mimic.multiplier) ? nz(j.mimic.multiplier) : null;
       nodeJointNames.push(jName);
       const cj = {
         name: jName,
         node: nodeName,
         ...role2 ? { role: role2 } : {},
-        kind: j.kind ?? j.type ?? null,
+        kind,
         axis,
+        axisVec,
+        ...axisLabel ? { axisLabel } : {},
+        ...tiltDeg >= 0.5 ? { frameTiltDeg: tiltDeg } : {},
         range,
-        follows: typeof j.follows === "string" ? j.follows : null,
-        ratio: typeof j.ratio === "number" ? nz(j.ratio) : null,
+        follows,
+        ratio,
         positionMm: originMm
       };
       ownJoints.push(cj);
@@ -38704,6 +39763,7 @@ function parseGlbHierarchy(input) {
       isAnchor,
       anchorName,
       anchorNormal,
+      localTiltDeg: tiltDeg,
       hasStructuralDescendant,
       children: builtChildren
     };
@@ -38771,7 +39831,8 @@ function parseGlbHierarchy(input) {
       joints: bn.joints,
       ...bn.role ? { role: bn.role } : {},
       ...bn.isAnchor ? { isAnchor: true } : {},
-      ...bn.anchorNormal ? { anchorNormal: bn.anchorNormal } : {}
+      ...bn.anchorNormal ? { anchorNormal: bn.anchorNormal } : {},
+      ...bn.localTiltDeg >= 0.5 ? { localTiltDeg: bn.localTiltDeg } : {}
     };
     byName.set(path, actor);
     if (!byName.has(bn.nodeName)) {
@@ -38782,6 +39843,7 @@ function parseGlbHierarchy(input) {
     }
     for (const cj of bn.ownJoints) {
       cj.nodePath = path;
+      cj.parentPath = parentPath;
       jointByName.set(cj.name, cj);
       nodeByJointName.set(cj.name, actor);
     }
@@ -38849,6 +39911,12 @@ var ReelStage = class {
   modelRoot;
   grid = null;
   envTarget = null;
+  bgTexture = null;
+  skyDome = null;
+  backgroundSpec = { ...REEL_BACKGROUND_PRESETS.workshop_grid };
+  backgroundKey = "";
+  bgLoadSeq = 0;
+  activeRecorder = null;
   studioHemi;
   studioKey;
   studioRim;
@@ -39053,6 +40121,7 @@ var ReelStage = class {
       const gm = stageGridMetrics(maxDim);
       this.grid = new GridHelper(gm.size, gm.divisions, GRID_MAJOR, GRID_MINOR);
       this.grid.position.set(center.x, box.min.y, center.z);
+      this.grid.visible = Boolean(this.backgroundSpec.showGrid);
       this.scene.add(this.grid);
       const r = maxDim * 0.85;
       this.studioKey.position.set(center.x + maxDim * 1.1, center.y + maxDim * 1.6, center.z + maxDim * 0.9);
@@ -39132,13 +40201,316 @@ var ReelStage = class {
     }
     return { ...this.spec, stepFps: this.stepFpsOverride };
   }
-  setReel(spec) {
+  /** Apply a pure World/Stage skydome backdrop (never touches modelRoot or scene bbox). */
+  setBackground(bg, opts) {
+    const resolved = resolveBackgroundSpec(bg);
+    const imageUrl = opts?.imageUrl;
+    const key = `${JSON.stringify(resolved)}|${imageUrl ?? ""}`;
+    this.backgroundSpec = resolved;
+    if (this.grid) {
+      this.grid.visible = Boolean(resolved.showGrid);
+    }
+    if (key === this.backgroundKey) return;
+    this.backgroundKey = key;
+    const loadSeq = ++this.bgLoadSeq;
+    if (this.skyDome) {
+      this.scene.remove(this.skyDome);
+      this.skyDome.geometry.dispose();
+      this.skyDome.material.dispose();
+      this.skyDome = null;
+    }
+    if (this.bgTexture) {
+      this.bgTexture.dispose();
+      this.bgTexture = null;
+    }
+    const applyBgRotation = (deg) => {
+      const rad = MathUtils.degToRad(deg);
+      if (this.scene.backgroundRotation) {
+        ;
+        this.scene.backgroundRotation.set(0, rad, 0);
+      }
+      if (this.scene.environmentRotation) {
+        ;
+        this.scene.environmentRotation.set(0, rad, 0);
+      }
+    };
+    applyBgRotation(resolved.rotationDeg ?? 0);
+    const rebuildRoomEnv = (intensity) => {
+      try {
+        const pmrem = new PMREMGenerator(this.renderer);
+        const nextEnv = pmrem.fromScene(new RoomEnvironment(), 0.04);
+        this.envTarget?.dispose();
+        this.envTarget = nextEnv;
+        this.scene.environment = nextEnv.texture;
+        this.scene.environmentIntensity = intensity;
+        pmrem.dispose();
+      } catch {
+      }
+    };
+    const strength = resolved.strength ?? 1;
+    if (resolved.mode === "sky") {
+      const configureSky = (skyObj) => {
+        const u = skyObj.material.uniforms;
+        const elDeg = resolved.sunElevationDeg ?? 28;
+        const azDeg = (resolved.sunAzimuthDeg ?? 210) + (resolved.rotationDeg ?? 0);
+        if (u.turbidity) u.turbidity.value = resolved.turbidity ?? 3;
+        if (u.rayleigh) u.rayleigh.value = elDeg < 16 ? 2.5 : 1.35;
+        if (u.mieCoefficient) u.mieCoefficient.value = 5e-3;
+        if (u.mieDirectionalG) u.mieDirectionalG.value = 0.82;
+        if (u.sunPosition) {
+          const phi = MathUtils.degToRad(90 - Math.max(-5, Math.min(89, elDeg)));
+          const theta = MathUtils.degToRad(azDeg);
+          const sun = new Vector3().setFromSphericalCoords(1, phi, theta);
+          u.sunPosition.value.copy(sun);
+        }
+      };
+      const sky = new Sky();
+      configureSky(sky);
+      sky.scale.setScalar(Math.max(2e4, this.camera.far * 0.5));
+      sky.material.depthWrite = false;
+      sky.renderOrder = -1e3;
+      sky.frustumCulled = false;
+      sky.position.copy(this.camera.position);
+      this.skyDome = sky;
+      this.scene.add(sky);
+      this.scene.background = null;
+      this.renderer.toneMappingExposure = Math.max(0.6, Math.min(1.45, 0.9 * strength));
+      try {
+        const pmrem = new PMREMGenerator(this.renderer);
+        const envScene = new Scene();
+        const envSky = new Sky();
+        configureSky(envSky);
+        envSky.scale.setScalar(1e3);
+        envScene.add(envSky);
+        const nextEnv = pmrem.fromScene(envScene, 0.04);
+        this.envTarget?.dispose();
+        this.envTarget = nextEnv;
+        this.scene.environment = nextEnv.texture;
+        this.scene.environmentIntensity = Math.max(0.22, Math.min(1.1, 0.55 * strength));
+        envSky.geometry.dispose();
+        envSky.material.dispose();
+        pmrem.dispose();
+      } catch {
+        rebuildRoomEnv(0.5);
+      }
+      return;
+    }
+    if (resolved.mode === "hdri" && imageUrl) {
+      this.renderer.toneMappingExposure = Math.max(0.55, Math.min(1.6, 1 * strength));
+      const isHdr = Boolean(resolved.hdriPath?.toLowerCase().endsWith(".hdr"));
+      const onTexLoaded = (tex) => {
+        if (this.disposed || loadSeq !== this.bgLoadSeq) {
+          tex.dispose();
+          return;
+        }
+        tex.mapping = EquirectangularReflectionMapping;
+        if (!isHdr) tex.colorSpace = SRGBColorSpace;
+        this.bgTexture?.dispose();
+        this.bgTexture = tex;
+        this.scene.background = tex;
+        try {
+          const pmrem = new PMREMGenerator(this.renderer);
+          const nextEnv = pmrem.fromEquirectangular(tex);
+          this.envTarget?.dispose();
+          this.envTarget = nextEnv;
+          this.scene.environment = nextEnv.texture;
+          this.scene.environmentIntensity = Math.max(0.25, Math.min(1.4, 0.7 * strength));
+          pmrem.dispose();
+        } catch {
+          rebuildRoomEnv(0.55);
+        }
+      };
+      if (isHdr) {
+        new RGBELoader().load(imageUrl, onTexLoaded, void 0, () => {
+          if (loadSeq === this.bgLoadSeq) rebuildRoomEnv(0.5);
+        });
+      } else {
+        new TextureLoader().load(imageUrl, onTexLoaded, void 0, () => {
+          if (loadSeq === this.bgLoadSeq) rebuildRoomEnv(0.5);
+        });
+      }
+      return;
+    }
+    if (resolved.mode === "gradient" && typeof document !== "undefined") {
+      const w = 2048;
+      const h = 1024;
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const ctx2d = canvas.getContext("2d");
+      if (ctx2d) {
+        const grad = ctx2d.createLinearGradient(0, 0, 0, h);
+        grad.addColorStop(0, resolved.topColor ?? "#1b2b4a");
+        grad.addColorStop(0.47, resolved.horizonColor ?? "#d49a6a");
+        grad.addColorStop(0.55, resolved.horizonColor ?? "#d49a6a");
+        grad.addColorStop(1, resolved.bottomColor ?? "#1a1c22");
+        ctx2d.fillStyle = grad;
+        ctx2d.fillRect(0, 0, w, h);
+        let seed = 421337;
+        const rand = () => {
+          seed = seed + 1831565813 >>> 0;
+          let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+          t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+          return ((t ^ t >>> 14) >>> 0) / 4294967296;
+        };
+        if (resolved.milkyWay) {
+          ctx2d.save();
+          ctx2d.globalCompositeOperation = "screen";
+          for (let i = 0; i < 140; i++) {
+            const u = rand();
+            const theta = u * Math.PI * 2;
+            const bandCenterY = h * (0.28 + 0.16 * Math.sin(theta + 0.65));
+            const spread = (rand() - 0.5) * h * 0.13;
+            const cx = u * w;
+            const cy = Math.max(24, Math.min(h * 0.48, bandCenterY + spread));
+            const rx = 45 + rand() * 140;
+            const ry = 18 + rand() * 54;
+            const rg = ctx2d.createRadialGradient(cx, cy, 0, cx, cy, rx);
+            const warmCore = Math.sin(theta + 0.65) > 0.25 && rand() > 0.55;
+            const col = warmCore ? "185,155,215" : "110,145,220";
+            const a = 0.03 + rand() * 0.055;
+            rg.addColorStop(0, `rgba(${col},${a.toFixed(3)})`);
+            rg.addColorStop(1, `rgba(${col},0)`);
+            ctx2d.fillStyle = rg;
+            ctx2d.beginPath();
+            ctx2d.ellipse(cx, cy, rx, ry, 0.28 * Math.cos(theta + 0.65), 0, Math.PI * 2);
+            ctx2d.fill();
+            if (cx < rx) {
+              ctx2d.beginPath();
+              ctx2d.ellipse(cx + w, cy, rx, ry, 0.28 * Math.cos(theta + 0.65), 0, Math.PI * 2);
+              ctx2d.fill();
+            } else if (cx > w - rx) {
+              ctx2d.beginPath();
+              ctx2d.ellipse(cx - w, cy, rx, ry, 0.28 * Math.cos(theta + 0.65), 0, Math.PI * 2);
+              ctx2d.fill();
+            }
+          }
+          ctx2d.restore();
+        }
+        if (resolved.stars || resolved.milkyWay) {
+          const density = resolved.starDensity ?? 1;
+          const count = Math.round(900 * density);
+          for (let i = 0; i < count; i++) {
+            const inBand = Boolean(resolved.milkyWay) && i > count * 0.55;
+            const u = rand();
+            const sx = u * w;
+            const sy = inBand ? Math.max(
+              6,
+              Math.min(
+                h * 0.46,
+                h * (0.28 + 0.16 * Math.sin(u * Math.PI * 2 + 0.65)) + (rand() - 0.5) * h * 0.12
+              )
+            ) : rand() * (h * 0.47);
+            const horizonFade = Math.max(0, Math.min(1, (h * 0.47 - sy) / (h * 0.11)));
+            const bright = rand() > 0.92;
+            const alpha = (bright ? 0.72 + rand() * 0.28 : 0.25 + rand() * 0.6) * horizonFade;
+            const r = bright ? 1.8 + rand() * 1 : 0.7 + rand() * 0.85;
+            const tint = rand();
+            ctx2d.fillStyle = tint > 0.72 ? `rgba(205,226,255,${alpha.toFixed(2)})` : tint < 0.15 ? `rgba(255,228,196,${alpha.toFixed(2)})` : `rgba(255,250,242,${alpha.toFixed(2)})`;
+            ctx2d.beginPath();
+            ctx2d.arc(sx, sy, r, 0, Math.PI * 2);
+            ctx2d.fill();
+          }
+        }
+        if ((resolved.clouds ?? 0) > 0.01) {
+          const cov = Math.max(0, Math.min(1, resolved.clouds ?? 0));
+          const isNight = Boolean(resolved.stars || resolved.milkyWay);
+          const puffs = Math.round(45 + cov * 95);
+          for (let i = 0; i < puffs; i++) {
+            const cx = rand() * w;
+            const cy = h * (0.1 + rand() * 0.34);
+            const rx = 55 + rand() * 165;
+            const ry = 12 + rand() * 34;
+            const a = (0.06 + rand() * 0.14) * cov;
+            const rgb = isNight ? "45,58,86" : "250,242,232";
+            const rg = ctx2d.createRadialGradient(cx, cy, 0, cx, cy, rx);
+            rg.addColorStop(0, `rgba(${rgb},${a.toFixed(3)})`);
+            rg.addColorStop(1, `rgba(${rgb},0)`);
+            ctx2d.fillStyle = rg;
+            ctx2d.beginPath();
+            ctx2d.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+            ctx2d.fill();
+            if (cx < rx) {
+              ctx2d.beginPath();
+              ctx2d.ellipse(cx + w, cy, rx, ry, 0, 0, Math.PI * 2);
+              ctx2d.fill();
+            } else if (cx > w - rx) {
+              ctx2d.beginPath();
+              ctx2d.ellipse(cx - w, cy, rx, ry, 0, 0, Math.PI * 2);
+              ctx2d.fill();
+            }
+          }
+        }
+        const sil = resolved.horizonSilhouette;
+        if (sil && sil !== "none") {
+          const horizonY = h * 0.5;
+          const isNight = Boolean(resolved.stars || resolved.milkyWay);
+          const layers = sil === "mountains" ? [
+            { amp: h * 0.095, col: isNight ? "rgba(14,20,38,0.68)" : "rgba(42,48,66,0.55)", seedOff: 0.4 },
+            { amp: h * 0.062, col: isNight ? "rgba(8,11,22,0.92)" : "rgba(20,24,34,0.86)", seedOff: 2.1 }
+          ] : sil === "hills" ? [{ amp: h * 0.048, col: isNight ? "rgba(10,14,26,0.88)" : "rgba(26,32,42,0.82)", seedOff: 1.3 }] : [{ amp: h * 0.075, col: isNight ? "rgba(8,11,20,0.94)" : "rgba(22,26,36,0.88)", seedOff: 0.9 }];
+          for (const layer of layers) {
+            ctx2d.fillStyle = layer.col;
+            ctx2d.beginPath();
+            ctx2d.moveTo(0, horizonY + h * 0.03);
+            const steps = 256;
+            for (let s2 = 0; s2 <= steps; s2++) {
+              const u = s2 / steps;
+              const th = u * Math.PI * 2;
+              let elev = 0;
+              if (sil === "mountains") {
+                elev = 0.42 + 0.28 * Math.sin(th * 3 + layer.seedOff) + 0.18 * Math.abs(Math.sin(th * 7 + layer.seedOff * 1.7)) + 0.12 * Math.sin(th * 13 + layer.seedOff * 2.3);
+              } else if (sil === "hills") {
+                elev = 0.45 + 0.32 * Math.sin(th * 2 + layer.seedOff) + 0.23 * Math.sin(th * 5 + layer.seedOff * 1.4);
+              } else {
+                const dome1 = Math.exp(-Math.pow((u - 0.22 + 1) % 1 * 28, 2)) * 0.55;
+                const dome2 = Math.exp(-Math.pow((u - 0.68 + 1) % 1 * 34, 2)) * 0.42;
+                elev = 0.28 + 0.16 * Math.sin(th * 4 + layer.seedOff) + dome1 + dome2;
+              }
+              const y = horizonY - Math.max(0.05, elev) * layer.amp;
+              ctx2d.lineTo(u * w, y);
+            }
+            ctx2d.lineTo(w, horizonY + h * 0.03);
+            ctx2d.closePath();
+            ctx2d.fill();
+          }
+        }
+      }
+      const tex = new CanvasTexture(canvas);
+      tex.mapping = EquirectangularReflectionMapping;
+      tex.colorSpace = SRGBColorSpace;
+      this.bgTexture = tex;
+      this.scene.background = tex;
+      this.renderer.toneMappingExposure = 1;
+      try {
+        const pmrem = new PMREMGenerator(this.renderer);
+        const nextEnv = pmrem.fromEquirectangular(tex);
+        this.envTarget?.dispose();
+        this.envTarget = nextEnv;
+        this.scene.environment = nextEnv.texture;
+        this.scene.environmentIntensity = Math.max(0.25, Math.min(1, 0.55 * strength));
+        pmrem.dispose();
+      } catch {
+        rebuildRoomEnv(0.5);
+      }
+      return;
+    }
+    this.renderer.toneMappingExposure = 1;
+    this.scene.background = new Color(resolved.topColor ?? STAGE_BG);
+    rebuildRoomEnv(Math.max(0.25, Math.min(0.9, 0.5 * strength)));
+  }
+  setReel(spec, sceneBackground, opts) {
     const prev = this.spec;
     if (!prev || prev.name !== spec.name || (prev.stepFps ?? null) !== (spec.stepFps ?? null)) {
       this.stepFpsOverride = void 0;
     }
     this.spec = spec;
     this.loop = spec.loop;
+    if (spec.background !== void 0 || sceneBackground !== void 0) {
+      this.setBackground(resolveBackgroundSpec(spec.background, sceneBackground), {
+        imageUrl: opts?.backgroundImageUrl
+      });
+    }
     if (this.hierarchy && this.modelRoot.children.length > 0) {
       this.compileReel(this.effectiveSpec());
     }
@@ -39229,6 +40601,17 @@ var ReelStage = class {
           pivot.restPos.z + offsetGltf[2] / sz
         );
         const qDelta = pose ? eulerSand3dDegToThreeQuat(pose.rotationDeg) : new Quaternion();
+        if (pose?.axisRotations && pose.axisRotations.length > 0) {
+          for (const ar of pose.axisRotations) {
+            if (ar.deg === 0) continue;
+            const axGltf = sand3dToGltfVec3(ar.axis);
+            const v = new Vector3(axGltf[0], axGltf[1], axGltf[2]);
+            if (v.lengthSq() > 1e-10) {
+              v.normalize();
+              qDelta.multiply(new Quaternion().setFromAxisAngle(v, ar.deg * Math.PI / 180));
+            }
+          }
+        }
         const q = pivot.restQuat.clone().multiply(qDelta);
         quatBuffers.get(path).push(q.x, q.y, q.z, q.w);
       }
@@ -39347,6 +40730,9 @@ var ReelStage = class {
       this.applyKeyboardFly(dtS);
       this.controls.update();
     }
+    if (this.skyDome) {
+      this.skyDome.position.copy(this.camera.position);
+    }
     this.renderer.render(this.scene, this.camera);
     if (now - this.lastHudEmitMs > 60) {
       this.lastHudEmitMs = now;
@@ -39434,13 +40820,30 @@ var ReelStage = class {
     this.renderer.getSize(prevSize);
     const prevPixelRatio = this.renderer.getPixelRatio();
     const out = [];
-    const dim = Math.max(256, Math.min(768, Math.trunc(plan.size ?? 512)));
+    const dim = Math.max(256, Math.min(512, Math.trunc(plan.size ?? 448)));
+    const framesToRender = plan.frames.slice(0, 4);
+    const cols = framesToRender.length <= 1 ? 1 : 2;
+    const rows = Math.ceil(framesToRender.length / cols);
+    const gap = framesToRender.length <= 1 ? 0 : 4;
+    let sheetCanvas = null;
+    let sheetCtx = null;
+    if (typeof document !== "undefined" && framesToRender.length > 1) {
+      sheetCanvas = document.createElement("canvas");
+      sheetCanvas.width = cols * dim + (cols - 1) * gap;
+      sheetCanvas.height = rows * dim + (rows - 1) * gap;
+      sheetCtx = sheetCanvas.getContext("2d");
+      if (sheetCtx) {
+        sheetCtx.fillStyle = "#14171c";
+        sheetCtx.fillRect(0, 0, sheetCanvas.width, sheetCanvas.height);
+      }
+    }
     try {
       this.playing = false;
       this.renderer.setPixelRatio(1);
       this.renderer.setSize(dim, dim, false);
       this.camera.aspect = 1;
-      for (const fr of plan.frames) {
+      for (let i = 0; i < framesToRender.length; i++) {
+        const fr = framesToRender[i];
         if (this.mixer) this.mixer.setTime(fr.tS);
         this.applyDynamicFrame(fr.tS);
         const eye = sand3dToGltfVec3(fr.camera.eyeMm);
@@ -39449,8 +40852,27 @@ var ReelStage = class {
         this.camera.updateProjectionMatrix();
         this.camera.position.set(eye[0], eye[1], eye[2]);
         this.camera.lookAt(tgt[0], tgt[1], tgt[2]);
+        if (this.skyDome) this.skyDome.position.copy(this.camera.position);
         this.renderer.render(this.scene, this.camera);
-        out.push(this.renderer.domElement.toDataURL("image/jpeg", 0.84));
+        if (sheetCtx && sheetCanvas) {
+          const r = Math.floor(i / cols);
+          const c = i % cols;
+          const x = c * (dim + gap);
+          const y = r * (dim + gap);
+          sheetCtx.drawImage(this.renderer.domElement, x, y, dim, dim);
+          const label = `t=${fr.tS.toFixed(1)}s`;
+          sheetCtx.font = "bold 14px ui-monospace, monospace";
+          const tw = sheetCtx.measureText(label).width;
+          sheetCtx.fillStyle = "rgba(20, 23, 28, 0.78)";
+          sheetCtx.fillRect(x + 8, y + 8, tw + 12, 22);
+          sheetCtx.fillStyle = "#e8e2d5";
+          sheetCtx.fillText(label, x + 14, y + 24);
+        } else {
+          out.push(this.renderer.domElement.toDataURL("image/jpeg", 0.84));
+        }
+      }
+      if (sheetCanvas && sheetCtx) {
+        out.push(sheetCanvas.toDataURL("image/jpeg", 0.82));
       }
     } finally {
       this.renderer.setPixelRatio(prevPixelRatio);
@@ -39477,6 +40899,9 @@ var ReelStage = class {
     const dist = maxDim * 1.9;
     this.camera.near = Math.max(0.5, maxDim * 2e-3);
     this.camera.far = Math.max(5e4, maxDim * 30);
+    if (this.skyDome) {
+      this.skyDome.scale.setScalar(Math.max(2e4, this.camera.far * 0.5));
+    }
     this.camera.fov = 45;
     this.camera.updateProjectionMatrix();
     this.camera.position.set(center.x + dist * 0.72, center.y + dist * 0.55, center.z + dist * 0.72);
@@ -39489,7 +40914,106 @@ var ReelStage = class {
       this.callbacks.onCameraModeChange?.("free");
     }
   }
+  /**
+   * Record the active reel at 1x real-time directly from the GPU WebGL canvas (MediaRecorder WebM).
+   * Zero server CPU load — a 12s reel records in 12s with the exact live World Skydome & shadows.
+   */
+  recordReelWebm(opts) {
+    if (this.activeRecorder) {
+      return Promise.reject(new Error("a live recording is already in progress"));
+    }
+    const spec = this.spec;
+    if (!spec) {
+      return Promise.reject(new Error("no active reel loaded"));
+    }
+    const canvas = this.renderer.domElement;
+    if (typeof MediaRecorder === "undefined" || typeof canvas.captureStream !== "function") {
+      return Promise.reject(new Error("browser MediaRecorder / canvas.captureStream is not available"));
+    }
+    const fps = Math.max(12, Math.min(60, Math.round(opts?.fps ?? (spec.stepFps && spec.stepFps > 0 ? spec.stepFps : 30))));
+    const durationS = Math.max(0.2, spec.durationS);
+    const mimeCandidates = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"];
+    const mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) ?? "";
+    const prevPlaying = this.playing;
+    const prevLoop = this.loop;
+    const prevMode = this.cameraMode;
+    const prevTime = this.currentTimeS;
+    const prevSpeed = this.speed;
+    const targetMode = opts?.cameraMode ?? (spec.shots.some((s2) => !s2.muted) ? "director" : this.cameraMode);
+    return new Promise((resolveBlob, rejectBlob) => {
+      const stream = canvas.captureStream(fps);
+      const recorder = new MediaRecorder(stream, {
+        ...mimeType ? { mimeType } : {},
+        videoBitsPerSecond: 6e6
+      });
+      const chunks = [];
+      let cancelled = false;
+      let finished = false;
+      let pollId = 0;
+      const cleanup = () => {
+        if (pollId) window.clearInterval(pollId);
+        stream.getTracks().forEach((tr) => tr.stop());
+        this.activeRecorder = null;
+        this.loop = prevLoop;
+        this.speed = prevSpeed;
+        this.setCameraMode(prevMode);
+        this.seek(prevTime);
+        this.setPlaying(prevPlaying);
+      };
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+      };
+      recorder.onerror = () => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        rejectBlob(new Error("WebGL MediaRecorder error"));
+      };
+      recorder.onstop = () => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        if (cancelled) {
+          rejectBlob(new Error("recording cancelled"));
+        } else {
+          resolveBlob(new Blob(chunks, { type: mimeType || "video/webm" }));
+        }
+      };
+      this.activeRecorder = {
+        stop: () => {
+          if (recorder.state !== "inactive") recorder.stop();
+        },
+        cancel: () => {
+          cancelled = true;
+          if (recorder.state !== "inactive") recorder.stop();
+        }
+      };
+      this.loop = false;
+      this.speed = 1;
+      this.setCameraMode(targetMode);
+      this.seek(0);
+      this.setPlaying(true);
+      recorder.start(250);
+      opts?.onProgress?.(0);
+      pollId = window.setInterval(() => {
+        if (finished || this.disposed) {
+          if (recorder.state !== "inactive") recorder.stop();
+          return;
+        }
+        const pct = Math.max(0, Math.min(99, Math.round(this.currentTimeS / durationS * 100)));
+        opts?.onProgress?.(pct);
+        if (this.currentTimeS >= durationS - 0.02 || !this.playing) {
+          opts?.onProgress?.(100);
+          if (recorder.state !== "inactive") recorder.stop();
+        }
+      }, 100);
+    });
+  }
+  cancelRecording() {
+    this.activeRecorder?.cancel();
+  }
   dispose() {
+    this.cancelRecording();
     this.disposed = true;
     cancelAnimationFrame(this.rafId);
     this.resizeObserver?.disconnect();
@@ -39500,6 +41024,14 @@ var ReelStage = class {
     this.renderer.domElement.removeEventListener("keyup", this.onKeyUp);
     window.removeEventListener("blur", this.onWindowBlur);
     this.clearModel();
+    if (this.skyDome) {
+      this.scene.remove(this.skyDome);
+      this.skyDome.geometry.dispose();
+      this.skyDome.material.dispose();
+      this.skyDome = null;
+    }
+    this.bgTexture?.dispose();
+    this.bgTexture = null;
     this.envTarget?.dispose();
     this.renderer.dispose();
     this.renderer.domElement.remove();
@@ -39677,6 +41209,23 @@ var s = {
     fontSize: 11
   }
 };
+var REEL_UI_PREFS_KEY = "wunderkammer.reel.ui.v1";
+function loadReelUiPrefs() {
+  try {
+    const raw = globalThis.localStorage?.getItem(REEL_UI_PREFS_KEY);
+    if (!raw) return {};
+    const p = JSON.parse(raw);
+    return p && typeof p === "object" ? p : {};
+  } catch {
+    return {};
+  }
+}
+function saveReelUiPrefs(prefs) {
+  try {
+    globalThis.localStorage?.setItem(REEL_UI_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+  }
+}
 function ReelPane() {
   const stageContainerRef = React.useRef(null);
   const stageRef = React.useRef(null);
@@ -39684,18 +41233,31 @@ function ReelPane() {
   const loadedReelKeyRef = React.useRef("");
   const loadedStepKeyRef = React.useRef("");
   const fetchSeqRef = React.useRef(0);
+  const initialPrefsRef = React.useRef(null);
+  if (initialPrefsRef.current === null) initialPrefsRef.current = loadReelUiPrefs();
   const [state, setState] = React.useState(null);
   const [playing, setPlaying] = React.useState(true);
   const [loop, setLoop] = React.useState(true);
-  const [speedIdx, setSpeedIdx] = React.useState(1);
+  const [speedIdx, setSpeedIdx] = React.useState(() => {
+    const idx = initialPrefsRef.current?.speedIdx;
+    return typeof idx === "number" && idx >= 0 && idx < SPEEDS.length ? idx : 1;
+  });
   const [tickModeIdx, setTickModeIdx] = React.useState(0);
   const [tickOverride, setTickOverride] = React.useState(void 0);
-  const [cameraMode, setCameraMode] = React.useState("free");
+  const [cameraMode, setCameraMode] = React.useState(
+    initialPrefsRef.current.cameraMode === "director" ? "director" : "free"
+  );
   const [timeS, setTimeS] = React.useState(0);
   const [activeShotId, setActiveShotId] = React.useState(null);
-  const [drawerOpen, setDrawerOpen] = React.useState(false);
+  const [drawerOpen, setDrawerOpen] = React.useState(Boolean(initialPrefsRef.current.drawerOpen));
   const [checkReport, setCheckReport] = React.useState(null);
+  const [exportJob, setExportJob] = React.useState(null);
+  const [liveRecPct, setLiveRecPct] = React.useState(null);
+  const bgUploadInputRef = React.useRef(null);
   const [statusMsg, setStatusMsg] = React.useState("");
+  React.useEffect(() => {
+    saveReelUiPrefs({ cameraMode, drawerOpen, speedIdx });
+  }, [cameraMode, drawerOpen, speedIdx]);
   React.useEffect(() => {
     const el = stageContainerRef.current;
     if (!el) return;
@@ -39707,6 +41269,8 @@ function ReelPane() {
       onCameraModeChange: (m) => setCameraMode(m),
       onPlayingChange: (p) => setPlaying(p)
     });
+    stage.setCameraMode(cameraMode);
+    stage.setSpeed(SPEEDS[speedIdx] ?? 1);
     stageRef.current = stage;
     return () => {
       stage.dispose();
@@ -39738,9 +41302,13 @@ function ReelPane() {
       }
       if (seq !== fetchSeqRef.current) return;
       const r = payload.reel;
-      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ""}:${r.bpm ?? ""}:${r.jitterMm ?? ""}:${r.jitterDeg ?? ""}`;
+      const effBg = payload.effectiveBackground ?? resolveBackgroundSpec(r.background, payload.sceneBackground);
+      const bgImgUrl = effBg.mode === "hdri" && effBg.hdriPath ? `/api/reel/background/image?scene=${encodeURIComponent(payload.scene)}&reel=${encodeURIComponent(r.name)}&v=${encodeURIComponent(effBg.hdriPath)}` : void 0;
+      const bgKey = JSON.stringify(effBg);
+      stage.setBackground(effBg, { imageUrl: bgImgUrl });
+      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ""}:${r.bpm ?? ""}:${r.jitterMm ?? ""}:${r.jitterDeg ?? ""}:${bgKey}`;
       if (reelKey !== loadedReelKeyRef.current) {
-        stage.setReel(r);
+        stage.setReel(r, payload.sceneBackground, { backgroundImageUrl: bgImgUrl });
         setLoop(r.loop);
         const stepKey = `${r.name}:${r.stepFps ?? ""}`;
         if (stepKey !== loadedStepKeyRef.current) {
@@ -39840,6 +41408,134 @@ function ReelPane() {
       setStatusMsg("Check failed");
     }
   };
+  const startDirectorExport = async () => {
+    if (!state) return;
+    setStatusMsg("Starting Director Cut MP4 export\u2026");
+    try {
+      const res = await fetch("/api/reel/export", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          scene: state.scene,
+          reel: state.activeReel,
+          preset: "720p",
+          quality: "standard",
+          camera: "director"
+        })
+      });
+      const data = await res.json();
+      if (data.job) setExportJob(data.job);
+      if (!data.ok) {
+        setStatusMsg(data.error ?? "Export failed to start");
+      } else {
+        setStatusMsg(`Exporting ${data.job?.totalFrames ?? 0} frames (720p)\u2026`);
+      }
+    } catch {
+      setStatusMsg("Export request failed");
+    }
+  };
+  const toggleLiveWebglRecord = async () => {
+    const stage = stageRef.current;
+    if (!stage || !state) return;
+    if (liveRecPct !== null) {
+      stage.cancelRecording();
+      setLiveRecPct(null);
+      setStatusMsg("Live recording cancelled");
+      return;
+    }
+    setLiveRecPct(0);
+    setStatusMsg(`Recording live 1\xD7 WebGL (${state.reel.durationS}s)\u2026`);
+    try {
+      const blob = await stage.recordReelWebm({
+        onProgress: (pct) => setLiveRecPct(pct)
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${state.scene}-${state.activeReel}-live.webm`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1e4);
+      setStatusMsg(`Live WebM saved (${(blob.size / (1024 * 1024)).toFixed(1)} MB)`);
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : "Live recording failed");
+    } finally {
+      setLiveRecPct(null);
+    }
+  };
+  const handleUpload360Bg = async (file) => {
+    if (!state) return;
+    setStatusMsg(`Uploading 360\xB0 skydome (${file.name})\u2026`);
+    try {
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i += 32768) {
+        bin += String.fromCharCode(...bytes.subarray(i, i + 32768));
+      }
+      const dataBase64 = btoa(bin);
+      const res = await fetch("/api/reel/background/upload", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          scene: state.scene,
+          reel: state.activeReel,
+          scope: "scene",
+          filename: file.name,
+          dataBase64
+        })
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        setStatusMsg(data.error ?? "360\xB0 upload failed");
+      } else {
+        loadedReelKeyRef.current = "";
+        setStatusMsg(`360\xB0 Skydome active: ${file.name}`);
+        void fetchState();
+      }
+    } catch {
+      setStatusMsg("360\xB0 upload failed");
+    }
+  };
+  const cancelDirectorExport = async () => {
+    if (!exportJob) return;
+    try {
+      const res = await fetch("/api/reel/export/cancel", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id: exportJob.id })
+      });
+      const data = await res.json();
+      if (data.job) setExportJob(data.job);
+      setStatusMsg("Export cancelled");
+    } catch {
+    }
+  };
+  React.useEffect(() => {
+    if (!exportJob) return;
+    if (exportJob.status !== "queued" && exportJob.status !== "rendering" && exportJob.status !== "encoding") return;
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await fetch(`/api/reel/export/status?id=${encodeURIComponent(exportJob.id)}`, { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!data.job) return;
+        setExportJob(data.job);
+        if (data.job.status === "rendering") {
+          setStatusMsg(`Rendering ${data.job.framesRendered}/${data.job.totalFrames} (${data.job.progressPct}%)\u2026`);
+        } else if (data.job.status === "encoding") {
+          setStatusMsg(`Encoding MP4 (${data.job.progressPct}%)\u2026`);
+        } else if (data.job.status === "done") {
+          setStatusMsg(`Export ready: ${data.job.filename ?? "director-cut.mp4"}`);
+        } else if (data.job.status === "error") {
+          setStatusMsg(`Export error: ${data.job.error ?? "failed"}`);
+        }
+      } catch {
+      }
+    }, 1e3);
+    return () => window.clearInterval(timer);
+  }, [exportJob?.id, exportJob?.status]);
   const openPopout = () => {
     const q = new URLSearchParams({ follow: "1", mode: "reel" });
     if (state?.scene) q.set("scene", state.scene);
@@ -39986,8 +41682,127 @@ function ReelPane() {
             ]
           }
         ),
+        (() => {
+          const effBg = state?.effectiveBackground ?? resolveBackgroundSpec(reel?.background, state?.sceneBackground);
+          const curPreset = effBg.preset ?? (effBg.mode === "grid" ? "workshop_grid" : "custom");
+          const applyBg = async (nextBg) => {
+            stageRef.current?.setBackground(nextBg);
+            if (!state) return;
+            setState((prev) => prev ? { ...prev, sceneBackground: nextBg, effectiveBackground: nextBg } : prev);
+            try {
+              await fetch("/api/reel/background", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ scene: state.scene, reel: state.activeReel, background: nextBg, scope: "scene" })
+              });
+              loadedReelKeyRef.current = "";
+              void fetchState();
+            } catch {
+            }
+          };
+          return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+              "select",
+              {
+                style: s.select,
+                value: curPreset,
+                title: "World Skydome backdrop (applies to all reels in this scene; rendered in Three.js & Blender World)",
+                onChange: (e) => {
+                  const id = e.target.value;
+                  const base = REEL_BACKGROUND_PRESETS[id];
+                  if (!base) return;
+                  void applyBg({ ...base });
+                },
+                children: [
+                  curPreset === "custom" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", { value: "custom", children: "Sky: Custom" }),
+                  REEL_BACKGROUND_PRESET_LIST.map((p) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("option", { value: p.id, children: [
+                    "\u2600 ",
+                    p.shortLabel
+                  ] }, p.id))
+                ]
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              "button",
+              {
+                type: "button",
+                style: effBg.showGrid ? s.btnActive : s.btn,
+                title: "Toggle floor matrix grid",
+                onClick: () => void applyBg({ ...effBg, showGrid: !effBg.showGrid }),
+                children: "\u25A6"
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              "input",
+              {
+                ref: bgUploadInputRef,
+                type: "file",
+                accept: ".png,.jpg,.jpeg,.webp,.hdr",
+                style: { display: "none" },
+                onChange: (e) => {
+                  const f = e.target.files?.[0];
+                  e.target.value = "";
+                  if (f) void handleUpload360Bg(f);
+                }
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              "button",
+              {
+                type: "button",
+                style: effBg.mode === "hdri" ? s.btnActive : s.btn,
+                title: "Upload any 360\xB0 equirectangular panorama (.png/.jpg/.webp/.hdr) as infinite World Skydome",
+                onClick: () => bgUploadInputRef.current?.click(),
+                children: "\u{1F5BC} 360\xB0"
+              }
+            )
+          ] });
+        })(),
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", style: s.btn, onClick: () => stageRef.current?.resetView(), children: "Reset" }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", style: s.btn, onClick: () => void runCheck(), children: "Check" }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          "button",
+          {
+            type: "button",
+            style: liveRecPct !== null ? s.btnActive : s.btn,
+            onClick: () => void toggleLiveWebglRecord(),
+            title: "Instant 1\xD7 real-time GPU WebGL recording (.webm) directly from this viewport",
+            children: liveRecPct !== null ? `\u23FA ${liveRecPct}% \u2715` : "\u26A1 Rec"
+          }
+        ),
+        exportJob && (exportJob.status === "queued" || exportJob.status === "rendering" || exportJob.status === "encoding") ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+          "button",
+          {
+            type: "button",
+            style: s.btnActive,
+            onClick: () => void cancelDirectorExport(),
+            title: "Click to cancel running Director Cut MP4 export",
+            children: [
+              "\u23F3 ",
+              exportJob.progressPct,
+              "% \u2715"
+            ]
+          }
+        ) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          "button",
+          {
+            type: "button",
+            style: s.btn,
+            onClick: () => void startDirectorExport(),
+            title: "Export Director Cut MP4 (720p fast Blender EEVEE + Skydome + FFmpeg)",
+            children: "\u{1F3AC} MP4"
+          }
+        ),
+        exportJob?.status === "done" && exportJob.downloadUrl && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          "a",
+          {
+            href: exportJob.downloadUrl,
+            download: exportJob.filename ?? "director-cut.mp4",
+            style: { ...s.btnActive, textDecoration: "none" },
+            title: `Download ${exportJob.filename ?? "MP4"}`,
+            children: "\u2B07 MP4"
+          }
+        ),
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
           "button",
           {

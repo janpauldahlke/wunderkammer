@@ -135,12 +135,410 @@ var WrightStore = class {
     });
   }
 };
+
+// src/core/horizon.ts
+import { createHash } from "node:crypto";
+import { mkdir as mkdir2, readFile as readFile2, rename as rename2, rm as rm2, writeFile as writeFile2 } from "node:fs/promises";
+import { join as join2 } from "node:path";
+var MAX_HORIZON_NEXT = 3;
+var MAX_HORIZON_DONE = 12;
+var MAX_SUMMARY_CHARS = 160;
+var MAX_DELTA_CHARS = 280;
+var tmpSeq2 = 0;
+async function atomicWrite2(path, content) {
+  const tmp = `${path}.${process.pid}.${Date.now()}.${++tmpSeq2}.tmp`;
+  try {
+    await writeFile2(tmp, content, "utf8");
+    await rename2(tmp, path);
+  } catch (err) {
+    await rm2(tmp, { force: true }).catch(() => void 0);
+    throw err;
+  }
+}
+function sanitizeKey(raw, fallback = "default") {
+  const cleaned = String(raw ?? "").trim().replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 96);
+  return cleaned || fallback;
+}
+function makeBeatId(summary, salt = "") {
+  return `b-${createHash("sha256").update(`${summary}|${salt}`).digest("hex").slice(0, 8)}`;
+}
+function parseBeatInput(raw, explicitGate) {
+  const trimmed = String(raw ?? "").trim().replace(/\s+/g, " ");
+  if (!trimmed) {
+    throw new Error("dsh-wright horizon: beat summary must be non-empty");
+  }
+  let gate = explicitGate === "dailies" || explicitGate === "auto" ? explicitGate : "auto";
+  let summary = trimmed;
+  const m = /^\[(dailies|auto)\]\s*(.+)$/i.exec(trimmed);
+  if (m) {
+    if (!explicitGate) {
+      gate = m[1].toLowerCase() === "dailies" ? "dailies" : "auto";
+    }
+    summary = m[2].trim();
+  }
+  if (!summary) {
+    throw new Error("dsh-wright horizon: beat summary must be non-empty after gate tag");
+  }
+  if (summary.length > MAX_SUMMARY_CHARS) {
+    summary = `${summary.slice(0, MAX_SUMMARY_CHARS - 1)}\u2026`;
+  }
+  return {
+    id: makeBeatId(summary, gate),
+    summary,
+    gate
+  };
+}
+function createEmptyHorizon(sessionId, linkedScene = null) {
+  return {
+    sessionId,
+    rev: 0,
+    phase: "",
+    linkedScene,
+    inFlight: null,
+    next: [],
+    done: [],
+    awaitingHuman: null,
+    blocked: null,
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+function isHorizonEmpty(h) {
+  return !h.phase && !h.inFlight && h.next.length === 0 && h.done.length === 0 && !h.awaitingHuman && !h.blocked;
+}
+function hasPendingWork(h) {
+  return Boolean(h.inFlight || h.next.length > 0 || h.awaitingHuman);
+}
+function renderHorizonDelta(h, activeScene) {
+  if (isHorizonEmpty(h)) return "";
+  const parts = ["[WRIGHT \xB7 HORIZON]"];
+  if (h.phase) parts.push(`Phase: ${h.phase}`);
+  if (h.linkedScene && activeScene && h.linkedScene !== activeScene) {
+    parts.push(`Scene: ${h.linkedScene} (stage=${activeScene})`);
+  } else if (h.linkedScene) {
+    parts.push(`Scene: ${h.linkedScene}`);
+  }
+  if (h.awaitingHuman) {
+    parts.push(`DAILIES GATE: awaiting human review on "${h.awaitingHuman.summary}"`);
+  } else if (h.inFlight) {
+    parts.push(`InFlight[${h.inFlight.gate}]: ${h.inFlight.summary}`);
+  }
+  if (h.next.length > 0) {
+    const nextStr = h.next.map((b, i) => `${i + 1}.[${b.gate}] ${b.summary}`).join(" ");
+    parts.push(`Next: ${nextStr}`);
+  }
+  if (h.blocked) {
+    parts.push(`BLOCKED: ${h.blocked.reason}`);
+  }
+  const line = parts.join(" | ");
+  return line.length > MAX_DELTA_CHARS ? `${line.slice(0, MAX_DELTA_CHARS - 1)}\u2026` : line;
+}
+var HorizonStore = class {
+  rootDir;
+  writeChain = Promise.resolve();
+  cache = /* @__PURE__ */ new Map();
+  constructor(rootDir) {
+    this.rootDir = rootDir;
+  }
+  withLock(fn) {
+    const prev = this.writeChain;
+    let release;
+    this.writeChain = new Promise((resolve) => {
+      release = resolve;
+    });
+    return prev.then(fn).finally(release);
+  }
+  horizonDir() {
+    return join2(this.rootDir, "horizons");
+  }
+  sceneDir() {
+    return join2(this.rootDir, "scenes");
+  }
+  horizonPath(sessionId) {
+    return join2(this.horizonDir(), `${sanitizeKey(sessionId, "default")}.json`);
+  }
+  scenePath(sceneId) {
+    return join2(this.sceneDir(), `${sanitizeKey(sceneId, "current")}.json`);
+  }
+  getCached(sessionId) {
+    return this.cache.get(sanitizeKey(sessionId, "default")) ?? null;
+  }
+  async read(sessionId) {
+    const key = sanitizeKey(sessionId, "default");
+    try {
+      const raw = await readFile2(this.horizonPath(key), "utf8");
+      const parsed = JSON.parse(raw);
+      const h = {
+        ...createEmptyHorizon(sessionId),
+        ...parsed,
+        sessionId: parsed.sessionId || sessionId,
+        next: Array.isArray(parsed.next) ? parsed.next.slice(0, MAX_HORIZON_NEXT) : [],
+        done: Array.isArray(parsed.done) ? parsed.done.slice(0, MAX_HORIZON_DONE) : []
+      };
+      this.cache.set(key, h);
+      return h;
+    } catch {
+      const empty = createEmptyHorizon(sessionId);
+      this.cache.set(key, empty);
+      return empty;
+    }
+  }
+  async readSceneResume(sceneId, currentSessionId) {
+    if (!sceneId || !sceneId.trim()) return null;
+    try {
+      const raw = await readFile2(this.scenePath(sceneId), "utf8");
+      const ptr = JSON.parse(raw);
+      if (!ptr || typeof ptr.lastSessionId !== "string") return null;
+      if (ptr.pendingCount <= 0 && !ptr.awaitingHuman) return null;
+      if (currentSessionId && sanitizeKey(ptr.lastSessionId) === sanitizeKey(currentSessionId)) {
+        return null;
+      }
+      return ptr;
+    } catch {
+      return null;
+    }
+  }
+  async persist(h) {
+    const key = sanitizeKey(h.sessionId, "default");
+    await mkdir2(this.horizonDir(), { recursive: true });
+    await atomicWrite2(this.horizonPath(key), JSON.stringify(h, null, 2));
+    this.cache.set(key, h);
+    if (h.linkedScene) {
+      await mkdir2(this.sceneDir(), { recursive: true });
+      const pendingCount = (h.inFlight ? 1 : 0) + h.next.length;
+      if (pendingCount > 0 || h.awaitingHuman) {
+        const ptr = {
+          sceneId: h.linkedScene,
+          lastSessionId: h.sessionId,
+          phase: h.phase,
+          inFlightSummary: h.inFlight?.summary ?? null,
+          nextCount: h.next.length,
+          pendingCount,
+          awaitingHuman: Boolean(h.awaitingHuman),
+          updatedAt: h.updatedAt
+        };
+        await atomicWrite2(this.scenePath(h.linkedScene), JSON.stringify(ptr, null, 2));
+      } else {
+        try {
+          const raw = await readFile2(this.scenePath(h.linkedScene), "utf8");
+          const existing = JSON.parse(raw);
+          if (sanitizeKey(existing?.lastSessionId) === key) {
+            await rm2(this.scenePath(h.linkedScene), { force: true });
+          }
+        } catch {
+        }
+      }
+    }
+    return h;
+  }
+  async plan(sessionId, opts) {
+    return this.withLock(async () => {
+      const cur = await this.read(sessionId);
+      let nextBeats = cur.next;
+      if (opts.next !== void 0) {
+        if (!Array.isArray(opts.next)) {
+          throw new Error("dsh-wright horizon: next must be an array of 0-3 beat strings");
+        }
+        if (opts.next.length > MAX_HORIZON_NEXT) {
+          throw new Error(
+            `dsh-wright horizon: next is capped at ${MAX_HORIZON_NEXT} beats (got ${opts.next.length}) \u2014 keep plans tight and rotating`
+          );
+        }
+        nextBeats = opts.next.map((raw) => parseBeatInput(raw));
+      }
+      const phase = typeof opts.phase === "string" ? opts.phase.trim().slice(0, 48) : cur.phase;
+      const updated = {
+        ...cur,
+        rev: cur.rev + 1,
+        phase,
+        linkedScene: opts.sceneId !== void 0 ? opts.sceneId : cur.linkedScene,
+        next: nextBeats,
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      return this.persist(updated);
+    });
+  }
+  async start(sessionId, opts) {
+    return this.withLock(async () => {
+      const cur = await this.read(sessionId);
+      if (cur.awaitingHuman && !opts.humanApproved) {
+        throw new Error(
+          `dsh-wright horizon: dailies gate is active on "${cur.awaitingHuman.summary}" \u2014 present the live 60 FPS stage to the human for eyes-on feedback first, or pass humanApproved=true after they approve`
+        );
+      }
+      let beat;
+      let remainingNext = [...cur.next];
+      const rawSummary = typeof opts.summary === "string" ? opts.summary.trim() : "";
+      if (rawSummary) {
+        beat = parseBeatInput(rawSummary, opts.gate);
+        if (remainingNext.length > 0 && remainingNext[0].summary.toLowerCase() === beat.summary.toLowerCase()) {
+          remainingNext = remainingNext.slice(1);
+        }
+      } else if (remainingNext.length > 0) {
+        beat = remainingNext.shift();
+        if (opts.gate) beat = { ...beat, gate: opts.gate };
+      } else {
+        throw new Error('dsh-wright horizon: provide a non-empty summary or queue beats via op="plan" first');
+      }
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      const updated = {
+        ...cur,
+        rev: cur.rev + 1,
+        linkedScene: opts.sceneId !== void 0 ? opts.sceneId : cur.linkedScene,
+        inFlight: { ...beat, since: now },
+        next: remainingNext,
+        awaitingHuman: null,
+        blocked: null,
+        updatedAt: now
+      };
+      return this.persist(updated);
+    });
+  }
+  async done(sessionId, opts) {
+    return this.withLock(async () => {
+      const cur = await this.read(sessionId);
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      let beat;
+      if (typeof opts.summary === "string" && opts.summary.trim()) {
+        beat = parseBeatInput(opts.summary, opts.gate ?? cur.inFlight?.gate);
+      } else if (cur.inFlight) {
+        beat = {
+          id: cur.inFlight.id,
+          summary: cur.inFlight.summary,
+          gate: opts.gate ?? cur.inFlight.gate
+        };
+      } else {
+        throw new Error('dsh-wright horizon: no in-flight beat to complete (pass summary or call op="start" first)');
+      }
+      const item = {
+        id: beat.id,
+        summary: beat.summary,
+        gate: beat.gate,
+        ...typeof opts.verify === "string" && opts.verify.trim() ? { verify: opts.verify.trim().slice(0, 200) } : {},
+        ...typeof opts.receipt === "string" && opts.receipt.trim() ? { receipt: opts.receipt.trim().slice(0, 200) } : {},
+        at: now
+      };
+      const handoffRequired = beat.gate === "dailies";
+      const updated = {
+        ...cur,
+        rev: cur.rev + 1,
+        linkedScene: opts.sceneId !== void 0 ? opts.sceneId : cur.linkedScene,
+        inFlight: null,
+        done: [item, ...cur.done].slice(0, MAX_HORIZON_DONE),
+        awaitingHuman: handoffRequired ? {
+          beatId: item.id,
+          summary: item.summary,
+          ...item.receipt ? { receipt: item.receipt } : {},
+          since: now
+        } : cur.awaitingHuman,
+        updatedAt: now
+      };
+      const saved = await this.persist(updated);
+      return { horizon: saved, item, handoffRequired };
+    });
+  }
+  async approveDailies(sessionId, opts = {}) {
+    return this.withLock(async () => {
+      const cur = await this.read(sessionId);
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      const done = [...cur.done];
+      const trimmedNote = typeof opts.note === "string" ? opts.note.trim().slice(0, 200) : "";
+      if (trimmedNote && done.length > 0) {
+        done[0] = { ...done[0], note: trimmedNote };
+      }
+      const updated = {
+        ...cur,
+        rev: cur.rev + 1,
+        linkedScene: opts.sceneId !== void 0 ? opts.sceneId : cur.linkedScene,
+        done,
+        awaitingHuman: null,
+        updatedAt: now
+      };
+      return this.persist(updated);
+    });
+  }
+  async block(sessionId, reason, sceneId) {
+    const clean = String(reason ?? "").trim().slice(0, 200);
+    if (!clean) throw new Error("dsh-wright horizon: block reason must be non-empty");
+    return this.withLock(async () => {
+      const cur = await this.read(sessionId);
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      const updated = {
+        ...cur,
+        rev: cur.rev + 1,
+        linkedScene: sceneId !== void 0 ? sceneId : cur.linkedScene,
+        blocked: { reason: clean, since: now },
+        updatedAt: now
+      };
+      return this.persist(updated);
+    });
+  }
+  async unblock(sessionId, sceneId) {
+    return this.withLock(async () => {
+      const cur = await this.read(sessionId);
+      const updated = {
+        ...cur,
+        rev: cur.rev + 1,
+        linkedScene: sceneId !== void 0 ? sceneId : cur.linkedScene,
+        blocked: null,
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      return this.persist(updated);
+    });
+  }
+  /**
+   * Adopt unfinished beats from the scene's last active chat into `targetSessionId`.
+   */
+  async resumeFromScene(targetSessionId, sceneId) {
+    return this.withLock(async () => {
+      const ptr = await this.readSceneResume(sceneId, targetSessionId);
+      if (!ptr) return null;
+      const source = await this.read(ptr.lastSessionId);
+      if (!hasPendingWork(source)) return null;
+      const cur = await this.read(targetSessionId);
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      const adopted = {
+        sessionId: targetSessionId,
+        rev: cur.rev + 1,
+        phase: source.phase || cur.phase,
+        linkedScene: sceneId,
+        inFlight: source.inFlight,
+        next: source.next.slice(0, MAX_HORIZON_NEXT),
+        done: source.done.slice(0, 5),
+        awaitingHuman: source.awaitingHuman,
+        blocked: source.blocked,
+        updatedAt: now
+      };
+      const saved = await this.persist(adopted);
+      return { horizon: saved, resumedFromSessionId: ptr.lastSessionId };
+    });
+  }
+  async clear(sessionId, sceneId) {
+    return this.withLock(async () => {
+      const cur = await this.read(sessionId);
+      const empty = {
+        ...createEmptyHorizon(sessionId, sceneId !== void 0 ? sceneId : cur.linkedScene),
+        rev: cur.rev + 1,
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      return this.persist(empty);
+    });
+  }
+};
 export {
+  HorizonStore,
+  MAX_HORIZON_DONE,
+  MAX_HORIZON_NEXT,
   WrightStore,
   checkPostureLock,
   checkStoreShield,
   createDefaultBrief,
+  createEmptyHorizon,
+  hasPendingWork,
+  isHorizonEmpty,
   isProtectedStorePath,
-  renderCompass
+  parseBeatInput,
+  renderCompass,
+  renderHorizonDelta,
+  sanitizeKey
 };
 //# sourceMappingURL=core.mjs.map

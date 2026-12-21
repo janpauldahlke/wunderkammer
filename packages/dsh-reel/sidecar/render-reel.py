@@ -42,6 +42,322 @@ def _hex_to_linear_rgb(hex_str):
     return (r ** 2.2, g ** 2.2, b ** 2.2)
 
 
+def _apply_world_background(scene, bg_spec, has_scene_lights):
+    """Build a pure Blender World skydome node tree (never scene geometry)."""
+    import bpy
+
+    if scene.world is None:
+        scene.world = bpy.data.worlds.new("World")
+    world = scene.world
+    world.use_nodes = True
+    nt = world.node_tree
+    if nt is None:
+        return
+
+    nodes = nt.nodes
+    links = nt.links
+    nodes.clear()
+
+    out_node = nodes.new("ShaderNodeOutputWorld")
+    bg_node = nodes.new("ShaderNodeBackground")
+    links.new(bg_node.outputs["Background"], out_node.inputs["Surface"])
+
+    spec = bg_spec if isinstance(bg_spec, dict) else {}
+    mode = str(spec.get("mode") or "grid").lower()
+    strength = float(spec.get("strength") or 1.0)
+    strength = max(0.1, min(4.0, strength))
+
+    def _mix_rgba(blend_type, fac_sock_or_val, col_a, col_b):
+        try:
+            m = nodes.new("ShaderNodeMix")
+            m.data_type = "RGBA"
+            m.blend_type = blend_type
+            m.clamp_factor = True
+            if hasattr(fac_sock_or_val, "node"):
+                links.new(fac_sock_or_val, m.inputs["Factor"])
+            else:
+                m.inputs["Factor"].default_value = float(fac_sock_or_val)
+            if hasattr(col_a, "node"):
+                links.new(col_a, m.inputs["A"])
+            else:
+                m.inputs["A"].default_value = col_a
+            if hasattr(col_b, "node"):
+                links.new(col_b, m.inputs["B"])
+            else:
+                m.inputs["B"].default_value = col_b
+            return m.outputs["Result"]
+        except Exception:
+            m = nodes.new("ShaderNodeMixRGB")
+            m.blend_type = blend_type
+            m.use_clamp = True
+            if hasattr(fac_sock_or_val, "node"):
+                links.new(fac_sock_or_val, m.inputs["Fac"])
+            else:
+                m.inputs["Fac"].default_value = float(fac_sock_or_val)
+            if hasattr(col_a, "node"):
+                links.new(col_a, m.inputs["Color1"])
+            else:
+                m.inputs["Color1"].default_value = col_a
+            if hasattr(col_b, "node"):
+                links.new(col_b, m.inputs["Color2"])
+            else:
+                m.inputs["Color2"].default_value = col_b
+            return m.outputs["Color"]
+
+    def _add_clouds_and_silhouette(base_color_out, vec_sock, z_sock, is_night=False):
+        out_sock = base_color_out
+        clouds = float(spec.get("clouds") or 0.0)
+        if clouds > 0.01:
+            clouds = max(0.0, min(1.0, clouds))
+            c_map = nodes.new("ShaderNodeMapping")
+            c_map.inputs["Scale"].default_value = (1.8, 1.8, 5.5)
+            c_noise = nodes.new("ShaderNodeTexNoise")
+            c_noise.inputs["Scale"].default_value = 3.2
+            c_noise.inputs["Detail"].default_value = 5.0
+            c_noise.inputs["Roughness"].default_value = 0.58
+            c_ramp = nodes.new("ShaderNodeValToRGB")
+            ce = c_ramp.color_ramp.elements
+            ce[0].position = max(0.18, 0.72 - clouds * 0.42)
+            ce[0].color = (0.0, 0.0, 0.0, 1.0)
+            ce[1].position = min(0.95, ce[0].position + 0.24)
+            ce[1].color = (clouds * 0.78, clouds * 0.78, clouds * 0.78, 1.0)
+            c_mask = nodes.new("ShaderNodeMapRange")
+            c_mask.clamp = True
+            c_mask.inputs["From Min"].default_value = 0.06
+            c_mask.inputs["From Max"].default_value = 0.34
+            c_mask.inputs["To Min"].default_value = 0.0
+            c_mask.inputs["To Max"].default_value = 1.0
+            c_mul = nodes.new("ShaderNodeMath")
+            c_mul.operation = "MULTIPLY"
+            links.new(vec_sock, c_map.inputs["Vector"])
+            links.new(c_map.outputs["Vector"], c_noise.inputs["Vector"])
+            links.new(c_noise.outputs["Fac"], c_ramp.inputs["Fac"])
+            links.new(z_sock, c_mask.inputs["Value"])
+            links.new(c_ramp.outputs["Color"], c_mul.inputs[0])
+            links.new(c_mask.outputs["Result"], c_mul.inputs[1])
+            cloud_col = (0.95, 0.88, 0.80, 1.0) if not is_night else (0.14, 0.18, 0.28, 1.0)
+            out_sock = _mix_rgba("MIX", c_mul.outputs["Value"], out_sock, cloud_col)
+
+        sil = str(spec.get("horizonSilhouette") or "none").lower()
+        if sil in ("mountains", "hills", "observatory"):
+            s_map = nodes.new("ShaderNodeMapping")
+            s_map.inputs["Scale"].default_value = (1.0, 1.0, 0.05)
+            s_noise = nodes.new("ShaderNodeTexNoise")
+            s_noise.inputs["Scale"].default_value = 5.0 if sil == "mountains" else (2.4 if sil == "hills" else 7.5)
+            s_noise.inputs["Detail"].default_value = 4.0 if sil == "mountains" else 2.0
+            s_noise.inputs["Roughness"].default_value = 0.55 if sil == "mountains" else 0.35
+            s_amp = nodes.new("ShaderNodeMapRange")
+            s_amp.clamp = True
+            s_amp.inputs["From Min"].default_value = 0.25
+            s_amp.inputs["From Max"].default_value = 0.78
+            s_amp.inputs["To Min"].default_value = 0.015
+            s_amp.inputs["To Max"].default_value = 0.14 if sil == "mountains" else (0.075 if sil == "hills" else 0.11)
+            s_sub = nodes.new("ShaderNodeMath")
+            s_sub.operation = "SUBTRACT"
+            s_edge = nodes.new("ShaderNodeMapRange")
+            s_edge.clamp = True
+            s_edge.inputs["From Min"].default_value = -0.004
+            s_edge.inputs["From Max"].default_value = 0.004
+            s_edge.inputs["To Min"].default_value = 0.0
+            s_edge.inputs["To Max"].default_value = 1.0
+            s_above = nodes.new("ShaderNodeMapRange")
+            s_above.clamp = True
+            s_above.inputs["From Min"].default_value = -0.02
+            s_above.inputs["From Max"].default_value = 0.0
+            s_above.inputs["To Min"].default_value = 0.0
+            s_above.inputs["To Max"].default_value = 1.0
+            s_fac = nodes.new("ShaderNodeMath")
+            s_fac.operation = "MULTIPLY"
+            links.new(vec_sock, s_map.inputs["Vector"])
+            links.new(s_map.outputs["Vector"], s_noise.inputs["Vector"])
+            links.new(s_noise.outputs["Fac"], s_amp.inputs["Value"])
+            links.new(s_amp.outputs["Result"], s_sub.inputs[0])
+            links.new(z_sock, s_sub.inputs[1])
+            links.new(s_sub.outputs["Value"], s_edge.inputs["Value"])
+            links.new(z_sock, s_above.inputs["Value"])
+            links.new(s_edge.outputs["Result"], s_fac.inputs[0])
+            links.new(s_above.outputs["Result"], s_fac.inputs[1])
+            sil_col = (0.012, 0.015, 0.025, 1.0) if is_night else (0.04, 0.048, 0.07, 1.0)
+            out_sock = _mix_rgba("MIX", s_fac.outputs["Value"], out_sock, sil_col)
+
+        return out_sock
+
+    if mode == "sky":
+        sky = nodes.new("ShaderNodeTexSky")
+        for st in ("NISHITA", "HOSEK_WILKIE", "PREETHAM"):
+            try:
+                sky.sky_type = st
+                break
+            except Exception:
+                continue
+        el_deg = float(spec.get("sunElevationDeg") if spec.get("sunElevationDeg") is not None else 28.0)
+        az_deg = float(spec.get("sunAzimuthDeg") if spec.get("sunAzimuthDeg") is not None else 210.0)
+        rot_deg = float(spec.get("rotationDeg") or 0.0)
+        turbidity = float(spec.get("turbidity") if spec.get("turbidity") is not None else 3.0)
+        if hasattr(sky, "sun_disc"):
+            sky.sun_disc = True
+        if hasattr(sky, "sun_elevation"):
+            sky.sun_elevation = math.radians(max(-5.0, min(90.0, el_deg)))
+        if hasattr(sky, "sun_rotation"):
+            sky.sun_rotation = math.radians((az_deg + rot_deg) % 360.0)
+        if getattr(sky, "sky_type", "") == "NISHITA":
+            if hasattr(sky, "air_density"):
+                sky.air_density = 1.0
+            if hasattr(sky, "dust_density"):
+                sky.dust_density = max(0.0, min(5.0, (turbidity - 1.5) * 0.55))
+            if hasattr(sky, "ozone_density"):
+                sky.ozone_density = 1.0
+            # Physical Nishita sky outputs high radiance; scale for EEVEE exposure parity
+            bg_node.inputs["Strength"].default_value = strength * (0.28 if has_scene_lights else 0.36)
+        else:
+            if hasattr(sky, "turbidity"):
+                sky.turbidity = max(1.0, min(10.0, turbidity))
+            bg_node.inputs["Strength"].default_value = strength * (0.65 if has_scene_lights else 0.85)
+        color_out = sky.outputs["Color"]
+        if float(spec.get("clouds") or 0.0) > 0.01 or str(spec.get("horizonSilhouette") or "none").lower() != "none":
+            tc = nodes.new("ShaderNodeTexCoord")
+            sep = nodes.new("ShaderNodeSeparateXYZ")
+            links.new(tc.outputs["Generated"], sep.inputs["Vector"])
+            color_out = _add_clouds_and_silhouette(color_out, tc.outputs["Generated"], sep.outputs["Z"], is_night=False)
+        links.new(color_out, bg_node.inputs["Color"])
+        return
+
+    if mode == "gradient":
+        top_rgb = _hex_to_linear_rgb(str(spec.get("topColor") or "#1b2b4a")) or (0.02, 0.04, 0.09)
+        hor_rgb = _hex_to_linear_rgb(str(spec.get("horizonColor") or "#d49a6a")) or (0.65, 0.33, 0.14)
+        bot_rgb = _hex_to_linear_rgb(str(spec.get("bottomColor") or "#1a1c22")) or (0.015, 0.018, 0.024)
+
+        tc = nodes.new("ShaderNodeTexCoord")
+        rot_deg = float(spec.get("rotationDeg") or 0.0)
+        vec_sock = tc.outputs["Generated"]
+        if abs(rot_deg) > 0.01:
+            rot_map = nodes.new("ShaderNodeMapping")
+            rot_map.inputs["Rotation"].default_value = (0.0, 0.0, math.radians(rot_deg))
+            links.new(vec_sock, rot_map.inputs["Vector"])
+            vec_sock = rot_map.outputs["Vector"]
+
+        sep = nodes.new("ShaderNodeSeparateXYZ")
+        mr = nodes.new("ShaderNodeMapRange")
+        mr.clamp = True
+        mr.inputs["From Min"].default_value = -0.35
+        mr.inputs["From Max"].default_value = 1.0
+        mr.inputs["To Min"].default_value = 0.0
+        mr.inputs["To Max"].default_value = 1.0
+
+        ramp = nodes.new("ShaderNodeValToRGB")
+        elems = ramp.color_ramp.elements
+        elems[0].position = 0.0
+        elems[0].color = (*bot_rgb, 1.0)
+        elems[1].position = 1.0
+        elems[1].color = (*top_rgb, 1.0)
+        mid = elems.new(0.26)
+        mid.color = (*hor_rgb, 1.0)
+
+        links.new(vec_sock, sep.inputs["Vector"])
+        links.new(sep.outputs["Z"], mr.inputs["Value"])
+        links.new(mr.outputs["Result"], ramp.inputs["Fac"])
+
+        color_out = ramp.outputs["Color"]
+
+        if spec.get("milkyWay"):
+            mw_map = nodes.new("ShaderNodeMapping")
+            mw_map.inputs["Rotation"].default_value = (math.radians(54.0), math.radians(18.0), math.radians(24.0))
+            mw_sep = nodes.new("ShaderNodeSeparateXYZ")
+            mw_abs = nodes.new("ShaderNodeMath")
+            mw_abs.operation = "ABSOLUTE"
+            mw_band = nodes.new("ShaderNodeMapRange")
+            mw_band.clamp = True
+            mw_band.inputs["From Min"].default_value = 0.0
+            mw_band.inputs["From Max"].default_value = 0.34
+            mw_band.inputs["To Min"].default_value = 1.0
+            mw_band.inputs["To Max"].default_value = 0.0
+            mw_noise = nodes.new("ShaderNodeTexNoise")
+            mw_noise.inputs["Scale"].default_value = 4.2
+            mw_noise.inputs["Detail"].default_value = 6.0
+            mw_noise.inputs["Roughness"].default_value = 0.62
+            mw_mul1 = nodes.new("ShaderNodeMath")
+            mw_mul1.operation = "MULTIPLY"
+            mw_up = nodes.new("ShaderNodeMapRange")
+            mw_up.clamp = True
+            mw_up.inputs["From Min"].default_value = 0.03
+            mw_up.inputs["From Max"].default_value = 0.25
+            mw_up.inputs["To Min"].default_value = 0.0
+            mw_up.inputs["To Max"].default_value = 0.42
+            mw_mul2 = nodes.new("ShaderNodeMath")
+            mw_mul2.operation = "MULTIPLY"
+            links.new(vec_sock, mw_map.inputs["Vector"])
+            links.new(mw_map.outputs["Vector"], mw_sep.inputs["Vector"])
+            links.new(mw_sep.outputs["Y"], mw_abs.inputs[0])
+            links.new(mw_abs.outputs["Value"], mw_band.inputs["Value"])
+            links.new(mw_map.outputs["Vector"], mw_noise.inputs["Vector"])
+            links.new(mw_band.outputs["Result"], mw_mul1.inputs[0])
+            links.new(mw_noise.outputs["Fac"], mw_mul1.inputs[1])
+            links.new(sep.outputs["Z"], mw_up.inputs["Value"])
+            links.new(mw_mul1.outputs["Value"], mw_mul2.inputs[0])
+            links.new(mw_up.outputs["Result"], mw_mul2.inputs[1])
+            color_out = _mix_rgba("ADD", mw_mul2.outputs["Value"], color_out, (0.28, 0.34, 0.58, 1.0))
+
+        if spec.get("stars"):
+            density = max(0.1, min(3.0, float(spec.get("starDensity") or 1.0)))
+            vor = nodes.new("ShaderNodeTexVoronoi")
+            vor.feature = "F1"
+            vor.inputs["Scale"].default_value = 185.0 * (density ** 0.5)
+            star_ramp = nodes.new("ShaderNodeValToRGB")
+            se = star_ramp.color_ramp.elements
+            se[0].position = 0.0
+            se[0].color = (1.0, 0.98, 0.94, 1.0)
+            se[1].position = min(0.09, 0.048 * (density ** 0.25))
+            se[1].color = (0.0, 0.0, 0.0, 1.0)
+
+            mask = nodes.new("ShaderNodeMapRange")
+            mask.clamp = True
+            mask.inputs["From Min"].default_value = 0.06
+            mask.inputs["From Max"].default_value = 0.26
+            mask.inputs["To Min"].default_value = 0.0
+            mask.inputs["To Max"].default_value = 0.95
+
+            links.new(vec_sock, vor.inputs["Vector"])
+            links.new(vor.outputs["Distance"], star_ramp.inputs["Fac"])
+            links.new(sep.outputs["Z"], mask.inputs["Value"])
+            color_out = _mix_rgba("ADD", mask.outputs["Result"], color_out, star_ramp.outputs["Color"])
+
+        color_out = _add_clouds_and_silhouette(
+            color_out, vec_sock, sep.outputs["Z"], is_night=bool(spec.get("stars") or spec.get("milkyWay"))
+        )
+        links.new(color_out, bg_node.inputs["Color"])
+        bg_node.inputs["Strength"].default_value = strength * (0.65 if has_scene_lights else 0.9)
+        return
+
+    if mode == "hdri":
+        hdri_path = spec.get("hdriPath")
+        if isinstance(hdri_path, str) and hdri_path.strip() and pathlib.Path(hdri_path.strip()).exists():
+            tc = nodes.new("ShaderNodeTexCoord")
+            mapping = nodes.new("ShaderNodeMapping")
+            rot_deg = float(spec.get("rotationDeg") or 0.0)
+            mapping.inputs["Rotation"].default_value = (0.0, 0.0, math.radians(rot_deg))
+            env = nodes.new("ShaderNodeTexEnvironment")
+            env.image = bpy.data.images.load(hdri_path.strip())
+            links.new(tc.outputs["Generated"], mapping.inputs["Vector"])
+            links.new(mapping.outputs["Vector"], env.inputs["Vector"])
+            links.new(env.outputs["Color"], bg_node.inputs["Color"])
+            bg_node.inputs["Strength"].default_value = strength * (0.7 if has_scene_lights else 1.0)
+            return
+
+    if mode == "solid":
+        rgb = _hex_to_linear_rgb(str(spec.get("topColor") or "#14171c")) or (0.007, 0.009, 0.013)
+        bg_node.inputs["Color"].default_value = (*rgb, 1.0)
+        bg_node.inputs["Strength"].default_value = strength * (0.6 if has_scene_lights else 0.85)
+        return
+
+    # Default 'grid' / workshop studio fill parity with render-views.py
+    if has_scene_lights:
+        bg_node.inputs["Color"].default_value = (0.72, 0.76, 0.82, 1.0)
+        bg_node.inputs["Strength"].default_value = 0.45
+    else:
+        bg_node.inputs["Color"].default_value = (0.88, 0.90, 0.93, 1.0)
+        bg_node.inputs["Strength"].default_value = 0.75
+
+
 def _build_ancestor_paths(ob):
     """Return candidate lookup keys from most-specific path down to top-level ancestor."""
     chain = []
@@ -178,29 +494,56 @@ def main(argv):
             ob.data.energy = min(5.0, 3.0 + math.log10(ob.data.energy / 6.0 + 1.0) * 0.6)
             base_lights[ob.name] = (ob.data.energy, tuple(ob.data.color))
 
-    if scene.world is None:
-        scene.world = bpy.data.worlds.new("World")
-    world = scene.world
-    bg = world.node_tree.nodes.get("Background") if world.node_tree is not None else None
-    if bg is not None:
-        if has_scene_lights:
-            bg.inputs[0].default_value = (0.72, 0.76, 0.82, 1.0)
-            bg.inputs[1].default_value = 0.45
-        else:
-            bg.inputs[0].default_value = (0.88, 0.90, 0.93, 1.0)
-            bg.inputs[1].default_value = 0.75
+    bg_spec = plan.get("background") if isinstance(plan.get("background"), dict) else None
+    _apply_world_background(scene, bg_spec, has_scene_lights)
 
     if not has_scene_sun:
         sun_data = bpy.data.lights.new("StudioSun", type="SUN")
         sun_data.energy = 1.2 if has_scene_lights else 2.5
         sun = bpy.data.objects.new("StudioSun", sun_data)
         scene.collection.objects.link(sun)
-        sun.rotation_euler = (math.radians(50.0), 0.0, math.radians(30.0))
+        if bg_spec and str(bg_spec.get("mode") or "").lower() == "sky":
+            el_deg = float(bg_spec.get("sunElevationDeg") if bg_spec.get("sunElevationDeg") is not None else 28.0)
+            az_deg = float(bg_spec.get("sunAzimuthDeg") if bg_spec.get("sunAzimuthDeg") is not None else 210.0)
+            rot_deg = float(bg_spec.get("rotationDeg") or 0.0)
+            # Align StudioSun shadows with the Blender Nishita skydome sun direction
+            sun.rotation_euler = (math.radians(90.0 - max(2.0, min(88.0, el_deg))), 0.0, math.radians((az_deg + rot_deg) % 360.0))
+        else:
+            sun.rotation_euler = (math.radians(50.0), 0.0, math.radians(30.0))
 
-    scene.render.engine = "BLENDER_EEVEE"
-    scene.render.resolution_x = tile_size
-    scene.render.resolution_y = tile_size
+    res_x = int(plan.get("width") or tile_size)
+    res_y = int(plan.get("height") or tile_size)
+    zero_pad = bool(plan.get("zeroPad"))
+    skip_sheet = bool(plan.get("skipContactSheet"))
+    quality = str(plan.get("quality") or ("standard" if skip_sheet else "standard")).lower()
+    samples = int(plan.get("samples") or (8 if quality == "draft" else (48 if quality == "cinema" else (16 if skip_sheet else 24))))
+
+    for eng in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"):
+        try:
+            scene.render.engine = eng
+            break
+        except Exception:
+            continue
+
+    eevee = getattr(scene, "eevee", None)
+    if eevee is not None:
+        if hasattr(eevee, "taa_render_samples"):
+            eevee.taa_render_samples = max(4, min(128, samples))
+        if quality != "cinema":
+            # Disable expensive EEVEE Next screen-space raytracing / AO passes that crawl on CPU
+            for attr in ("use_raytracing", "use_gtao", "use_ssr", "use_volumetric_shadows", "use_bloom"):
+                if hasattr(eevee, attr):
+                    try:
+                        setattr(eevee, attr, False)
+                    except Exception:
+                        pass
+
+    scene.render.resolution_x = res_x
+    scene.render.resolution_y = res_y
     scene.render.image_settings.file_format = "PNG"
+    if skip_sheet and hasattr(scene.render.image_settings, "compression"):
+        # Uncompressed temp PNGs write ~3x faster and are deleted right after FFmpeg muxes them
+        scene.render.image_settings.compression = 0
     scene.render.film_transparent = False
 
     cam_data = bpy.data.cameras.new("ReelPreviewCam")
@@ -273,18 +616,23 @@ def main(argv):
 
         bpy.context.view_layer.update()
 
-        out_path = args.out_dir / f"frame-{idx}.png"
+        fname = f"frame-{idx:05d}.png" if zero_pad else f"frame-{idx}.png"
+        out_path = args.out_dir / fname
         scene.render.filepath = str(out_path)
         bpy.ops.render.render(write_still=True)
         rendered_paths.append(str(out_path))
+        if len(frames_spec) > 4:
+            sys.stderr.write(json.dumps({"progress": True, "done": len(rendered_paths), "total": len(frames_spec)}) + "\n")
+            sys.stderr.flush()
 
     sheet_path = None
-    if len(rendered_paths) >= 2:
-        sheet_path = _compose_contact_sheet(
-            rendered_paths, args.out_dir / "contact-sheet.png", tile_size
-        )
-    elif len(rendered_paths) == 1:
-        sheet_path = rendered_paths[0]
+    if not skip_sheet:
+        if len(rendered_paths) >= 2:
+            sheet_path = _compose_contact_sheet(
+                rendered_paths, args.out_dir / "contact-sheet.png", tile_size
+            )
+        elif len(rendered_paths) == 1:
+            sheet_path = rendered_paths[0]
 
     print(
         json.dumps(
@@ -293,6 +641,8 @@ def main(argv):
                 "frames": rendered_paths,
                 "contactSheet": sheet_path,
                 "size": tile_size,
+                "width": res_x,
+                "height": res_y,
                 "meshes": len(mesh_objs),
             }
         )

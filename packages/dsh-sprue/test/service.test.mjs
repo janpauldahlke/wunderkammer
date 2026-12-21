@@ -698,13 +698,83 @@ test('preview ([sprue · pilot]): renders ephemeral stills into store, never tou
   assert.equal(pv.ephemeral, true)
   assert.equal(pv.rev, 1)
   assert.equal(pv.stills.length, 4)
+  assert.equal(pv.diskBytesAdded, 0, 'temporary Blender stills are swept immediately after loading into memory')
+  assert.ok(typeof pv.imageDataUrl === 'string' && pv.imageDataUrl.startsWith('data:image/'))
   assert.equal(calls.render, 1)
-  // Stills live inside the internal store, NEVER in exportDir
+  // Stills live inside the internal store (never exportDir) and are immediately unlinked
   for (const p of pv.stills) {
     assert.ok(p.startsWith(join(cfg.storeDir, 'current', 'stills')), `still path must be store-internal: ${p}`)
-    assert.ok(existsSync(p))
+    assert.equal(existsSync(p), false, 'ephemeral Blender still must be swept after reading bytes')
   }
   assert.equal(existsSync(cfg.exportDir), false, 'preview must NEVER create or write to exportDir')
+
+  // 1-shot-per-rev cap blocks duplicate preview on unchanged rev
+  const pvDup = await svc.preview()
+  assert.equal(pvDup.ok, true)
+  assert.equal(pvDup.skipped, true)
+  assert.equal(pvDup.visualAttached, false)
+  assert.equal(calls.render, 1, 'duplicate preview on unchanged rev must not re-render')
+})
+
+test('Tier 2 stabilization: failed patch never bumps rev, overwrite guard protects multi-def scenes, scratch is exempt, inspect(part) filters cleanly', async () => {
+  const cfg = makeCfg()
+  let failNext = false
+  const baseSpawn = makeSpawn().spawnFn
+  const spawnFn = (bin, args, opts) => {
+    if (failNext) {
+      return mockChild({ exitCode: 1, receipt: { ok: false, stage: 'build', error: 'ZeroDivisionError', line: 3, def: '_arm' } })
+    }
+    return baseSpawn(bin, args, opts)
+  }
+  const svc = new SprueService(cfg, { spawnFn, fetchImpl: makeFetch() })
+
+  const multiProg = [
+    'import sand3d as s3d',
+    'def scene():',
+    '    return s3d.group("scene", _base(), _arm(), _gear(), _sun())',
+    'def _base(): return s3d.box("base", 10, 10, 2)',
+    'def _arm(): return s3d.box("arm", 10, 2, 2)',
+    'def _gear(): return s3d.cylinder("gear", 10, 2)',
+    'def _sun(): return s3d.sphere("sun", 10)',
+  ].join('\n')
+  const r1 = await svc.patch({ source: multiProg, note: 'seed' })
+  assert.equal(r1.ok, true)
+  assert.equal(r1.rev, 1)
+
+  // Failed patch must NOT bump rev!
+  failNext = true
+  const rBad = await svc.patch({ part: '_arm', source: 'def _arm(): return 1/0' })
+  assert.equal(rBad.ok, false)
+  assert.equal(rBad.rev, 1, 'failed patch must leave rev untouched')
+  failNext = false
+
+  // Valid surgical patch bumps rev to 2
+  const r2 = await svc.patch({ part: '_arm', source: 'def _arm(): return s3d.box("arm", 20, 2, 2)' })
+  assert.equal(r2.ok, true)
+  assert.equal(r2.rev, 2)
+
+  // Overwrite guard refuses tiny 1-def probe overwriting 5-def non-scratch scene
+  const tinyProbe = 'import sand3d as s3d\ndef scene(): return s3d.box("probe", 5, 5, 5)\n'
+  const rGuard = await svc.patch({ source: tinyProbe })
+  assert.equal(rGuard.ok, false)
+  assert.equal(rGuard.stage, 'overwrite_guard')
+  assert.equal(rGuard.rev, 2)
+
+  // Explicit replaceWhole: true overrides guard cleanly
+  const rForced = await svc.patch({ source: tinyProbe, replaceWhole: true })
+  assert.equal(rForced.ok, true)
+  assert.equal(rForced.rev, 3)
+
+  // sprue_scene(action="scratch") opens safe scratch scene where probes are always allowed
+  const rScratch = await svc.scratchScene('axis_probe')
+  assert.equal(rScratch.ok, true)
+  assert.equal(rScratch.activeScene, 'scratch_axis_probe')
+
+  // sprue_inspect(part=...) filters parts & joints cleanly
+  await svc.switchScene('current')
+  const filtered = await svc.inspect('base')
+  assert.equal(filtered.partFilter, 'base')
+  assert.ok(Array.isArray(filtered.parts))
 })
 
 // ------------------------------------------------------------------- pilot
@@ -965,4 +1035,59 @@ test('Sprint C: save_as hardlinks GLB, storageStats reports bytes, sweepBuildCac
   assert.ok(!existsSync(snapGlb), 'inactive scene GLB should be swept')
   assert.ok(existsSync(join(cfg.storeDir, 'snap_v1', 'program.py')), 'program.py preserved')
   assert.ok(existsSync(join(cfg.storeDir, 'snap_v1', 'revs', 'rev-001.py')), 'revs preserved')
+})
+
+test('compileCheck validates Sand3D headlessly without mutating live stage and reuses buildCache', async () => {
+  const cfg = makeCfg()
+  let compileCount = 0
+  const compiler = {
+    kind: 'local-python',
+    compile: async (src) => {
+      compileCount++
+      if (src.includes('BROKEN')) {
+        return {
+          receipt: { ok: false, stage: 'exec', error: 'NameError: BROKEN', line: 3, def: 'lamp', ms: { total: 19 } },
+          glb: null,
+          parts: [],
+          totalBboxMm: null,
+        }
+      }
+      return {
+        receipt: { ok: true, stage: 'done', ms: { total: 33 } },
+        glb: new Uint8Array(FIXTURE_GLB),
+        parts: [{ name: 'lamp', bboxMm: { min: [-50, -50, 0], max: [50, 50, 200] } }],
+        totalBboxMm: { min: [-50, -50, 0], max: [50, 50, 200] },
+      }
+    },
+    renderViews: async () => ({ ok: true, views: [] }),
+    exportMesh: async () => ({ ok: true }),
+    health: async () => ({ kind: 'local-python', available: true }),
+  }
+  const svc = new SprueService(cfg, { compiler })
+
+  // Failure returns structured error without touching live stage
+  const bad = await svc.compileCheck('import sand3d as s3d\ndef lamp():\n    return BROKEN\n')
+  assert.equal(bad.ok, false)
+  assert.equal(bad.stage, 'exec')
+  assert.equal(bad.line, 3)
+  assert.equal(bad.def, 'lamp')
+  assert.match(bad.error, /BROKEN/)
+
+  // Success returns real bboxMm + partCount and populates buildCache (second call is 0 ms cache hit)
+  const goodSrc = 'import sand3d as s3d\ndef lamp():\n    return s3d.box("lamp", 100, 100, 200)\n'
+  const ok1 = await svc.compileCheck(goodSrc)
+  assert.equal(ok1.ok, true)
+  assert.equal(ok1.partCount, 1)
+  assert.deepEqual(ok1.totalBboxMm, { min: [-50, -50, 0], max: [50, 50, 200] })
+  assert.equal(compileCount, 2)
+
+  const ok2 = await svc.compileCheck(goodSrc)
+  assert.equal(ok2.ok, true)
+  assert.equal(ok2.buildMs, 0)
+  assert.equal(compileCount, 2)
+
+  // Live stage remains completely untouched (no program.py / no build)
+  const st = await svc.state()
+  assert.equal(st.hasBuild, false)
+  assert.equal(st.rev, 0)
 })

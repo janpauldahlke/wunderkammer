@@ -35899,6 +35899,85 @@ var SprueViewer = class _SprueViewer {
     });
     this.requestRender();
   }
+  /**
+   * Render a 2x2 canonical contact sheet (3/4 Front, 3/4 Back, Side, Top) directly
+   * from the live Three.js WebGL stage (<200 ms, 0 bytes on disk, WYSIWYG lighting)
+   * and restore camera/controls/viewport size cleanly afterward.
+   */
+  renderContactSheet(tileSize = 448) {
+    if (this.disposed || this.modelRoot.children.length === 0) return null;
+    const box = new Box3().setFromObject(this.modelRoot);
+    if (box.isEmpty()) return null;
+    const center = box.getCenter(new Vector3());
+    const size = box.getSize(new Vector3());
+    const maxDim = Math.max(size.x, size.y, size.z, 20);
+    const dist = maxDim * 1.95;
+    const dim = Math.max(256, Math.min(512, Math.trunc(tileSize)));
+    const gap = 4;
+    const views = [
+      { label: "3/4 Front", offset: [dist * 0.72, dist * 0.52, dist * 0.72] },
+      { label: "3/4 Back", offset: [-dist * 0.72, dist * 0.52, -dist * 0.72] },
+      { label: "Side", offset: [dist * 1.05, dist * 0.25, 0] },
+      { label: "Top", offset: [0, dist * 1.15, dist * 0.08] }
+    ];
+    const prevPos = this.camera.position.clone();
+    const prevQuat = this.camera.quaternion.clone();
+    const prevTarget = this.controls.target.clone();
+    const prevFov = this.camera.fov;
+    const prevAspect = this.camera.aspect;
+    const prevNear = this.camera.near;
+    const prevFar = this.camera.far;
+    const prevSize = new Vector2();
+    this.renderer.getSize(prevSize);
+    const prevPixelRatio = this.renderer.getPixelRatio();
+    if (typeof document === "undefined") return null;
+    const sheet = document.createElement("canvas");
+    sheet.width = dim * 2 + gap;
+    sheet.height = dim * 2 + gap;
+    const sctx = sheet.getContext("2d");
+    if (!sctx) return null;
+    sctx.fillStyle = "#14171c";
+    sctx.fillRect(0, 0, sheet.width, sheet.height);
+    try {
+      this.renderer.setPixelRatio(1);
+      this.renderer.setSize(dim, dim, false);
+      this.camera.aspect = 1;
+      this.camera.fov = 42;
+      this.camera.near = Math.max(0.2, maxDim * 2e-3);
+      this.camera.far = Math.max(2e4, maxDim * 30);
+      this.camera.updateProjectionMatrix();
+      for (let i = 0; i < views.length; i++) {
+        const v = views[i];
+        this.camera.position.set(center.x + v.offset[0], center.y + v.offset[1], center.z + v.offset[2]);
+        this.camera.lookAt(center);
+        this.renderer.render(this.scene, this.camera);
+        const r = Math.floor(i / 2);
+        const c = i % 2;
+        const x = c * (dim + gap);
+        const y = r * (dim + gap);
+        sctx.drawImage(this.renderer.domElement, x, y, dim, dim);
+        sctx.font = "bold 14px ui-monospace, monospace";
+        const tw = sctx.measureText(v.label).width;
+        sctx.fillStyle = "rgba(20, 23, 28, 0.78)";
+        sctx.fillRect(x + 8, y + 8, tw + 12, 22);
+        sctx.fillStyle = "#e8e2d5";
+        sctx.fillText(v.label, x + 14, y + 24);
+      }
+      return sheet.toDataURL("image/jpeg", 0.8);
+    } finally {
+      this.renderer.setPixelRatio(prevPixelRatio);
+      this.renderer.setSize(Math.max(1, prevSize.x), Math.max(1, prevSize.y), false);
+      this.camera.aspect = prevAspect;
+      this.camera.fov = prevFov;
+      this.camera.near = prevNear;
+      this.camera.far = prevFar;
+      this.camera.updateProjectionMatrix();
+      this.camera.position.copy(prevPos);
+      this.camera.quaternion.copy(prevQuat);
+      this.controls.target.copy(prevTarget);
+      this.renderer.render(this.scene, this.camera);
+    }
+  }
   // ----------------------------------------------------------------- dispose
   dispose() {
     if (this.disposed) return;
@@ -35970,6 +36049,23 @@ var inputStyle = {
 };
 var LAYOUT_RATIOS = [0.7, 0.5, 1];
 var LAYOUT_LABELS = ["70/30", "50/50", "Full"];
+var SPRUE_UI_PREFS_KEY = "wunderkammer.sprue.ui.v1";
+function loadSprueUiPrefs() {
+  try {
+    const raw = globalThis.localStorage?.getItem(SPRUE_UI_PREFS_KEY);
+    if (!raw) return {};
+    const p = JSON.parse(raw);
+    return p && typeof p === "object" ? p : {};
+  } catch {
+    return {};
+  }
+}
+function saveSprueUiPrefs(prefs) {
+  try {
+    globalThis.localStorage?.setItem(SPRUE_UI_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+  }
+}
 function insertComposerRefText(text) {
   if (typeof document !== "undefined") {
     const el = document.querySelector("[data-composer-input]");
@@ -36012,20 +36108,36 @@ function SpruePane() {
   const [kitboxAssets, setKitboxAssets] = (0, import_react.useState)(null);
   const [kitboxFilter, setKitboxFilter] = (0, import_react.useState)("");
   const [wright, setWright] = (0, import_react.useState)(null);
-  const [infoTab, setInfoTab] = (0, import_react.useState)("parts");
+  const initialPrefs = (0, import_react.useRef)(null);
+  if (initialPrefs.current === null) initialPrefs.current = loadSprueUiPrefs();
+  const [infoTab, setInfoTab] = (0, import_react.useState)(
+    initialPrefs.current.infoTab === "parts" || initialPrefs.current.infoTab === "history" || initialPrefs.current.infoTab === "kitbox" ? initialPrefs.current.infoTab : "parts"
+  );
   const [busy, setBusy] = (0, import_react.useState)(null);
   const [status, setStatus] = (0, import_react.useState)("");
   const [error2, setError] = (0, import_react.useState)(null);
   const [prompt, setPrompt] = (0, import_react.useState)("");
-  const [wireframe, setWireframe] = (0, import_react.useState)(false);
-  const [lightMode, setLightMode] = (0, import_react.useState)("auto");
-  const [shadows, setShadows] = (0, import_react.useState)(true);
-  const [exposureEv, setExposureEv] = (0, import_react.useState)(0);
+  const [wireframe, setWireframe] = (0, import_react.useState)(Boolean(initialPrefs.current.wireframe));
+  const [lightMode, setLightMode] = (0, import_react.useState)(
+    initialPrefs.current.lightMode === "auto" || initialPrefs.current.lightMode === "scene" || initialPrefs.current.lightMode === "studio" ? initialPrefs.current.lightMode : "auto"
+  );
+  const [shadows, setShadows] = (0, import_react.useState)(
+    typeof initialPrefs.current.shadows === "boolean" ? initialPrefs.current.shadows : true
+  );
+  const [exposureEv, setExposureEv] = (0, import_react.useState)(
+    typeof initialPrefs.current.exposureEv === "number" && Number.isFinite(initialPrefs.current.exposureEv) ? Math.max(-2, Math.min(2, initialPrefs.current.exposureEv)) : 0
+  );
   const wireframeRef = (0, import_react.useRef)(wireframe);
   (0, import_react.useEffect)(() => {
     wireframeRef.current = wireframe;
   }, [wireframe]);
-  const [layoutIdx, setLayoutIdx] = (0, import_react.useState)(0);
+  const [layoutIdx, setLayoutIdx] = (0, import_react.useState)(() => {
+    const idx = initialPrefs.current?.layoutIdx;
+    return typeof idx === "number" && idx >= 0 && idx < LAYOUT_RATIOS.length ? idx : 0;
+  });
+  (0, import_react.useEffect)(() => {
+    saveSprueUiPrefs({ layoutIdx, infoTab, wireframe, lightMode, shadows, exposureEv });
+  }, [layoutIdx, infoTab, wireframe, lightMode, shadows, exposureEv]);
   const [selected, setSelected] = (0, import_react.useState)(null);
   (0, import_react.useEffect)(() => {
     const el = canvasRef.current;
@@ -36039,6 +36151,9 @@ function SpruePane() {
       setSelected(ref ? { partName: pick.partName, ref } : null);
     });
     viewerRef.current = viewer;
+    viewer.setLightingMode(lightMode);
+    viewer.setShadows(shadows);
+    viewer.setExposureEv(exposureEv);
     return () => {
       viewerRef.current = null;
       viewer.dispose();
@@ -36106,9 +36221,29 @@ function SpruePane() {
     const onWake = () => {
       if (!document.hidden) void poll();
     };
+    const snapTimer = window.setInterval(async () => {
+      const viewer = viewerRef.current;
+      if (!viewer || !lastSigRef.current || typeof document !== "undefined" && document.hidden) return;
+      try {
+        const res = await fetch("/api/sprue/snapshot/pending", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!data.pending || !lastSigRef.current.startsWith(`${data.pending.scene}:`)) return;
+        const image = viewer.renderContactSheet(data.pending.size ?? 448);
+        if (image) {
+          await fetch("/api/sprue/snapshot/submit", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ id: data.pending.id, image })
+          });
+        }
+      } catch {
+      }
+    }, 600);
     document.addEventListener("visibilitychange", onWake);
     window.addEventListener("focus", onWake);
     return () => {
+      window.clearInterval(snapTimer);
       document.removeEventListener("visibilitychange", onWake);
       window.removeEventListener("focus", onWake);
     };
@@ -36287,7 +36422,14 @@ function SpruePane() {
       if (!res.ok) return;
       const data = await res.json();
       if (data.ok && data.brief) {
-        const next = { brief: data.brief, activeScene: data.activeScene ?? null, compass: data.compass };
+        const next = {
+          brief: data.brief,
+          activeScene: data.activeScene ?? null,
+          activeSessionId: data.activeSessionId ?? null,
+          compass: data.compass,
+          horizon: data.horizon ?? null,
+          sceneResume: data.sceneResume ?? null
+        };
         setWright((prev) => prev !== null && JSON.stringify(prev) === JSON.stringify(next) ? prev : next);
       }
     } catch {
@@ -36367,7 +36509,12 @@ function SpruePane() {
         if (data.ok === false) {
           setError(data.error ?? "failed to update posture");
         } else if (data.brief) {
-          setWright({ brief: data.brief, activeScene: data.activeScene ?? null, compass: data.compass });
+          setWright((prev) => ({
+            ...prev,
+            brief: data.brief,
+            activeScene: data.activeScene ?? null,
+            compass: data.compass
+          }));
           setStatus(`posture: ${data.brief.mode}${data.brief.lockedBy === "human" ? " (pinned)" : " (auto)"}`);
         }
       } catch (err) {
@@ -36377,6 +36524,35 @@ function SpruePane() {
       }
     },
     []
+  );
+  const doHorizonAction = (0, import_react.useCallback)(
+    async (action) => {
+      setBusy("wright");
+      setError(null);
+      try {
+        const path = action === "approve" ? "/api/wright/horizon/approve" : "/api/wright/horizon/resume";
+        const res = await fetch(path, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            sessionId: wright?.activeSessionId ?? void 0,
+            scene: wright?.sceneResume?.sceneId ?? state?.activeScene ?? void 0
+          })
+        });
+        const data = await res.json();
+        if (data.ok === false) {
+          setError(data.error ?? `horizon ${action} failed`);
+        } else {
+          setStatus(action === "approve" ? "dailies gate approved" : "resumed scene horizon into active chat");
+          await fetchWright();
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusy(null);
+      }
+    },
+    [fetchWright, state?.activeScene, wright?.activeSessionId, wright?.sceneResume?.sceneId]
   );
   const doSceneAction = (0, import_react.useCallback)(
     async (action, scene) => {
@@ -36621,6 +36797,86 @@ function SpruePane() {
                 }
               )
             ]
+          }
+        ),
+        (wright?.horizon || wright?.sceneResume) && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          "div",
+          {
+            style: {
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              padding: "4px 8px",
+              borderBottom: C.border,
+              background: wright.horizon?.awaitingHuman ? "rgba(212, 161, 76, 0.14)" : wright.horizon?.blocked ? "rgba(220, 80, 80, 0.12)" : "transparent",
+              fontSize: 11,
+              flexWrap: "wrap"
+            },
+            children: wright.horizon ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+              wright.horizon.phase && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { style: { fontWeight: 600, opacity: 0.85 }, children: wright.horizon.phase }),
+              wright.horizon.awaitingHuman ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
+                "\u23F8 Dailies: ",
+                wright.horizon.awaitingHuman.summary
+              ] }) : wright.horizon.blocked ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
+                "\u26D4 Blocked: ",
+                wright.horizon.blocked.reason
+              ] }) : wright.horizon.inFlight ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
+                "\u25B6 [",
+                wright.horizon.inFlight.gate,
+                "] ",
+                wright.horizon.inFlight.summary
+              ] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { style: { color: C.textSecondary }, children: [
+                "Horizon idle",
+                wright.horizon.next.length > 0 ? ` \xB7 ${wright.horizon.next.length} queued` : ""
+              ] }),
+              wright.horizon.next.length > 0 && wright.horizon.inFlight && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { style: { color: C.textSecondary }, children: [
+                "\xB7 Next: ",
+                wright.horizon.next.length
+              ] }),
+              wright.horizon.linkedScene && state?.activeScene && wright.horizon.linkedScene !== state.activeScene && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+                "span",
+                {
+                  style: { color: C.textSecondary, fontSize: 10 },
+                  title: `Horizon linked to "${wright.horizon.linkedScene}" while stage shows "${state.activeScene}"`,
+                  children: [
+                    "(horizon: ",
+                    wright.horizon.linkedScene,
+                    ")"
+                  ]
+                }
+              ),
+              wright.horizon.awaitingHuman && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                "button",
+                {
+                  style: { ...btnStyle, marginLeft: "auto", fontSize: 10, padding: "2px 7px" },
+                  disabled: busy !== null,
+                  onClick: () => void doHorizonAction("approve"),
+                  title: "Approve this dailies beat so the agent may proceed to the next beat",
+                  children: "\u2713 Approve Dailies"
+                }
+              )
+            ] }) : wright.sceneResume && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { style: { color: C.textSecondary }, children: [
+                'Resume "',
+                wright.sceneResume.sceneId,
+                '" horizon (',
+                wright.sceneResume.pendingCount,
+                " beat",
+                wright.sceneResume.pendingCount === 1 ? "" : "s",
+                wright.sceneResume.awaitingHuman ? " \xB7 dailies" : "",
+                ")?"
+              ] }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                "button",
+                {
+                  style: { ...btnStyle, marginLeft: "auto", fontSize: 10, padding: "2px 7px" },
+                  disabled: busy !== null,
+                  onClick: () => void doHorizonAction("resume"),
+                  title: "Adopt unfinished beats from this scene's last chat into the active chat",
+                  children: "Resume"
+                }
+              )
+            ] })
           }
         ),
         state?.compressionAdvisory && state.compressionAdvisory.tier !== "none" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(

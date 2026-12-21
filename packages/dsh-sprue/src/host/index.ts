@@ -34,6 +34,83 @@ function renderJson(_args: unknown, value: unknown) {
   return [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }]
 }
 
+const DEFAULT_VISION_PROVIDERS = ['llama-local', 'akqui-litellm'] as const
+const DEFAULT_MAX_VISUAL_PER_TURN = 2
+
+function parseDataUrl(dataUrl: string): { mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'; bytes: Uint8Array } | null {
+  const m = /^data:(image\/(?:png|jpeg|webp|gif));base64,(.+)$/i.exec(dataUrl.trim())
+  if (!m) return null
+  const mediaType = m[1]!.toLowerCase() as 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
+  return { mediaType, bytes: Uint8Array.from(Buffer.from(m[2]!, 'base64')) }
+}
+
+function getOptionalCtxService(ctx: any, key: string): any {
+  try {
+    if (typeof ctx?.get === 'function') return ctx.get(key)
+  } catch {
+    /* Cordis proxy may throw when unmounted */
+  }
+  try {
+    return ctx?.[key]
+  } catch {
+    return undefined
+  }
+}
+
+async function resolveNativeVisionGate(
+  ctx: any,
+  exec: any,
+  allowedProviders: readonly string[],
+  turnCounts: Map<string, number>,
+  maxPerTurn: number,
+): Promise<{ allowed: boolean; reason?: string; attachments?: any; turnKey?: string }> {
+  const attachments = getOptionalCtxService(ctx, 'attachments')
+  if (!attachments || typeof attachments.saveImage !== 'function') {
+    return { allowed: false, reason: 'attachment service not mounted' }
+  }
+  const routed = exec?.agent?.session?.requestHeader?.()?.config
+  const provider: string | undefined = routed?.provider ?? exec?.agent?.options?.provider
+  const model: string | undefined = routed?.model ?? exec?.agent?.options?.model
+  if (provider && !allowedProviders.includes(provider)) {
+    return {
+      allowed: false,
+      reason: `native vision disabled for provider "${provider}" (allowed: ${allowedProviders.join(', ')})`,
+    }
+  }
+  const llm = getOptionalCtxService(ctx, 'llm')
+  if (provider && model && llm && typeof llm.resolveModelInfo === 'function') {
+    try {
+      const info = await llm.resolveModelInfo(provider, model, exec?.signal)
+      if (!Array.isArray(info?.inputModalities) || !info.inputModalities.includes('image')) {
+        return { allowed: false, reason: `model "${model}" does not declare image input` }
+      }
+    } catch {
+      return { allowed: false, reason: `could not verify image capability for "${provider}/${model}"` }
+    }
+  }
+  const sessionId = exec?.agent?.session?.id ?? 'default'
+  const turnNum = exec?.agent?.session?.turn ?? exec?.turn ?? 0
+  const turnKey = `${sessionId}:t${turnNum}`
+  const used = turnCounts.get(turnKey) ?? 0
+  if (used >= maxPerTurn) {
+    return {
+      allowed: false,
+      reason: `per-turn visual preview cap reached (${maxPerTurn}/${maxPerTurn}) — mutate or ask the operator before inspecting again`,
+    }
+  }
+  return { allowed: true, attachments, turnKey }
+}
+
+function renderPreviewOutput(_args: unknown, value: any) {
+  if (!value || typeof value !== 'object') return renderJson(_args, value)
+  const { image, imageDataUrl: _drop, ...rest } = value
+  const blocks: any[] = [{ type: 'text', text: JSON.stringify(rest) }]
+  if (image && typeof image === 'object' && typeof image.attachmentId === 'string') {
+    blocks.push({ type: 'image', attachment: image })
+  }
+  return blocks
+}
+
 function msg(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
@@ -122,7 +199,7 @@ interface ToolDef {
   description: string
   parameters: Json
   output: { schema: Json; render: (args: unknown, value: unknown) => unknown }
-  execute: (args: Json) => Promise<unknown>
+  execute: (args: Json, exec?: any) => Promise<unknown>
 }
 
 const EMPTY_OBJECT_SCHEMA: Json = { type: 'object', additionalProperties: false, properties: {} }
@@ -135,7 +212,13 @@ function intOpt(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) ? Math.trunc(v) : undefined
 }
 
-function buildToolDefs(service: SprueService, observer: ObserverTracker): ToolDef[] {
+function buildToolDefs(
+  service: SprueService,
+  observer: ObserverTracker,
+  ctx?: any,
+  visionProviders: readonly string[] = DEFAULT_VISION_PROVIDERS,
+  maxVisualPerTurn = DEFAULT_MAX_VISUAL_PER_TURN,
+): ToolDef[] {
   const guard = async (where: string, run: () => Promise<unknown>): Promise<unknown> => {
     try {
       return await run()
@@ -144,6 +227,7 @@ function buildToolDefs(service: SprueService, observer: ObserverTracker): ToolDe
       return { ok: false, error: msg(err) }
     }
   }
+  const visualTurnCounts = new Map<string, number>()
 
   return [
     // ── Catalog 1: [sprue · draft] — Draft & Edit (single-model program lifecycle) ──
@@ -241,10 +325,19 @@ function buildToolDefs(service: SprueService, observer: ObserverTracker): ToolDe
     {
       name: 'sprue_inspect',
       description:
-        '[sprue · draft] Inspect the active design in one call (no filesystem reads needed): revision, build kind, named GLB parts with world bboxes (mm, z-up), total bbox, defined defs, partHints mapping each GLB part to its program.py def and line range, and workflow rules.',
-      parameters: EMPTY_OBJECT_SCHEMA,
+        '[sprue · draft] Inspect the active design in one call (no filesystem reads needed): revision, build kind, named GLB parts with world bboxes (mm, z-up), resolved Sand3D z-up joints, total bbox, defined defs, and partHints. Pass optional `part` to filter to one part/def cleanly (~90% smaller output).',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          part: {
+            type: 'string',
+            description: 'Optional part or def name filter (returns matching parts, joints, and partHints only).',
+          },
+        },
+      },
       output: { schema: { type: 'object' }, render: renderJson },
-      execute: () => guard('sprue_inspect', async () => compactBuildForTool(await service.state())),
+      execute: (args) => guard('sprue_inspect', async () => compactBuildForTool(await service.inspect(strOpt(args.part)))),
     },
     {
       name: 'sprue_read_part',
@@ -266,7 +359,7 @@ function buildToolDefs(service: SprueService, observer: ObserverTracker): ToolDe
     {
       name: 'sprue_patch_part',
       description:
-        '[sprue · draft] Primary Sand3D authoring & surgical edit tool: replace/seed the whole program (omit `part`) or patch one part’s enclosing `def` block (addressed by def name or GLB node name from @part:...), then auto-rebuild and return world bboxes in mm (z-up). Allowed imports: sand3d, numpy, math, random. Pass expectedScene to guard against concurrent scene switches.',
+        '[sprue · draft] Primary Sand3D authoring & surgical edit tool: replace/seed the whole program (omit `part`) or patch one part’s enclosing `def` block (addressed by def name or GLB node name from @part:...), then auto-rebuild and return world bboxes in mm (z-up). Failed patches do NOT bump rev. Surgical single-part patches return compact affected-part bboxes by default (pass fullParts=true for all parts). Multi-def non-scratch scenes guard against accidental full-program overwrites (pass replaceWhole=true to force). Allowed imports: sand3d, numpy, math, random.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -281,6 +374,14 @@ function buildToolDefs(service: SprueService, observer: ObserverTracker): ToolDe
             type: 'string',
             description: 'Optional active-scene guard; refuses the patch if the active scene differs.',
           },
+          replaceWhole: {
+            type: 'boolean',
+            description: 'Required to intentionally replace a multi-def non-scratch scene with a much smaller full program.',
+          },
+          fullParts: {
+            type: 'boolean',
+            description: 'For surgical single-part edits, return the full scene parts list instead of compact changed-part bboxes.',
+          },
         },
         required: ['source'],
       },
@@ -293,6 +394,8 @@ function buildToolDefs(service: SprueService, observer: ObserverTracker): ToolDe
               source: String(args.source ?? ''),
               note: strOpt(args.note),
               expectedScene: strOpt(args.expectedScene),
+              replaceWhole: args.replaceWhole === true,
+              fullParts: args.fullParts === true,
             })) as unknown as Record<string, unknown>,
           ),
         ),
@@ -302,19 +405,19 @@ function buildToolDefs(service: SprueService, observer: ObserverTracker): ToolDe
     {
       name: 'sprue_scene',
       description:
-        '[sprue · store] Manage named workbench scenes: list all scenes, create a fresh empty scene (new), switch to another scene (switch), snapshot the current scene under a new name (save_as — snapshots and STAYS on the active scene by default; set switchTo=true to switch), clear the active stage (clear), or sweep regenerable build/stills caches from inactive scenes (sweep_cache — lossless, preserves all program.py and revs/). Shared with the human UI scene switcher.',
+        '[sprue · store] Manage named workbench scenes: list all scenes/snapshots with rev & reelCount (list), create a fresh empty scene (new), open/reuse a safe scratch scene for probes (scratch), switch to another scene (switch), snapshot the current scene under a new name (save_as — snapshots and STAYS on the active scene by default; set switchTo=true to switch), clear the active stage (clear), or sweep regenerable build/stills caches from inactive scenes (sweep_cache).',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
           action: {
             type: 'string',
-            enum: ['list', 'new', 'switch', 'save_as', 'clear', 'sweep_cache'],
+            enum: ['list', 'new', 'scratch', 'switch', 'save_as', 'clear', 'sweep_cache'],
             description: 'Scene operation to perform.',
           },
           scene: {
             type: 'string',
-            description: 'Scene slug (required for new, switch, save_as; e.g. "garden_diorama", "workbench").',
+            description: 'Scene slug (required for new, switch, save_as; optional suffix for scratch).',
           },
           note: {
             type: 'string',
@@ -346,6 +449,7 @@ function buildToolDefs(service: SprueService, observer: ObserverTracker): ToolDe
           const scene = strOpt(args.scene)
           const expectedScene = strOpt(args.expectedScene)
           if (action === 'list') return service.listScenes()
+          if (action === 'scratch') return service.scratchScene(scene)
           if (action === 'clear') return service.clearScene({ expectedScene })
           if (action === 'sweep_cache') {
             return service.sweepBuildCache({
@@ -483,10 +587,83 @@ function buildToolDefs(service: SprueService, observer: ObserverTracker): ToolDe
     {
       name: 'sprue_preview',
       description:
-        '[sprue · pilot] Render ephemeral 4-view canonical stills into the internal sprue store (overwritten in place — never writes to sprue-exports/ or pollutes the user workspace) so a vision-capable agent/pilot can visually inspect the active model and decide forward, reset, or contextPart re-shot.',
-      parameters: EMPTY_OBJECT_SCHEMA,
-      output: { schema: { type: 'object' }, render: renderJson },
-      execute: () => guard('sprue_preview', async () => compactBuildForTool(await service.preview())),
+        '[sprue · pilot] Render a 2x2 4-angle contact sheet (3/4 Front, 3/4 Back, Side, Top) via the live browser Three.js stage (<250 ms, 0 disk bytes, WYSIWYG lighting) or headless Blender fallback. On vision-capable local models, attaches the 2x2 sheet natively so you can visually inspect silhouette, proportions, and lighting directly (capped to 1 visual shot per unchanged revision).',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          source: {
+            type: 'string',
+            enum: ['auto', 'browser', 'blender'],
+            description: 'Snapshot source: "auto" (live browser WebGL if open, else Blender), "browser", or "blender".',
+          },
+          size: {
+            type: 'integer',
+            description: 'Per-tile resolution in px (256..512, default 448).',
+          },
+          force: {
+            type: 'boolean',
+            description: 'Bypass 1-shot-per-revision cap on an unchanged revision.',
+          },
+        },
+      },
+      output: { schema: { type: 'object' }, render: renderPreviewOutput },
+      execute: (args, exec) =>
+        guard('sprue_preview', async () => {
+          const report = await service.preview({
+            source:
+              args.source === 'browser' || args.source === 'blender' || args.source === 'auto'
+                ? args.source
+                : undefined,
+            size: intOpt(args.size),
+            force: args.force === true,
+          })
+          const { imageDataUrl, ...clean } = report
+          if (!report.ok || report.skipped || typeof imageDataUrl !== 'string' || !imageDataUrl) {
+            return { ...clean, visualAttached: false }
+          }
+          const gate = await resolveNativeVisionGate(ctx, exec, visionProviders, visualTurnCounts, maxVisualPerTurn)
+          if (!gate.allowed || !gate.attachments) {
+            return {
+              ...clean,
+              visualAttached: false,
+              visionBlockedReason: gate.reason ?? 'native vision unavailable',
+            }
+          }
+          const parsed = parseDataUrl(imageDataUrl)
+          if (!parsed) {
+            return { ...clean, visualAttached: false, visionBlockedReason: 'invalid snapshot image encoding' }
+          }
+          try {
+            const ref = await gate.attachments.saveImage({
+              data: parsed.bytes,
+              mediaType: parsed.mediaType,
+              name: `${String(report.activeScene ?? 'scene')}-r${String(report.rev ?? 0)}-preview.${parsed.mediaType === 'image/png' ? 'png' : 'jpg'}`,
+            })
+            if (gate.turnKey) {
+              visualTurnCounts.set(gate.turnKey, (visualTurnCounts.get(gate.turnKey) ?? 0) + 1)
+            }
+            return {
+              ...clean,
+              visualAttached: true,
+              image: {
+                attachmentId: ref.attachmentId,
+                mediaType: ref.mediaType,
+                bytes: ref.bytes,
+                width: ref.width,
+                height: ref.height,
+                ...(ref.name !== undefined ? { name: ref.name } : {}),
+                ...(ref.originalDimensions !== undefined ? { originalDimensions: { ...ref.originalDimensions } } : {}),
+              },
+            }
+          } catch (err) {
+            return {
+              ...clean,
+              visualAttached: false,
+              visionBlockedReason: `attachment save failed: ${msg(err)}`,
+            }
+          }
+        }),
     },
     {
       name: 'sprue_pilot',
@@ -530,12 +707,16 @@ function registerSprueTools(
   tools: ToolsLike,
   service: SprueService,
   observer: ObserverTracker,
+  visionProviders: readonly string[] = DEFAULT_VISION_PROVIDERS,
+  maxVisualPerTurn = DEFAULT_MAX_VISUAL_PER_TURN,
 ): void {
   const studioMode = service.cfg.studioMode === true
   const draftEnabled = service.cfg.provider !== null
-  for (const def of buildToolDefs(service, observer)) {
+  const pilotEnabled = service.cfg.pilot !== null
+  for (const def of buildToolDefs(service, observer, ctx, visionProviders, maxVisualPerTurn)) {
     if (studioMode && STUDIO_MODE_HIDDEN_TOOLS.has(def.name)) continue
     if (studioMode && !draftEnabled && def.name === 'sprue_generate') continue
+    if (studioMode && !pilotEnabled && def.name === 'sprue_pilot') continue
     try {
       const dispose = tools.register(def)
       ctx.effect(() => dispose, `${PLUGIN_NAME}: tool ${def.name}`)
@@ -570,6 +751,7 @@ function buildRouteDefs(service: SprueService, cfg: SprueConfig, observer: Obser
       path: '/api/sprue/state',
       run: async (req, res) => {
         requireMethod(req, 'GET')
+        service.recordBrowserHeartbeat()
         const st = await service.state()
         const etag = `"${st.activeScene ?? 'current'}:${st.rev ?? 0}:${st.buildKind ?? 'none'}:${st.buildStamp ?? ''}:${st.programChars ?? 0}"`
         res.setHeader('etag', etag)
@@ -581,6 +763,29 @@ function buildRouteDefs(service: SprueService, cfg: SprueConfig, observer: Obser
           return
         }
         sendJson(res, 200, st)
+      },
+    },
+    {
+      path: '/api/sprue/snapshot/pending',
+      run: async (req, res) => {
+        requireMethod(req, 'GET')
+        const pending = service.pollPendingSnapshot()
+        sendJson(res, 200, { ok: true, pending })
+      },
+    },
+    {
+      path: '/api/sprue/snapshot/submit',
+      run: async (req, res) => {
+        requireMethod(req, 'POST')
+        const body = await readJsonBody(req, 8 * 1024 * 1024)
+        const id = typeof body.id === 'string' ? body.id : ''
+        const image = typeof body.image === 'string' ? body.image : null
+        if (!id) {
+          sendJson(res, 400, { ok: false, error: 'missing snapshot id' })
+          return
+        }
+        const accepted = service.submitBrowserSnapshot(id, image)
+        sendJson(res, 200, { ok: true, accepted })
       },
     },
     {
@@ -853,13 +1058,16 @@ export function apply(ctx: Context, rawConfig?: Record<string, unknown>): void {
     }
   }
 
+  const visionProviders = cfg.visionProviders
+  const maxVisualPerTurn = cfg.maxVisualPerTurn
+
   withOptionalService<ToolsLike>(
     ctx,
     'tools',
     (v): v is ToolsLike => Boolean(v && typeof (v as ToolsLike).register === 'function'),
     (toolCtx, tools) => {
       try {
-        registerSprueTools(toolCtx, tools, service, observer)
+        registerSprueTools(toolCtx, tools, service, observer, visionProviders, maxVisualPerTurn)
       } catch (err) {
         observer.record('tools', err)
         toolCtx.logger?.(PLUGIN_NAME)?.warn?.('tool registration failed: %s', msg(err))

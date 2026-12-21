@@ -3,6 +3,7 @@
  */
 export * from '../shared/types.ts'
 export * from './api-ref.ts'
+export * from './background.ts'
 export * from './cast.ts'
 export * from './store.ts'
 export * from './ik.ts'

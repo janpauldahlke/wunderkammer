@@ -12,10 +12,14 @@ import * as React from 'react'
 import {
   round1,
   type CameraMode,
+  type ReelBackgroundPreset,
+  type ReelBackgroundSpec,
   type ReelCheckReport,
+  type ReelExportJob,
   type ReelSpec,
   type ReelStatePayload,
 } from '../shared/types.ts'
+import { REEL_BACKGROUND_PRESETS, REEL_BACKGROUND_PRESET_LIST, resolveBackgroundSpec } from '../core/background.ts'
 import { resolveShotWindow } from '../core/camera.ts'
 import { ReelStage } from './stage.ts'
 
@@ -192,6 +196,33 @@ const s: Record<string, React.CSSProperties> = {
   },
 }
 
+const REEL_UI_PREFS_KEY = 'wunderkammer.reel.ui.v1'
+
+interface ReelUiPrefs {
+  cameraMode?: CameraMode
+  drawerOpen?: boolean
+  speedIdx?: number
+}
+
+function loadReelUiPrefs(): ReelUiPrefs {
+  try {
+    const raw = globalThis.localStorage?.getItem(REEL_UI_PREFS_KEY)
+    if (!raw) return {}
+    const p = JSON.parse(raw) as ReelUiPrefs
+    return p && typeof p === 'object' ? p : {}
+  } catch {
+    return {}
+  }
+}
+
+function saveReelUiPrefs(prefs: ReelUiPrefs): void {
+  try {
+    globalThis.localStorage?.setItem(REEL_UI_PREFS_KEY, JSON.stringify(prefs))
+  } catch {
+    /* ignore storage quota / private mode errors */
+  }
+}
+
 export function ReelPane(): React.JSX.Element {
   const stageContainerRef = React.useRef<HTMLDivElement | null>(null)
   const stageRef = React.useRef<ReelStage | null>(null)
@@ -199,19 +230,33 @@ export function ReelPane(): React.JSX.Element {
   const loadedReelKeyRef = React.useRef<string>('')
   const loadedStepKeyRef = React.useRef<string>('')
   const fetchSeqRef = React.useRef<number>(0)
+  const initialPrefsRef = React.useRef<ReelUiPrefs | null>(null)
+  if (initialPrefsRef.current === null) initialPrefsRef.current = loadReelUiPrefs()
 
   const [state, setState] = React.useState<ReelStatePayload | null>(null)
   const [playing, setPlaying] = React.useState(true)
   const [loop, setLoop] = React.useState(true)
-  const [speedIdx, setSpeedIdx] = React.useState(1)
+  const [speedIdx, setSpeedIdx] = React.useState(() => {
+    const idx = initialPrefsRef.current?.speedIdx
+    return typeof idx === 'number' && idx >= 0 && idx < SPEEDS.length ? idx : 1
+  })
   const [tickModeIdx, setTickModeIdx] = React.useState(0)
   const [tickOverride, setTickOverride] = React.useState<number | null | undefined>(undefined)
-  const [cameraMode, setCameraMode] = React.useState<CameraMode>('free')
+  const [cameraMode, setCameraMode] = React.useState<CameraMode>(
+    initialPrefsRef.current.cameraMode === 'director' ? 'director' : 'free',
+  )
   const [timeS, setTimeS] = React.useState(0)
   const [activeShotId, setActiveShotId] = React.useState<string | null>(null)
-  const [drawerOpen, setDrawerOpen] = React.useState(false)
+  const [drawerOpen, setDrawerOpen] = React.useState(Boolean(initialPrefsRef.current.drawerOpen))
   const [checkReport, setCheckReport] = React.useState<ReelCheckReport | null>(null)
+  const [exportJob, setExportJob] = React.useState<ReelExportJob | null>(null)
+  const [liveRecPct, setLiveRecPct] = React.useState<number | null>(null)
+  const bgUploadInputRef = React.useRef<HTMLInputElement | null>(null)
   const [statusMsg, setStatusMsg] = React.useState<string>('')
+
+  React.useEffect(() => {
+    saveReelUiPrefs({ cameraMode, drawerOpen, speedIdx })
+  }, [cameraMode, drawerOpen, speedIdx])
 
   // Mount Three.js ReelStage once
   React.useEffect(() => {
@@ -225,6 +270,8 @@ export function ReelPane(): React.JSX.Element {
       onCameraModeChange: (m) => setCameraMode(m),
       onPlayingChange: (p) => setPlaying(p),
     })
+    stage.setCameraMode(cameraMode)
+    stage.setSpeed(SPEEDS[speedIdx] ?? 1)
     stageRef.current = stage
     return () => {
       stage.dispose()
@@ -263,9 +310,16 @@ export function ReelPane(): React.JSX.Element {
 
       // Recompile AnimationClip only when reel changed
       const r = payload.reel
-      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ''}:${r.bpm ?? ''}:${r.jitterMm ?? ''}:${r.jitterDeg ?? ''}`
+      const effBg = payload.effectiveBackground ?? resolveBackgroundSpec(r.background, payload.sceneBackground)
+      const bgImgUrl =
+        effBg.mode === 'hdri' && effBg.hdriPath
+          ? `/api/reel/background/image?scene=${encodeURIComponent(payload.scene)}&reel=${encodeURIComponent(r.name)}&v=${encodeURIComponent(effBg.hdriPath)}`
+          : undefined
+      const bgKey = JSON.stringify(effBg)
+      stage.setBackground(effBg, { imageUrl: bgImgUrl })
+      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ''}:${r.bpm ?? ''}:${r.jitterMm ?? ''}:${r.jitterDeg ?? ''}:${bgKey}`
       if (reelKey !== loadedReelKeyRef.current) {
-        stage.setReel(r)
+        stage.setReel(r, payload.sceneBackground, { backgroundImageUrl: bgImgUrl })
         setLoop(r.loop)
         const stepKey = `${r.name}:${r.stepFps ?? ''}`
         if (stepKey !== loadedStepKeyRef.current) {
@@ -372,6 +426,141 @@ export function ReelPane(): React.JSX.Element {
       setStatusMsg('Check failed')
     }
   }
+
+  const startDirectorExport = async () => {
+    if (!state) return
+    setStatusMsg('Starting Director Cut MP4 export…')
+    try {
+      const res = await fetch('/api/reel/export', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          scene: state.scene,
+          reel: state.activeReel,
+          preset: '720p',
+          quality: 'standard',
+          camera: 'director',
+        }),
+      })
+      const data = (await res.json()) as { ok: boolean; job?: ReelExportJob; error?: string }
+      if (data.job) setExportJob(data.job)
+      if (!data.ok) {
+        setStatusMsg(data.error ?? 'Export failed to start')
+      } else {
+        setStatusMsg(`Exporting ${data.job?.totalFrames ?? 0} frames (720p)…`)
+      }
+    } catch {
+      setStatusMsg('Export request failed')
+    }
+  }
+
+  const toggleLiveWebglRecord = async () => {
+    const stage = stageRef.current
+    if (!stage || !state) return
+    if (liveRecPct !== null) {
+      stage.cancelRecording()
+      setLiveRecPct(null)
+      setStatusMsg('Live recording cancelled')
+      return
+    }
+    setLiveRecPct(0)
+    setStatusMsg(`Recording live 1× WebGL (${state.reel.durationS}s)…`)
+    try {
+      const blob = await stage.recordReelWebm({
+        onProgress: (pct) => setLiveRecPct(pct),
+      })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `${state.scene}-${state.activeReel}-live.webm`
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000)
+      setStatusMsg(`Live WebM saved (${(blob.size / (1024 * 1024)).toFixed(1)} MB)`)
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : 'Live recording failed')
+    } finally {
+      setLiveRecPct(null)
+    }
+  }
+
+  const handleUpload360Bg = async (file: File) => {
+    if (!state) return
+    setStatusMsg(`Uploading 360° skydome (${file.name})…`)
+    try {
+      const buf = await file.arrayBuffer()
+      const bytes = new Uint8Array(buf)
+      let bin = ''
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+      }
+      const dataBase64 = btoa(bin)
+      const res = await fetch('/api/reel/background/upload', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          scene: state.scene,
+          reel: state.activeReel,
+          scope: 'scene',
+          filename: file.name,
+          dataBase64,
+        }),
+      })
+      const data = (await res.json()) as { ok?: boolean; error?: string }
+      if (!data.ok) {
+        setStatusMsg(data.error ?? '360° upload failed')
+      } else {
+        loadedReelKeyRef.current = ''
+        setStatusMsg(`360° Skydome active: ${file.name}`)
+        void fetchState()
+      }
+    } catch {
+      setStatusMsg('360° upload failed')
+    }
+  }
+
+  const cancelDirectorExport = async () => {
+    if (!exportJob) return
+    try {
+      const res = await fetch('/api/reel/export/cancel', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id: exportJob.id }),
+      })
+      const data = (await res.json()) as { ok: boolean; job?: ReelExportJob }
+      if (data.job) setExportJob(data.job)
+      setStatusMsg('Export cancelled')
+    } catch {
+      /* ignore */
+    }
+  }
+
+  React.useEffect(() => {
+    if (!exportJob) return
+    if (exportJob.status !== 'queued' && exportJob.status !== 'rendering' && exportJob.status !== 'encoding') return
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await fetch(`/api/reel/export/status?id=${encodeURIComponent(exportJob.id)}`, { cache: 'no-store' })
+        if (!res.ok) return
+        const data = (await res.json()) as { ok: boolean; job: ReelExportJob | null }
+        if (!data.job) return
+        setExportJob(data.job)
+        if (data.job.status === 'rendering') {
+          setStatusMsg(`Rendering ${data.job.framesRendered}/${data.job.totalFrames} (${data.job.progressPct}%)…`)
+        } else if (data.job.status === 'encoding') {
+          setStatusMsg(`Encoding MP4 (${data.job.progressPct}%)…`)
+        } else if (data.job.status === 'done') {
+          setStatusMsg(`Export ready: ${data.job.filename ?? 'director-cut.mp4'}`)
+        } else if (data.job.status === 'error') {
+          setStatusMsg(`Export error: ${data.job.error ?? 'failed'}`)
+        }
+      } catch {
+        /* ignore transient poll error */
+      }
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [exportJob?.id, exportJob?.status])
 
   const openPopout = () => {
     const q = new URLSearchParams({ follow: '1', mode: 'reel' })
@@ -520,12 +709,119 @@ export function ReelPane(): React.JSX.Element {
           >
             🎞 {effectiveStepFps ? `${effectiveStepFps} fps` : 'Smooth'}
           </button>
+          {(() => {
+            const effBg: ReelBackgroundSpec =
+              state?.effectiveBackground ?? resolveBackgroundSpec(reel?.background, state?.sceneBackground)
+            const curPreset = effBg.preset ?? (effBg.mode === 'grid' ? 'workshop_grid' : 'custom')
+            const applyBg = async (nextBg: ReelBackgroundSpec) => {
+              stageRef.current?.setBackground(nextBg)
+              if (!state) return
+              setState((prev) => (prev ? { ...prev, sceneBackground: nextBg, effectiveBackground: nextBg } : prev))
+              try {
+                await fetch('/api/reel/background', {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({ scene: state.scene, reel: state.activeReel, background: nextBg, scope: 'scene' }),
+                })
+                loadedReelKeyRef.current = ''
+                void fetchState()
+              } catch {
+                /* ignore transient save error */
+              }
+            }
+            return (
+              <>
+                <select
+                  style={s.select}
+                  value={curPreset}
+                  title="World Skydome backdrop (applies to all reels in this scene; rendered in Three.js & Blender World)"
+                  onChange={(e) => {
+                    const id = e.target.value as ReelBackgroundPreset
+                    const base = REEL_BACKGROUND_PRESETS[id]
+                    if (!base) return
+                    void applyBg({ ...base })
+                  }}
+                >
+                  {curPreset === 'custom' && <option value="custom">Sky: Custom</option>}
+                  {REEL_BACKGROUND_PRESET_LIST.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      ☀ {p.shortLabel}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  style={effBg.showGrid ? s.btnActive : s.btn}
+                  title="Toggle floor matrix grid"
+                  onClick={() => void applyBg({ ...effBg, showGrid: !effBg.showGrid })}
+                >
+                  ▦
+                </button>
+                <input
+                  ref={bgUploadInputRef}
+                  type="file"
+                  accept=".png,.jpg,.jpeg,.webp,.hdr"
+                  style={{ display: 'none' }}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0]
+                    e.target.value = ''
+                    if (f) void handleUpload360Bg(f)
+                  }}
+                />
+                <button
+                  type="button"
+                  style={effBg.mode === 'hdri' ? s.btnActive : s.btn}
+                  title="Upload any 360° equirectangular panorama (.png/.jpg/.webp/.hdr) as infinite World Skydome"
+                  onClick={() => bgUploadInputRef.current?.click()}
+                >
+                  🖼 360°
+                </button>
+              </>
+            )
+          })()}
           <button type="button" style={s.btn} onClick={() => stageRef.current?.resetView()}>
             Reset
           </button>
           <button type="button" style={s.btn} onClick={() => void runCheck()}>
             Check
           </button>
+          <button
+            type="button"
+            style={liveRecPct !== null ? s.btnActive : s.btn}
+            onClick={() => void toggleLiveWebglRecord()}
+            title="Instant 1× real-time GPU WebGL recording (.webm) directly from this viewport"
+          >
+            {liveRecPct !== null ? `⏺ ${liveRecPct}% ✕` : '⚡ Rec'}
+          </button>
+          {exportJob && (exportJob.status === 'queued' || exportJob.status === 'rendering' || exportJob.status === 'encoding') ? (
+            <button
+              type="button"
+              style={s.btnActive}
+              onClick={() => void cancelDirectorExport()}
+              title="Click to cancel running Director Cut MP4 export"
+            >
+              ⏳ {exportJob.progressPct}% ✕
+            </button>
+          ) : (
+            <button
+              type="button"
+              style={s.btn}
+              onClick={() => void startDirectorExport()}
+              title="Export Director Cut MP4 (720p fast Blender EEVEE + Skydome + FFmpeg)"
+            >
+              🎬 MP4
+            </button>
+          )}
+          {exportJob?.status === 'done' && exportJob.downloadUrl && (
+            <a
+              href={exportJob.downloadUrl}
+              download={exportJob.filename ?? 'director-cut.mp4'}
+              style={{ ...s.btnActive, textDecoration: 'none' }}
+              title={`Download ${exportJob.filename ?? 'MP4'}`}
+            >
+              ⬇ MP4
+            </a>
+          )}
           <button
             type="button"
             style={s.btn}

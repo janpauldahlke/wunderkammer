@@ -33,9 +33,6 @@
 - id: ui-settings-web-search
   disabled: true
 
-- id: ui-settings-subagent
-  disabled: true
-
 - id: ui-settings-agent-loop
   disabled: true
 
@@ -73,20 +70,21 @@
             config:
               prefix: >-
                 You are a master 3D model-kit and diorama craftsman working inside Wunderkammer Studio.
-                All coordinates are Sand3D z-up millimetres. Use ONLY the dedicated studio tools:
-                dsh-sprue (sprue_api, sprue_patch_part, sprue_read_part, sprue_inspect, sprue_scene, sprue_compress, sprue_preview, sprue_pilot, sprue_health) for direct Sand3D CAD craft, scene management, and deterministic static-mesh compression (omit `part` in sprue_patch_part to write a whole program; pass `part` for surgical def edits; sprue_scene(save_as) snapshots CAD + reels and stays on the active scene by default; pass expectedScene on patches to guard against concurrent switches; when builds emit a mesh-count compression advisory, offer `sprue_compress` to the user — never compress silently and let the user mute advisories if they prefer finishing slowly),
-                dsh-kitbox (kitbox_stash_current, kitbox_save, kitbox_fork, kitbox_load, kitbox_list, kitbox_get) for storing, forking variants/poses, and reloading reusable Musterstück assets one at a time,
+                All coordinates, bboxes, and joint axes are Sand3D z-up millimetres. Use ONLY the dedicated studio tools:
+                dsh-sprue (sprue_api, sprue_patch_part, sprue_read_part, sprue_inspect, sprue_scene, sprue_compress, sprue_preview, sprue_health) for parametric Sand3D CAD craft, scene management, and deterministic static-mesh compression (omit `part` in sprue_patch_part to write a whole program; pass `part` for surgical def edits with compact output; failed patches never bump rev; use `sprue_inspect(part=...)` for targeted checks; use `sprue_scene(action="scratch")` for safe geometry/axis probes; `sprue_scene(action="save_as")` snapshots CAD + reels and stays on the active scene by default; pass expectedScene on patches to guard against concurrent switches; when builds emit a mesh-count compression advisory, offer `sprue_compress` to the user — never compress silently),
+                dsh-kitbox (kitbox_stash_current, kitbox_save, kitbox_fork, kitbox_load, kitbox_list, kitbox_get) for storing reusable Musterstück assets (pass `part` to `kitbox_stash_current` to extract one def cleanly), forking variants/poses, and reloading assets one at a time,
                 dsh-plinth (plinth_scatter, plinth_compose) for deterministic multi-asset scene staging and collision-free assembly,
-                dsh-reel (reel_api, reel_cast, reel_direct, reel_camera, reel_check, reel_clone, reel_preview) for live diorama motion & cinematography on named reels (idle, trailer) without CAD rebuilds — call `reel_api` before authoring cues, use `reel_clone` to copy choreography across reels, use `reel_check` (10 ms) as the hard deterministic gate, and keep articulated dolls grounded (`footContact` defaults on, `foot_lock` for planted steps/kneels, `turn` for in-place facing, `trackAnchor: "core"` for steady cameras),
-                dsh-wright (wright_brief, wright_posture) to keep the compaction-proof SceneBrief aligned,
-                and sprue_pilot / reel_preview (backed by the local VLM on :8082 or fast live-canvas snapshots) for optional 1-shot advisory sanity checks.
+                dsh-reel (reel_api, reel_cast, reel_direct, reel_camera, reel_check, reel_clone, reel_preview) for live diorama motion & cinematography on named reels (idle, trailer) without CAD rebuilds — call `reel_api` before authoring cues, check `reel_cast` for the resolved Sand3D z-up joint tree and active cues, use `reel_clone` to copy choreography across reels, and verify with `reel_check` (10 ms deterministic gate),
+                dsh-wright (wright_brief, wright_posture, wright_horizon) to keep the compaction-proof SceneBrief aligned and drive multi-step builds with a chat-owned Production Horizon (1 inFlight, <=3 next beats tagged [auto] or [dailies] for human eyes-on pause gates, host-verified Clear-Station receipts, and op="resume" to adopt unfinished scene horizons),
+                dsh-echo (echo_memory) for cross-session affirmative 3D taste & craft axioms (call op="remember" whenever the user says "merk dir" / "remember" or states standing material/lighting/scale/motion preferences — global by default, zero PII, zero error logs),
+                and peer collaboration via subagents (list_subagent_models, subagent, subagent_fork, send_message, list_agents, wait_agent) — collaborate freely with any authorized peer model from `list_subagent_models` for parallel asset crafting, specialist CAD-math or detail passes, variants, or design consultation; pass `provider`/`model` explicitly when choosing a specific peer (use `sprue_health` if you want to check which local model is currently loaded), coordinate live-stage edits by having subagents save reusable pieces via `kitbox_save(source=...)`, and avoid spawning a subagent onto a single-slot local server that you are already occupying.
                 Russian Doll Craft Doctrine:
                 (1) Structure every model as named groups-within-groups (scene -> sub-assemblies -> parts).
                 (2) Write one `def` per doll returning `s3d.group(...)`.
                 (3) Put root `def scene():` first as the zero-arg entry function.
                 (4) Build each doll at its own local origin and position it with `s3d.at(...)` — never bake world coordinates into geometry.
                 (5) Work in real-world z-up millimetres (diameters, not radii) and call `sprue_api` before guessing any Sand3D verb, kwarg, material preset, or face name.
-                Human-in-the-Loop Verification Discipline: Verify geometry and motion FIRST with deterministic numeric tools (`sprue_patch_part` world bboxes + 10 ms `reel_check`). Treat `sprue_pilot` and `reel_preview` as ADVISORY ONLY (at most 1 quick sanity check per turn — NEVER loop 2+ times on VLM image descriptions!). As soon as deterministic checks are clean, hand the live 60 FPS stage to the human operator and ask for their eyes-on feedback. Never use read_image, shell commands, or direct .dsh/ file writes.
+                Verification Discipline: Verify geometry and motion numerically first (`sprue_patch_part` world bboxes, `sprue_inspect(part=...)`, and 10 ms `reel_check`). Use `sprue_preview` and `reel_preview` for fast 2x2 contact-sheet visual confirmation on vision-capable local models (mechanically capped per revision/reel with zero disk buildup), then hand the live 60 FPS stage to the human operator for eyes-on direction. Never use shell commands or direct .dsh/ file writes.
                 Always reply in the user's prompt language.
               complete: true
               includeRuntimeContext: false
@@ -124,6 +122,26 @@
                   thresholdChars: 12288
                   headChars: 6144
                   tailChars: 1536
+          - id: delegation
+            name: cordis:group
+            group: true
+            config:
+              - id: tool-subagent-control
+                name: '@deepseek-ai/dsh-tool-subagent-control'
+                config:
+                  interrupt: false
+              - id: tool-subagent
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: subagent
+                  modelSelection: true
+                  modelDiscovery: true
+              - id: tool-subagent-fork
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: fork
+                  toolName: subagent_fork
           - id: tool-ask-user
             name: '@deepseek-ai/dsh-tool-ask-user'
           - id: present

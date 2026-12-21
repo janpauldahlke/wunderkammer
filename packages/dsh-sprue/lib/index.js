@@ -146,6 +146,8 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+var DEFAULT_VISION_PROVIDERS = ["llama-local", "akqui-litellm"];
+var DEFAULT_MAX_VISUAL_PER_TURN = 2;
 var KNOWN_KEYS = /* @__PURE__ */ new Set([
   "draftProvider",
   "draft_provider",
@@ -166,7 +168,9 @@ var KNOWN_KEYS = /* @__PURE__ */ new Set([
   "temperature",
   "draftShots",
   "maxUploadBytes",
-  "studioMode"
+  "studioMode",
+  "visionProviders",
+  "maxVisualPerTurn"
 ]);
 var PROVIDER_KEYS = /* @__PURE__ */ new Set(["baseUrl", "model", "apiKey", "systemMessage"]);
 var PILOT_KEYS = /* @__PURE__ */ new Set(["baseUrl", "model", "apiKey", "maxTokens", "maxShots"]);
@@ -300,7 +304,25 @@ function resolveSprueConfig(raw, env = process.env) {
     })(),
     draftShots: intInRange(num(src.draftShots) ?? num(env.SPRUE_DRAFT_SHOTS) ?? 1, 1, 4, "draftShots"),
     maxUploadBytes: intInRange(num(src.maxUploadBytes) ?? 64 * 1024 * 1024, 1, 512 * 1024 * 1024, "maxUploadBytes"),
-    studioMode: src.studioMode === true || env.SPRUE_STUDIO_MODE === "1"
+    studioMode: src.studioMode === true || env.SPRUE_STUDIO_MODE === "1",
+    visionProviders: (() => {
+      if (src.visionProviders === void 0) return [...DEFAULT_VISION_PROVIDERS];
+      if (!Array.isArray(src.visionProviders)) {
+        throw new Error("sprue config: visionProviders must be an array of provider ids");
+      }
+      return src.visionProviders.map((x) => {
+        if (typeof x !== "string" || x.trim().length === 0) {
+          throw new Error("sprue config: visionProviders entries must be non-empty strings");
+        }
+        return x.trim();
+      });
+    })(),
+    maxVisualPerTurn: intInRange(
+      num(src.maxVisualPerTurn) ?? DEFAULT_MAX_VISUAL_PER_TURN,
+      1,
+      10,
+      "maxVisualPerTurn"
+    )
   };
 }
 
@@ -506,6 +528,34 @@ function gltfBoxToSand3dMm(box) {
     max: [nz(box.max[0] * 1e3), nz(-box.min[2] * 1e3), nz(box.max[1] * 1e3)]
   };
 }
+function round4(v) {
+  const r = Math.round(v * 1e4) / 1e4;
+  return r === 0 ? 0 : r;
+}
+function gltfLocalAxisToSand3dWorld(world, localAxis) {
+  const [lx, ly, lz] = localAxis;
+  const wx = world[0] * lx + world[4] * ly + world[8] * lz;
+  const wy = world[1] * lx + world[5] * ly + world[9] * lz;
+  const wz = world[2] * lx + world[6] * ly + world[10] * lz;
+  const len = Math.hypot(wx, wy, wz);
+  if (!Number.isFinite(len) || len < 1e-8) return [0, 0, 1];
+  return [round4(wx / len), round4(-wz / len), round4(wy / len)];
+}
+function formatAxisLabel(axis) {
+  if (typeof axis === "string") return axis.trim().toUpperCase() || null;
+  if (!Array.isArray(axis) || axis.length < 3) return null;
+  const [x, y, z] = axis;
+  const ax = Math.abs(x);
+  const ay = Math.abs(y);
+  const az = Math.abs(z);
+  const best = ax >= ay && ax >= az ? 0 : ay >= ax && ay >= az ? 1 : 2;
+  const dom = best === 0 ? x : best === 1 ? y : z;
+  const name2 = best === 0 ? "X" : best === 1 ? "Y" : "Z";
+  const sign = dom < 0 ? "-" : "+";
+  const absDom = Math.min(1, Math.abs(dom));
+  const tiltDeg = Math.round(Math.acos(absDom) * 180 / Math.PI * 10) / 10;
+  return tiltDeg <= 0.2 ? `${sign}${name2}` : `${tiltDeg}\xB0 from ${sign}${name2}`;
+}
 function parseGlbSummary(input) {
   const buf = input instanceof Uint8Array ? input : new Uint8Array(input);
   if (buf.length < 12) throw new Error("glb: buffer shorter than 12-byte header");
@@ -613,19 +663,28 @@ function parseGlbSummary(input) {
       const nodeName = node.name || `node_${nodeIndex}`;
       for (const j of rawJoints) {
         if (!j || typeof j !== "object") continue;
+        const kind = j.kind ?? j.type ?? null;
         const r = j.range ?? j.limits;
-        const range = Array.isArray(r) && r.length >= 2 && Number.isFinite(r[0]) && Number.isFinite(r[1]) ? [nz(r[0]), nz(r[1])] : null;
-        const axis = typeof j.axis === "string" ? j.axis : Array.isArray(j.axis) && j.axis.length >= 3 ? [nz(j.axis[0]), nz(j.axis[1]), nz(j.axis[2])] : null;
+        let range = Array.isArray(r) && r.length >= 2 && Number.isFinite(r[0]) && Number.isFinite(r[1]) ? [nz(r[0]), nz(r[1])] : null;
+        if (range === null && typeof j.lower === "number" && typeof j.upper === "number" && Number.isFinite(j.lower) && Number.isFinite(j.upper)) {
+          const scale = kind === "prismatic" ? 1e3 : 180 / Math.PI;
+          range = [round4(j.lower * scale), round4(j.upper * scale)];
+        }
+        const axis = typeof j.axis === "string" ? j.axis : Array.isArray(j.axis) && j.axis.length >= 3 ? gltfLocalAxisToSand3dWorld(world, [Number(j.axis[0]), Number(j.axis[1]), Number(j.axis[2])]) : null;
+        const axisLabel = formatAxisLabel(axis);
         const role = typeof j.role === "string" && j.role.trim() ? j.role.trim() : null;
+        const follows = typeof j.follows === "string" ? j.follows : typeof j.mimic?.joint === "string" ? j.mimic.joint : null;
+        const ratio = typeof j.ratio === "number" && Number.isFinite(j.ratio) ? nz(j.ratio) : typeof j.mimic?.multiplier === "number" && Number.isFinite(j.mimic.multiplier) ? nz(j.mimic.multiplier) : null;
         joints.push({
           name: typeof j.name === "string" && j.name ? j.name : nodeName,
           node: nodeName,
           ...role ? { role } : {},
-          kind: j.kind ?? j.type ?? null,
+          kind,
           axis,
+          ...axisLabel ? { axisLabel } : {},
           range,
-          follows: typeof j.follows === "string" ? j.follows : null,
-          ratio: typeof j.ratio === "number" && Number.isFinite(j.ratio) ? nz(j.ratio) : null,
+          follows,
+          ratio,
           positionMm: posMm
         });
       }
@@ -2826,8 +2885,9 @@ var GLB_MAGIC2 = 1179937895;
 var TOOL_PARTS_CAP = 60;
 function compactBuildForTool(out) {
   const parts = Array.isArray(out.parts) ? out.parts : null;
+  const preservedCount = typeof out.partCount === "number" ? out.partCount : parts?.length;
   if (!parts || parts.length <= TOOL_PARTS_CAP) {
-    return parts ? { ...out, partCount: parts.length } : out;
+    return parts ? { ...out, partCount: preservedCount } : out;
   }
   const kept = parts.slice(0, TOOL_PARTS_CAP);
   const keptNames = new Set(kept.map((p) => p.name));
@@ -2835,7 +2895,7 @@ function compactBuildForTool(out) {
   const compactHints = rawHints ? Object.fromEntries(Object.entries(rawHints).filter(([k]) => keptNames.has(k))) : void 0;
   return {
     ...out,
-    partCount: parts.length,
+    partCount: preservedCount,
     partsTruncated: true,
     parts: kept,
     ...compactHints !== void 0 ? { partHints: compactHints } : {}
@@ -2866,7 +2926,7 @@ async function probeOpenAiEndpoint(baseUrl, fetchImpl) {
   return { reachable: healthStatus !== null && healthStatus >= 200 && healthStatus < 500, healthStatus, models };
 }
 var SAND3D_MATERIAL_PRESETS = "oak, walnut, pine, birch, steel, brushed_steel, chrome, aluminium, brass, copper, painted_metal, plastic, glossy_plastic, rubber, glass, ceramic, fabric, velvet, leather, marble, concrete, bark, leaf, moss, grass, rock, soil, sand, water, snow, foam, smoke, fog, light";
-var SPRUE_WORKFLOW_HINT = `Use studio tools only (never read workspace source or .dsh/sprue files). Primary loop: sprue_patch_part (omit part for full program, or target one def) \u2192 verify numeric world bboxes (z-up mm) \u2192 sprue_preview (ephemeral internal stills; NEVER sprue_export to check work) \u2192 kitbox_stash_current / kitbox_fork \u2192 plinth_compose. Scene safety: sprue_scene(save_as) snapshots and stays on the active scene by default; pass expectedScene on patches to guard against concurrent switches. Imports allowed: sand3d, numpy, math, random. Material presets: ${SAND3D_MATERIAL_PRESETS}.`;
+var SPRUE_WORKFLOW_HINT = `Use studio tools only (never read workspace source or .dsh/sprue files). Primary loop: sprue_patch_part (omit part for full program, or pass part for surgical def edits \u2014 compact output by default; failed patches do not bump rev) \u2192 verify numeric world bboxes (z-up mm) & sprue_inspect(part=...) \u2192 sprue_preview (fast 2x2 native-vision contact sheet, 1 shot per rev) \u2192 kitbox_stash_current(part=...) / kitbox_fork \u2192 plinth_compose. Scene safety: sprue_scene(action="scratch") for safe probes; sprue_scene(save_as) snapshots and stays on the active scene by default; pass expectedScene on patches to guard against concurrent switches. Imports allowed: sand3d, numpy, math, random. Material presets: ${SAND3D_MATERIAL_PRESETS}.`;
 function msg(err) {
   return err instanceof Error ? err.message : String(err);
 }
@@ -2882,8 +2942,53 @@ var SprueService = class {
   glbSummaryCache = null;
   /** Hot cache for state(): partHints + partsDefined, keyed by (programKey:glbKey). */
   partHintsCache = null;
+  /** Live Browser WebGL 2x2 contact-sheet snapshot relay for sprue_preview (<250ms, 0 disk bytes). */
+  browserHeartbeatAt = 0;
+  browserHeartbeatScene = null;
+  snapshotSeq = 0;
+  pendingSnapshot = null;
+  /** Mechanical 1-shot-per-(scene,rev,stamp) cap for sprue_preview. */
+  lastPreviewedKey = null;
   /** Per-service promise-queue write mutex (M4): serializes store mutations. */
   writeChain = Promise.resolve();
+  recordBrowserHeartbeat(scene) {
+    this.browserHeartbeatAt = Date.now();
+    if (scene && scene.trim()) this.browserHeartbeatScene = scene.trim();
+  }
+  pollPendingSnapshot() {
+    this.recordBrowserHeartbeat();
+    if (!this.pendingSnapshot) return null;
+    return {
+      id: this.pendingSnapshot.id,
+      scene: this.pendingSnapshot.scene,
+      size: this.pendingSnapshot.size
+    };
+  }
+  submitBrowserSnapshot(id, imageDataUrl) {
+    if (!this.pendingSnapshot || this.pendingSnapshot.id !== id) return false;
+    const pending = this.pendingSnapshot;
+    this.pendingSnapshot = null;
+    clearTimeout(pending.timer);
+    pending.resolve(typeof imageDataUrl === "string" && imageDataUrl.startsWith("data:image/") ? imageDataUrl : null);
+    return true;
+  }
+  requestBrowserSnapshot(scene, size = 448, timeoutMs = 4500) {
+    if (this.pendingSnapshot) {
+      clearTimeout(this.pendingSnapshot.timer);
+      this.pendingSnapshot.resolve(null);
+      this.pendingSnapshot = null;
+    }
+    const id = `sprue-snap-${++this.snapshotSeq}-${Date.now()}`;
+    return new Promise((resolveSnap) => {
+      const timer = setTimeout(() => {
+        if (this.pendingSnapshot?.id === id) {
+          this.pendingSnapshot = null;
+          resolveSnap(null);
+        }
+      }, timeoutMs);
+      this.pendingSnapshot = { id, scene, size, resolve: resolveSnap, timer };
+    });
+  }
   withWriteLock(fn) {
     const prev = this.writeChain;
     let release;
@@ -2963,6 +3068,7 @@ var SprueService = class {
     const fetchImpl = this.deps.fetchImpl ?? fetch;
     let providerProbe;
     let pilotProbe;
+    let localLlmProbe;
     if (opts?.probeProviders) {
       if (this.cfg.provider?.baseUrl) {
         providerProbe = await probeOpenAiEndpoint(this.cfg.provider.baseUrl, fetchImpl);
@@ -2970,6 +3076,15 @@ var SprueService = class {
       if (this.cfg.pilot?.baseUrl) {
         pilotProbe = await probeOpenAiEndpoint(this.cfg.pilot.baseUrl, fetchImpl);
       }
+      const localBaseUrl = process.env.SPRUE_LOCAL_LLM_URL?.trim() || "http://127.0.0.1:8080/v1";
+      const probe = await probeOpenAiEndpoint(localBaseUrl, fetchImpl);
+      localLlmProbe = {
+        baseUrl: localBaseUrl,
+        reachable: probe.reachable,
+        activeModel: probe.models[0] ?? null,
+        models: probe.models,
+        ...probe.error ? { error: probe.error } : {}
+      };
     }
     const compilerHealth = await this.compiler.health({ probe: opts?.probeProviders });
     const storage = await this.storageStats().catch(() => null);
@@ -2996,6 +3111,7 @@ var SprueService = class {
         model: this.cfg.pilot.model ?? "(server default)",
         ...pilotProbe !== void 0 ? { live: pilotProbe } : {}
       } : null,
+      ...localLlmProbe !== void 0 ? { localLlm: localLlmProbe } : {},
       observerErrors: this.deps.observer?.list().length ?? 0,
       lastObserverError: this.deps.observer?.last() ?? null
     };
@@ -3089,43 +3205,135 @@ var SprueService = class {
       } : null
     };
   }
+  /** Targeted inspection filter for `sprue_inspect(part=...)` — cuts context noise ~90%. */
+  async inspect(partFilter) {
+    const st = await this.state();
+    const needle = partFilter?.trim();
+    if (!needle) return st;
+    const low = needle.toLowerCase();
+    const allParts = st.parts ?? [];
+    const allJoints = st.joints ?? [];
+    const allHints = st.partHints ?? {};
+    const matchedParts = allParts.filter((p) => {
+      const hintDef = allHints[p.name]?.def?.toLowerCase();
+      return p.name.toLowerCase() === low || p.name.toLowerCase().includes(low) || hintDef === low || hintDef?.includes(low);
+    });
+    const matchedJoints = allJoints.filter(
+      (j) => j.name.toLowerCase().includes(low) || j.node.toLowerCase().includes(low)
+    );
+    const matchedHints = Object.fromEntries(
+      Object.entries(allHints).filter(
+        ([k, v]) => k.toLowerCase().includes(low) || typeof v?.def === "string" && v.def.toLowerCase().includes(low)
+      )
+    );
+    return {
+      activeScene: st.activeScene,
+      rev: st.rev,
+      hasBuild: st.hasBuild,
+      buildKind: st.buildKind,
+      partFilter: needle,
+      partCount: st.partCount,
+      matchedPartCount: matchedParts.length,
+      parts: matchedParts,
+      joints: matchedJoints,
+      totalBboxMm: st.totalBboxMm,
+      partsDefined: st.partsDefined,
+      partHints: matchedHints
+    };
+  }
   // --------------------------------------------------------------- preview
   /**
-   * Ephemeral visual check ([sprue · pilot]): render the current build into
-   * the store-internal `stills/` directory (overwritten in place) — NEVER
-   * writes to `<cwd>/sprue-exports/` or pollutes the user's project disk.
+   * Native-vision visual preview (`sprue_preview`):
+   * - Fast path: live browser Three.js WebGL 2x2 contact sheet (<250 ms, 0 disk bytes, WYSIWYG lighting).
+   * - Fallback: headless Blender canonical stills (stitched into 2x2 contact sheet or primary still).
+   * Mechanically capped to 1 visual shot per unchanged (scene, rev, buildStamp) unless force=true.
    */
-  async preview() {
+  async preview(opts) {
     const store = await this.ensure();
     const meta = await store.meta();
     const hasGlb = await store.hasBuildFile("asset.glb");
     const hasStl = !hasGlb && await store.hasBuildFile("asset.stl");
     if (!hasGlb && !hasStl) {
-      return { ok: false, stage: "store", error: "no build yet \u2014 call sprue_generate first" };
+      return { ok: false, stage: "store", error: "no build yet \u2014 call sprue_patch_part first" };
     }
     const buildKind = hasGlb ? "glb" : "stl";
-    const inputPath = join5(store.buildDir, `asset.${buildKind}`);
-    const views = await this.compiler.renderViews(inputPath, store.stillsDir, {
-      timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 18e4)
-    });
-    if (!views.ok) {
-      return { ok: false, rev: meta.rev, stage: views.stage ?? "render", error: views.error ?? "preview render failed" };
+    const activeStat = await store.statBuildFile(`asset.${buildKind}`);
+    const buildStamp = activeStat ? `${activeStat.mtimeMs}:${activeStat.size}` : "none";
+    const previewKey = `${this.modelId}:${meta.rev}:${buildStamp}`;
+    if (!opts?.force && this.lastPreviewedKey === previewKey) {
+      return {
+        ok: true,
+        activeScene: this.modelId,
+        rev: meta.rev,
+        buildKind,
+        skipped: true,
+        visualAttached: false,
+        note: `Already visually previewed rev ${meta.rev} \u2014 mutate the scene before previewing again (or pass force: true if explicitly asked).`
+      };
     }
-    let parts = [];
-    let totalBboxMm = null;
-    if (hasGlb) {
-      const st = await this.state();
-      parts = st.parts ?? [];
-      totalBboxMm = st.totalBboxMm ?? null;
+    const st = hasGlb ? await this.state() : null;
+    const partCount = typeof st?.partCount === "number" ? st.partCount : 0;
+    const totalBboxMm = st?.totalBboxMm ?? null;
+    const sourcePref = opts?.source ?? "auto";
+    const tileSize = Math.max(256, Math.min(512, Math.trunc(opts?.size ?? 448)));
+    const browserLive = Date.now() - this.browserHeartbeatAt < 6e3;
+    const canTryBrowser = sourcePref !== "blender" && (browserLive || sourcePref === "browser");
+    let imageDataUrl = null;
+    let sourceUsed = "blender";
+    let stills = [];
+    let diskBytesAdded = 0;
+    if (canTryBrowser) {
+      const snapped = await this.requestBrowserSnapshot(this.modelId, tileSize, 4500);
+      if (snapped) {
+        imageDataUrl = snapped;
+        sourceUsed = "browser_webgl";
+      } else if (sourcePref === "browser") {
+        return {
+          ok: false,
+          activeScene: this.modelId,
+          rev: meta.rev,
+          stage: "browser_snapshot",
+          error: "no open browser SpruePane responded within 4.5s \u2014 open The Sprue pane or omit source for Blender fallback"
+        };
+      }
     }
+    if (!imageDataUrl) {
+      const inputPath = join5(store.buildDir, `asset.${buildKind}`);
+      const views = await this.compiler.renderViews(inputPath, store.stillsDir, {
+        timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 18e4)
+      });
+      if (!views.ok) {
+        return { ok: false, rev: meta.rev, stage: views.stage ?? "render", error: views.error ?? "preview render failed" };
+      }
+      stills = views.views ?? [];
+      sourceUsed = "blender";
+      const primaryStill = stills[0];
+      if (primaryStill) {
+        try {
+          const data = await readFile4(primaryStill);
+          const mime = primaryStill.toLowerCase().endsWith(".png") ? "image/png" : "image/jpeg";
+          imageDataUrl = `data:${mime};base64,${data.toString("base64")}`;
+        } catch {
+        }
+      }
+      for (const fp of stills) {
+        await rm3(fp, { force: true }).catch(() => {
+        });
+      }
+      diskBytesAdded = 0;
+    }
+    this.lastPreviewedKey = previewKey;
     return {
       ok: true,
       activeScene: this.modelId,
       rev: meta.rev,
       buildKind,
-      parts,
+      source: sourceUsed,
+      partCount,
       totalBboxMm,
-      stills: views.views ?? [],
+      stills,
+      diskBytesAdded,
+      imageDataUrl,
       ephemeral: true
     };
   }
@@ -3448,6 +3656,51 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
     };
   }
   // ----------------------------------------------------------------- build
+  /**
+   * Headless Sand3D compile check for `dsh-kitbox` (`kitbox_save(source=...)`).
+   * Compiles in an isolated temp dir (or remote HTTP compiler) WITHOUT acquiring
+   * the stage write lock or touching `program.py`, `rev`, or `asset.glb`, so
+   * parallel subagents can self-verify Sand3D syntax + real `bboxMm` concurrently.
+   */
+  async compileCheck(source) {
+    const key = programKey(source);
+    const cached = this.buildCache.get(key);
+    let parts;
+    let totalBboxMm;
+    let buildMs;
+    if (cached) {
+      parts = cached.parts;
+      totalBboxMm = cached.totalBboxMm;
+      buildMs = 0;
+    } else {
+      const t0 = Date.now();
+      const result = await this.compiler.compile(source);
+      if (!result.receipt.ok) {
+        return {
+          ok: false,
+          stage: result.receipt.stage,
+          error: result.receipt.error,
+          ...result.receipt.line !== void 0 ? { line: result.receipt.line } : {},
+          ...result.receipt.def !== void 0 ? { def: result.receipt.def } : {},
+          buildMs: result.receipt.ms?.total ?? Date.now() - t0
+        };
+      }
+      parts = result.parts;
+      totalBboxMm = result.totalBboxMm;
+      buildMs = result.receipt.ms?.total ?? Date.now() - t0;
+      if (result.glb) {
+        this.buildCache.set(key, { glb: result.glb, parts, totalBboxMm });
+      }
+    }
+    const warnings = lintRussianDollStructure(source, parts);
+    return {
+      ok: true,
+      partCount: parts.length,
+      totalBboxMm,
+      buildMs,
+      ...warnings.length > 0 ? { warnings } : {}
+    };
+  }
   async build() {
     return this.withWriteLock(async () => {
       const store = await this.ensure();
@@ -3702,14 +3955,68 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
           error: "no program yet \u2014 call sprue_patch_part with part omitted (whole program) first"
         };
       }
+      if (!input.part && !input.replaceWhole && current) {
+        const isScratch = /^(?:scratch|probe)(?:$|[_-])/i.test(this.modelId);
+        if (!isScratch) {
+          const oldDefs = listParts(current.source);
+          const newDefs = listParts(input.source);
+          if (current.rev >= 2 && oldDefs.length >= 4 && newDefs.length < Math.ceil(oldDefs.length * 0.4)) {
+            return {
+              ok: false,
+              activeScene: this.modelId,
+              rev: current.rev,
+              stage: "overwrite_guard",
+              error: `Refused to overwrite multi-def scene "${this.modelId}" (${oldDefs.length} defs -> ${newDefs.length} defs). Use sprue_scene(action="scratch") for probes, pass part="..." for surgical edits, or pass replaceWhole=true to overwrite intentionally.`
+            };
+          }
+        }
+      }
       let next;
       try {
         next = input.part ? patchPartSource(current.source, input.part, input.source, { create: true }) : input.source;
       } catch (err) {
         return { ok: false, activeScene: this.modelId, rev: current?.rev ?? 0, stage: "patch", error: msg(err) };
       }
+      const key = programKey(next);
+      if (!this.buildCache.get(key)) {
+        const t0 = Date.now();
+        const pre = await this.compiler.compile(next);
+        if (!pre.receipt.ok || !pre.glb) {
+          return {
+            ok: false,
+            activeScene: this.modelId,
+            rev: current?.rev ?? 0,
+            stage: pre.receipt.stage ?? "build",
+            error: pre.receipt.error ?? "build failed (revision unchanged)",
+            ...pre.receipt.line !== void 0 ? { line: pre.receipt.line } : {},
+            ...pre.receipt.def !== void 0 ? { def: pre.receipt.def } : {},
+            buildMs: pre.receipt.ms?.total ?? Date.now() - t0
+          };
+        }
+        this.buildCache.set(key, { glb: pre.glb, parts: pre.parts, totalBboxMm: pre.totalBboxMm });
+      }
       const rev = await store.saveProgram(next, input.note ?? (input.part ? `patch:${input.part}` : "patch:full"));
-      return this.runBuild(store, rev);
+      const out = await this.runBuild(store, rev);
+      if (out.ok && input.part && !input.fullParts && Array.isArray(out.parts) && out.parts.length > 8) {
+        const low = input.part.trim().toLowerCase();
+        const hints = buildPartLocationHints(next, out.parts.map((p) => p.name));
+        const ctxResolved = resolvePartContext(next, input.part);
+        const targetDef = ctxResolved?.defName?.toLowerCase() ?? low;
+        const matched = out.parts.filter((p) => {
+          const hDef = hints[p.name]?.def?.toLowerCase();
+          return hDef === targetDef || p.name.toLowerCase() === low || p.name.toLowerCase().includes(low);
+        });
+        if (matched.length > 0 && matched.length < out.parts.length) {
+          return {
+            ...out,
+            partCount: out.parts.length,
+            compactMode: true,
+            patchedPart: ctxResolved?.defName ?? input.part,
+            parts: matched
+          };
+        }
+      }
+      return out;
     });
   }
   // ------------------------------------------------------------- undo/save
@@ -3842,15 +4149,24 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
         try {
           const meta = await s.meta();
           const hasBuild = await s.hasBuildFile("asset.glb") || await s.hasBuildFile("asset.stl");
-          scenes.push({ id: ent.name, rev: meta.rev, hasBuild, updatedAt: meta.updatedAt ?? null });
+          let reelCount = 0;
+          const reelsDir = join5(s.dir, "reels");
+          if (existsSync3(reelsDir)) {
+            try {
+              const rEntries = await readdir2(reelsDir, { withFileTypes: true });
+              reelCount = rEntries.filter((e) => e.isFile() && e.name.endsWith(".json") && e.name !== "active.json").length;
+            } catch {
+            }
+          }
+          scenes.push({ id: ent.name, rev: meta.rev, hasBuild, reelCount, updatedAt: meta.updatedAt ?? null });
         } catch {
-          scenes.push({ id: ent.name, rev: 0, hasBuild: false, updatedAt: null });
+          scenes.push({ id: ent.name, rev: 0, hasBuild: false, reelCount: 0, updatedAt: null });
         }
       }
     } catch {
     }
     if (!scenes.some((s) => s.id === this.modelId)) {
-      scenes.push({ id: this.modelId, rev: 0, hasBuild: false, updatedAt: null });
+      scenes.push({ id: this.modelId, rev: 0, hasBuild: false, reelCount: 0, updatedAt: null });
     }
     scenes.sort((a, b) => a.id.localeCompare(b.id));
     return { ok: true, activeScene: this.modelId, count: scenes.length, scenes };
@@ -3875,6 +4191,12 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
       const hasBuild = await target.hasBuildFile("asset.glb") || await target.hasBuildFile("asset.stl");
       return { ok: true, activeScene: id, rev: meta.rev, hasBuild };
     });
+  }
+  /** Open or reuse a scratch scene (`scratch` or `scratch_<slug>`) for safe axis/geometry probes without risking live scenes. */
+  async scratchScene(slug) {
+    const raw = slug?.trim();
+    const id = raw ? /^(?:scratch|probe)(?:$|[_-])/i.test(raw) ? raw : `scratch_${raw}` : "scratch";
+    return this.switchScene(id);
   }
   /** Create a fresh empty scene and make it active (fails if non-empty scene already exists). */
   async newScene(sceneId) {
@@ -4277,6 +4599,71 @@ var inject = [];
 function renderJson(_args, value) {
   return [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }];
 }
+var DEFAULT_VISION_PROVIDERS2 = ["llama-local", "akqui-litellm"];
+var DEFAULT_MAX_VISUAL_PER_TURN2 = 2;
+function parseDataUrl(dataUrl) {
+  const m = /^data:(image\/(?:png|jpeg|webp|gif));base64,(.+)$/i.exec(dataUrl.trim());
+  if (!m) return null;
+  const mediaType = m[1].toLowerCase();
+  return { mediaType, bytes: Uint8Array.from(Buffer.from(m[2], "base64")) };
+}
+function getOptionalCtxService(ctx, key) {
+  try {
+    if (typeof ctx?.get === "function") return ctx.get(key);
+  } catch {
+  }
+  try {
+    return ctx?.[key];
+  } catch {
+    return void 0;
+  }
+}
+async function resolveNativeVisionGate(ctx, exec, allowedProviders, turnCounts, maxPerTurn) {
+  const attachments = getOptionalCtxService(ctx, "attachments");
+  if (!attachments || typeof attachments.saveImage !== "function") {
+    return { allowed: false, reason: "attachment service not mounted" };
+  }
+  const routed = exec?.agent?.session?.requestHeader?.()?.config;
+  const provider = routed?.provider ?? exec?.agent?.options?.provider;
+  const model = routed?.model ?? exec?.agent?.options?.model;
+  if (provider && !allowedProviders.includes(provider)) {
+    return {
+      allowed: false,
+      reason: `native vision disabled for provider "${provider}" (allowed: ${allowedProviders.join(", ")})`
+    };
+  }
+  const llm = getOptionalCtxService(ctx, "llm");
+  if (provider && model && llm && typeof llm.resolveModelInfo === "function") {
+    try {
+      const info = await llm.resolveModelInfo(provider, model, exec?.signal);
+      if (!Array.isArray(info?.inputModalities) || !info.inputModalities.includes("image")) {
+        return { allowed: false, reason: `model "${model}" does not declare image input` };
+      }
+    } catch {
+      return { allowed: false, reason: `could not verify image capability for "${provider}/${model}"` };
+    }
+  }
+  const sessionId = exec?.agent?.session?.id ?? "default";
+  const turnNum = exec?.agent?.session?.turn ?? exec?.turn ?? 0;
+  const turnKey = `${sessionId}:t${turnNum}`;
+  const used = turnCounts.get(turnKey) ?? 0;
+  if (used >= maxPerTurn) {
+    return {
+      allowed: false,
+      reason: `per-turn visual preview cap reached (${maxPerTurn}/${maxPerTurn}) \u2014 mutate or ask the operator before inspecting again`
+    };
+  }
+  return { allowed: true, attachments, turnKey };
+}
+function renderPreviewOutput(_args, value) {
+  if (!value || typeof value !== "object") return renderJson(_args, value);
+  const { image, imageDataUrl: _drop, ...rest } = value;
+  const blocks = [{ type: "text", text: JSON.stringify(rest) }];
+  if (image && typeof image === "object" && typeof image.attachmentId === "string") {
+    blocks.push({ type: "image", attachment: image });
+  }
+  return blocks;
+}
 function msg2(err) {
   return err instanceof Error ? err.message : String(err);
 }
@@ -4334,7 +4721,7 @@ function strOpt(v) {
 function intOpt(v) {
   return typeof v === "number" && Number.isFinite(v) ? Math.trunc(v) : void 0;
 }
-function buildToolDefs(service, observer) {
+function buildToolDefs(service, observer, ctx, visionProviders = DEFAULT_VISION_PROVIDERS2, maxVisualPerTurn = DEFAULT_MAX_VISUAL_PER_TURN2) {
   const guard = async (where, run) => {
     try {
       return await run();
@@ -4343,6 +4730,7 @@ function buildToolDefs(service, observer) {
       return { ok: false, error: msg2(err) };
     }
   };
+  const visualTurnCounts = /* @__PURE__ */ new Map();
   return [
     // ── Catalog 1: [sprue · draft] — Draft & Edit (single-model program lifecycle) ──
     {
@@ -4433,10 +4821,19 @@ function buildToolDefs(service, observer) {
     },
     {
       name: "sprue_inspect",
-      description: "[sprue \xB7 draft] Inspect the active design in one call (no filesystem reads needed): revision, build kind, named GLB parts with world bboxes (mm, z-up), total bbox, defined defs, partHints mapping each GLB part to its program.py def and line range, and workflow rules.",
-      parameters: EMPTY_OBJECT_SCHEMA,
+      description: "[sprue \xB7 draft] Inspect the active design in one call (no filesystem reads needed): revision, build kind, named GLB parts with world bboxes (mm, z-up), resolved Sand3D z-up joints, total bbox, defined defs, and partHints. Pass optional `part` to filter to one part/def cleanly (~90% smaller output).",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          part: {
+            type: "string",
+            description: "Optional part or def name filter (returns matching parts, joints, and partHints only)."
+          }
+        }
+      },
       output: { schema: { type: "object" }, render: renderJson },
-      execute: () => guard("sprue_inspect", async () => compactBuildForTool(await service.state()))
+      execute: (args) => guard("sprue_inspect", async () => compactBuildForTool(await service.inspect(strOpt(args.part))))
     },
     {
       name: "sprue_read_part",
@@ -4456,7 +4853,7 @@ function buildToolDefs(service, observer) {
     },
     {
       name: "sprue_patch_part",
-      description: "[sprue \xB7 draft] Primary Sand3D authoring & surgical edit tool: replace/seed the whole program (omit `part`) or patch one part\u2019s enclosing `def` block (addressed by def name or GLB node name from @part:...), then auto-rebuild and return world bboxes in mm (z-up). Allowed imports: sand3d, numpy, math, random. Pass expectedScene to guard against concurrent scene switches.",
+      description: "[sprue \xB7 draft] Primary Sand3D authoring & surgical edit tool: replace/seed the whole program (omit `part`) or patch one part\u2019s enclosing `def` block (addressed by def name or GLB node name from @part:...), then auto-rebuild and return world bboxes in mm (z-up). Failed patches do NOT bump rev. Surgical single-part patches return compact affected-part bboxes by default (pass fullParts=true for all parts). Multi-def non-scratch scenes guard against accidental full-program overwrites (pass replaceWhole=true to force). Allowed imports: sand3d, numpy, math, random.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -4470,6 +4867,14 @@ function buildToolDefs(service, observer) {
           expectedScene: {
             type: "string",
             description: "Optional active-scene guard; refuses the patch if the active scene differs."
+          },
+          replaceWhole: {
+            type: "boolean",
+            description: "Required to intentionally replace a multi-def non-scratch scene with a much smaller full program."
+          },
+          fullParts: {
+            type: "boolean",
+            description: "For surgical single-part edits, return the full scene parts list instead of compact changed-part bboxes."
           }
         },
         required: ["source"]
@@ -4482,7 +4887,9 @@ function buildToolDefs(service, observer) {
             part: strOpt(args.part),
             source: String(args.source ?? ""),
             note: strOpt(args.note),
-            expectedScene: strOpt(args.expectedScene)
+            expectedScene: strOpt(args.expectedScene),
+            replaceWhole: args.replaceWhole === true,
+            fullParts: args.fullParts === true
           })
         )
       )
@@ -4490,19 +4897,19 @@ function buildToolDefs(service, observer) {
     // ── Catalog 2: [sprue · store] — Store & IO (scene lifecycle, persistence & disk exchange) ──
     {
       name: "sprue_scene",
-      description: "[sprue \xB7 store] Manage named workbench scenes: list all scenes, create a fresh empty scene (new), switch to another scene (switch), snapshot the current scene under a new name (save_as \u2014 snapshots and STAYS on the active scene by default; set switchTo=true to switch), clear the active stage (clear), or sweep regenerable build/stills caches from inactive scenes (sweep_cache \u2014 lossless, preserves all program.py and revs/). Shared with the human UI scene switcher.",
+      description: "[sprue \xB7 store] Manage named workbench scenes: list all scenes/snapshots with rev & reelCount (list), create a fresh empty scene (new), open/reuse a safe scratch scene for probes (scratch), switch to another scene (switch), snapshot the current scene under a new name (save_as \u2014 snapshots and STAYS on the active scene by default; set switchTo=true to switch), clear the active stage (clear), or sweep regenerable build/stills caches from inactive scenes (sweep_cache).",
       parameters: {
         type: "object",
         additionalProperties: false,
         properties: {
           action: {
             type: "string",
-            enum: ["list", "new", "switch", "save_as", "clear", "sweep_cache"],
+            enum: ["list", "new", "scratch", "switch", "save_as", "clear", "sweep_cache"],
             description: "Scene operation to perform."
           },
           scene: {
             type: "string",
-            description: 'Scene slug (required for new, switch, save_as; e.g. "garden_diorama", "workbench").'
+            description: "Scene slug (required for new, switch, save_as; optional suffix for scratch)."
           },
           note: {
             type: "string",
@@ -4533,6 +4940,7 @@ function buildToolDefs(service, observer) {
         const scene = strOpt(args.scene);
         const expectedScene = strOpt(args.expectedScene);
         if (action === "list") return service.listScenes();
+        if (action === "scratch") return service.scratchScene(scene);
         if (action === "clear") return service.clearScene({ expectedScene });
         if (action === "sweep_cache") {
           return service.sweepBuildCache({
@@ -4661,10 +5069,79 @@ function buildToolDefs(service, observer) {
     // ── Catalog 3: [sprue · pilot] — Pilot control loop (ephemeral visual checks & fast-shot decisions) ──
     {
       name: "sprue_preview",
-      description: "[sprue \xB7 pilot] Render ephemeral 4-view canonical stills into the internal sprue store (overwritten in place \u2014 never writes to sprue-exports/ or pollutes the user workspace) so a vision-capable agent/pilot can visually inspect the active model and decide forward, reset, or contextPart re-shot.",
-      parameters: EMPTY_OBJECT_SCHEMA,
-      output: { schema: { type: "object" }, render: renderJson },
-      execute: () => guard("sprue_preview", async () => compactBuildForTool(await service.preview()))
+      description: "[sprue \xB7 pilot] Render a 2x2 4-angle contact sheet (3/4 Front, 3/4 Back, Side, Top) via the live browser Three.js stage (<250 ms, 0 disk bytes, WYSIWYG lighting) or headless Blender fallback. On vision-capable local models, attaches the 2x2 sheet natively so you can visually inspect silhouette, proportions, and lighting directly (capped to 1 visual shot per unchanged revision).",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          source: {
+            type: "string",
+            enum: ["auto", "browser", "blender"],
+            description: 'Snapshot source: "auto" (live browser WebGL if open, else Blender), "browser", or "blender".'
+          },
+          size: {
+            type: "integer",
+            description: "Per-tile resolution in px (256..512, default 448)."
+          },
+          force: {
+            type: "boolean",
+            description: "Bypass 1-shot-per-revision cap on an unchanged revision."
+          }
+        }
+      },
+      output: { schema: { type: "object" }, render: renderPreviewOutput },
+      execute: (args, exec) => guard("sprue_preview", async () => {
+        const report = await service.preview({
+          source: args.source === "browser" || args.source === "blender" || args.source === "auto" ? args.source : void 0,
+          size: intOpt(args.size),
+          force: args.force === true
+        });
+        const { imageDataUrl, ...clean } = report;
+        if (!report.ok || report.skipped || typeof imageDataUrl !== "string" || !imageDataUrl) {
+          return { ...clean, visualAttached: false };
+        }
+        const gate = await resolveNativeVisionGate(ctx, exec, visionProviders, visualTurnCounts, maxVisualPerTurn);
+        if (!gate.allowed || !gate.attachments) {
+          return {
+            ...clean,
+            visualAttached: false,
+            visionBlockedReason: gate.reason ?? "native vision unavailable"
+          };
+        }
+        const parsed = parseDataUrl(imageDataUrl);
+        if (!parsed) {
+          return { ...clean, visualAttached: false, visionBlockedReason: "invalid snapshot image encoding" };
+        }
+        try {
+          const ref = await gate.attachments.saveImage({
+            data: parsed.bytes,
+            mediaType: parsed.mediaType,
+            name: `${String(report.activeScene ?? "scene")}-r${String(report.rev ?? 0)}-preview.${parsed.mediaType === "image/png" ? "png" : "jpg"}`
+          });
+          if (gate.turnKey) {
+            visualTurnCounts.set(gate.turnKey, (visualTurnCounts.get(gate.turnKey) ?? 0) + 1);
+          }
+          return {
+            ...clean,
+            visualAttached: true,
+            image: {
+              attachmentId: ref.attachmentId,
+              mediaType: ref.mediaType,
+              bytes: ref.bytes,
+              width: ref.width,
+              height: ref.height,
+              ...ref.name !== void 0 ? { name: ref.name } : {},
+              ...ref.originalDimensions !== void 0 ? { originalDimensions: { ...ref.originalDimensions } } : {}
+            }
+          };
+        } catch (err) {
+          return {
+            ...clean,
+            visualAttached: false,
+            visionBlockedReason: `attachment save failed: ${msg2(err)}`
+          };
+        }
+      })
     },
     {
       name: "sprue_pilot",
@@ -4696,12 +5173,14 @@ function buildToolDefs(service, observer) {
     }
   ];
 }
-function registerSprueTools(ctx, tools, service, observer) {
+function registerSprueTools(ctx, tools, service, observer, visionProviders = DEFAULT_VISION_PROVIDERS2, maxVisualPerTurn = DEFAULT_MAX_VISUAL_PER_TURN2) {
   const studioMode = service.cfg.studioMode === true;
   const draftEnabled = service.cfg.provider !== null;
-  for (const def of buildToolDefs(service, observer)) {
+  const pilotEnabled = service.cfg.pilot !== null;
+  for (const def of buildToolDefs(service, observer, ctx, visionProviders, maxVisualPerTurn)) {
     if (studioMode && STUDIO_MODE_HIDDEN_TOOLS.has(def.name)) continue;
     if (studioMode && !draftEnabled && def.name === "sprue_generate") continue;
+    if (studioMode && !pilotEnabled && def.name === "sprue_pilot") continue;
     try {
       const dispose = tools.register(def);
       ctx.effect(() => dispose, `${PLUGIN_NAME}: tool ${def.name}`);
@@ -4730,6 +5209,7 @@ function buildRouteDefs(service, cfg, observer) {
       path: "/api/sprue/state",
       run: async (req, res) => {
         requireMethod(req, "GET");
+        service.recordBrowserHeartbeat();
         const st = await service.state();
         const etag = `"${st.activeScene ?? "current"}:${st.rev ?? 0}:${st.buildKind ?? "none"}:${st.buildStamp ?? ""}:${st.programChars ?? 0}"`;
         res.setHeader("etag", etag);
@@ -4741,6 +5221,29 @@ function buildRouteDefs(service, cfg, observer) {
           return;
         }
         sendJson(res, 200, st);
+      }
+    },
+    {
+      path: "/api/sprue/snapshot/pending",
+      run: async (req, res) => {
+        requireMethod(req, "GET");
+        const pending = service.pollPendingSnapshot();
+        sendJson(res, 200, { ok: true, pending });
+      }
+    },
+    {
+      path: "/api/sprue/snapshot/submit",
+      run: async (req, res) => {
+        requireMethod(req, "POST");
+        const body = await readJsonBody(req, 8 * 1024 * 1024);
+        const id = typeof body.id === "string" ? body.id : "";
+        const image = typeof body.image === "string" ? body.image : null;
+        if (!id) {
+          sendJson(res, 400, { ok: false, error: "missing snapshot id" });
+          return;
+        }
+        const accepted = service.submitBrowserSnapshot(id, image);
+        sendJson(res, 200, { ok: true, accepted });
       }
     },
     {
@@ -4980,13 +5483,15 @@ function apply(ctx, rawConfig) {
       observer.record("provide:sprue", err);
     }
   }
+  const visionProviders = cfg.visionProviders;
+  const maxVisualPerTurn = cfg.maxVisualPerTurn;
   withOptionalService(
     ctx,
     "tools",
     (v) => Boolean(v && typeof v.register === "function"),
     (toolCtx, tools) => {
       try {
-        registerSprueTools(toolCtx, tools, service, observer);
+        registerSprueTools(toolCtx, tools, service, observer, visionProviders, maxVisualPerTurn);
       } catch (err) {
         observer.record("tools", err);
         toolCtx.logger?.(PLUGIN_NAME)?.warn?.("tool registration failed: %s", msg2(err));

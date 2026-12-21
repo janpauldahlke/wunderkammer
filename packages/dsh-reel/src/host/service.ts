@@ -4,18 +4,22 @@
  * linting, reel cloning, and headless Blender contact-sheet + VLM preview.
  */
 import { spawn as nodeSpawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   buildCastSheet,
+  buildReelExportPlan,
   buildReelRenderPlan,
   getReelApiRef,
   lintReel,
   parseGlbHierarchy,
   ReelStore,
   requestReelPilotVerdict,
+  resolveBackgroundSpec,
+  type BackgroundPatchInput,
   type CameraPatchInput,
   type CastSheet,
   type CloneReelInput,
@@ -24,7 +28,11 @@ import {
   type PreviewCameraOption,
   type ReelActivityStamp,
   type ReelApiRef,
+  type ReelBackgroundSpec,
   type ReelCheckReport,
+  type ReelExportJob,
+  type ReelExportPreset,
+  type ReelExportQuality,
   type ReelPilotProviderConfig,
   type ReelPreviewReport,
   type ReelRenderPlan,
@@ -32,6 +40,7 @@ import {
   type ReelStatePayload,
   type ReelSummary,
 } from '../core/index.ts'
+import { createFfmpegEncoder, type FfmpegHealth, type VideoEncoder } from './ffmpeg.ts'
 
 export interface SpruePeerLike {
   modelId?: string
@@ -64,11 +73,27 @@ export type ReelRenderFn = (args: {
   pythonBin: string
   scriptPath: string
   timeoutMs: number
+  signal?: AbortSignal
+  onProgress?: (done: number, total: number) => void
 }) => Promise<ReelRenderReceipt>
+
+export interface ExportReelInput {
+  scene?: string
+  reel?: string
+  preset?: ReelExportPreset
+  quality?: ReelExportQuality
+  width?: number
+  height?: number
+  fps?: number
+  camera?: PreviewCameraOption
+  crf?: number
+}
 
 export interface ReelServiceConfig {
   storeDir: string
   pythonBin?: string
+  ffmpegBin?: string
+  videoEncoder?: VideoEncoder
   pilot?: ReelPilotProviderConfig | null
   renderScriptPath?: string
   renderFramesFn?: ReelRenderFn
@@ -111,7 +136,12 @@ async function runBlenderRenderScript(args: {
   pythonBin: string
   scriptPath: string
   timeoutMs: number
+  signal?: AbortSignal
+  onProgress?: (done: number, total: number) => void
 }): Promise<ReelRenderReceipt> {
+  if (args.signal?.aborted) {
+    return { ok: false, stage: 'cancelled', error: 'render cancelled' }
+  }
   if (!existsSync(args.pythonBin)) {
     return {
       ok: false,
@@ -139,12 +169,35 @@ async function runBlenderRenderScript(args: {
     )
     let stdout = ''
     let stderr = ''
+    let stderrBuf = ''
     let settled = false
+    let cancelled = false
+
+    const onAbort = () => {
+      cancelled = true
+      try {
+        child.kill('SIGTERM')
+      } catch {
+        /* ignore */
+      }
+      setTimeout(() => {
+        try {
+          child.kill('SIGKILL')
+        } catch {
+          /* ignore */
+        }
+      }, 1500).unref()
+    }
+    if (args.signal) {
+      if (args.signal.aborted) onAbort()
+      else args.signal.addEventListener('abort', onAbort, { once: true })
+    }
 
     const finish = (rec: ReelRenderReceipt) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      args.signal?.removeEventListener('abort', onAbort)
       resolveReceipt(rec)
     }
 
@@ -154,7 +207,7 @@ async function runBlenderRenderScript(args: {
       } catch {
         /* ignore */
       }
-      finish({ ok: false, stage: 'timeout', error: `reel preview render exceeded ${args.timeoutMs} ms` })
+      finish({ ok: false, stage: 'timeout', error: `reel render exceeded ${args.timeoutMs} ms` })
     }, args.timeoutMs)
 
     child.stdout.on('data', (chunk: Buffer) => {
@@ -162,13 +215,36 @@ async function runBlenderRenderScript(args: {
       if (stdout.length > 65536) stdout = stdout.slice(-65536)
     })
     child.stderr.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8')
+      const text = chunk.toString('utf8')
+      stderr += text
       if (stderr.length > 8192) stderr = stderr.slice(-8192)
+      if (args.onProgress) {
+        stderrBuf += text
+        const lines = stderrBuf.split(/\r?\n/)
+        stderrBuf = lines.pop() ?? ''
+        for (const line of lines) {
+          const t = line.trim()
+          if (t.startsWith('{') && t.endsWith('}')) {
+            try {
+              const p = JSON.parse(t) as { progress?: boolean; done?: number; total?: number }
+              if (p.progress && typeof p.done === 'number' && typeof p.total === 'number') {
+                args.onProgress(p.done, p.total)
+              }
+            } catch {
+              /* ignore non-progress stderr */
+            }
+          }
+        }
+      }
     })
     child.on('error', (err) => {
       finish({ ok: false, stage: 'spawn', error: err.message })
     })
     child.on('exit', (code) => {
+      if (cancelled) {
+        finish({ ok: false, stage: 'cancelled', error: 'render cancelled' })
+        return
+      }
       const lines = stdout
         .split('\n')
         .map((l) => l.trim())
@@ -213,10 +289,15 @@ export class ReelService {
     resolve: (images: string[] | null) => void
     timer: ReturnType<typeof setTimeout>
   } | null = null
+  private readonly encoder: VideoEncoder
+  private exportJobs = new Map<string, { job: ReelExportJob; abort: AbortController; startedAtMs: number }>()
+  private activeExportId: string | null = null
+  private latestExportId: string | null = null
 
   constructor(cfg: ReelServiceConfig) {
     this.cfg = cfg
     this.storeDir = resolve(cfg.storeDir)
+    this.encoder = cfg.videoEncoder ?? createFfmpegEncoder(cfg.ffmpegBin)
   }
 
   private recordActivity(kind: ReelActivityStamp['kind'], scene: string, reel: string, summary: string): void {
@@ -383,20 +464,47 @@ export class ReelService {
     return { scene, hierarchy, stamp }
   }
 
-  async cast(explicitScene?: string, expand?: string): Promise<CastSheet> {
+  async cast(explicitScene?: string, expand?: string, explicitReel?: string, includeCues = true): Promise<CastSheet> {
     const loaded = await this.loadHierarchy(explicitScene)
-    if (!loaded) {
-      const scene = await this.resolveSceneName(explicitScene)
-      return {
-        scene,
-        totalBboxMm: null,
-        totalMeshCount: 0,
-        actors: [],
-        lights: [],
-        joints: [],
+    const scene = loaded?.scene ?? (await this.resolveSceneName(explicitScene))
+    const sheet: CastSheet = loaded
+      ? buildCastSheet(loaded.scene, loaded.hierarchy, expand)
+      : {
+          scene,
+          totalBboxMm: null,
+          totalMeshCount: 0,
+          actors: [],
+          lights: [],
+          joints: [],
+        }
+    if (includeCues) {
+      try {
+        const spec = await this.reels.load(this.sceneDir(scene), explicitReel)
+        sheet.activeReel = spec.name
+        sheet.cues = spec.cues.map((c) => {
+          const parts: string[] = [c.verb]
+          if (c.target) parts.push(`target=${c.target}`)
+          if (c.joint && c.joint !== c.target) parts.push(`joint=${c.joint}`)
+          if (c.axis !== undefined) parts.push(`axis=${Array.isArray(c.axis) ? `[${c.axis.join(',')}]` : c.axis}`)
+          if (Array.isArray(c.keys)) parts.push(`keys=${c.keys.length}`)
+          if (typeof c.rpm === 'number') parts.push(`rpm=${c.rpm}`)
+          if (typeof c.deg === 'number') parts.push(`deg=${c.deg}`)
+          if (c.wave) parts.push(`wave=${c.wave}`)
+          if (c.muted) parts.push('muted')
+          return {
+            id: c.id,
+            verb: c.verb,
+            ...(c.target ? { target: c.target } : {}),
+            ...(c.joint ? { joint: c.joint } : {}),
+            ...(c.t !== undefined ? { t: c.t } : {}),
+            summary: parts.join(' '),
+          }
+        })
+      } catch {
+        /* non-fatal if reel store is uninitialized */
       }
     }
-    return buildCastSheet(loaded.scene, loaded.hierarchy, expand)
+    return sheet
   }
 
   async direct(input: DirectPatchInput & { scene?: string }): Promise<{
@@ -519,33 +627,37 @@ export class ReelService {
       }
     }
 
+    const sceneBg = await this.reels.getSceneBackground(dir)
     const plan = buildReelRenderPlan(scene, spec, loaded.hierarchy, {
       times: input.times,
       camera: input.camera,
       size: input.size,
+      background: sceneBg,
     })
     const times = plan.frames.map((f) => f.tS)
-    const previewKey = `${scene}:${spec.name}:${spec.updatedAt ?? ''}:${loaded.stamp}:${times.join(',')}`
+    const bgStamp = plan.background ? `${plan.background.mode}:${plan.background.preset ?? ''}:${plan.background.showGrid ? 1 : 0}` : ''
+    const previewKey = `${scene}:${spec.name}:${spec.updatedAt ?? ''}:${bgStamp}:${loaded.stamp}:${times.join(',')}`
     const operatorGateHint =
-      'Advisory visual observation only — reel_check (10 ms) is the deterministic gate and the human operator watching the live 60 FPS stage is the visual gate. Do not loop on reel_preview; present the live stage and ask the operator for feedback.'
+      'reel_check (10 ms) is the deterministic gate; this 2x2 contact sheet gives 1-shot visual confirmation per reel mutation.'
 
-    // Soft 1-shot advisory budget on an unchanged reel (prevents 6–12x VLM loops)
-    if (input.pilot !== false && !input.force && this.lastPreviewedKey === previewKey) {
+    // Mechanical 1-shot-per-reel-state cap (prevents duplicate image loops without prompt nudging)
+    if (!input.force && this.lastPreviewedKey === previewKey) {
       return {
         ok: true,
         scene,
         reel: spec.name,
         times,
         skipped: true,
+        visualAttached: false,
         advisoryOnly: true,
         diskBytesAdded: 0,
         pilot: null,
         operatorGateHint:
-          'Skipped duplicate VLM preview on unchanged reel — present the live 60 FPS stage to the human operator for eyes-on feedback (or pass force: true if explicitly asked).',
+          'Already visually previewed this unchanged reel — mutate cues/camera or present the live stage to the operator (pass force: true only if explicitly asked).',
       }
     }
 
-    // Fast path: Live Browser WebGL 4-frame snapshot relay (<400ms, 1:1 visual parity, ZERO bytes written to disk!)
+    // Fast path: Live Browser WebGL 2x2 contact-sheet relay (<300ms, 1:1 visual parity, ZERO bytes written to disk!)
     const sourcePref = input.source ?? 'auto'
     const browserLive = Date.now() - this.browserHeartbeatAt < 6_000
     const canTryBrowser =
@@ -605,18 +717,32 @@ export class ReelService {
       frames = renderRes.frames ?? []
       contactSheet = renderRes.contactSheet ?? null
       sourceUsed = 'blender'
-      const imagePaths = frames.length > 0 ? frames : contactSheet ? [contactSheet] : []
-      for (const fp of imagePaths) {
+      // Prefer the stitched 2x2 contact sheet as the single image for native vision,
+      // then sweep temporary Blender stills immediately so previews never accumulate on disk.
+      const primaryPaths = contactSheet ? [contactSheet] : frames
+      for (const fp of primaryPaths) {
         const data = await readFile(fp)
-        diskBytesAdded += data.byteLength
         const mime = fp.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg'
         images.push(`data:${mime};base64,${data.toString('base64')}`)
       }
+      if (!this.cfg.renderFramesFn) {
+        const toClean = new Set<string>([...frames, ...(contactSheet ? [contactSheet] : [])])
+        for (const fp of toClean) {
+          await rm(fp, { force: true }).catch(() => {})
+        }
+        frames = []
+        contactSheet = null
+      }
+      diskBytesAdded = 0
     }
 
-    // Optionally feed rendered frames (or live browser JPEGs) to the configured VLM pilot
-    const wantPilot = input.pilot !== false
-    const pilotCfg = wantPilot ? this.effectivePilotConfig() : null
+    const imageDataUrl = images[0] ?? null
+    this.lastPreviewedKey = previewKey
+
+    // Legacy VLM pilot only runs when pilotProvider is explicitly configured (and pilot !== false).
+    // On native-vision deployments (no pilotProvider configured), zero external VLM calls occur!
+    const pilotCfg = input.pilot === false ? null : this.effectivePilotConfig()
+    const wantPilot = input.pilot === true || Boolean(pilotCfg)
     if (!wantPilot || !pilotCfg) {
       return {
         ok: true,
@@ -629,11 +755,12 @@ export class ReelService {
         operatorGateHint,
         frames,
         contactSheet,
+        imageDataUrl,
         pilot: null,
         ...(wantPilot && !pilotCfg
           ? {
               pilotError:
-                'pilotProvider not configured — set pilotProvider.baseUrl (or SPRUE_PILOT_BASE_URL) to enable VLM critique',
+                'pilotProvider not configured — native vision returns the contact sheet directly without an external VLM',
             }
           : {}),
       }
@@ -652,7 +779,6 @@ export class ReelService {
         },
         this.cfg.fetchImpl,
       )
-      this.lastPreviewedKey = previewKey
       return {
         ok: true,
         scene,
@@ -664,6 +790,7 @@ export class ReelService {
         operatorGateHint,
         frames,
         contactSheet,
+        imageDataUrl,
         pilot: verdictRes.verdict,
         usage: verdictRes.usage,
       }
@@ -679,6 +806,7 @@ export class ReelService {
         operatorGateHint,
         frames,
         contactSheet,
+        imageDataUrl,
         pilot: null,
         pilotError: err instanceof Error ? err.message : String(err),
       }
@@ -712,12 +840,124 @@ export class ReelService {
     return { scene, ...res }
   }
 
+  async setBackground(input: BackgroundPatchInput & { scene?: string }): Promise<{
+    ok: true
+    scene: string
+    scope: 'reel' | 'scene'
+    reel: ReelSpec
+    sceneBackground: ReelBackgroundSpec | null
+    effectiveBackground: ReelBackgroundSpec
+  }> {
+    const scene = await this.resolveSceneName(input.scene)
+    const res = await this.reels.patchBackground(this.sceneDir(scene), input)
+    const effectiveBackground = resolveBackgroundSpec(res.reel.background, res.sceneBackground)
+    const label = effectiveBackground.preset ?? effectiveBackground.mode
+    this.recordActivity(
+      'background',
+      scene,
+      res.reel.name,
+      `skydome ${label}${res.scope === 'scene' ? ' (all reels)' : ''}`,
+    )
+    return {
+      ok: true,
+      scene,
+      scope: res.scope,
+      reel: res.reel,
+      sceneBackground: res.sceneBackground,
+      effectiveBackground,
+    }
+  }
+
+  async readBackgroundImage(
+    explicitScene?: string,
+    explicitReel?: string,
+  ): Promise<{ buffer: Buffer; contentType: string; filename: string } | null> {
+    const scene = await this.resolveSceneName(explicitScene)
+    const dir = this.sceneDir(scene)
+    const activeReel = explicitReel?.trim() || (await this.reels.getActive(dir))
+    const [reel, sceneBg] = await Promise.all([
+      this.reels.load(dir, activeReel),
+      this.reels.getSceneBackground(dir),
+    ])
+    const eff = resolveBackgroundSpec(reel.background, sceneBg)
+    if (eff.mode !== 'hdri' || !eff.hdriPath) return null
+    const filePath = resolve(eff.hdriPath)
+    if (!existsSync(filePath)) return null
+    const ext = filePath.slice(filePath.lastIndexOf('.')).toLowerCase()
+    const mimeByExt: Record<string, string> = {
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.webp': 'image/webp',
+      '.hdr': 'image/vnd.radiance',
+      '.exr': 'image/x-exr',
+    }
+    const contentType = mimeByExt[ext]
+    if (!contentType) return null
+    const buffer = await readFile(filePath)
+    const filename = filePath.slice(filePath.lastIndexOf('/') + 1)
+    return { buffer, contentType, filename }
+  }
+
+  async uploadBackgroundImage(input: {
+    scene?: string
+    reel?: string
+    scope?: 'reel' | 'scene'
+    filename: string
+    dataBase64: string
+    rotationDeg?: number
+    strength?: number
+  }): Promise<{
+    ok: true
+    scene: string
+    scope: 'reel' | 'scene'
+    hdriPath: string
+    reel: ReelSpec
+    sceneBackground: ReelBackgroundSpec | null
+    effectiveBackground: ReelBackgroundSpec
+  }> {
+    const scene = await this.resolveSceneName(input.scene)
+    const rawName = (input.filename || 'skydome.png').replace(/[^A-Za-z0-9._-]/g, '_')
+    const dot = rawName.lastIndexOf('.')
+    const ext = dot >= 0 ? rawName.slice(dot).toLowerCase() : ''
+    if (!['.png', '.jpg', '.jpeg', '.webp', '.hdr'].includes(ext)) {
+      throw new Error('unsupported 360° skydome format — use .png, .jpg, .webp, or .hdr')
+    }
+    const b64 = input.dataBase64.includes(',') ? input.dataBase64.slice(input.dataBase64.indexOf(',') + 1) : input.dataBase64
+    const buf = Buffer.from(b64, 'base64')
+    if (buf.length === 0) throw new Error('empty skydome image payload')
+    if (buf.length > 32 * 1024 * 1024) throw new Error('skydome image exceeds 32 MB limit')
+    const dir = join(this.sceneDir(scene), 'reels', 'skydomes')
+    await mkdir(dir, { recursive: true })
+    const safeFile = `${Date.now()}-${rawName}`
+    const hdriPath = join(dir, safeFile)
+    await writeFile(hdriPath, buf)
+    const res = await this.setBackground({
+      scene,
+      reel: input.reel,
+      scope: input.scope ?? 'scene',
+      background: {
+        mode: 'hdri',
+        hdriPath,
+        showGrid: false,
+        ...(typeof input.rotationDeg === 'number' ? { rotationDeg: input.rotationDeg } : {}),
+        ...(typeof input.strength === 'number' ? { strength: input.strength } : {}),
+      },
+    })
+    return { ...res, hdriPath }
+  }
+
   async state(explicitScene?: string, explicitReel?: string): Promise<ReelStatePayload> {
     const loaded = await this.loadHierarchy(explicitScene)
     const scene = loaded?.scene ?? (await this.resolveSceneName(explicitScene))
     const dir = this.sceneDir(scene)
     const activeReel = explicitReel?.trim() || (await this.reels.getActive(dir))
-    const [reels, reel] = await Promise.all([this.reels.list(dir), this.reels.load(dir, activeReel)])
+    const [reels, reel, sceneBackground] = await Promise.all([
+      this.reels.list(dir),
+      this.reels.load(dir, activeReel),
+      this.reels.getSceneBackground(dir),
+    ])
+    const effectiveBackground = resolveBackgroundSpec(reel.background, sceneBackground)
     const cast = loaded ? buildCastSheet(scene, loaded.hierarchy) : null
     return {
       ok: true,
@@ -727,8 +967,255 @@ export class ReelService {
       activeReel: reel.name,
       reels,
       reel,
+      sceneBackground,
+      effectiveBackground,
       cast,
       lastActivity: this.lastActivity,
+    }
+  }
+
+  async probeVideoEncoder(): Promise<FfmpegHealth> {
+    return this.encoder.probe()
+  }
+
+  async startExport(input: ExportReelInput = {}): Promise<{ ok: boolean; job?: ReelExportJob; error?: string }> {
+    if (this.activeExportId) {
+      const active = this.exportJobs.get(this.activeExportId)
+      if (active && (active.job.status === 'queued' || active.job.status === 'rendering' || active.job.status === 'encoding')) {
+        return {
+          ok: false,
+          job: { ...active.job, elapsedMs: Date.now() - active.startedAtMs },
+          error: `another export job (${active.job.id}) is already running — check status or cancel it first`,
+        }
+      }
+      this.activeExportId = null
+    }
+
+    const loaded = await this.loadHierarchy(input.scene)
+    const scene = loaded?.scene ?? (await this.resolveSceneName(input.scene))
+    if (!loaded) {
+      return { ok: false, error: `scene "${scene}" has no compiled asset.glb yet` }
+    }
+
+    const health = await this.encoder.probe()
+    if (!health.available) {
+      return {
+        ok: false,
+        error: `ffmpeg not available (${health.error ?? 'missing binary'}) — install ffmpeg or set FFMPEG_BIN`,
+      }
+    }
+
+    const dir = this.sceneDir(scene)
+    const [spec, sceneBg] = await Promise.all([
+      this.reels.load(dir, input.reel),
+      this.reels.getSceneBackground(dir),
+    ])
+
+    const built = buildReelExportPlan(scene, spec, loaded.hierarchy, {
+      preset: input.preset,
+      quality: input.quality,
+      width: input.width,
+      height: input.height,
+      fps: input.fps,
+      camera: input.camera,
+      background: sceneBg,
+    })
+
+    const id = `exp-${randomUUID().slice(0, 8)}`
+    const nowIso = new Date().toISOString()
+    const startedAtMs = Date.now()
+    const stamp = nowIso.replace(/[:.]/g, '-').slice(0, 19)
+    const filename = `${scene}-${spec.name}-${built.preset}-${stamp}.mp4`
+    const exportsDir = join(dir, 'reels', 'exports')
+    const outPath = join(exportsDir, filename)
+    const tmpFramesDir = join(exportsDir, `.tmp-${id}`)
+
+    const job: ReelExportJob = {
+      id,
+      scene,
+      reel: spec.name,
+      status: 'queued',
+      preset: built.preset,
+      quality: built.quality,
+      width: built.width,
+      height: built.height,
+      fps: built.fps,
+      durationS: spec.durationS,
+      totalFrames: built.plan.frames.length,
+      framesRendered: 0,
+      framesEncoded: 0,
+      progressPct: 0,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      elapsedMs: 0,
+      filename,
+      outPath,
+      downloadUrl: `/api/reel/export/download?id=${encodeURIComponent(id)}`,
+    }
+
+    const abort = new AbortController()
+    this.exportJobs.set(id, { job, abort, startedAtMs })
+    this.activeExportId = id
+    this.latestExportId = id
+
+    // Cap stored job history to 16 entries
+    if (this.exportJobs.size > 16) {
+      const oldest = this.exportJobs.keys().next().value
+      if (oldest && oldest !== this.activeExportId) this.exportJobs.delete(oldest)
+    }
+
+    this.recordActivity(
+      'export',
+      scene,
+      spec.name,
+      `exporting ${built.preset}/${built.quality} @ ${built.fps}fps (${job.totalFrames}f)`,
+    )
+
+    // Run Blender frame render + FFmpeg H.264 mux asynchronously in the background
+    void (async () => {
+      try {
+        await mkdir(exportsDir, { recursive: true })
+        job.status = 'rendering'
+        job.updatedAt = new Date().toISOString()
+
+        const renderFn = this.cfg.renderFramesFn ?? runBlenderRenderScript
+        const timeoutMs = Math.max(600_000, built.plan.frames.length * 10_000)
+        const renderRes = await renderFn({
+          glbPath: this.glbPath(scene),
+          plan: built.plan,
+          outDir: tmpFramesDir,
+          pythonBin: this.effectivePythonBin(),
+          scriptPath: this.cfg.renderScriptPath ?? defaultRenderScriptPath(),
+          timeoutMs,
+          signal: abort.signal,
+          onProgress: (done, total) => {
+            job.framesRendered = done
+            // Frame rendering = 0..85%, FFmpeg encode = 85..100%
+            job.progressPct = Math.min(85, Math.round((done / Math.max(1, total)) * 85))
+            job.elapsedMs = Date.now() - startedAtMs
+            job.updatedAt = new Date().toISOString()
+          },
+        })
+
+        if (abort.signal.aborted || renderRes.stage === 'cancelled') {
+          job.status = 'cancelled'
+          job.error = 'export cancelled'
+          return
+        }
+        if (!renderRes.ok) {
+          job.status = 'error'
+          job.error = renderRes.error ?? 'Blender frame render failed'
+          return
+        }
+
+        job.framesRendered = job.totalFrames
+        job.progressPct = 85
+        job.status = 'encoding'
+        job.updatedAt = new Date().toISOString()
+
+        const encRes = await this.encoder.encodeFrames({
+          framesDir: tmpFramesDir,
+          framePattern: 'frame-%05d.png',
+          fps: built.fps,
+          outPath,
+          crf: input.crf,
+          totalFrames: job.totalFrames,
+          signal: abort.signal,
+          onProgress: ({ frame, totalFrames }) => {
+            job.framesEncoded = frame
+            const encRatio = totalFrames ? Math.min(1, frame / totalFrames) : 0.5
+            job.progressPct = Math.min(99, 85 + Math.round(encRatio * 14))
+            job.elapsedMs = Date.now() - startedAtMs
+            job.updatedAt = new Date().toISOString()
+          },
+        })
+
+        if (abort.signal.aborted || encRes.cancelled) {
+          job.status = 'cancelled'
+          job.error = 'export cancelled'
+          return
+        }
+        if (!encRes.ok) {
+          job.status = 'error'
+          job.error = encRes.error ?? 'ffmpeg encode failed'
+          return
+        }
+
+        await rm(tmpFramesDir, { recursive: true, force: true }).catch(() => undefined)
+        job.status = 'done'
+        job.framesEncoded = job.totalFrames
+        job.progressPct = 100
+        job.bytes = encRes.bytes
+        job.elapsedMs = Date.now() - startedAtMs
+        job.updatedAt = new Date().toISOString()
+        this.recordActivity(
+          'export',
+          scene,
+          spec.name,
+          `exported ${filename} (${Math.round((encRes.bytes ?? 0) / 1024)} KB)`,
+        )
+      } catch (err) {
+        job.status = abort.signal.aborted ? 'cancelled' : 'error'
+        job.error = err instanceof Error ? err.message : String(err)
+      } finally {
+        job.elapsedMs = Date.now() - startedAtMs
+        job.updatedAt = new Date().toISOString()
+        if (this.activeExportId === id) this.activeExportId = null
+        await rm(tmpFramesDir, { recursive: true, force: true }).catch(() => undefined)
+      }
+    })()
+
+    return { ok: true, job: { ...job } }
+  }
+
+  async getExportStatus(jobId?: string): Promise<{
+    ok: boolean
+    job: ReelExportJob | null
+    ffmpeg: FfmpegHealth
+    error?: string
+  }> {
+    const ffmpeg = await this.encoder.probe()
+    const targetId = jobId?.trim() || this.activeExportId || this.latestExportId
+    if (!targetId) {
+      return { ok: true, job: null, ffmpeg }
+    }
+    const entry = this.exportJobs.get(targetId)
+    if (!entry) {
+      return { ok: false, job: null, ffmpeg, error: `export job "${targetId}" not found` }
+    }
+    const liveElapsed =
+      entry.job.status === 'queued' || entry.job.status === 'rendering' || entry.job.status === 'encoding'
+        ? Date.now() - entry.startedAtMs
+        : entry.job.elapsedMs
+    return { ok: true, job: { ...entry.job, elapsedMs: liveElapsed }, ffmpeg }
+  }
+
+  cancelExport(jobId?: string): { ok: boolean; job?: ReelExportJob; error?: string } {
+    const targetId = jobId?.trim() || this.activeExportId
+    if (!targetId) return { ok: false, error: 'no active export job to cancel' }
+    const entry = this.exportJobs.get(targetId)
+    if (!entry) return { ok: false, error: `export job "${targetId}" not found` }
+    if (entry.job.status === 'done' || entry.job.status === 'error' || entry.job.status === 'cancelled') {
+      return { ok: true, job: { ...entry.job } }
+    }
+    entry.abort.abort()
+    entry.job.status = 'cancelled'
+    entry.job.error = 'export cancelled'
+    entry.job.updatedAt = new Date().toISOString()
+    if (this.activeExportId === targetId) this.activeExportId = null
+    return { ok: true, job: { ...entry.job } }
+  }
+
+  async readExportFile(jobId: string): Promise<{ filename: string; bytes: Uint8Array } | null> {
+    const entry = this.exportJobs.get(jobId.trim())
+    if (!entry || entry.job.status !== 'done' || !entry.job.outPath || !entry.job.filename) {
+      return null
+    }
+    try {
+      const bytes = await readFile(entry.job.outPath)
+      return { filename: entry.job.filename, bytes }
+    } catch {
+      return null
     }
   }
 }

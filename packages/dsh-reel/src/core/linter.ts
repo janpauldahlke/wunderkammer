@@ -21,7 +21,7 @@ import {
   type ReelSpec,
   type Vec3,
 } from '../shared/types.ts'
-import type { ParsedGlbHierarchy } from './cast.ts'
+import type { ParsedActorNode, ParsedGlbHierarchy } from './cast.ts'
 import { evaluateCameraAt, resolveShotWindow } from './camera.ts'
 import { discoverArmChain, discoverLegChain, HAND_PRESET_NAMES, isHandPresetName } from './ik.ts'
 import {
@@ -518,10 +518,46 @@ export function lintReel(
 
   const hasShots = spec.shots.some((s) => !s.muted)
 
-  // Identify top-level actors resting on the floor at t=0 for foot-float checks
+  const isMergedStaticBucket = (name: string): boolean => {
+    const leaf = name.includes('/') ? name.slice(name.lastIndexOf('/') + 1) : name
+    return leaf.startsWith('__static_merged_')
+  }
+  const hasHumanoidFeetOrLegs = (n: ParsedActorNode): boolean => {
+    if (
+      isFootNodeName(n.nodeName) ||
+      n.role?.startsWith('foot_') ||
+      n.role?.startsWith('leg_') ||
+      n.role?.endsWith('.sole')
+    ) {
+      return true
+    }
+    return n.children.some((c) => hasHumanoidFeetOrLegs(c))
+  }
+
+  // Dry-run double-rotation check on inclined joint frames (catches pre-rotated children inside tilted frames)
+  for (const j of hierarchy.joints) {
+    if (!j.frameTiltDeg || j.frameTiltDeg < 5) continue
+    const jNode = j.nodePath ? hierarchy.byName.get(j.nodePath) : hierarchy.nodeByJointName.get(j.name)
+    if (!jNode) continue
+    for (const child of jNode.children) {
+      if (child.localTiltDeg && child.localTiltDeg >= 5) {
+        findings.push({
+          severity: 'warn',
+          kind: 'double_rotation',
+          id: j.name,
+          tS: 0,
+          message: `joint "${j.name}" frame is tilted ${j.frameTiltDeg}° and child "${child.nodeName}" is also pre-rotated ${child.localTiltDeg}° (risk of double-tilt precession)`,
+          fix: `keep "${child.nodeName}" un-rotated in local space and express the inclination once on "${j.name}"'s joint frame (or use axis="normal" on the tilted frame)`,
+        })
+      }
+    }
+  }
+
+  // Identify top-level humanoid/biped actors resting on the floor at t=0 for foot-float checks
+  // (mechanical rigs like gears/clocks/orreries have no foot/leg nodes and are skipped!)
   const groundedArticulatedRoots = new Set<string>()
   for (const top of hierarchy.topActors) {
-    if (top.joints.length > 0 && top.bboxMm.min[2] <= groundZ + 15) {
+    if (top.joints.length > 0 && top.bboxMm.min[2] <= groundZ + 15 && hasHumanoidFeetOrLegs(top)) {
       groundedArticulatedRoots.add(top.path)
     }
   }
@@ -533,12 +569,14 @@ export function lintReel(
     const poses = [...frame.actors.values()]
 
     // Build leaf/mesh collider set so articulated skeletons test true limb geometry
-    // (skipping hidden swap variants, non-mesh IK anchors & giant outer-envelope parent groups when children are materialized).
+    // (skipping hidden swap variants, non-mesh IK anchors, compressed __static_merged_* whole-scene AABB buckets,
+    //  and giant outer-envelope parent groups when children are materialized).
     const colliders: ActorPose[] = []
     for (const p of poses) {
       if (!p.visible) continue
       const node = hierarchy.byName.get(p.name)
       if (!node || node.isAnchor) continue
+      if (isMergedStaticBucket(node.nodeName) || isMergedStaticBucket(p.name)) continue
       const hasMaterializedChild = node.children.some((c) => !c.isAnchor && frame.actors.has(c.path))
       if (node.directMeshBboxMm !== null || !hasMaterializedChild) {
         colliders.push(p)

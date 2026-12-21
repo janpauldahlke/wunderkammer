@@ -209,6 +209,34 @@ function gltfBoxToSand3dMm(box) {
     max: [nz(box.max[0] * 1e3), nz(-box.min[2] * 1e3), nz(box.max[1] * 1e3)]
   };
 }
+function round4(v) {
+  const r = Math.round(v * 1e4) / 1e4;
+  return r === 0 ? 0 : r;
+}
+function gltfLocalAxisToSand3dWorld(world, localAxis) {
+  const [lx, ly, lz] = localAxis;
+  const wx = world[0] * lx + world[4] * ly + world[8] * lz;
+  const wy = world[1] * lx + world[5] * ly + world[9] * lz;
+  const wz = world[2] * lx + world[6] * ly + world[10] * lz;
+  const len = Math.hypot(wx, wy, wz);
+  if (!Number.isFinite(len) || len < 1e-8) return [0, 0, 1];
+  return [round4(wx / len), round4(-wz / len), round4(wy / len)];
+}
+function formatAxisLabel(axis) {
+  if (typeof axis === "string") return axis.trim().toUpperCase() || null;
+  if (!Array.isArray(axis) || axis.length < 3) return null;
+  const [x, y, z] = axis;
+  const ax = Math.abs(x);
+  const ay = Math.abs(y);
+  const az = Math.abs(z);
+  const best = ax >= ay && ax >= az ? 0 : ay >= ax && ay >= az ? 1 : 2;
+  const dom = best === 0 ? x : best === 1 ? y : z;
+  const name = best === 0 ? "X" : best === 1 ? "Y" : "Z";
+  const sign = dom < 0 ? "-" : "+";
+  const absDom = Math.min(1, Math.abs(dom));
+  const tiltDeg = Math.round(Math.acos(absDom) * 180 / Math.PI * 10) / 10;
+  return tiltDeg <= 0.2 ? `${sign}${name}` : `${tiltDeg}\xB0 from ${sign}${name}`;
+}
 function parseGlbSummary(input) {
   const buf = input instanceof Uint8Array ? input : new Uint8Array(input);
   if (buf.length < 12) throw new Error("glb: buffer shorter than 12-byte header");
@@ -316,19 +344,28 @@ function parseGlbSummary(input) {
       const nodeName = node.name || `node_${nodeIndex}`;
       for (const j of rawJoints) {
         if (!j || typeof j !== "object") continue;
+        const kind = j.kind ?? j.type ?? null;
         const r = j.range ?? j.limits;
-        const range = Array.isArray(r) && r.length >= 2 && Number.isFinite(r[0]) && Number.isFinite(r[1]) ? [nz(r[0]), nz(r[1])] : null;
-        const axis = typeof j.axis === "string" ? j.axis : Array.isArray(j.axis) && j.axis.length >= 3 ? [nz(j.axis[0]), nz(j.axis[1]), nz(j.axis[2])] : null;
+        let range = Array.isArray(r) && r.length >= 2 && Number.isFinite(r[0]) && Number.isFinite(r[1]) ? [nz(r[0]), nz(r[1])] : null;
+        if (range === null && typeof j.lower === "number" && typeof j.upper === "number" && Number.isFinite(j.lower) && Number.isFinite(j.upper)) {
+          const scale = kind === "prismatic" ? 1e3 : 180 / Math.PI;
+          range = [round4(j.lower * scale), round4(j.upper * scale)];
+        }
+        const axis = typeof j.axis === "string" ? j.axis : Array.isArray(j.axis) && j.axis.length >= 3 ? gltfLocalAxisToSand3dWorld(world, [Number(j.axis[0]), Number(j.axis[1]), Number(j.axis[2])]) : null;
+        const axisLabel = formatAxisLabel(axis);
         const role = typeof j.role === "string" && j.role.trim() ? j.role.trim() : null;
+        const follows = typeof j.follows === "string" ? j.follows : typeof j.mimic?.joint === "string" ? j.mimic.joint : null;
+        const ratio = typeof j.ratio === "number" && Number.isFinite(j.ratio) ? nz(j.ratio) : typeof j.mimic?.multiplier === "number" && Number.isFinite(j.mimic.multiplier) ? nz(j.mimic.multiplier) : null;
         joints.push({
           name: typeof j.name === "string" && j.name ? j.name : nodeName,
           node: nodeName,
           ...role ? { role } : {},
-          kind: j.kind ?? j.type ?? null,
+          kind,
           axis,
+          ...axisLabel ? { axisLabel } : {},
           range,
-          follows: typeof j.follows === "string" ? j.follows : null,
-          ratio: typeof j.ratio === "number" && Number.isFinite(j.ratio) ? nz(j.ratio) : null,
+          follows,
+          ratio,
           positionMm: posMm
         });
       }

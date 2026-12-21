@@ -1,6 +1,6 @@
 // src/host/index.ts
 import { readFile as readFile3 } from "node:fs/promises";
-import { dirname as dirname2, join as join3, resolve as resolve2 } from "node:path";
+import { dirname as dirname2, join as join4, resolve as resolve2 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/shared/types.ts
@@ -216,33 +216,39 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
 - Auto-clearance: nudges camera out of solid obstacles, keeps eye above groundZ + 25 mm, AND pulls eye inward along the sightline whenever a roof, wall, or frame bar slices between camera and subject.
 - Filmmaker Craft Rules (learned from live dogfood):
   1. Prefer crisp 2\u20134 s closeups & mediums from multiple angles over long wandering camera drives \u2014 let the SUBJECT move while the camera holds steady or dollies gently.
-  2. Puppenhaus / Diorama-Podest Rule: in enclosed interiors/streets, keep camera distance proportional to open air (tighter framing + 38\u201350 mm lens) instead of pulling back through walls/roofs.`,
+  2. Puppenhaus / Diorama-Podest Rule: in enclosed interiors/streets, keep camera distance proportional to open air (tighter framing + 38\u201350 mm lens) instead of pulling back through walls/roofs.
+- World Skydome / Background (pure World shader in Blender & Three.js \u2014 NEVER add a dome/box mesh to Sand3D!):
+  - Pass background on reel_camera (e.g. background: "golden_hour" or full spec) + optional backgroundScope: "scene" (applies to ALL reels in the scene) | "reel" (default).
+  - Presets: "workshop_grid" (matrix floor grid), "golden_hour" (warm Nishita sky + clouds), "daylight_sky" (crisp Nishita sky + clouds), "overcast_studio" (soft matte dome), "twilight" (indigo/amber dusk + stars + mountain horizon), "night_stars" (midnight starfield + Milky Way band), "void_dark" (clean dark cinema void).
+  - Custom spec: { mode: "sky"|"gradient"|"solid"|"grid"|"hdri", showGrid?, sunElevationDeg?, sunAzimuthDeg?, turbidity?, topColor?, horizonColor?, bottomColor?, stars?, milkyWay?, starDensity?, clouds?, horizonSilhouette?: "none"|"mountains"|"hills"|"observatory", hdriPath?, rotationDeg?, strength? }.`,
   joints: `## Articulated Skeletons, FK Propagation & Foot Contact
-- Call reel_cast() first to see top-level actors, lights, and ALL s3d_joint names, axes, ranges, and world positions. Pass expand: "actorName" to inspect sub-dolls.
+- Call reel_cast() first to see top-level actors, lights, the resolved Sand3D z-up jointTree (parent, pivot mm, axisLabel, unit axisVec, frameTiltDeg, range), and current active reel cues. Pass expand: "actorName" to inspect sub-dolls.
 - pose target can be EITHER the joint's GLB node name/path OR the s3d_joint name directly.
-- Axis & sign: dsh-reel reads s3d_joint.axis automatically \u2014 string ('X', '+X', '-X', 'Y', 'Z') OR vector ([1,0,0], [0,-1,0]). Joint range [minDeg, maxDeg] is enforced automatically.
+- Axis & sign (100% Sand3D z-up): dsh-reel automatically converts glTF y-up s3d_joint.axis into Sand3D z-up world vectors and rotates around arbitrary inclined/tilted axes via exact axis-angle kinematics (so inclined joints like rx=15\xB0 work automatically!). You can also override axis on pose/spin with 'X'|'Y'|'Z'|'+X'|'-Z' or a Sand3D unit [x,y,z] vector. Joint range [minDeg, maxDeg] is enforced automatically.
 - Full Forward Kinematics (FK): parent move/spin/couple transforms propagate down the entire joint chain (torso \u2192 shoulder \u2192 elbow \u2192 hand, hip \u2192 knee \u2192 foot) in BOTH playback AND reel_check!
-- Sibling joints on the same body (same root actor) NEVER trigger self-collision noise in reel_check.
-- Grounding & Gravity (NO MORE "HANGING ON A HOOK"):
-  - Smart Default Grounding: articulated dolls resting on the floor auto-enable footContact=true when posed/moved! Pass airborne: true ONLY for deliberate jumps, flights, or underwater swimming.
-  - pelvisIsolate: true on pose_frame/couple_orbit auto-counter-rotates hip yaw/roll when pelvis twists/sways so legs stay planted instead of swinging like a pendulum.
+- Sibling joints on the same body (same root actor) and compressed __static_merged_* static buckets NEVER trigger collision spam in reel_check.
+- Grounding & Gravity:
+  - Smart Default Grounding applies ONLY to humanoid/biped actors with foot/leg nodes (mechanical rigs like gears, clocks, and orreries are excluded automatically). Pass airborne: true for deliberate jumps, flights, or swimming.
+  - pelvisIsolate: true on pose_frame/couple_orbit auto-counter-rotates hip yaw/roll when pelvis twists/sways so legs stay planted.
   - flatFeet: true counter-rotates ankles so soles remain flat against z=groundZ.
   - verb: "foot_lock" runs analytical 2-bone Leg-IK (hip\u2192knee\u2192ankle\u2192sole) to lock left/right/both soles onto world floor targets during kneels, squats, and grooves!
   - verb: "turn" rotates any doll in place around its bottom-bbox center toward face: "+Y"|"-Y"|"+X"|"-X"|actor|[x,y,z] while snapping feet to z=groundZ.`,
-  preview: `## Advisory Visual Sanity Check (reel_preview) & Cloning (reel_clone)
-1. reel_preview({ reel?, times?, camera?, size?, pilot?, focus?, source?, force? }):
-   - Fast Live-Canvas Path (default when browser stage is open): grabs 4 frames directly from Three.js WebGL (<400 ms, 1:1 visual parity with the operator's screen, ZERO disk growth!) and falls back to headless Blender if no browser tab is open.
-   - ADVISORY ONLY: reel_check (10 ms) is the hard deterministic gate and the HUMAN OPERATOR watching live is the visual gate. Call reel_preview at most ONCE per reel change (never loop 2+ times on VLM observations!).
+  preview: `## Native Vision Preview (reel_preview), Cloning (reel_clone) & Director Cut MP4 Export (reel_export)
+1. reel_preview({ reel?, times?, camera?, size?, source?, force? }):
+   - Fast Live-Canvas Path (default when browser stage is open): grabs up to 4 timestamps directly from Three.js WebGL (<300 ms, 1:1 visual parity with the operator's screen, ZERO disk growth), stitches them into ONE 2x2 JPEG contact sheet, and attaches it natively for vision-capable local models (falls back to headless Blender when no browser tab is open).
+   - Mechanically capped at 1 visual shot per unchanged reel state (and blocked on external paid routes like OpenRouter).
 2. reel_clone({ from, to, includeCues?, includeShots?, loop?, overwrite? }):
-   - Clones choreography (cues, durationS, optionally shots) from one named reel to another in 1 tool call (e.g. from: "trailer", to: "idle", includeShots: false, loop: true).`,
+   - Clones choreography (cues, durationS, optionally shots) from one named reel to another in 1 tool call (e.g. from: "trailer", to: "idle", includeShots: false, loop: true).
+3. reel_export({ action?: "start"|"status"|"cancel", reel?, preset?: "720p"|"1080p"|"square", quality?: "draft"|"standard"|"cinema", fps?, camera?: "director"|"auto", crf?, jobId? }):
+   - Exports a full Director Cut MP4 via headless Blender EEVEE (including World Skydome) + FFmpeg H.264 asynchronously, returning jobId, progressPct, outPath, and downloadUrl. Use quality="draft" (8 samples, 15fps default) for fast turnarounds or "standard" (16 samples, raytracing off, default).`,
   gotchas: `## High-Frequency Gotchas (Read Once, Save 10 Minutes!)
-1. Coordinate space: ALL units are Sand3D z-up millimetres (X right, Y depth, Z up), angles in degrees, times in seconds.
+1. Coordinate space: ALL units and joint axes in dsh-sprue and dsh-reel are Sand3D z-up millimetres (X right, Y depth, Z up), angles in degrees, times in seconds.
 2. Additive vs. Absolute move:
    - Chained move cues with by: or to: ADD their deltas together.
    - Use ONE move cue with waypoints: [[t, x, y, z, rz?], ...] for absolute floor paths \u2014 zero manual delta math!
 3. Floor height & facing: default waypoint anchor is 'bottom' (z=0 = feet on floor); pass forwardAxis ('+Y' default) if a fish/vehicle was sculpted facing '+X' or '-Y'; use verb: "turn" for clean in-place rotations.
-4. Do NOT duplicate 200 cues between "trailer" and "idle": author once, then call reel_clone({ from: "trailer", to: "idle", includeShots: false, loop: true }).
-5. Fast Human-in-the-Loop Workflow: reel_api() \u2192 reel_cast() \u2192 reel_direct() + reel_camera() \u2192 reel_check() (10 ms deterministic gate) \u2192 OPTIONAL single reel_preview() sanity check \u2192 present the live 60 FPS stage to the human operator for eyes-on feedback!`
+4. Do NOT duplicate cues between "trailer" and "idle": author once, then call reel_clone({ from: "trailer", to: "idle", includeShots: false, loop: true }).
+5. Fast Workflow: reel_api() \u2192 reel_cast() \u2192 reel_direct() + reel_camera() \u2192 reel_check() (10 ms deterministic gate) \u2192 reel_preview() (native 2x2 contact sheet when visual confirmation helps) \u2192 present the live 60 FPS stage to the human operator!`
 };
 function getReelApiRef(topic) {
   const key = (topic ?? "all").trim().toLowerCase();
@@ -257,9 +263,219 @@ function getReelApiRef(topic) {
   };
 }
 
+// src/core/background.ts
+var REEL_BACKGROUND_PRESETS = {
+  workshop_grid: {
+    mode: "grid",
+    preset: "workshop_grid",
+    showGrid: true,
+    topColor: "#14171c",
+    strength: 1
+  },
+  golden_hour: {
+    mode: "sky",
+    preset: "golden_hour",
+    showGrid: false,
+    sunElevationDeg: 10,
+    sunAzimuthDeg: 235,
+    turbidity: 4.5,
+    clouds: 0.28,
+    strength: 0.95
+  },
+  daylight_sky: {
+    mode: "sky",
+    preset: "daylight_sky",
+    showGrid: false,
+    sunElevationDeg: 42,
+    sunAzimuthDeg: 145,
+    turbidity: 2.2,
+    clouds: 0.38,
+    strength: 1
+  },
+  overcast_studio: {
+    mode: "gradient",
+    preset: "overcast_studio",
+    showGrid: false,
+    topColor: "#c4cdd8",
+    horizonColor: "#e2e6ec",
+    bottomColor: "#8d939c",
+    strength: 0.78
+  },
+  twilight: {
+    mode: "gradient",
+    preset: "twilight",
+    showGrid: false,
+    topColor: "#152042",
+    horizonColor: "#d97b54",
+    bottomColor: "#1a1824",
+    stars: true,
+    horizonSilhouette: "mountains",
+    strength: 0.82
+  },
+  night_stars: {
+    mode: "gradient",
+    preset: "night_stars",
+    showGrid: false,
+    topColor: "#050814",
+    horizonColor: "#131d36",
+    bottomColor: "#07090f",
+    stars: true,
+    milkyWay: true,
+    starDensity: 1.25,
+    strength: 0.65
+  },
+  void_dark: {
+    mode: "solid",
+    preset: "void_dark",
+    showGrid: false,
+    topColor: "#14171c",
+    strength: 0.85
+  }
+};
+var REEL_BACKGROUND_PRESET_LIST = [
+  { id: "workshop_grid", label: "Workshop Grid", shortLabel: "Grid", spec: REEL_BACKGROUND_PRESETS.workshop_grid },
+  { id: "golden_hour", label: "Golden Hour Sky", shortLabel: "Golden Hour", spec: REEL_BACKGROUND_PRESETS.golden_hour },
+  { id: "daylight_sky", label: "Daylight Sky", shortLabel: "Daylight", spec: REEL_BACKGROUND_PRESETS.daylight_sky },
+  { id: "overcast_studio", label: "Overcast Studio", shortLabel: "Overcast", spec: REEL_BACKGROUND_PRESETS.overcast_studio },
+  { id: "twilight", label: "Twilight Dusk", shortLabel: "Twilight", spec: REEL_BACKGROUND_PRESETS.twilight },
+  { id: "night_stars", label: "Night Stars", shortLabel: "Night", spec: REEL_BACKGROUND_PRESETS.night_stars },
+  { id: "void_dark", label: "Dark Cinema Void", shortLabel: "Void", spec: REEL_BACKGROUND_PRESETS.void_dark }
+];
+var REEL_BACKGROUND_PRESET_NAMES = Object.keys(REEL_BACKGROUND_PRESETS);
+var VALID_MODES = /* @__PURE__ */ new Set(["grid", "sky", "gradient", "solid", "hdri"]);
+var VALID_SILHOUETTES = /* @__PURE__ */ new Set(["none", "mountains", "hills", "observatory"]);
+var HEX_COLOR_RE = /^#?[0-9a-fA-F]{6}$/;
+function isBackgroundPreset(v) {
+  return typeof v === "string" && v in REEL_BACKGROUND_PRESETS;
+}
+function cleanHex(v) {
+  if (typeof v !== "string") return void 0;
+  const s = v.trim();
+  if (!HEX_COLOR_RE.test(s)) return void 0;
+  return s.startsWith("#") ? s.toLowerCase() : `#${s.toLowerCase()}`;
+}
+function clampNum(v, min, max) {
+  if (typeof v !== "number" || !Number.isFinite(v)) return void 0;
+  return Math.max(min, Math.min(max, v));
+}
+function normalizeBackgroundSpec(raw) {
+  if (raw === null || raw === void 0) return void 0;
+  if (typeof raw === "string") {
+    const key = raw.trim();
+    if (isBackgroundPreset(key)) {
+      return { ...REEL_BACKGROUND_PRESETS[key] };
+    }
+    if (VALID_MODES.has(key)) {
+      return normalizeBackgroundSpec({ mode: key });
+    }
+    return void 0;
+  }
+  if (typeof raw !== "object" || Array.isArray(raw)) return void 0;
+  const obj = raw;
+  const presetKey = isBackgroundPreset(obj.preset) ? obj.preset : void 0;
+  const base = presetKey ? { ...REEL_BACKGROUND_PRESETS[presetKey] } : {};
+  const rawMode = typeof obj.mode === "string" && VALID_MODES.has(obj.mode) ? obj.mode : base.mode;
+  if (!rawMode) return void 0;
+  const mode = rawMode;
+  const showGrid = typeof obj.showGrid === "boolean" ? obj.showGrid : typeof base.showGrid === "boolean" ? base.showGrid : mode === "grid";
+  const out = {
+    mode,
+    ...presetKey ? { preset: presetKey } : {},
+    showGrid
+  };
+  const strength = clampNum(obj.strength, 0.1, 4) ?? base.strength;
+  if (strength !== void 0) out.strength = Math.round(strength * 100) / 100;
+  const rawSil = typeof obj.horizonSilhouette === "string" && VALID_SILHOUETTES.has(obj.horizonSilhouette) ? obj.horizonSilhouette : base.horizonSilhouette;
+  if (rawSil && rawSil !== "none" && (mode === "sky" || mode === "gradient")) {
+    out.horizonSilhouette = rawSil;
+  }
+  if (mode === "sky") {
+    out.sunElevationDeg = clampNum(obj.sunElevationDeg, -5, 90) ?? base.sunElevationDeg ?? 28;
+    out.sunAzimuthDeg = clampNum(obj.sunAzimuthDeg, 0, 360) ?? base.sunAzimuthDeg ?? 210;
+    out.turbidity = clampNum(obj.turbidity, 1, 12) ?? base.turbidity ?? 3;
+    const clouds = clampNum(obj.clouds, 0, 1) ?? base.clouds;
+    if (clouds !== void 0 && clouds > 0) out.clouds = Math.round(clouds * 100) / 100;
+    const rot = clampNum(obj.rotationDeg, -360, 360) ?? base.rotationDeg;
+    if (rot !== void 0) out.rotationDeg = rot;
+  } else if (mode === "gradient") {
+    out.topColor = cleanHex(obj.topColor) ?? base.topColor ?? "#1b2b4a";
+    out.horizonColor = cleanHex(obj.horizonColor) ?? base.horizonColor ?? "#d49a6a";
+    out.bottomColor = cleanHex(obj.bottomColor) ?? base.bottomColor ?? "#1a1c22";
+    const stars = typeof obj.stars === "boolean" ? obj.stars : base.stars;
+    if (stars) out.stars = true;
+    const milkyWay = typeof obj.milkyWay === "boolean" ? obj.milkyWay : base.milkyWay;
+    if (milkyWay) out.milkyWay = true;
+    const starDensity = clampNum(obj.starDensity, 0.1, 3) ?? base.starDensity;
+    if (starDensity !== void 0 && (stars || milkyWay)) out.starDensity = Math.round(starDensity * 100) / 100;
+    const clouds = clampNum(obj.clouds, 0, 1) ?? base.clouds;
+    if (clouds !== void 0 && clouds > 0) out.clouds = Math.round(clouds * 100) / 100;
+    const rot = clampNum(obj.rotationDeg, -360, 360) ?? base.rotationDeg;
+    if (rot !== void 0) out.rotationDeg = rot;
+  } else if (mode === "solid" || mode === "grid") {
+    const c = cleanHex(obj.topColor) ?? base.topColor;
+    if (c) out.topColor = c;
+  } else if (mode === "hdri") {
+    const hdriPath = typeof obj.hdriPath === "string" && obj.hdriPath.trim() ? obj.hdriPath.trim() : base.hdriPath;
+    if (hdriPath) out.hdriPath = hdriPath;
+    const rot = clampNum(obj.rotationDeg, -360, 360) ?? base.rotationDeg;
+    if (rot !== void 0) out.rotationDeg = rot;
+  }
+  return out;
+}
+function resolveBackgroundSpec(reelBg, sceneBg) {
+  return normalizeBackgroundSpec(reelBg) ?? normalizeBackgroundSpec(sceneBg) ?? { ...REEL_BACKGROUND_PRESETS.workshop_grid };
+}
+
 // src/core/cast.ts
 var ANCHOR_NODE_NAME_RE = /(?:^|[_/-])(grip|sole|anchor|socket|palm_anchor)(?:$|[_/-]|[lr0-9])/i;
 var EXPLICIT_RIG_ANCHOR_RE = /(?:^|[_/-])(grip|sole)_[lr]$/i;
+function round4(v) {
+  const r = Math.round(v * 1e4) / 1e4;
+  return r === 0 ? 0 : r;
+}
+function gltfLocalAxisToSand3dWorld(world, localAxis) {
+  const [lx, ly, lz] = localAxis;
+  const wx = world[0] * lx + world[4] * ly + world[8] * lz;
+  const wy = world[1] * lx + world[5] * ly + world[9] * lz;
+  const wz = world[2] * lx + world[6] * ly + world[10] * lz;
+  const len = Math.hypot(wx, wy, wz);
+  if (!Number.isFinite(len) || len < 1e-8) return [0, 0, 1];
+  return [round4(wx / len), round4(-wz / len), round4(wy / len)];
+}
+function axisStringToVec3(s) {
+  const clean = s.trim().toUpperCase();
+  const sign = clean.startsWith("-") ? -1 : 1;
+  const ch = clean.replace(/^[+-]/, "");
+  if (ch === "X") return [sign, 0, 0];
+  if (ch === "Y") return [0, sign, 0];
+  return [0, 0, sign];
+}
+function formatAxisLabel(axis, axisVec) {
+  if (typeof axis === "string") {
+    const clean = axis.trim().toUpperCase();
+    if (!clean) return null;
+    return /^[+-]/.test(clean) ? clean : `+${clean}`;
+  }
+  const [x, y, z] = axisVec;
+  const ax = Math.abs(x);
+  const ay = Math.abs(y);
+  const az = Math.abs(z);
+  const best = ax >= ay && ax >= az ? 0 : ay >= ax && ay >= az ? 1 : 2;
+  const dom = best === 0 ? x : best === 1 ? y : z;
+  const name2 = best === 0 ? "X" : best === 1 ? "Y" : "Z";
+  const sign = dom < 0 ? "-" : "+";
+  const tiltDeg = round1(Math.acos(Math.min(1, Math.abs(dom))) * 180 / Math.PI);
+  return tiltDeg <= 0.2 ? `${sign}${name2}` : `${tiltDeg}\xB0 from ${sign}${name2}`;
+}
+function nodeLocalTiltDeg(node) {
+  const r = node.rotation;
+  if (Array.isArray(r) && r.length >= 4) {
+    const qw = Math.min(1, Math.abs(Number(r[3]) || 1));
+    const deg = 2 * Math.acos(qw) * 180 / Math.PI;
+    return deg >= 0.5 ? round1(deg) : 0;
+  }
+  return 0;
+}
 function parseNormalVec3(raw) {
   if (Array.isArray(raw) && raw.length >= 3) {
     const x = Number(raw[0]);
@@ -472,6 +688,7 @@ function parseGlbHierarchy(input) {
     const world = mul(parentWorld, nodeMatrix(node));
     const nodeName = node.name && node.name.trim() || `node_${nodeIdx}`;
     const originMm = gltfPointToSand3dMm(transformPoint(world, [0, 0, 0]));
+    const tiltDeg = nodeLocalTiltDeg(node);
     const lightIdx = node.extensions?.KHR_lights_punctual?.light;
     if (typeof lightIdx === "number") {
       const def = lightDefs[lightIdx];
@@ -496,20 +713,32 @@ function parseGlbHierarchy(input) {
     const jointArr = Array.isArray(rawJoints) ? rawJoints : rawJoints ? [rawJoints] : [];
     for (const j of jointArr) {
       const jName = j.name && j.name.trim() || `${nodeName}_joint`;
+      const kind = j.kind ?? j.type ?? null;
       const rangeRaw = j.range ?? j.limits;
-      const range = Array.isArray(rangeRaw) && rangeRaw.length >= 2 ? [nz(Number(rangeRaw[0])), nz(Number(rangeRaw[1]))] : null;
-      const axis = Array.isArray(j.axis) && j.axis.length >= 3 ? [nz(Number(j.axis[0])), nz(Number(j.axis[1])), nz(Number(j.axis[2]))] : typeof j.axis === "string" ? j.axis : null;
+      let range = Array.isArray(rangeRaw) && rangeRaw.length >= 2 ? [nz(Number(rangeRaw[0])), nz(Number(rangeRaw[1]))] : null;
+      if (range === null && typeof j.lower === "number" && typeof j.upper === "number" && Number.isFinite(j.lower) && Number.isFinite(j.upper)) {
+        const scale = kind === "prismatic" ? 1e3 : 180 / Math.PI;
+        range = [round1(j.lower * scale), round1(j.upper * scale)];
+      }
+      const axis = Array.isArray(j.axis) && j.axis.length >= 3 ? gltfLocalAxisToSand3dWorld(world, [Number(j.axis[0]), Number(j.axis[1]), Number(j.axis[2])]) : typeof j.axis === "string" ? j.axis : null;
+      const axisVec = Array.isArray(axis) ? axis : typeof axis === "string" ? axisStringToVec3(axis) : [0, 0, 1];
+      const axisLabel = formatAxisLabel(axis, axisVec);
       const role2 = typeof j.role === "string" && j.role.trim() ? j.role.trim() : null;
+      const follows = typeof j.follows === "string" ? j.follows : typeof j.mimic?.joint === "string" ? j.mimic.joint : null;
+      const ratio = typeof j.ratio === "number" && Number.isFinite(j.ratio) ? nz(j.ratio) : typeof j.mimic?.multiplier === "number" && Number.isFinite(j.mimic.multiplier) ? nz(j.mimic.multiplier) : null;
       nodeJointNames.push(jName);
       const cj = {
         name: jName,
         node: nodeName,
         ...role2 ? { role: role2 } : {},
-        kind: j.kind ?? j.type ?? null,
+        kind,
         axis,
+        axisVec,
+        ...axisLabel ? { axisLabel } : {},
+        ...tiltDeg >= 0.5 ? { frameTiltDeg: tiltDeg } : {},
         range,
-        follows: typeof j.follows === "string" ? j.follows : null,
-        ratio: typeof j.ratio === "number" ? nz(j.ratio) : null,
+        follows,
+        ratio,
         positionMm: originMm
       };
       ownJoints.push(cj);
@@ -571,6 +800,7 @@ function parseGlbHierarchy(input) {
       isAnchor,
       anchorName,
       anchorNormal,
+      localTiltDeg: tiltDeg,
       hasStructuralDescendant,
       children: builtChildren
     };
@@ -638,7 +868,8 @@ function parseGlbHierarchy(input) {
       joints: bn.joints,
       ...bn.role ? { role: bn.role } : {},
       ...bn.isAnchor ? { isAnchor: true } : {},
-      ...bn.anchorNormal ? { anchorNormal: bn.anchorNormal } : {}
+      ...bn.anchorNormal ? { anchorNormal: bn.anchorNormal } : {},
+      ...bn.localTiltDeg >= 0.5 ? { localTiltDeg: bn.localTiltDeg } : {}
     };
     byName.set(path, actor);
     if (!byName.has(bn.nodeName)) {
@@ -649,6 +880,7 @@ function parseGlbHierarchy(input) {
     }
     for (const cj of bn.ownJoints) {
       cj.nodePath = path;
+      cj.parentPath = parentPath;
       jointByName.set(cj.name, cj);
       nodeByJointName.set(cj.name, actor);
     }
@@ -714,6 +946,15 @@ function buildCastSheet(scene, hierarchy, expand) {
   }
   const volume = (a) => Math.max(1, a.sizeMm[0]) * Math.max(1, a.sizeMm[1]) * Math.max(1, a.sizeMm[2]);
   const capped = list.length <= MAX_CAST_ACTORS ? list : [...list].sort((a, b) => volume(b) - volume(a)).slice(0, MAX_CAST_ACTORS);
+  const jointTree = hierarchy.joints.map((j) => {
+    const parent = j.parentPath ?? "(root)";
+    const pos = `[${j.positionMm.map((v) => round1(v)).join(", ")}]`;
+    const axStr = j.axisLabel ?? (Array.isArray(j.axis) ? `[${j.axis.join(", ")}]` : String(j.axis ?? "+Z"));
+    const vecStr = j.axisVec ? ` [${j.axisVec.join(", ")}]` : "";
+    const tiltStr = j.frameTiltDeg ? ` frameTilt=${j.frameTiltDeg}\xB0` : "";
+    const rangeStr = j.range ? ` range=[${j.range[0]}\xB0, ${j.range[1]}\xB0]` : ` ${j.kind ?? "continuous"}`;
+    return `${j.name} (parent: ${parent}) @ ${pos}mm \xB7 axis=${axStr}${vecStr}${tiltStr} \xB7${rangeStr}`;
+  });
   return {
     scene,
     totalBboxMm: hierarchy.totalBboxMm,
@@ -722,6 +963,7 @@ function buildCastSheet(scene, hierarchy, expand) {
     actors: capped.map(toCastActor),
     lights: hierarchy.lights,
     joints: hierarchy.joints,
+    ...jointTree.length > 0 ? { jointTree } : {},
     ...hierarchy.anchors.length > 0 ? { anchors: hierarchy.anchors } : {}
   };
 }
@@ -1731,12 +1973,49 @@ function matRotateEulerDeg(rotDeg) {
   }
   return m;
 }
-function makeLocalTransformMatrix(pivot, rotDeg, offset) {
-  const hasRot = rotDeg[0] !== 0 || rotDeg[1] !== 0 || rotDeg[2] !== 0;
+function matRotateAxisAngleDeg(axis, deg) {
+  if (deg === 0) return matIdentity();
+  const len = Math.hypot(axis[0], axis[1], axis[2]);
+  if (!Number.isFinite(len) || len < 1e-8) return matIdentity();
+  const ux = axis[0] / len;
+  const uy = axis[1] / len;
+  const uz = axis[2] / len;
+  const rad = deg * Math.PI / 180;
+  const c = Math.cos(rad);
+  const s = Math.sin(rad);
+  const t = 1 - c;
+  return [
+    nz(t * ux * ux + c),
+    nz(t * ux * uy + s * uz),
+    nz(t * ux * uz - s * uy),
+    0,
+    nz(t * ux * uy - s * uz),
+    nz(t * uy * uy + c),
+    nz(t * uy * uz + s * ux),
+    0,
+    nz(t * ux * uz + s * uy),
+    nz(t * uy * uz - s * ux),
+    nz(t * uz * uz + c),
+    0,
+    0,
+    0,
+    0,
+    1
+  ];
+}
+function makeLocalTransformMatrix(pivot, rotDeg, offset, axisRotations) {
+  const hasEuler = rotDeg[0] !== 0 || rotDeg[1] !== 0 || rotDeg[2] !== 0;
+  const hasAxis = Boolean(axisRotations && axisRotations.some((r2) => r2.deg !== 0));
+  const hasRot = hasEuler || hasAxis;
   const hasOff = offset[0] !== 0 || offset[1] !== 0 || offset[2] !== 0;
   if (!hasRot && !hasOff) return matIdentity();
   if (!hasRot) return matTranslate(offset[0], offset[1], offset[2]);
-  const r = matRotateEulerDeg(rotDeg);
+  let r = hasEuler ? matRotateEulerDeg(rotDeg) : matIdentity();
+  if (hasAxis && axisRotations) {
+    for (const ar of axisRotations) {
+      if (ar.deg !== 0) r = matMul(r, matRotateAxisAngleDeg(ar.axis, ar.deg));
+    }
+  }
   const tp = matTranslate(offset[0] + pivot[0], offset[1] + pivot[1], offset[2] + pivot[2]);
   const tm = matTranslate(-pivot[0], -pivot[1], -pivot[2]);
   return matMul(matMul(tp, r), tm);
@@ -2011,27 +2290,35 @@ function evalWave(wave, ampDeg, periodS, elapsedS, span, phaseDeg, phaseRad, off
   }
   return nz(offsetDeg + ampDeg * s * env);
 }
-function resolveJointAxis(jointMeta, explicitAxis) {
-  if (explicitAxis === "X") return { idx: 0, sign: 1 };
-  if (explicitAxis === "Y") return { idx: 1, sign: 1 };
-  if (explicitAxis === "Z") return { idx: 2, sign: 1 };
-  const ax = jointMeta?.axis;
-  if (typeof ax === "string") {
-    const clean = ax.trim().toUpperCase();
+function resolveAxisSpecToVec(spec) {
+  if (typeof spec === "string") {
+    const clean = spec.trim().toUpperCase();
     const sign = clean.startsWith("-") ? -1 : 1;
     const ch = clean.replace(/^[+-]/, "");
-    if (ch === "X") return { idx: 0, sign };
-    if (ch === "Y") return { idx: 1, sign };
-    if (ch === "Z") return { idx: 2, sign };
-  } else if (Array.isArray(ax) && ax.length >= 3) {
-    const abs = [Math.abs(ax[0]), Math.abs(ax[1]), Math.abs(ax[2])];
-    let best = 2;
-    if (abs[0] >= abs[1] && abs[0] >= abs[2]) best = 0;
-    else if (abs[1] >= abs[0] && abs[1] >= abs[2]) best = 1;
-    else best = 2;
-    return { idx: best, sign: ax[best] < 0 ? -1 : 1 };
+    if (ch === "X") return [sign, 0, 0];
+    if (ch === "Y") return [0, sign, 0];
+    if (ch === "Z") return [0, 0, sign];
+    return null;
   }
-  return { idx: 2, sign: 1 };
+  if (Array.isArray(spec) && spec.length >= 3) {
+    const x = Number(spec[0]);
+    const y = Number(spec[1]);
+    const z = Number(spec[2]);
+    const len = Math.hypot(x, y, z);
+    if (Number.isFinite(len) && len > 1e-8) {
+      return [nz(x / len), nz(y / len), nz(z / len)];
+    }
+  }
+  return null;
+}
+function cardinalFromUnitVec(v) {
+  const ax = Math.abs(v[0]);
+  const ay = Math.abs(v[1]);
+  const az = Math.abs(v[2]);
+  if (ax >= 0.9995 && ay < 0.01 && az < 0.01) return { idx: 0, sign: v[0] < 0 ? -1 : 1 };
+  if (ay >= 0.9995 && ax < 0.01 && az < 0.01) return { idx: 1, sign: v[1] < 0 ? -1 : 1 };
+  if (az >= 0.9995 && ax < 0.01 && ay < 0.01) return { idx: 2, sign: v[2] < 0 ? -1 : 1 };
+  return null;
 }
 function resolvePoseTarget(hierarchy, targetName, explicitJoint) {
   if (explicitJoint) {
@@ -2198,10 +2485,16 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
     if (jointMeta?.range) {
       angle = Math.max(jointMeta.range[0], Math.min(jointMeta.range[1], angle));
     }
-    const { idx, sign } = resolveJointAxis(jointMeta, explicitAxis);
+    const axisVec = resolveAxisSpecToVec(explicitAxis) ?? resolveAxisSpecToVec(jointMeta?.axisVec) ?? resolveAxisSpecToVec(jointMeta?.axis) ?? [0, 0, 1];
     if (jointMeta) res.pose.pivotMm = [...jointMeta.positionMm];
     else res.pose.pivotMm = [...node.originMm];
-    res.pose.rotationDeg[idx] = nz(res.pose.rotationDeg[idx] + angle * sign);
+    const cardinal = cardinalFromUnitVec(axisVec);
+    if (cardinal) {
+      res.pose.rotationDeg[cardinal.idx] = nz(res.pose.rotationDeg[cardinal.idx] + angle * cardinal.sign);
+    } else {
+      if (!res.pose.axisRotations) res.pose.axisRotations = [];
+      res.pose.axisRotations.push({ axis: axisVec, deg: nz(angle) });
+    }
     res.pose.moved = true;
     res.pose.localMoved = true;
   };
@@ -2634,10 +2927,15 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
         const u = Math.max(0, Math.min(1, elapsed / span));
         angleDeg = cue.deg * applyEase(u, cue.ease ?? "linear");
       }
-      const axis = cue.axis ?? "Z";
-      const idx = axis === "X" ? 0 : axis === "Y" ? 1 : 2;
+      const axisVec = resolveAxisSpecToVec(cue.axis) ?? [0, 0, 1];
+      const cardinal = cardinalFromUnitVec(axisVec);
       pose.pivotMm = resolvePivot(node, cue.pivot ?? "center");
-      pose.rotationDeg[idx] = nz(pose.rotationDeg[idx] + angleDeg);
+      if (cardinal) {
+        pose.rotationDeg[cardinal.idx] = nz(pose.rotationDeg[cardinal.idx] + angleDeg * cardinal.sign);
+      } else {
+        if (!pose.axisRotations) pose.axisRotations = [];
+        pose.axisRotations.push({ axis: axisVec, deg: nz(angleDeg) });
+      }
       pose.moved = true;
       pose.localMoved = true;
       spinDegByCueTarget.set(cueTarget, angleDeg);
@@ -2650,9 +2948,11 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
       const phase = typeof cue.phaseDeg === "number" ? cue.phaseDeg * Math.PI / 180 : cue.phase ?? 0;
       const theta = 2 * Math.PI * (tS - t0) / period + phase;
       const amp = cue.ampMm ?? 40;
-      const axis = cue.axis ?? "Z";
-      const idx = axis === "X" ? 0 : axis === "Y" ? 1 : 2;
-      pose.offsetMm[idx] = nz(pose.offsetMm[idx] + amp * Math.sin(theta));
+      const axisVec = resolveAxisSpecToVec(cue.axis) ?? [0, 0, 1];
+      const delta = amp * Math.sin(theta);
+      pose.offsetMm[0] = nz(pose.offsetMm[0] + axisVec[0] * delta);
+      pose.offsetMm[1] = nz(pose.offsetMm[1] + axisVec[1] * delta);
+      pose.offsetMm[2] = nz(pose.offsetMm[2] + axisVec[2] * delta);
       if (typeof cue.pitchDeg === "number") {
         pose.rotationDeg[0] = nz(pose.rotationDeg[0] + cue.pitchDeg * Math.cos(theta));
       }
@@ -2858,7 +3158,7 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
   }
   const propagateSubtree = (node, parentMatrix, parentMoved, parentVisible) => {
     const pose = actors.get(node.path);
-    const localMat = makeLocalTransformMatrix(pose.pivotMm, pose.rotationDeg, pose.offsetMm);
+    const localMat = makeLocalTransformMatrix(pose.pivotMm, pose.rotationDeg, pose.offsetMm, pose.axisRotations);
     const worldMat = matMul(parentMatrix, localMat);
     const moved = pose.moved || parentMoved;
     const visible = pose.visible && parentVisible;
@@ -3573,6 +3873,64 @@ var ReelStore = class {
   activeFile(sceneDir) {
     return join(this.reelsDir(sceneDir), "active.json");
   }
+  backgroundFile(sceneDir) {
+    return join(this.reelsDir(sceneDir), "background.json");
+  }
+  async getSceneBackground(sceneDir) {
+    try {
+      const raw = await readFile(this.backgroundFile(sceneDir), "utf8");
+      const parsed = JSON.parse(raw);
+      return normalizeBackgroundSpec(parsed) ?? null;
+    } catch {
+      return null;
+    }
+  }
+  async setSceneBackgroundUnlocked(sceneDir, bg) {
+    const file = this.backgroundFile(sceneDir);
+    if (bg === null) {
+      await rm(file, { force: true }).catch(() => void 0);
+      return null;
+    }
+    const norm = normalizeBackgroundSpec(bg);
+    if (!norm) {
+      throw new Error(`dsh-reel: invalid background spec ${JSON.stringify(bg)}`);
+    }
+    await mkdir(this.reelsDir(sceneDir), { recursive: true });
+    await atomicWriteFile(file, JSON.stringify(norm, null, 2));
+    return norm;
+  }
+  async setSceneBackground(sceneDir, bg) {
+    return this.withSceneLock(sceneDir, () => this.setSceneBackgroundUnlocked(sceneDir, bg));
+  }
+  async patchBackground(sceneDir, input) {
+    return this.withSceneLock(sceneDir, async () => {
+      const scope = input.scope === "scene" ? "scene" : "reel";
+      const reelName = assertValidReelName(input.reel ?? await this.getActive(sceneDir));
+      if (scope === "scene") {
+        const sceneBg2 = await this.setSceneBackgroundUnlocked(sceneDir, input.background);
+        const current2 = await this.load(sceneDir, reelName);
+        if (current2.background) {
+          delete current2.background;
+          const saved2 = await this.saveUnlocked(sceneDir, current2);
+          return { scope, reel: saved2, sceneBackground: sceneBg2 };
+        }
+        return { scope, reel: current2, sceneBackground: sceneBg2 };
+      }
+      const current = await this.load(sceneDir, reelName);
+      if (input.background === null) {
+        delete current.background;
+      } else {
+        const norm = normalizeBackgroundSpec(input.background);
+        if (!norm) {
+          throw new Error(`dsh-reel: invalid background spec ${JSON.stringify(input.background)}`);
+        }
+        current.background = norm;
+      }
+      const saved = await this.saveUnlocked(sceneDir, current);
+      const sceneBg = await this.getSceneBackground(sceneDir);
+      return { scope, reel: saved, sceneBackground: sceneBg };
+    });
+  }
   async getActive(sceneDir) {
     try {
       const raw = await readFile(this.activeFile(sceneDir), "utf8");
@@ -3603,7 +3961,7 @@ var ReelStore = class {
     }
     const summaries = [];
     for (const file of files) {
-      if (!file.endsWith(".json") || file === "active.json") continue;
+      if (!file.endsWith(".json") || file === "active.json" || file === "background.json") continue;
       const name2 = file.slice(0, -5);
       if (!REEL_NAME_RE.test(name2)) continue;
       try {
@@ -3638,6 +3996,7 @@ var ReelStore = class {
         ...typeof parsed.beatsPerBar === "number" && parsed.beatsPerBar > 0 ? { beatsPerBar: parsed.beatsPerBar } : {},
         ...typeof parsed.jitterMm === "number" && parsed.jitterMm > 0 ? { jitterMm: parsed.jitterMm } : {},
         ...typeof parsed.jitterDeg === "number" && parsed.jitterDeg > 0 ? { jitterDeg: parsed.jitterDeg } : {},
+        ...normalizeBackgroundSpec(parsed.background) ? { background: normalizeBackgroundSpec(parsed.background) } : {},
         cues: Array.isArray(parsed.cues) ? parsed.cues : [],
         shots: Array.isArray(parsed.shots) ? parsed.shots : [],
         updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : (/* @__PURE__ */ new Date()).toISOString()
@@ -3660,6 +4019,7 @@ var ReelStore = class {
       ...typeof spec.beatsPerBar === "number" && Number.isFinite(spec.beatsPerBar) && spec.beatsPerBar > 0 ? { beatsPerBar: Math.max(1, Math.min(16, Math.trunc(spec.beatsPerBar))) } : {},
       ...typeof spec.jitterMm === "number" && Number.isFinite(spec.jitterMm) && spec.jitterMm > 0 ? { jitterMm: Math.min(50, spec.jitterMm) } : {},
       ...typeof spec.jitterDeg === "number" && Number.isFinite(spec.jitterDeg) && spec.jitterDeg > 0 ? { jitterDeg: Math.min(15, spec.jitterDeg) } : {},
+      ...normalizeBackgroundSpec(spec.background) ? { background: normalizeBackgroundSpec(spec.background) } : {},
       cues: Array.isArray(spec.cues) ? spec.cues : [],
       shots: Array.isArray(spec.shots) ? spec.shots : [],
       updatedAt: (/* @__PURE__ */ new Date()).toISOString()
@@ -3717,6 +4077,12 @@ var ReelStore = class {
         if (input.jitterDeg <= 0) delete current.jitterDeg;
         else current.jitterDeg = input.jitterDeg;
       }
+      if (input.background === null) {
+        delete current.background;
+      } else if (input.background !== void 0) {
+        const normBg = normalizeBackgroundSpec(input.background);
+        if (normBg) current.background = normBg;
+      }
       const mode = input.mode ?? "merge";
       if (mode === "replace") {
         current.cues = Array.isArray(input.cues) ? [...input.cues] : [];
@@ -3765,6 +4131,7 @@ var ReelStore = class {
         ...src.beatsPerBar ? { beatsPerBar: src.beatsPerBar } : {},
         ...src.jitterMm ? { jitterMm: src.jitterMm } : {},
         ...src.jitterDeg ? { jitterDeg: src.jitterDeg } : {},
+        ...src.background ? { background: structuredClone(src.background) } : {},
         cues: includeCues ? src.cues.map((c) => structuredClone(c)) : dstExisting.cues,
         shots: includeShots ? src.shots.map((s) => structuredClone(s)) : dstExisting.shots,
         updatedAt: (/* @__PURE__ */ new Date()).toISOString()
@@ -3780,6 +4147,17 @@ var ReelStore = class {
       const current = await this.load(sceneDir, reelName);
       if (typeof input.durationS === "number" && Number.isFinite(input.durationS) && input.durationS > 0) {
         current.durationS = input.durationS;
+      }
+      if (input.background !== void 0) {
+        if (input.backgroundScope === "scene") {
+          await this.setSceneBackgroundUnlocked(sceneDir, input.background);
+          delete current.background;
+        } else if (input.background === null) {
+          delete current.background;
+        } else {
+          const normBg = normalizeBackgroundSpec(input.background);
+          if (normBg) current.background = normBg;
+        }
       }
       const mode = input.mode ?? "merge";
       if (mode === "replace") {
@@ -4281,9 +4659,36 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10) {
   const reportedOcclusion = /* @__PURE__ */ new Set();
   const reportedFraming = /* @__PURE__ */ new Set();
   const hasShots = spec.shots.some((s) => !s.muted);
+  const isMergedStaticBucket = (name2) => {
+    const leaf = name2.includes("/") ? name2.slice(name2.lastIndexOf("/") + 1) : name2;
+    return leaf.startsWith("__static_merged_");
+  };
+  const hasHumanoidFeetOrLegs = (n) => {
+    if (isFootNodeName(n.nodeName) || n.role?.startsWith("foot_") || n.role?.startsWith("leg_") || n.role?.endsWith(".sole")) {
+      return true;
+    }
+    return n.children.some((c) => hasHumanoidFeetOrLegs(c));
+  };
+  for (const j of hierarchy.joints) {
+    if (!j.frameTiltDeg || j.frameTiltDeg < 5) continue;
+    const jNode = j.nodePath ? hierarchy.byName.get(j.nodePath) : hierarchy.nodeByJointName.get(j.name);
+    if (!jNode) continue;
+    for (const child of jNode.children) {
+      if (child.localTiltDeg && child.localTiltDeg >= 5) {
+        findings.push({
+          severity: "warn",
+          kind: "double_rotation",
+          id: j.name,
+          tS: 0,
+          message: `joint "${j.name}" frame is tilted ${j.frameTiltDeg}\xB0 and child "${child.nodeName}" is also pre-rotated ${child.localTiltDeg}\xB0 (risk of double-tilt precession)`,
+          fix: `keep "${child.nodeName}" un-rotated in local space and express the inclination once on "${j.name}"'s joint frame (or use axis="normal" on the tilted frame)`
+        });
+      }
+    }
+  }
   const groundedArticulatedRoots = /* @__PURE__ */ new Set();
   for (const top of hierarchy.topActors) {
-    if (top.joints.length > 0 && top.bboxMm.min[2] <= groundZ + 15) {
+    if (top.joints.length > 0 && top.bboxMm.min[2] <= groundZ + 15 && hasHumanoidFeetOrLegs(top)) {
       groundedArticulatedRoots.add(top.path);
     }
   }
@@ -4296,6 +4701,7 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10) {
       if (!p.visible) continue;
       const node = hierarchy.byName.get(p.name);
       if (!node || node.isAnchor) continue;
+      if (isMergedStaticBucket(node.nodeName) || isMergedStaticBucket(p.name)) continue;
       const hasMaterializedChild = node.children.some((c) => !c.isAnchor && frame.actors.has(c.path));
       if (node.directMeshBboxMm !== null || !hasMaterializedChild) {
         colliders.push(p);
@@ -4612,12 +5018,131 @@ function buildReelRenderPlan(scene, spec, hierarchy, opts) {
       camera: cam
     };
   });
+  const background = resolveBackgroundSpec(spec.background, opts?.background);
   return {
     scene,
     reel: spec.name,
     durationS: spec.durationS,
     size,
+    background,
     frames
+  };
+}
+var REEL_EXPORT_PRESETS = {
+  "720p": { width: 1280, height: 720 },
+  "1080p": { width: 1920, height: 1080 },
+  square: { width: 720, height: 720 }
+};
+var REEL_EXPORT_QUALITIES = {
+  draft: { samples: 8, defaultFps: 15 },
+  standard: { samples: 16, defaultFps: 24 },
+  cinema: { samples: 48, defaultFps: 24 }
+};
+function buildReelExportPlan(scene, spec, hierarchy, opts) {
+  const preset = opts?.preset === "1080p" || opts?.preset === "square" ? opts.preset : "720p";
+  const quality = opts?.quality === "draft" || opts?.quality === "cinema" ? opts.quality : "standard";
+  const qualSpec = REEL_EXPORT_QUALITIES[quality];
+  const baseDims = REEL_EXPORT_PRESETS[preset];
+  const width = Math.max(256, Math.min(3840, Math.round((opts?.width ?? baseDims.width) / 2) * 2));
+  const height = Math.max(256, Math.min(2160, Math.round((opts?.height ?? baseDims.height) / 2) * 2));
+  const defaultFps = typeof spec.stepFps === "number" && Number.isFinite(spec.stepFps) && spec.stepFps > 0 ? spec.stepFps : qualSpec.defaultFps;
+  const fps = Math.max(6, Math.min(60, Math.round(opts?.fps ?? defaultFps)));
+  const durationS = Math.max(0.1, spec.durationS);
+  const totalFrames = Math.max(1, Math.min(3600, Math.round(durationS * fps)));
+  const cameraMode = opts?.camera ?? (spec.shots.some((s) => !s.muted) ? "director" : "auto");
+  const background = resolveBackgroundSpec(spec.background, opts?.background);
+  const frames = [];
+  for (let i = 0; i < totalFrames; i++) {
+    const tS = Math.min(durationS, i / fps);
+    const frame = evaluateReelAt(spec, hierarchy, tS);
+    const transforms = {};
+    const hiddenSet = /* @__PURE__ */ new Set();
+    for (const [path, pose] of frame.actors) {
+      if (!pose.visible) {
+        hiddenSet.add(path);
+        const node2 = hierarchy.byName.get(path);
+        if (node2) hiddenSet.add(node2.nodeName);
+      }
+      if (!pose.moved) continue;
+      transforms[path] = pose.worldMatrix;
+      const node = hierarchy.byName.get(path);
+      if (node && !(node.nodeName in transforms)) {
+        transforms[node.nodeName] = pose.worldMatrix;
+      }
+    }
+    const lights = {};
+    for (const [name2, lp] of frame.lights) {
+      lights[name2] = { intensityScale: lp.intensityScale, colorHex: lp.colorHex };
+    }
+    let cam;
+    if (cameraMode === "director" && spec.shots.some((s) => !s.muted)) {
+      const cp = evaluateCameraAt(spec, hierarchy, frame, tS);
+      cam = {
+        eyeMm: cp.eyeMm,
+        targetMm: cp.targetMm,
+        lensMm: cp.lensMm,
+        fovDeg: cp.fovDeg,
+        shotId: cp.shotId
+      };
+    } else {
+      const ov = typeof cameraMode === "object" && cameraMode !== null ? cameraMode : {};
+      const fallbackBox = hierarchy.totalBboxMm ?? { min: [-500, -500, 0], max: [500, 500, 1e3] };
+      const targetMm = Array.isArray(ov.subject) && ov.subject.length === 3 ? [nz(ov.subject[0]), nz(ov.subject[1]), nz(ov.subject[2])] : [
+        nz((fallbackBox.min[0] + fallbackBox.max[0]) / 2),
+        nz((fallbackBox.min[1] + fallbackBox.max[1]) / 2),
+        nz((fallbackBox.min[2] + fallbackBox.max[2]) / 2)
+      ];
+      const diag = Math.max(
+        100,
+        Math.hypot(
+          fallbackBox.max[0] - fallbackBox.min[0],
+          fallbackBox.max[1] - fallbackBox.min[1],
+          fallbackBox.max[2] - fallbackBox.min[2]
+        )
+      );
+      const lensMm = ov.lensMm ?? 38;
+      const fovDeg = lensMmToFovDeg(lensMm);
+      const halfFov = fovDeg * Math.PI / 360;
+      const dist = 0.5 * diag * (ov.framingFactor ?? 0.92) / Math.max(0.1, Math.sin(halfFov));
+      cam = {
+        eyeMm: sphericalEye2(targetMm, dist, ov.azimuthDeg ?? 40, ov.elevationDeg ?? 20),
+        targetMm,
+        lensMm,
+        fovDeg,
+        shotId: null
+      };
+    }
+    frames.push({
+      index: i,
+      tS: frame.tS,
+      tickIndex: frame.tickIndex,
+      label: `f${i}`,
+      transforms,
+      hidden: [...hiddenSet],
+      lights,
+      camera: cam
+    });
+  }
+  return {
+    plan: {
+      scene,
+      reel: spec.name,
+      durationS,
+      size: Math.min(width, height),
+      width,
+      height,
+      zeroPad: true,
+      skipContactSheet: true,
+      samples: qualSpec.samples,
+      quality,
+      background,
+      frames
+    },
+    fps,
+    width,
+    height,
+    preset,
+    quality
   };
 }
 function buildReelPilotMessages(req) {
@@ -4729,17 +5254,197 @@ async function requestReelPilotVerdict(cfg, req, fetchImpl = fetch) {
 }
 
 // src/host/service.ts
-import { spawn as nodeSpawn } from "node:child_process";
+import { spawn as nodeSpawn2 } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir as mkdir2, readFile as readFile2, stat, writeFile as writeFile2 } from "node:fs/promises";
-import { dirname, join as join2, resolve } from "node:path";
+import { mkdir as mkdir2, readFile as readFile2, rm as rm2, stat as stat2, writeFile as writeFile2 } from "node:fs/promises";
+import { dirname, join as join3, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+
+// src/host/ffmpeg.ts
+import { spawn as nodeSpawn } from "node:child_process";
+import { stat } from "node:fs/promises";
+import { cpus } from "node:os";
+import { join as join2 } from "node:path";
+function resolveFfmpegBin(explicit) {
+  return explicit?.trim() || process.env.FFMPEG_BIN?.trim() || "ffmpeg";
+}
+async function probeFfmpeg(explicitBin) {
+  const bin = resolveFfmpegBin(explicitBin);
+  return new Promise((resolveProbe) => {
+    const child = nodeSpawn(bin, ["-version"], { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    let settled = false;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveProbe(res);
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+      }
+      finish({ available: false, bin, version: null, error: "ffmpeg -version timed out" });
+    }, 5e3);
+    child.stdout.on("data", (c) => {
+      out += c.toString("utf8");
+      if (out.length > 4096) out = out.slice(0, 4096);
+    });
+    child.on("error", (err) => {
+      finish({ available: false, bin, version: null, error: err.message });
+    });
+    child.on("exit", (code) => {
+      if (code === 0) {
+        const firstLine = out.split(/\r?\n/)[0]?.trim() || "ffmpeg";
+        finish({ available: true, bin, version: firstLine });
+      } else {
+        finish({ available: false, bin, version: null, error: `ffmpeg exited ${code}` });
+      }
+    });
+  });
+}
+async function encodeFrameSequence(input, explicitBin) {
+  const started = Date.now();
+  const bin = resolveFfmpegBin(explicitBin);
+  if (input.signal?.aborted) {
+    return { ok: false, cancelled: true, elapsedMs: 0, error: "export cancelled" };
+  }
+  const fps = Math.max(1, Math.min(60, Math.round(input.fps)));
+  const crf = Math.max(14, Math.min(32, Math.round(input.crf ?? 18)));
+  const preset = input.preset ?? "medium";
+  const defaultThreads = Math.max(1, Math.min(4, Math.floor((cpus().length || 2) / 2)));
+  const threads = Math.max(1, Math.min(8, Math.round(input.threads ?? defaultThreads)));
+  const pattern = join2(input.framesDir, input.framePattern ?? "frame-%05d.png");
+  const totalFrames = typeof input.totalFrames === "number" && input.totalFrames > 0 ? input.totalFrames : null;
+  const args = [
+    "-y",
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-nostats",
+    "-progress",
+    "pipe:1",
+    "-framerate",
+    String(fps),
+    "-i",
+    pattern,
+    "-vf",
+    "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+    "-c:v",
+    "libx264",
+    "-preset",
+    preset,
+    "-crf",
+    String(crf),
+    "-pix_fmt",
+    "yuv420p",
+    "-movflags",
+    "+faststart",
+    "-threads",
+    String(threads),
+    input.outPath
+  ];
+  return new Promise((resolveEncode) => {
+    const child = nodeSpawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
+    let stderr = "";
+    let progressBuf = "";
+    let settled = false;
+    let cancelled = false;
+    const onAbort = () => {
+      cancelled = true;
+      try {
+        child.kill("SIGTERM");
+      } catch {
+      }
+      setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+        }
+      }, 1500).unref();
+    };
+    if (input.signal) {
+      if (input.signal.aborted) {
+        onAbort();
+      } else {
+        input.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      input.signal?.removeEventListener("abort", onAbort);
+      resolveEncode(res);
+    };
+    child.stdout.on("data", (chunk) => {
+      progressBuf += chunk.toString("utf8");
+      const lines = progressBuf.split(/\r?\n/);
+      progressBuf = lines.pop() ?? "";
+      for (const line of lines) {
+        const m = /^frame=(\d+)/.exec(line.trim());
+        if (m) {
+          const frame = Number(m[1]);
+          if (Number.isFinite(frame)) {
+            const pct = totalFrames ? Math.min(100, Math.round(frame / totalFrames * 100)) : null;
+            input.onProgress?.({ frame, totalFrames, pct });
+          }
+        }
+      }
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk.toString("utf8");
+      if (stderr.length > 8192) stderr = stderr.slice(-8192);
+    });
+    child.on("error", (err) => {
+      finish({ ok: false, elapsedMs: Date.now() - started, error: `ffmpeg spawn failed: ${err.message}` });
+    });
+    child.on("exit", async (code) => {
+      const elapsedMs = Date.now() - started;
+      if (cancelled) {
+        finish({ ok: false, cancelled: true, elapsedMs, error: "export cancelled" });
+        return;
+      }
+      if (code !== 0) {
+        const tail = stderr.trim().slice(-320);
+        finish({
+          ok: false,
+          elapsedMs,
+          error: `ffmpeg exited ${code}${tail ? `: ${tail}` : ""}`
+        });
+        return;
+      }
+      try {
+        const st = await stat(input.outPath);
+        finish({ ok: true, outPath: input.outPath, bytes: st.size, elapsedMs });
+      } catch (err) {
+        finish({
+          ok: false,
+          elapsedMs,
+          error: `ffmpeg finished but output missing: ${err instanceof Error ? err.message : String(err)}`
+        });
+      }
+    });
+  });
+}
+function createFfmpegEncoder(explicitBin) {
+  return {
+    probe: () => probeFfmpeg(explicitBin),
+    encodeFrames: (input) => encodeFrameSequence(input, explicitBin)
+  };
+}
+
+// src/host/service.ts
 var SCENE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 function defaultRenderScriptPath() {
   const pkgRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-  return join2(pkgRoot, "sidecar", "render-reel.py");
+  return join3(pkgRoot, "sidecar", "render-reel.py");
 }
 async function runBlenderRenderScript(args) {
+  if (args.signal?.aborted) {
+    return { ok: false, stage: "cancelled", error: "render cancelled" };
+  }
   if (!existsSync(args.pythonBin)) {
     return {
       ok: false,
@@ -4755,21 +5460,41 @@ async function runBlenderRenderScript(args) {
     };
   }
   await mkdir2(args.outDir, { recursive: true });
-  const planPath = join2(args.outDir, "plan.json");
+  const planPath = join3(args.outDir, "plan.json");
   await writeFile2(planPath, JSON.stringify(args.plan), "utf8");
   return new Promise((resolveReceipt) => {
-    const child = nodeSpawn(
+    const child = nodeSpawn2(
       args.pythonBin,
       [args.scriptPath, args.glbPath, "--plan", planPath, "--out-dir", args.outDir],
       { stdio: ["ignore", "pipe", "pipe"] }
     );
     let stdout = "";
     let stderr = "";
+    let stderrBuf = "";
     let settled = false;
+    let cancelled = false;
+    const onAbort = () => {
+      cancelled = true;
+      try {
+        child.kill("SIGTERM");
+      } catch {
+      }
+      setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+        }
+      }, 1500).unref();
+    };
+    if (args.signal) {
+      if (args.signal.aborted) onAbort();
+      else args.signal.addEventListener("abort", onAbort, { once: true });
+    }
     const finish = (rec) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      args.signal?.removeEventListener("abort", onAbort);
       resolveReceipt(rec);
     };
     const timer = setTimeout(() => {
@@ -4777,20 +5502,42 @@ async function runBlenderRenderScript(args) {
         child.kill("SIGKILL");
       } catch {
       }
-      finish({ ok: false, stage: "timeout", error: `reel preview render exceeded ${args.timeoutMs} ms` });
+      finish({ ok: false, stage: "timeout", error: `reel render exceeded ${args.timeoutMs} ms` });
     }, args.timeoutMs);
     child.stdout.on("data", (chunk) => {
       stdout += chunk.toString("utf8");
       if (stdout.length > 65536) stdout = stdout.slice(-65536);
     });
     child.stderr.on("data", (chunk) => {
-      stderr += chunk.toString("utf8");
+      const text = chunk.toString("utf8");
+      stderr += text;
       if (stderr.length > 8192) stderr = stderr.slice(-8192);
+      if (args.onProgress) {
+        stderrBuf += text;
+        const lines = stderrBuf.split(/\r?\n/);
+        stderrBuf = lines.pop() ?? "";
+        for (const line of lines) {
+          const t = line.trim();
+          if (t.startsWith("{") && t.endsWith("}")) {
+            try {
+              const p = JSON.parse(t);
+              if (p.progress && typeof p.done === "number" && typeof p.total === "number") {
+                args.onProgress(p.done, p.total);
+              }
+            } catch {
+            }
+          }
+        }
+      }
     });
     child.on("error", (err) => {
       finish({ ok: false, stage: "spawn", error: err.message });
     });
     child.on("exit", (code) => {
+      if (cancelled) {
+        finish({ ok: false, stage: "cancelled", error: "render cancelled" });
+        return;
+      }
       const lines = stdout.split("\n").map((l) => l.trim()).filter((l) => l.startsWith("{") && l.endsWith("}"));
       for (let i = lines.length - 1; i >= 0; i--) {
         try {
@@ -4826,9 +5573,14 @@ var ReelService = class {
   browserHeartbeatScene = null;
   snapshotSeq = 0;
   pendingSnapshot = null;
+  encoder;
+  exportJobs = /* @__PURE__ */ new Map();
+  activeExportId = null;
+  latestExportId = null;
   constructor(cfg) {
     this.cfg = cfg;
     this.storeDir = resolve(cfg.storeDir);
+    this.encoder = cfg.videoEncoder ?? createFfmpegEncoder(cfg.ffmpegBin);
   }
   recordActivity(kind, scene, reel, summary) {
     this.lastActivity = { at: Date.now(), kind, scene, reel, summary };
@@ -4918,7 +5670,7 @@ var ReelService = class {
       return this.spruePeer.modelId;
     }
     try {
-      const raw = await readFile2(join2(this.effectiveStoreDir(), "active-scene.json"), "utf8");
+      const raw = await readFile2(join3(this.effectiveStoreDir(), "active-scene.json"), "utf8");
       const parsed = JSON.parse(raw);
       const candidate = parsed.activeScene ?? parsed.active;
       if (typeof candidate === "string" && SCENE_ID_RE.test(candidate)) {
@@ -4932,16 +5684,16 @@ var ReelService = class {
     if (!SCENE_ID_RE.test(scene)) {
       throw new Error(`dsh-reel: invalid scene name ${JSON.stringify(scene)}`);
     }
-    return join2(this.effectiveStoreDir(), scene);
+    return join3(this.effectiveStoreDir(), scene);
   }
   glbPath(scene) {
-    return join2(this.sceneDir(scene), "build", "asset.glb");
+    return join3(this.sceneDir(scene), "build", "asset.glb");
   }
   async readGlb(explicitScene) {
     const scene = await this.resolveSceneName(explicitScene);
     const p = this.glbPath(scene);
     try {
-      const st = await stat(p);
+      const st = await stat2(p);
       const bytes = await readFile2(p);
       return { scene, bytes, stamp: `${st.mtimeMs}:${st.size}` };
     } catch {
@@ -4953,7 +5705,7 @@ var ReelService = class {
     const p = this.glbPath(scene);
     let st;
     try {
-      st = await stat(p);
+      st = await stat2(p);
     } catch {
       return null;
     }
@@ -4967,20 +5719,44 @@ var ReelService = class {
     this.hierarchyCache = { key: cacheKey, hierarchy };
     return { scene, hierarchy, stamp };
   }
-  async cast(explicitScene, expand) {
+  async cast(explicitScene, expand, explicitReel, includeCues = true) {
     const loaded = await this.loadHierarchy(explicitScene);
-    if (!loaded) {
-      const scene = await this.resolveSceneName(explicitScene);
-      return {
-        scene,
-        totalBboxMm: null,
-        totalMeshCount: 0,
-        actors: [],
-        lights: [],
-        joints: []
-      };
+    const scene = loaded?.scene ?? await this.resolveSceneName(explicitScene);
+    const sheet = loaded ? buildCastSheet(loaded.scene, loaded.hierarchy, expand) : {
+      scene,
+      totalBboxMm: null,
+      totalMeshCount: 0,
+      actors: [],
+      lights: [],
+      joints: []
+    };
+    if (includeCues) {
+      try {
+        const spec = await this.reels.load(this.sceneDir(scene), explicitReel);
+        sheet.activeReel = spec.name;
+        sheet.cues = spec.cues.map((c) => {
+          const parts = [c.verb];
+          if (c.target) parts.push(`target=${c.target}`);
+          if (c.joint && c.joint !== c.target) parts.push(`joint=${c.joint}`);
+          if (c.axis !== void 0) parts.push(`axis=${Array.isArray(c.axis) ? `[${c.axis.join(",")}]` : c.axis}`);
+          if (Array.isArray(c.keys)) parts.push(`keys=${c.keys.length}`);
+          if (typeof c.rpm === "number") parts.push(`rpm=${c.rpm}`);
+          if (typeof c.deg === "number") parts.push(`deg=${c.deg}`);
+          if (c.wave) parts.push(`wave=${c.wave}`);
+          if (c.muted) parts.push("muted");
+          return {
+            id: c.id,
+            verb: c.verb,
+            ...c.target ? { target: c.target } : {},
+            ...c.joint ? { joint: c.joint } : {},
+            ...c.t !== void 0 ? { t: c.t } : {},
+            summary: parts.join(" ")
+          };
+        });
+      } catch {
+      }
     }
-    return buildCastSheet(loaded.scene, loaded.hierarchy, expand);
+    return sheet;
   }
   async direct(input) {
     const scene = await this.resolveSceneName(input.scene);
@@ -5070,25 +5846,29 @@ var ReelService = class {
         error: `scene "${scene}" has no compiled asset.glb yet`
       };
     }
+    const sceneBg = await this.reels.getSceneBackground(dir);
     const plan = buildReelRenderPlan(scene, spec, loaded.hierarchy, {
       times: input.times,
       camera: input.camera,
-      size: input.size
+      size: input.size,
+      background: sceneBg
     });
     const times = plan.frames.map((f) => f.tS);
-    const previewKey = `${scene}:${spec.name}:${spec.updatedAt ?? ""}:${loaded.stamp}:${times.join(",")}`;
-    const operatorGateHint = "Advisory visual observation only \u2014 reel_check (10 ms) is the deterministic gate and the human operator watching the live 60 FPS stage is the visual gate. Do not loop on reel_preview; present the live stage and ask the operator for feedback.";
-    if (input.pilot !== false && !input.force && this.lastPreviewedKey === previewKey) {
+    const bgStamp = plan.background ? `${plan.background.mode}:${plan.background.preset ?? ""}:${plan.background.showGrid ? 1 : 0}` : "";
+    const previewKey = `${scene}:${spec.name}:${spec.updatedAt ?? ""}:${bgStamp}:${loaded.stamp}:${times.join(",")}`;
+    const operatorGateHint = "reel_check (10 ms) is the deterministic gate; this 2x2 contact sheet gives 1-shot visual confirmation per reel mutation.";
+    if (!input.force && this.lastPreviewedKey === previewKey) {
       return {
         ok: true,
         scene,
         reel: spec.name,
         times,
         skipped: true,
+        visualAttached: false,
         advisoryOnly: true,
         diskBytesAdded: 0,
         pilot: null,
-        operatorGateHint: "Skipped duplicate VLM preview on unchanged reel \u2014 present the live 60 FPS stage to the human operator for eyes-on feedback (or pass force: true if explicitly asked)."
+        operatorGateHint: "Already visually previewed this unchanged reel \u2014 mutate cues/camera or present the live stage to the operator (pass force: true only if explicitly asked)."
       };
     }
     const sourcePref = input.source ?? "auto";
@@ -5117,7 +5897,7 @@ var ReelService = class {
       }
     }
     if (images.length === 0) {
-      const outDir = join2(dir, "reels", "stills", spec.name);
+      const outDir = join3(dir, "reels", "stills", spec.name);
       const renderFn = this.cfg.renderFramesFn ?? runBlenderRenderScript;
       const timeoutMs = Math.max(this.spruePeer?.cfg?.sidecarTimeoutMs ?? 3e4, 18e4);
       const renderRes = await renderFn({
@@ -5141,16 +5921,27 @@ var ReelService = class {
       frames = renderRes.frames ?? [];
       contactSheet = renderRes.contactSheet ?? null;
       sourceUsed = "blender";
-      const imagePaths = frames.length > 0 ? frames : contactSheet ? [contactSheet] : [];
-      for (const fp of imagePaths) {
+      const primaryPaths = contactSheet ? [contactSheet] : frames;
+      for (const fp of primaryPaths) {
         const data = await readFile2(fp);
-        diskBytesAdded += data.byteLength;
         const mime = fp.toLowerCase().endsWith(".png") ? "image/png" : "image/jpeg";
         images.push(`data:${mime};base64,${data.toString("base64")}`);
       }
+      if (!this.cfg.renderFramesFn) {
+        const toClean = /* @__PURE__ */ new Set([...frames, ...contactSheet ? [contactSheet] : []]);
+        for (const fp of toClean) {
+          await rm2(fp, { force: true }).catch(() => {
+          });
+        }
+        frames = [];
+        contactSheet = null;
+      }
+      diskBytesAdded = 0;
     }
-    const wantPilot = input.pilot !== false;
-    const pilotCfg = wantPilot ? this.effectivePilotConfig() : null;
+    const imageDataUrl = images[0] ?? null;
+    this.lastPreviewedKey = previewKey;
+    const pilotCfg = input.pilot === false ? null : this.effectivePilotConfig();
+    const wantPilot = input.pilot === true || Boolean(pilotCfg);
     if (!wantPilot || !pilotCfg) {
       return {
         ok: true,
@@ -5163,9 +5954,10 @@ var ReelService = class {
         operatorGateHint,
         frames,
         contactSheet,
+        imageDataUrl,
         pilot: null,
         ...wantPilot && !pilotCfg ? {
-          pilotError: "pilotProvider not configured \u2014 set pilotProvider.baseUrl (or SPRUE_PILOT_BASE_URL) to enable VLM critique"
+          pilotError: "pilotProvider not configured \u2014 native vision returns the contact sheet directly without an external VLM"
         } : {}
       };
     }
@@ -5182,7 +5974,6 @@ var ReelService = class {
         },
         this.cfg.fetchImpl
       );
-      this.lastPreviewedKey = previewKey;
       return {
         ok: true,
         scene,
@@ -5194,6 +5985,7 @@ var ReelService = class {
         operatorGateHint,
         frames,
         contactSheet,
+        imageDataUrl,
         pilot: verdictRes.verdict,
         usage: verdictRes.usage
       };
@@ -5209,6 +6001,7 @@ var ReelService = class {
         operatorGateHint,
         frames,
         contactSheet,
+        imageDataUrl,
         pilot: null,
         pilotError: err instanceof Error ? err.message : String(err)
       };
@@ -5237,12 +6030,95 @@ var ReelService = class {
     const res = await this.reels.delete(this.sceneDir(scene), reel);
     return { scene, ...res };
   }
+  async setBackground(input) {
+    const scene = await this.resolveSceneName(input.scene);
+    const res = await this.reels.patchBackground(this.sceneDir(scene), input);
+    const effectiveBackground = resolveBackgroundSpec(res.reel.background, res.sceneBackground);
+    const label = effectiveBackground.preset ?? effectiveBackground.mode;
+    this.recordActivity(
+      "background",
+      scene,
+      res.reel.name,
+      `skydome ${label}${res.scope === "scene" ? " (all reels)" : ""}`
+    );
+    return {
+      ok: true,
+      scene,
+      scope: res.scope,
+      reel: res.reel,
+      sceneBackground: res.sceneBackground,
+      effectiveBackground
+    };
+  }
+  async readBackgroundImage(explicitScene, explicitReel) {
+    const scene = await this.resolveSceneName(explicitScene);
+    const dir = this.sceneDir(scene);
+    const activeReel = explicitReel?.trim() || await this.reels.getActive(dir);
+    const [reel, sceneBg] = await Promise.all([
+      this.reels.load(dir, activeReel),
+      this.reels.getSceneBackground(dir)
+    ]);
+    const eff = resolveBackgroundSpec(reel.background, sceneBg);
+    if (eff.mode !== "hdri" || !eff.hdriPath) return null;
+    const filePath = resolve(eff.hdriPath);
+    if (!existsSync(filePath)) return null;
+    const ext = filePath.slice(filePath.lastIndexOf(".")).toLowerCase();
+    const mimeByExt = {
+      ".png": "image/png",
+      ".jpg": "image/jpeg",
+      ".jpeg": "image/jpeg",
+      ".webp": "image/webp",
+      ".hdr": "image/vnd.radiance",
+      ".exr": "image/x-exr"
+    };
+    const contentType = mimeByExt[ext];
+    if (!contentType) return null;
+    const buffer = await readFile2(filePath);
+    const filename = filePath.slice(filePath.lastIndexOf("/") + 1);
+    return { buffer, contentType, filename };
+  }
+  async uploadBackgroundImage(input) {
+    const scene = await this.resolveSceneName(input.scene);
+    const rawName = (input.filename || "skydome.png").replace(/[^A-Za-z0-9._-]/g, "_");
+    const dot = rawName.lastIndexOf(".");
+    const ext = dot >= 0 ? rawName.slice(dot).toLowerCase() : "";
+    if (![".png", ".jpg", ".jpeg", ".webp", ".hdr"].includes(ext)) {
+      throw new Error("unsupported 360\xB0 skydome format \u2014 use .png, .jpg, .webp, or .hdr");
+    }
+    const b64 = input.dataBase64.includes(",") ? input.dataBase64.slice(input.dataBase64.indexOf(",") + 1) : input.dataBase64;
+    const buf = Buffer.from(b64, "base64");
+    if (buf.length === 0) throw new Error("empty skydome image payload");
+    if (buf.length > 32 * 1024 * 1024) throw new Error("skydome image exceeds 32 MB limit");
+    const dir = join3(this.sceneDir(scene), "reels", "skydomes");
+    await mkdir2(dir, { recursive: true });
+    const safeFile = `${Date.now()}-${rawName}`;
+    const hdriPath = join3(dir, safeFile);
+    await writeFile2(hdriPath, buf);
+    const res = await this.setBackground({
+      scene,
+      reel: input.reel,
+      scope: input.scope ?? "scene",
+      background: {
+        mode: "hdri",
+        hdriPath,
+        showGrid: false,
+        ...typeof input.rotationDeg === "number" ? { rotationDeg: input.rotationDeg } : {},
+        ...typeof input.strength === "number" ? { strength: input.strength } : {}
+      }
+    });
+    return { ...res, hdriPath };
+  }
   async state(explicitScene, explicitReel) {
     const loaded = await this.loadHierarchy(explicitScene);
     const scene = loaded?.scene ?? await this.resolveSceneName(explicitScene);
     const dir = this.sceneDir(scene);
     const activeReel = explicitReel?.trim() || await this.reels.getActive(dir);
-    const [reels, reel] = await Promise.all([this.reels.list(dir), this.reels.load(dir, activeReel)]);
+    const [reels, reel, sceneBackground] = await Promise.all([
+      this.reels.list(dir),
+      this.reels.load(dir, activeReel),
+      this.reels.getSceneBackground(dir)
+    ]);
+    const effectiveBackground = resolveBackgroundSpec(reel.background, sceneBackground);
     const cast = loaded ? buildCastSheet(scene, loaded.hierarchy) : null;
     return {
       ok: true,
@@ -5252,9 +6128,223 @@ var ReelService = class {
       activeReel: reel.name,
       reels,
       reel,
+      sceneBackground,
+      effectiveBackground,
       cast,
       lastActivity: this.lastActivity
     };
+  }
+  async probeVideoEncoder() {
+    return this.encoder.probe();
+  }
+  async startExport(input = {}) {
+    if (this.activeExportId) {
+      const active = this.exportJobs.get(this.activeExportId);
+      if (active && (active.job.status === "queued" || active.job.status === "rendering" || active.job.status === "encoding")) {
+        return {
+          ok: false,
+          job: { ...active.job, elapsedMs: Date.now() - active.startedAtMs },
+          error: `another export job (${active.job.id}) is already running \u2014 check status or cancel it first`
+        };
+      }
+      this.activeExportId = null;
+    }
+    const loaded = await this.loadHierarchy(input.scene);
+    const scene = loaded?.scene ?? await this.resolveSceneName(input.scene);
+    if (!loaded) {
+      return { ok: false, error: `scene "${scene}" has no compiled asset.glb yet` };
+    }
+    const health = await this.encoder.probe();
+    if (!health.available) {
+      return {
+        ok: false,
+        error: `ffmpeg not available (${health.error ?? "missing binary"}) \u2014 install ffmpeg or set FFMPEG_BIN`
+      };
+    }
+    const dir = this.sceneDir(scene);
+    const [spec, sceneBg] = await Promise.all([
+      this.reels.load(dir, input.reel),
+      this.reels.getSceneBackground(dir)
+    ]);
+    const built = buildReelExportPlan(scene, spec, loaded.hierarchy, {
+      preset: input.preset,
+      quality: input.quality,
+      width: input.width,
+      height: input.height,
+      fps: input.fps,
+      camera: input.camera,
+      background: sceneBg
+    });
+    const id = `exp-${randomUUID().slice(0, 8)}`;
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const startedAtMs = Date.now();
+    const stamp = nowIso.replace(/[:.]/g, "-").slice(0, 19);
+    const filename = `${scene}-${spec.name}-${built.preset}-${stamp}.mp4`;
+    const exportsDir = join3(dir, "reels", "exports");
+    const outPath = join3(exportsDir, filename);
+    const tmpFramesDir = join3(exportsDir, `.tmp-${id}`);
+    const job = {
+      id,
+      scene,
+      reel: spec.name,
+      status: "queued",
+      preset: built.preset,
+      quality: built.quality,
+      width: built.width,
+      height: built.height,
+      fps: built.fps,
+      durationS: spec.durationS,
+      totalFrames: built.plan.frames.length,
+      framesRendered: 0,
+      framesEncoded: 0,
+      progressPct: 0,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      elapsedMs: 0,
+      filename,
+      outPath,
+      downloadUrl: `/api/reel/export/download?id=${encodeURIComponent(id)}`
+    };
+    const abort = new AbortController();
+    this.exportJobs.set(id, { job, abort, startedAtMs });
+    this.activeExportId = id;
+    this.latestExportId = id;
+    if (this.exportJobs.size > 16) {
+      const oldest = this.exportJobs.keys().next().value;
+      if (oldest && oldest !== this.activeExportId) this.exportJobs.delete(oldest);
+    }
+    this.recordActivity(
+      "export",
+      scene,
+      spec.name,
+      `exporting ${built.preset}/${built.quality} @ ${built.fps}fps (${job.totalFrames}f)`
+    );
+    void (async () => {
+      try {
+        await mkdir2(exportsDir, { recursive: true });
+        job.status = "rendering";
+        job.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+        const renderFn = this.cfg.renderFramesFn ?? runBlenderRenderScript;
+        const timeoutMs = Math.max(6e5, built.plan.frames.length * 1e4);
+        const renderRes = await renderFn({
+          glbPath: this.glbPath(scene),
+          plan: built.plan,
+          outDir: tmpFramesDir,
+          pythonBin: this.effectivePythonBin(),
+          scriptPath: this.cfg.renderScriptPath ?? defaultRenderScriptPath(),
+          timeoutMs,
+          signal: abort.signal,
+          onProgress: (done, total) => {
+            job.framesRendered = done;
+            job.progressPct = Math.min(85, Math.round(done / Math.max(1, total) * 85));
+            job.elapsedMs = Date.now() - startedAtMs;
+            job.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+          }
+        });
+        if (abort.signal.aborted || renderRes.stage === "cancelled") {
+          job.status = "cancelled";
+          job.error = "export cancelled";
+          return;
+        }
+        if (!renderRes.ok) {
+          job.status = "error";
+          job.error = renderRes.error ?? "Blender frame render failed";
+          return;
+        }
+        job.framesRendered = job.totalFrames;
+        job.progressPct = 85;
+        job.status = "encoding";
+        job.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+        const encRes = await this.encoder.encodeFrames({
+          framesDir: tmpFramesDir,
+          framePattern: "frame-%05d.png",
+          fps: built.fps,
+          outPath,
+          crf: input.crf,
+          totalFrames: job.totalFrames,
+          signal: abort.signal,
+          onProgress: ({ frame, totalFrames }) => {
+            job.framesEncoded = frame;
+            const encRatio = totalFrames ? Math.min(1, frame / totalFrames) : 0.5;
+            job.progressPct = Math.min(99, 85 + Math.round(encRatio * 14));
+            job.elapsedMs = Date.now() - startedAtMs;
+            job.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+          }
+        });
+        if (abort.signal.aborted || encRes.cancelled) {
+          job.status = "cancelled";
+          job.error = "export cancelled";
+          return;
+        }
+        if (!encRes.ok) {
+          job.status = "error";
+          job.error = encRes.error ?? "ffmpeg encode failed";
+          return;
+        }
+        await rm2(tmpFramesDir, { recursive: true, force: true }).catch(() => void 0);
+        job.status = "done";
+        job.framesEncoded = job.totalFrames;
+        job.progressPct = 100;
+        job.bytes = encRes.bytes;
+        job.elapsedMs = Date.now() - startedAtMs;
+        job.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+        this.recordActivity(
+          "export",
+          scene,
+          spec.name,
+          `exported ${filename} (${Math.round((encRes.bytes ?? 0) / 1024)} KB)`
+        );
+      } catch (err) {
+        job.status = abort.signal.aborted ? "cancelled" : "error";
+        job.error = err instanceof Error ? err.message : String(err);
+      } finally {
+        job.elapsedMs = Date.now() - startedAtMs;
+        job.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+        if (this.activeExportId === id) this.activeExportId = null;
+        await rm2(tmpFramesDir, { recursive: true, force: true }).catch(() => void 0);
+      }
+    })();
+    return { ok: true, job: { ...job } };
+  }
+  async getExportStatus(jobId) {
+    const ffmpeg = await this.encoder.probe();
+    const targetId = jobId?.trim() || this.activeExportId || this.latestExportId;
+    if (!targetId) {
+      return { ok: true, job: null, ffmpeg };
+    }
+    const entry = this.exportJobs.get(targetId);
+    if (!entry) {
+      return { ok: false, job: null, ffmpeg, error: `export job "${targetId}" not found` };
+    }
+    const liveElapsed = entry.job.status === "queued" || entry.job.status === "rendering" || entry.job.status === "encoding" ? Date.now() - entry.startedAtMs : entry.job.elapsedMs;
+    return { ok: true, job: { ...entry.job, elapsedMs: liveElapsed }, ffmpeg };
+  }
+  cancelExport(jobId) {
+    const targetId = jobId?.trim() || this.activeExportId;
+    if (!targetId) return { ok: false, error: "no active export job to cancel" };
+    const entry = this.exportJobs.get(targetId);
+    if (!entry) return { ok: false, error: `export job "${targetId}" not found` };
+    if (entry.job.status === "done" || entry.job.status === "error" || entry.job.status === "cancelled") {
+      return { ok: true, job: { ...entry.job } };
+    }
+    entry.abort.abort();
+    entry.job.status = "cancelled";
+    entry.job.error = "export cancelled";
+    entry.job.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    if (this.activeExportId === targetId) this.activeExportId = null;
+    return { ok: true, job: { ...entry.job } };
+  }
+  async readExportFile(jobId) {
+    const entry = this.exportJobs.get(jobId.trim());
+    if (!entry || entry.job.status !== "done" || !entry.job.outPath || !entry.job.filename) {
+      return null;
+    }
+    try {
+      const bytes = await readFile2(entry.job.outPath);
+      return { filename: entry.job.filename, bytes };
+    } catch {
+      return null;
+    }
   }
 };
 
@@ -5266,6 +6356,74 @@ function msg(err) {
 }
 function renderJson(_args, value) {
   return [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }];
+}
+var DEFAULT_VISION_PROVIDERS = ["llama-local", "akqui-litellm"];
+var DEFAULT_MAX_VISUAL_PER_TURN = 2;
+function parseDataUrl(dataUrl) {
+  const m = /^data:(image\/(?:png|jpeg|webp|gif));base64,(.+)$/i.exec(dataUrl.trim());
+  if (!m) return null;
+  const mediaType = m[1].toLowerCase();
+  return { mediaType, bytes: Uint8Array.from(Buffer.from(m[2], "base64")) };
+}
+function getOptionalCtxService(ctx, key) {
+  try {
+    if (typeof ctx?.get === "function") return ctx.get(key);
+  } catch {
+  }
+  try {
+    return ctx?.[key];
+  } catch {
+    return void 0;
+  }
+}
+async function resolveNativeVisionGate(ctx, exec, allowedProviders, turnCounts, maxPerTurn) {
+  const attachments = getOptionalCtxService(ctx, "attachments");
+  if (!attachments || typeof attachments.saveImage !== "function") {
+    return { allowed: false, reason: "attachment service not mounted" };
+  }
+  const routed = exec?.agent?.session?.requestHeader?.()?.config;
+  const provider = routed?.provider ?? exec?.agent?.options?.provider;
+  const model = routed?.model ?? exec?.agent?.options?.model;
+  if (provider && !allowedProviders.includes(provider)) {
+    return {
+      allowed: false,
+      reason: `native vision disabled for provider "${provider}" (allowed: ${allowedProviders.join(", ")})`
+    };
+  }
+  const llm = getOptionalCtxService(ctx, "llm");
+  if (provider && model && llm && typeof llm.resolveModelInfo === "function") {
+    try {
+      const info = await llm.resolveModelInfo(provider, model, exec?.signal);
+      if (!Array.isArray(info?.inputModalities) || !info.inputModalities.includes("image")) {
+        return {
+          allowed: false,
+          reason: `model "${model}" does not declare image input`
+        };
+      }
+    } catch {
+      return { allowed: false, reason: `could not verify image capability for "${provider}/${model}"` };
+    }
+  }
+  const sessionId = exec?.agent?.session?.id ?? "default";
+  const turnNum = exec?.agent?.session?.turn ?? exec?.turn ?? 0;
+  const turnKey = `${sessionId}:t${turnNum}`;
+  const used = turnCounts.get(turnKey) ?? 0;
+  if (used >= maxPerTurn) {
+    return {
+      allowed: false,
+      reason: `per-turn visual preview cap reached (${maxPerTurn}/${maxPerTurn}) \u2014 mutate or ask the operator before inspecting again`
+    };
+  }
+  return { allowed: true, attachments, turnKey };
+}
+function renderPreviewOutput(_args, value) {
+  if (!value || typeof value !== "object") return renderJson(_args, value);
+  const { image, imageDataUrl: _drop, ...rest } = value;
+  const blocks = [{ type: "text", text: JSON.stringify(rest) }];
+  if (image && typeof image === "object" && typeof image.attachmentId === "string") {
+    blocks.push({ type: "image", attachment: image });
+  }
+  return blocks;
 }
 function sendJson(res, status, value) {
   const body = JSON.stringify(value);
@@ -5358,7 +6516,7 @@ var STANDALONE_PLAYER_HTML = `<!doctype html>
 </body>
 </html>
 `;
-function buildToolDefs(service) {
+function buildToolDefs(service, ctx, visionProviders, maxVisualPerTurn) {
   const wrap = async (run) => {
     try {
       return await run();
@@ -5366,6 +6524,7 @@ function buildToolDefs(service) {
       return { ok: false, error: msg(err) };
     }
   };
+  const visualTurnCounts = /* @__PURE__ */ new Map();
   return [
     {
       name: "reel_api",
@@ -5389,15 +6548,20 @@ function buildToolDefs(service) {
     },
     {
       name: "reel_cast",
-      description: "Return the compact Director's Cast Sheet (<600 tokens) for the active (or named) scene's immutable asset.glb: top-level actors, world bboxes (z-up mm), pivots, s3d_joint names/roles/axes/ranges, IK/contact anchors (grip/sole), and lights. Pass `expand` to inspect sub-dolls inside one hero actor.",
+      description: "Return the compact Director's Cast Sheet (<600 tokens) for the active (or named) scene's asset.glb: top-level actors, world bboxes (z-up mm), pivots, resolved Sand3D z-up s3d_joint tree (parent, pivot, axisVec, axisLabel, frameTiltDeg, range), IK/contact anchors, lights, and active reel cues summary. Pass `expand` to inspect sub-dolls inside one hero actor.",
       parameters: {
         type: "object",
         additionalProperties: false,
         properties: {
           scene: { type: "string", description: "Optional scene name (defaults to active scene)." },
+          reel: { type: "string", description: "Optional reel name whose cues summary to include (defaults to active reel)." },
           expand: {
             type: "string",
             description: 'Optional actor name/path to expand into its direct sub-dolls (e.g. "orr_celestial_orrery_2").'
+          },
+          includeCues: {
+            type: "boolean",
+            description: "Include compact summary of current cues on the active/named reel (default true)."
           }
         }
       },
@@ -5406,7 +6570,12 @@ function buildToolDefs(service) {
         render: renderJson
       },
       execute: (args) => wrap(async () => {
-        const sheet = await service.cast(strOpt(args.scene), strOpt(args.expand));
+        const sheet = await service.cast(
+          strOpt(args.scene),
+          strOpt(args.expand),
+          strOpt(args.reel),
+          args.includeCues !== false
+        );
         return { ok: true, ...sheet };
       })
     },
@@ -5464,7 +6633,7 @@ function buildToolDefs(service) {
     },
     {
       name: "reel_camera",
-      description: 'Author subject-relative camera shots for Director Cut mode on a named reel. Specify subject (actor name, "__scene__", or [x,y,z] mm), move (static|establishing|orbit|dolly_in|dolly_out|crane_up|crane_down|track|flythrough), framing (extreme_wide|wide|medium|closeup|detail), angle (eye_level|low_hero|high_34|top_down|over_shoulder), azimuthDeg, elevationDeg, and lensMm.',
+      description: 'Author subject-relative camera shots and optional World Skydome background for Director Cut mode on a named reel. Specify subject (actor name, "__scene__", or [x,y,z] mm), move, framing, angle, azimuthDeg, elevationDeg, lensMm, and optional background preset/spec (pure World skydome in Three.js & Blender \u2014 never scene geometry).',
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -5477,6 +6646,19 @@ function buildToolDefs(service) {
             type: "array",
             items: { type: "string" },
             description: 'Optional shot ids to remove when mode="merge".'
+          },
+          background: {
+            description: 'Optional World Skydome backdrop: preset string ("workshop_grid"|"golden_hour"|"daylight_sky"|"overcast_studio"|"twilight"|"night_stars"|"void_dark"), full { mode, showGrid?, sunElevationDeg?, sunAzimuthDeg?, turbidity?, topColor?, horizonColor?, bottomColor?, stars?, milkyWay?, starDensity?, clouds?, horizonSilhouette?, hdriPath?, rotationDeg?, strength? }, or null to clear override.',
+            oneOf: [
+              { type: "string", enum: [...REEL_BACKGROUND_PRESET_NAMES] },
+              { type: "object", additionalProperties: true },
+              { type: "null" }
+            ]
+          },
+          backgroundScope: {
+            type: "string",
+            enum: ["reel", "scene"],
+            description: '"reel" (default) sets skydome on this reel only; "scene" sets the default skydome for all reels in the scene.'
           },
           shots: {
             type: "array",
@@ -5494,6 +6676,8 @@ function buildToolDefs(service) {
           scene: strOpt(args.scene),
           reel: strOpt(args.reel),
           durationS: numOpt(args.durationS),
+          background: args.background === null ? null : typeof args.background === "string" || args.background && typeof args.background === "object" ? args.background : void 0,
+          backgroundScope: args.backgroundScope === "scene" ? "scene" : "reel",
           mode: args.mode === "replace" ? "replace" : "merge",
           removeIds: Array.isArray(args.removeIds) ? args.removeIds : void 0,
           shots: Array.isArray(args.shots) ? args.shots : void 0
@@ -5555,7 +6739,7 @@ function buildToolDefs(service) {
     },
     {
       name: "reel_preview",
-      description: "Optional 1-shot advisory visual sanity check (at most 1 call per reel mutation \u2014 reel_check is the hard gate and the human operator in the live 60 FPS stage is the visual gate). Uses the open browser Three.js WebGL stage when available (<400 ms, 1:1 parity, 0 bytes disk growth) and falls back to headless Blender.",
+      description: "Render a 2x2 animated contact sheet (up to 4 timestamps) via the live browser WebGL stage (<300 ms, 0 bytes disk growth, 1:1 viewport parity) or headless Blender fallback. On vision-capable local models, attaches the 2x2 sheet natively so you can visually verify poses, framing, and motion directly (capped to 1 shot per unchanged reel state).",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -5565,7 +6749,7 @@ function buildToolDefs(service) {
           times: {
             type: "array",
             items: { type: "number" },
-            description: "Up to 6 timestamps in seconds to render (default: 4 evenly spread timestamps)."
+            description: "Up to 4 timestamps in seconds to render into the 2x2 sheet (default: 4 evenly spread timestamps)."
           },
           camera: {
             description: 'Camera mode: "director" (default when shots exist), "auto" (studio 3/4 framing), or { azimuthDeg, elevationDeg, subject?, lensMm? }.',
@@ -5584,23 +6768,23 @@ function buildToolDefs(service) {
               }
             ]
           },
-          size: { type: "integer", description: "Per-frame render resolution in px (256..1024, default 512)." },
-          pilot: { type: "boolean", description: "Send rendered frames to pilotProvider VLM for advisory observations (default true)." },
-          focus: { type: "string", description: "Optional observation focus hint for the VLM." },
+          size: { type: "integer", description: "Per-tile render resolution in px (256..512, default 448)." },
+          pilot: { type: "boolean", description: "Optional legacy external VLM critique (default false \u2014 native vision attaches the image directly)." },
+          focus: { type: "string", description: "Optional focus hint when pilot: true." },
           source: {
             type: "string",
             enum: ["auto", "browser", "blender"],
             description: 'Snapshot source: "auto" (default: live browser WebGL canvas if open, else Blender), "browser", or "blender".'
           },
-          force: { type: "boolean", description: "Bypass 1-shot advisory cap on an unchanged reel (use only if explicitly requested)." }
+          force: { type: "boolean", description: "Bypass 1-shot-per-reel cap on an unchanged reel." }
         }
       },
       output: {
         schema: { type: "object", additionalProperties: true },
-        render: renderJson
+        render: renderPreviewOutput
       },
-      execute: (args) => wrap(
-        () => service.preview({
+      execute: (args, exec) => wrap(async () => {
+        const report = await service.preview({
           scene: strOpt(args.scene),
           reel: strOpt(args.reel),
           times: numArrayOpt(args.times),
@@ -5610,18 +6794,124 @@ function buildToolDefs(service) {
           focus: strOpt(args.focus),
           source: args.source === "browser" || args.source === "blender" || args.source === "auto" ? args.source : void 0,
           force: typeof args.force === "boolean" ? args.force : void 0
-        })
-      )
+        });
+        const { imageDataUrl, ...clean } = report;
+        if (!report.ok || report.skipped || !imageDataUrl) {
+          return { ...clean, visualAttached: false };
+        }
+        const gate = await resolveNativeVisionGate(ctx, exec, visionProviders, visualTurnCounts, maxVisualPerTurn);
+        if (!gate.allowed || !gate.attachments) {
+          return {
+            ...clean,
+            visualAttached: false,
+            visionBlockedReason: gate.reason ?? "native vision unavailable"
+          };
+        }
+        const parsed = parseDataUrl(imageDataUrl);
+        if (!parsed) {
+          return { ...clean, visualAttached: false, visionBlockedReason: "invalid snapshot image encoding" };
+        }
+        try {
+          const ref = await gate.attachments.saveImage({
+            data: parsed.bytes,
+            mediaType: parsed.mediaType,
+            name: `${report.scene}-${report.reel}-preview.${parsed.mediaType === "image/png" ? "png" : "jpg"}`
+          });
+          if (gate.turnKey) {
+            visualTurnCounts.set(gate.turnKey, (visualTurnCounts.get(gate.turnKey) ?? 0) + 1);
+          }
+          return {
+            ...clean,
+            visualAttached: true,
+            image: {
+              attachmentId: ref.attachmentId,
+              mediaType: ref.mediaType,
+              bytes: ref.bytes,
+              width: ref.width,
+              height: ref.height,
+              ...ref.name !== void 0 ? { name: ref.name } : {},
+              ...ref.originalDimensions !== void 0 ? { originalDimensions: { ...ref.originalDimensions } } : {}
+            }
+          };
+        } catch (err) {
+          return {
+            ...clean,
+            visualAttached: false,
+            visionBlockedReason: `attachment save failed: ${msg(err)}`
+          };
+        }
+      })
+    },
+    {
+      name: "reel_export",
+      description: 'Export a Director Cut MP4 video of a named reel via headless Blender EEVEE (including World Skydome) + FFmpeg H.264. Runs asynchronously: call with action="start" (default) to launch, action="status" to poll progress & get outPath/downloadUrl, or action="cancel" to stop.',
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          action: {
+            type: "string",
+            enum: ["start", "status", "cancel"],
+            description: 'Export lifecycle action: "start" (default), "status", or "cancel".'
+          },
+          jobId: { type: "string", description: 'Export job id for action="status" or action="cancel" (defaults to active/latest job).' },
+          scene: { type: "string", description: "Optional scene name (defaults to active scene)." },
+          reel: { type: "string", description: "Optional reel name (defaults to active reel)." },
+          preset: {
+            type: "string",
+            enum: ["720p", "1080p", "square"],
+            description: 'Resolution preset: "720p" (1280x720, default), "1080p" (1920x1080), or "square" (720x720).'
+          },
+          quality: {
+            type: "string",
+            enum: ["draft", "standard", "cinema"],
+            description: 'Render speed/quality: "draft" (8 EEVEE samples, 15fps default, fastest), "standard" (16 samples, raytracing off, default), or "cinema" (48 samples, full EEVEE).'
+          },
+          fps: { type: "integer", description: "Frames per second (6..60; defaults to reel.stepFps or 24; 15 for draft)." },
+          camera: {
+            type: "string",
+            enum: ["director", "auto"],
+            description: 'Camera mode: "director" (default when shots exist) or "auto".'
+          },
+          crf: { type: "integer", description: "H.264 CRF quality (14..32, lower=sharper, default 18)." }
+        }
+      },
+      output: {
+        schema: { type: "object", additionalProperties: true },
+        render: renderJson
+      },
+      execute: (args) => wrap(async () => {
+        const action = args.action === "status" || args.action === "cancel" ? args.action : "start";
+        if (action === "status") {
+          return service.getExportStatus(strOpt(args.jobId));
+        }
+        if (action === "cancel") {
+          return service.cancelExport(strOpt(args.jobId));
+        }
+        const preset = args.preset === "1080p" || args.preset === "square" ? args.preset : "720p";
+        const quality = args.quality === "draft" || args.quality === "cinema" ? args.quality : "standard";
+        return service.startExport({
+          scene: strOpt(args.scene),
+          reel: strOpt(args.reel),
+          preset,
+          quality,
+          fps: numOpt(args.fps),
+          camera: cameraOpt(args.camera),
+          crf: numOpt(args.crf)
+        });
+      })
     }
   ];
 }
 function apply(ctx, rawConfig) {
   const storeDir = resolve2(
-    typeof rawConfig?.storeDir === "string" && rawConfig.storeDir.trim() ? rawConfig.storeDir.trim() : process.env.SPRUE_STORE_DIR?.trim() || join3(process.cwd(), ".dsh", "sprue")
+    typeof rawConfig?.storeDir === "string" && rawConfig.storeDir.trim() ? rawConfig.storeDir.trim() : process.env.SPRUE_STORE_DIR?.trim() || join4(process.cwd(), ".dsh", "sprue")
   );
   const svcCfg = {
     storeDir,
     ...typeof rawConfig?.pythonBin === "string" && rawConfig.pythonBin.trim() ? { pythonBin: rawConfig.pythonBin.trim() } : {},
+    ...typeof rawConfig?.ffmpegBin === "string" && rawConfig.ffmpegBin.trim() ? { ffmpegBin: rawConfig.ffmpegBin.trim() } : {},
+    ...rawConfig?.videoEncoder && typeof rawConfig.videoEncoder === "object" ? { videoEncoder: rawConfig.videoEncoder } : {},
     ...typeof rawConfig?.renderScriptPath === "string" && rawConfig.renderScriptPath.trim() ? { renderScriptPath: rawConfig.renderScriptPath.trim() } : {},
     ...rawConfig?.pilot && typeof rawConfig.pilot === "object" ? { pilot: rawConfig.pilot } : {},
     ...typeof rawConfig?.renderFramesFn === "function" ? { renderFramesFn: rawConfig.renderFramesFn } : {},
@@ -5645,12 +6935,14 @@ function apply(ctx, rawConfig) {
       }
     }
   );
+  const visionProviders = Array.isArray(rawConfig?.visionProviders) ? rawConfig.visionProviders.filter((x) => typeof x === "string" && x.trim().length > 0) : [...DEFAULT_VISION_PROVIDERS];
+  const maxVisualPerTurn = typeof rawConfig?.maxVisualPerTurn === "number" && Number.isFinite(rawConfig.maxVisualPerTurn) && rawConfig.maxVisualPerTurn >= 1 ? Math.trunc(rawConfig.maxVisualPerTurn) : DEFAULT_MAX_VISUAL_PER_TURN;
   withOptionalService(
     ctx,
     "tools",
     (v) => Boolean(v && typeof v.register === "function"),
     (innerCtx, tools) => {
-      const defs = buildToolDefs(service);
+      const defs = buildToolDefs(service, innerCtx, visionProviders, maxVisualPerTurn);
       const disposers = defs.map((def) => tools.register(def));
       if (typeof innerCtx.effect === "function") {
         innerCtx.effect(() => () => {
@@ -5665,7 +6957,7 @@ function apply(ctx, rawConfig) {
     }
   );
   const pkgRoot = resolve2(dirname2(fileURLToPath2(import.meta.url)), "..");
-  const playerJsPath = join3(pkgRoot, "lib", "player.js");
+  const playerJsPath = join4(pkgRoot, "lib", "player.js");
   withOptionalService(
     ctx,
     "webServer",
@@ -5823,9 +7115,74 @@ function apply(ctx, rawConfig) {
                 scene: strOpt(body.scene),
                 reel: strOpt(body.reel),
                 durationS: numOpt(body.durationS),
+                background: body.background === null ? null : typeof body.background === "string" || body.background && typeof body.background === "object" ? body.background : void 0,
+                backgroundScope: body.backgroundScope === "scene" ? "scene" : "reel",
                 mode: body.mode === "replace" ? "replace" : "merge",
                 removeIds: Array.isArray(body.removeIds) ? body.removeIds : void 0,
                 shots: Array.isArray(body.shots) ? body.shots : void 0
+              });
+              sendJson(res, 200, out);
+            } catch (err) {
+              sendJson(res, 400, { ok: false, error: msg(err) });
+            }
+          }
+        },
+        {
+          path: "/api/reel/background",
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req);
+              const rawBg = body.background === null ? null : typeof body.background === "string" || body.background && typeof body.background === "object" ? body.background : void 0;
+              if (rawBg === void 0) {
+                return sendJson(res, 400, { ok: false, error: "missing background preset or spec" });
+              }
+              const out = await service.setBackground({
+                scene: strOpt(body.scene),
+                reel: strOpt(body.reel),
+                background: rawBg,
+                scope: body.scope === "scene" ? "scene" : "reel"
+              });
+              sendJson(res, 200, out);
+            } catch (err) {
+              sendJson(res, 400, { ok: false, error: msg(err) });
+            }
+          }
+        },
+        {
+          path: "/api/reel/background/image",
+          handler: async (req, res) => {
+            try {
+              const q = queryParams(req);
+              const img = await service.readBackgroundImage(q.get("scene") ?? void 0, q.get("reel") ?? void 0);
+              if (!img) {
+                return sendJson(res, 404, { ok: false, error: "no 360\xB0 skydome image configured for this scene/reel" });
+              }
+              res.statusCode = 200;
+              res.setHeader("cache-control", "no-store");
+              res.setHeader("content-type", img.contentType);
+              res.setHeader("content-length", img.buffer.length);
+              res.end(img.buffer);
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) });
+            }
+          }
+        },
+        {
+          path: "/api/reel/background/upload",
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req, 48 * 1024 * 1024);
+              const filename = strOpt(body.filename) ?? "skydome.png";
+              const dataBase64 = strOpt(body.dataBase64);
+              if (!dataBase64) return sendJson(res, 400, { ok: false, error: "missing dataBase64" });
+              const out = await service.uploadBackgroundImage({
+                scene: strOpt(body.scene),
+                reel: strOpt(body.reel),
+                scope: body.scope === "reel" ? "reel" : "scene",
+                filename,
+                dataBase64,
+                rotationDeg: numOpt(body.rotationDeg),
+                strength: numOpt(body.strength)
               });
               sendJson(res, 200, out);
             } catch (err) {
@@ -5880,6 +7237,74 @@ function apply(ctx, rawConfig) {
                 focus: strOpt(body.focus)
               });
               sendJson(res, out.ok ? 200 : 400, out);
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) });
+            }
+          }
+        },
+        {
+          path: "/api/reel/export",
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req);
+              const preset = body.preset === "1080p" || body.preset === "square" ? body.preset : "720p";
+              const quality = body.quality === "draft" || body.quality === "cinema" ? body.quality : "standard";
+              const out = await service.startExport({
+                scene: strOpt(body.scene),
+                reel: strOpt(body.reel),
+                preset,
+                quality,
+                width: numOpt(body.width),
+                height: numOpt(body.height),
+                fps: numOpt(body.fps),
+                camera: cameraOpt(body.camera),
+                crf: numOpt(body.crf)
+              });
+              sendJson(res, out.ok ? 202 : 400, out);
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) });
+            }
+          }
+        },
+        {
+          path: "/api/reel/export/status",
+          handler: async (req, res) => {
+            try {
+              const q = queryParams(req);
+              const out = await service.getExportStatus(q.get("id") ?? void 0);
+              sendJson(res, out.ok ? 200 : 404, out);
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) });
+            }
+          }
+        },
+        {
+          path: "/api/reel/export/cancel",
+          handler: async (req, res) => {
+            try {
+              const body = await readJsonBody(req);
+              const out = service.cancelExport(strOpt(body.id));
+              sendJson(res, out.ok ? 200 : 400, out);
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) });
+            }
+          }
+        },
+        {
+          path: "/api/reel/export/download",
+          handler: async (req, res) => {
+            try {
+              const q = queryParams(req);
+              const id = q.get("id")?.trim();
+              if (!id) return sendJson(res, 400, { ok: false, error: "missing export job id" });
+              const file = await service.readExportFile(id);
+              if (!file) return sendJson(res, 404, { ok: false, error: "export MP4 not found or not finished yet" });
+              res.statusCode = 200;
+              res.setHeader("cache-control", "no-store");
+              res.setHeader("content-type", "video/mp4");
+              res.setHeader("content-disposition", `attachment; filename="${file.filename.replace(/"/g, "")}"`);
+              res.setHeader("content-length", file.bytes.byteLength);
+              res.end(file.bytes);
             } catch (err) {
               sendJson(res, 500, { ok: false, error: msg(err) });
             }
@@ -5945,7 +7370,11 @@ function apply(ctx, rawConfig) {
 export {
   ReelService,
   apply,
+  createFfmpegEncoder,
+  encodeFrameSequence,
   inject,
-  name
+  name,
+  probeFfmpeg,
+  resolveFfmpegBin
 };
 //# sourceMappingURL=index.js.map
