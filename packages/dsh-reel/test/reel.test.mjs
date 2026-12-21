@@ -27,7 +27,7 @@ import {
   resolveCueWindow,
   resolveShotWindow,
 } from '../lib/core.mjs'
-import { apply, ReelService } from '../lib/index.js'
+import { apply, buildBlenderSpawnEnv, ReelService } from '../lib/index.js'
 
 /** Build a valid minimal glTF 2.0 binary (.glb) from a glTF JSON object. */
 function makeGlb(gltfJson) {
@@ -2169,7 +2169,9 @@ test('Director Cut MP4 export: buildReelExportPlan, reel_export tool lifecycle, 
 
     let encodedArgs = null
     let renderedTmpDir = null
+    const seenRenderDevices = []
     const tools = new Map()
+    const routes = new Map()
     const fakeCtx = {
       provide: () => {},
       effect: (fn) => fn(),
@@ -2179,18 +2181,30 @@ test('Director Cut MP4 export: buildReelExportPlan, reel_export tool lifecycle, 
           return () => {}
         },
       },
+      webServer: {
+        register: (r) => {
+          routes.set(r.path, r.handler)
+          return () => {}
+        },
+      },
     }
 
     apply(fakeCtx, {
       storeDir: tmpDir,
-      renderFramesFn: async ({ plan, outDir, onProgress }) => {
+      renderFramesFn: async ({ plan, outDir, renderDevice, onProgress }) => {
+        seenRenderDevices.push(renderDevice)
         renderedTmpDir = outDir
         await mkdir(outDir, { recursive: true })
         for (let i = 0; i < plan.frames.length; i++) {
           await writeFile(join(outDir, `frame-${String(i).padStart(5, '0')}.png`), Buffer.from([0x89, 0x50, 0x4e, 0x47]))
-          onProgress?.(i + 1, plan.frames.length)
+          onProgress?.(i + 1, plan.frames.length, renderDevice === 'gpu' ? 'NVIDIA GeForce RTX 4080 SUPER' : 'llvmpipe')
         }
-        return { ok: true, frames: [], contactSheet: null }
+        return {
+          ok: true,
+          frames: [],
+          contactSheet: null,
+          renderer: renderDevice === 'gpu' ? 'NVIDIA GeForce RTX 4080 SUPER' : 'llvmpipe',
+        }
       },
       videoEncoder: {
         probe: async () => ({ available: true, bin: 'ffmpeg', version: 'ffmpeg mock 7.0' }),
@@ -2215,11 +2229,50 @@ test('Director Cut MP4 export: buildReelExportPlan, reel_export tool lifecycle, 
     const exportTool = tools.get('reel_export')
     assert.ok(exportTool)
     assert.equal(exportTool.parameters.additionalProperties, false)
+    assert.deepEqual(exportTool.parameters.properties.renderDevice.enum, ['cpu', 'gpu', 'auto'])
 
-    const startRes = await exportTool.execute({ action: 'start', reel: 'trailer', preset: '720p', fps: 12 })
+    // Verify buildBlenderSpawnEnv isolation vs GPU offload
+    const cpuEnv = buildBlenderSpawnEnv('cpu', { PATH: '/usr/bin' }, true)
+    assert.equal(cpuEnv.LIBGL_ALWAYS_SOFTWARE, '1')
+    assert.equal(cpuEnv.GALLIUM_DRIVER, 'llvmpipe')
+    assert.equal(cpuEnv.CUDA_VISIBLE_DEVICES, '')
+
+    const gpuEnvNv = buildBlenderSpawnEnv(
+      'gpu',
+      {
+        PATH: '/usr/bin',
+        LIBGL_ALWAYS_SOFTWARE: '1',
+        GALLIUM_DRIVER: 'llvmpipe',
+        CUDA_VISIBLE_DEVICES: '',
+        __GLX_VENDOR_LIBRARY_NAME: 'mesa',
+      },
+      true,
+    )
+    assert.equal(gpuEnvNv.LIBGL_ALWAYS_SOFTWARE, undefined)
+    assert.equal(gpuEnvNv.GALLIUM_DRIVER, undefined)
+    assert.equal(gpuEnvNv.CUDA_VISIBLE_DEVICES, undefined)
+    assert.equal(gpuEnvNv.__NV_PRIME_RENDER_OFFLOAD, '1')
+    assert.equal(gpuEnvNv.__GLX_VENDOR_LIBRARY_NAME, 'nvidia')
+
+    const gpuEnvNoNv = buildBlenderSpawnEnv('gpu', { LIBGL_ALWAYS_SOFTWARE: '1', __GLX_VENDOR_LIBRARY_NAME: 'mesa' }, false)
+    assert.equal(gpuEnvNoNv.LIBGL_ALWAYS_SOFTWARE, undefined)
+    assert.equal(gpuEnvNoNv.__GLX_VENDOR_LIBRARY_NAME, undefined)
+    assert.equal(gpuEnvNoNv.__NV_PRIME_RENDER_OFFLOAD, undefined)
+
+    const startRes = await exportTool.execute({
+      action: 'start',
+      reel: 'trailer',
+      preset: '1080p',
+      quality: 'cinema',
+      renderDevice: 'gpu',
+      fps: 12,
+    })
     assert.equal(startRes.ok, true)
     assert.ok(startRes.job.id.startsWith('exp-'))
     assert.equal(startRes.job.totalFrames, 12)
+    assert.equal(startRes.job.renderDevice, 'gpu')
+    assert.equal(startRes.job.preset, '1080p')
+    assert.equal(startRes.job.quality, 'cinema')
 
     // Poll until background export completes
     let statusRes = null
@@ -2232,10 +2285,45 @@ test('Director Cut MP4 export: buildReelExportPlan, reel_export tool lifecycle, 
     assert.equal(statusRes.ok, true)
     assert.equal(statusRes.job.status, 'done')
     assert.equal(statusRes.job.progressPct, 100)
+    assert.equal(statusRes.job.renderDevice, 'gpu')
+    assert.equal(statusRes.job.renderer, 'NVIDIA GeForce RTX 4080 SUPER')
+    assert.equal(seenRenderDevices[0], 'gpu')
     assert.ok(statusRes.job.bytes > 0)
     assert.ok(statusRes.job.downloadUrl.includes(startRes.job.id))
     assert.equal(encodedArgs.fps, 12)
     assert.equal(encodedArgs.framePattern, 'frame-%05d.png')
+
+    // Verify /api/reel/export HTTP route accepts 480p preset + renderDevice: 'gpu'
+    const exportHandler = routes.get('/api/reel/export')
+    assert.ok(exportHandler)
+    const req = new EventEmitter()
+    let httpStatus = 0
+    let httpBody = ''
+    const res = {
+      setHeader: () => {},
+      end: (b) => {
+        httpBody = String(b)
+      },
+      set statusCode(v) {
+        httpStatus = v
+      },
+    }
+    const donePromise = exportHandler(req, res)
+    req.emit('data', Buffer.from(JSON.stringify({ reel: 'trailer', preset: '480p', quality: 'draft', renderDevice: 'gpu' })))
+    req.emit('end')
+    await donePromise
+    assert.equal(httpStatus, 202)
+    const httpJson = JSON.parse(httpBody)
+    assert.equal(httpJson.ok, true)
+    assert.equal(httpJson.job.preset, '480p')
+    assert.equal(httpJson.job.quality, 'draft')
+    assert.equal(httpJson.job.renderDevice, 'gpu')
+    // Wait for second background job to finish before cleaning tmpDir
+    for (let i = 0; i < 40; i++) {
+      const st2 = await exportTool.execute({ action: 'status', jobId: httpJson.job.id })
+      if (st2.job?.status === 'done' || st2.job?.status === 'error') break
+      await new Promise((r) => setTimeout(r, 15))
+    }
 
     // Verify temp PNG frame directory was cleanly swept after encode
     const { existsSync } = await import('node:fs')

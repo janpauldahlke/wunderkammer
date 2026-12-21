@@ -41425,6 +41425,12 @@ var s = {
   }
 };
 var REEL_UI_PREFS_KEY = "wunderkammer.reel.ui.v1";
+var EXPORT_PROFILES = [
+  { id: "480p-draft", label: "480p Draft", preset: "480p", quality: "draft" },
+  { id: "720p-standard", label: "720p Std", preset: "720p", quality: "standard" },
+  { id: "1080p-standard", label: "1080p Std", preset: "1080p", quality: "standard" },
+  { id: "1080p-cinema", label: "1080p Cinema", preset: "1080p", quality: "cinema" }
+];
 function loadReelUiPrefs() {
   try {
     const raw = globalThis.localStorage?.getItem(REEL_UI_PREFS_KEY);
@@ -41467,12 +41473,19 @@ function ReelPane() {
   const [drawerOpen, setDrawerOpen] = React.useState(Boolean(initialPrefsRef.current.drawerOpen));
   const [checkReport, setCheckReport] = React.useState(null);
   const [exportJob, setExportJob] = React.useState(null);
+  const [exportDevice, setExportDevice] = React.useState(
+    initialPrefsRef.current.exportDevice === "gpu" ? "gpu" : "cpu"
+  );
+  const [exportProfile, setExportProfile] = React.useState(() => {
+    const saved = initialPrefsRef.current?.exportProfile;
+    return EXPORT_PROFILES.some((p) => p.id === saved) ? saved : "480p-draft";
+  });
   const [liveRecPct, setLiveRecPct] = React.useState(null);
   const bgUploadInputRef = React.useRef(null);
   const [statusMsg, setStatusMsg] = React.useState("");
   React.useEffect(() => {
-    saveReelUiPrefs({ cameraMode, drawerOpen, speedIdx });
-  }, [cameraMode, drawerOpen, speedIdx]);
+    saveReelUiPrefs({ cameraMode, drawerOpen, speedIdx, exportDevice, exportProfile });
+  }, [cameraMode, drawerOpen, speedIdx, exportDevice, exportProfile]);
   React.useEffect(() => {
     const el = stageContainerRef.current;
     if (!el) return;
@@ -41625,7 +41638,9 @@ function ReelPane() {
   };
   const startDirectorExport = async () => {
     if (!state) return;
-    setStatusMsg("Starting GPU-safe CPU MP4 export (480p draft)\u2026");
+    const prof = EXPORT_PROFILES.find((p) => p.id === exportProfile) ?? EXPORT_PROFILES[0];
+    const devLabel = exportDevice === "gpu" ? "GPU" : "CPU";
+    setStatusMsg(`Starting ${devLabel} MP4 export (${prof.label})\u2026`);
     try {
       const res = await fetch("/api/reel/export", {
         method: "POST",
@@ -41633,8 +41648,9 @@ function ReelPane() {
         body: JSON.stringify({
           scene: state.scene,
           reel: state.activeReel,
-          preset: "480p",
-          quality: "draft",
+          preset: prof.preset,
+          quality: prof.quality,
+          renderDevice: exportDevice,
           camera: "director"
         })
       });
@@ -41643,7 +41659,7 @@ function ReelPane() {
       if (!data.ok) {
         setStatusMsg(data.error ?? "Export failed to start");
       } else {
-        setStatusMsg(`Exporting ${data.job?.totalFrames ?? 0} frames (480p \xB7 CPU)\u2026`);
+        setStatusMsg(`Exporting ${data.job?.totalFrames ?? 0} frames (${prof.label} \xB7 ${devLabel})\u2026`);
       }
     } catch {
       setStatusMsg("Export request failed");
@@ -41985,13 +42001,41 @@ function ReelPane() {
             children: liveRecPct !== null ? `\u23FA ${liveRecPct}% \u2715` : "\u26A1 Rec"
           }
         ),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          "button",
+          {
+            type: "button",
+            style: exportDevice === "gpu" ? s.btnActive : s.btn,
+            onClick: () => {
+              const next = exportDevice === "gpu" ? "cpu" : "gpu";
+              setExportDevice(next);
+              if (next === "gpu" && exportProfile === "480p-draft") {
+                setExportProfile("1080p-cinema");
+              } else if (next === "cpu" && exportProfile === "1080p-cinema") {
+                setExportProfile("480p-draft");
+              }
+            },
+            title: exportDevice === "gpu" ? "GPU hardware render ON (20\u201350\xD7 faster; disable if a local LLM needs VRAM)" : "CPU GPU-safe mode ON (click to enable fast hardware GPU rendering when VRAM is free)",
+            children: exportDevice === "gpu" ? "\u26A1 GPU" : "CPU"
+          }
+        ),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          "select",
+          {
+            style: s.select,
+            value: exportProfile,
+            onChange: (e) => setExportProfile(e.target.value),
+            title: "MP4 export resolution & Blender EEVEE quality",
+            children: EXPORT_PROFILES.map((p) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", { value: p.id, children: p.label }, p.id))
+          }
+        ),
         exportJob && (exportJob.status === "queued" || exportJob.status === "rendering" || exportJob.status === "encoding") ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
           "button",
           {
             type: "button",
             style: s.btnActive,
             onClick: () => void cancelDirectorExport(),
-            title: `Click to cancel (${exportJob.framesRendered}/${exportJob.totalFrames}f${exportJob.renderFps ? ` \xB7 ${exportJob.renderFps} fps` : ""}${exportJob.etaMs ? ` \xB7 ETA ${Math.ceil(exportJob.etaMs / 1e3)}s` : ""})`,
+            title: `Click to cancel (${exportJob.framesRendered}/${exportJob.totalFrames}f \xB7 ${(exportJob.renderDevice ?? "cpu").toUpperCase()}${exportJob.renderer ? ` \xB7 ${exportJob.renderer}` : ""}${exportJob.renderFps ? ` \xB7 ${exportJob.renderFps} fps` : ""}${exportJob.etaMs ? ` \xB7 ETA ${Math.ceil(exportJob.etaMs / 1e3)}s` : ""})`,
             children: [
               "\u23F3 ",
               exportJob.progressPct,
@@ -42006,7 +42050,7 @@ function ReelPane() {
             type: "button",
             style: s.btn,
             onClick: () => void startDirectorExport(),
-            title: "Export fast CPU-only Director Cut MP4 (480p draft \xB7 GPU-safe \xB7 Firefox-compatible)",
+            title: `Export Director Cut MP4 (${EXPORT_PROFILES.find((p) => p.id === exportProfile)?.label ?? "480p Draft"} \xB7 ${exportDevice.toUpperCase()})`,
             children: "\u{1F3AC} MP4"
           }
         ),

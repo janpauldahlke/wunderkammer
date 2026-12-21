@@ -251,8 +251,9 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
    - Mechanically capped at 1 visual shot per unchanged reel state (and blocked on external paid routes like OpenRouter).
 2. reel_clone({ from, to, includeCues?, includeShots?, loop?, overwrite? }):
    - Clones choreography (cues, durationS, optionally shots) from one named reel to another in 1 tool call (e.g. from: "trailer", to: "idle", includeShots: false, loop: true).
-3. reel_export({ action?: "start"|"status"|"cancel", reel?, preset?: "720p"|"1080p"|"square", quality?: "draft"|"standard"|"cinema", fps?, camera?: "director"|"auto", crf?, jobId? }):
-   - Exports a full Director Cut MP4 via headless Blender EEVEE (including World Skydome) + FFmpeg H.264 asynchronously, returning jobId, progressPct, outPath, and downloadUrl. Use quality="draft" (8 samples, 15fps default) for fast turnarounds or "standard" (16 samples, raytracing off, default).`,
+3. reel_export({ action?: "start"|"status"|"cancel", reel?, preset?: "360p"|"480p"|"720p"|"1080p"|"square", quality?: "draft"|"standard"|"cinema", renderDevice?: "cpu"|"gpu"|"auto", fps?, camera?: "director"|"auto", crf?, jobId? }):
+   - Exports a full Director Cut MP4 via headless Blender EEVEE (including World Skydome) + FFmpeg H.264 asynchronously, returning jobId, progressPct, renderDevice, renderer, outPath, and downloadUrl.
+   - Default renderDevice="cpu" protects local LLM GPUs; pass renderDevice="gpu" for 20-50x faster hardware GPU rendering (recommended for 720p/1080p/cinema when no local LLM is occupying VRAM, e.g. with remote models).`,
 
   gotchas: `## High-Frequency Gotchas (Read Once, Save 10 Minutes!)
 1. Coordinate space: ALL units and joint axes in dsh-sprue and dsh-reel are Sand3D z-up millimetres (X right, Y depth, Z up), angles in degrees, times in seconds.

@@ -326,8 +326,8 @@ function resolveSprueConfig(raw, env = process.env) {
     ),
     renderDevice: (() => {
       const rawDev = str(src.renderDevice) ?? str(env.SPRUE_RENDER_DEVICE) ?? "cpu";
-      if (rawDev !== "cpu" && rawDev !== "auto") {
-        throw new Error(`sprue config: renderDevice must be "cpu" or "auto", got "${rawDev}"`);
+      if (rawDev !== "cpu" && rawDev !== "gpu" && rawDev !== "auto") {
+        throw new Error(`sprue config: renderDevice must be "cpu", "gpu", or "auto", got "${rawDev}"`);
       }
       return rawDev;
     })()

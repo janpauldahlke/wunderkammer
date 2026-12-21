@@ -578,6 +578,7 @@ def main(argv):
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     rendered_paths = []
+    renderer_name = None
 
     for fspec in frames_spec:
         idx = int(fspec.get("index", len(rendered_paths)))
@@ -650,9 +651,18 @@ def main(argv):
         out_path = args.out_dir / fname
         scene.render.filepath = str(out_path)
         bpy.ops.render.render(write_still=True)
+        if renderer_name is None:
+            try:
+                import gpu as _gpu
+                renderer_name = _gpu.platform.renderer_get() or None
+            except Exception:
+                renderer_name = None
         rendered_paths.append(str(out_path))
         if len(frames_spec) > 4:
-            sys.stderr.write(json.dumps({"progress": True, "done": len(rendered_paths), "total": len(frames_spec)}) + "\n")
+            prog = {"progress": True, "done": len(rendered_paths), "total": len(frames_spec)}
+            if renderer_name:
+                prog["renderer"] = renderer_name
+            sys.stderr.write(json.dumps(prog) + "\n")
             sys.stderr.flush()
 
     sheet_path = None
@@ -674,6 +684,7 @@ def main(argv):
                 "width": res_x,
                 "height": res_y,
                 "meshes": len(mesh_objs),
+                "renderer": renderer_name,
             }
         )
     )

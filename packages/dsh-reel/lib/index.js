@@ -245,8 +245,9 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
    - Mechanically capped at 1 visual shot per unchanged reel state (and blocked on external paid routes like OpenRouter).
 2. reel_clone({ from, to, includeCues?, includeShots?, loop?, overwrite? }):
    - Clones choreography (cues, durationS, optionally shots) from one named reel to another in 1 tool call (e.g. from: "trailer", to: "idle", includeShots: false, loop: true).
-3. reel_export({ action?: "start"|"status"|"cancel", reel?, preset?: "720p"|"1080p"|"square", quality?: "draft"|"standard"|"cinema", fps?, camera?: "director"|"auto", crf?, jobId? }):
-   - Exports a full Director Cut MP4 via headless Blender EEVEE (including World Skydome) + FFmpeg H.264 asynchronously, returning jobId, progressPct, outPath, and downloadUrl. Use quality="draft" (8 samples, 15fps default) for fast turnarounds or "standard" (16 samples, raytracing off, default).`,
+3. reel_export({ action?: "start"|"status"|"cancel", reel?, preset?: "360p"|"480p"|"720p"|"1080p"|"square", quality?: "draft"|"standard"|"cinema", renderDevice?: "cpu"|"gpu"|"auto", fps?, camera?: "director"|"auto", crf?, jobId? }):
+   - Exports a full Director Cut MP4 via headless Blender EEVEE (including World Skydome) + FFmpeg H.264 asynchronously, returning jobId, progressPct, renderDevice, renderer, outPath, and downloadUrl.
+   - Default renderDevice="cpu" protects local LLM GPUs; pass renderDevice="gpu" for 20-50x faster hardware GPU rendering (recommended for 720p/1080p/cinema when no local LLM is occupying VRAM, e.g. with remote models).`,
   gotchas: `## High-Frequency Gotchas (Read Once, Save 10 Minutes!)
 1. Coordinate space: ALL units and joint axes in dsh-sprue and dsh-reel are Sand3D z-up millimetres (X right, Y depth, Z up), angles in degrees, times in seconds.
 2. Additive vs. Absolute move:
@@ -5724,6 +5725,25 @@ var BLENDER_CPU_SAFE_ENV = Object.freeze({
   GALLIUM_DRIVER: "llvmpipe",
   __GLX_VENDOR_LIBRARY_NAME: "mesa"
 });
+function buildBlenderSpawnEnv(renderDevice = "cpu", baseEnv = process.env, hasNvidiaDevice = existsSync("/dev/nvidia0")) {
+  if (renderDevice === "cpu") {
+    return { ...baseEnv, ...BLENDER_CPU_SAFE_ENV };
+  }
+  if (renderDevice === "gpu") {
+    const env = { ...baseEnv };
+    delete env.LIBGL_ALWAYS_SOFTWARE;
+    delete env.GALLIUM_DRIVER;
+    if (env.CUDA_VISIBLE_DEVICES === "") delete env.CUDA_VISIBLE_DEVICES;
+    if (env.HIP_VISIBLE_DEVICES === "") delete env.HIP_VISIBLE_DEVICES;
+    if (env.__GLX_VENDOR_LIBRARY_NAME === "mesa") delete env.__GLX_VENDOR_LIBRARY_NAME;
+    if (hasNvidiaDevice) {
+      env.__NV_PRIME_RENDER_OFFLOAD = "1";
+      env.__GLX_VENDOR_LIBRARY_NAME = "nvidia";
+    }
+    return env;
+  }
+  return { ...baseEnv };
+}
 var SCENE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 function defaultRenderScriptPath() {
   const pkgRoot = resolve2(dirname(fileURLToPath(import.meta.url)), "..");
@@ -5751,7 +5771,7 @@ async function runBlenderRenderScript(args) {
   const planPath = join3(args.outDir, "plan.json");
   await writeFile2(planPath, JSON.stringify(args.plan), "utf8");
   const renderDevice = args.renderDevice ?? "cpu";
-  const spawnEnv = renderDevice === "cpu" ? { ...process.env, ...BLENDER_CPU_SAFE_ENV } : process.env;
+  const spawnEnv = buildBlenderSpawnEnv(renderDevice, process.env);
   return new Promise((resolveReceipt) => {
     const child = nodeSpawn2(
       args.pythonBin,
@@ -5812,7 +5832,7 @@ async function runBlenderRenderScript(args) {
             try {
               const p = JSON.parse(t);
               if (p.progress && typeof p.done === "number" && typeof p.total === "number") {
-                args.onProgress(p.done, p.total);
+                args.onProgress(p.done, p.total, typeof p.renderer === "string" ? p.renderer : void 0);
               }
             } catch {
             }
@@ -6500,7 +6520,7 @@ var ReelService = class {
     const exportsDir = join3(dir, "reels", "exports");
     const outPath = join3(exportsDir, filename);
     const tmpFramesDir = join3(exportsDir, `.tmp-${id}`);
-    const renderDevice = this.cfg.renderDevice ?? "cpu";
+    const renderDevice = input.renderDevice === "gpu" || input.renderDevice === "cpu" || input.renderDevice === "auto" ? input.renderDevice : this.cfg.renderDevice ?? "cpu";
     const job = {
       id,
       scene,
@@ -6519,6 +6539,7 @@ var ReelService = class {
       renderFps: 0,
       etaMs: null,
       renderDevice,
+      renderer: null,
       createdAt: nowIso,
       updatedAt: nowIso,
       elapsedMs: 0,
@@ -6538,7 +6559,7 @@ var ReelService = class {
       "export",
       scene,
       spec.name,
-      `exporting ${built.preset}/${built.quality} @ ${built.fps}fps (${job.totalFrames}f)`
+      `exporting ${built.preset}/${built.quality} @ ${built.fps}fps (${renderDevice.toUpperCase()}, ${job.totalFrames}f)`
     );
     void (async () => {
       try {
@@ -6556,9 +6577,10 @@ var ReelService = class {
           timeoutMs,
           renderDevice,
           signal: abort.signal,
-          onProgress: (done, total) => {
+          onProgress: (done, total, renderer) => {
             const elapsed = Math.max(1, Date.now() - startedAtMs);
             job.framesRendered = done;
+            if (renderer && !job.renderer) job.renderer = renderer;
             job.progressPct = Math.min(85, Math.round(done / Math.max(1, total) * 85));
             job.elapsedMs = elapsed;
             if (done > 0) {
@@ -6570,6 +6592,9 @@ var ReelService = class {
             job.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
           }
         });
+        if (renderRes.renderer && !job.renderer) {
+          job.renderer = renderRes.renderer;
+        }
         if (abort.signal.aborted || renderRes.stage === "cancelled") {
           job.status = "cancelled";
           job.error = "export cancelled";
@@ -7209,7 +7234,12 @@ function buildToolDefs(service, ctx, visionProviders, maxVisualPerTurn) {
             enum: ["director", "auto"],
             description: 'Camera mode: "director" (default when shots exist) or "auto".'
           },
-          crf: { type: "integer", description: "H.264 CRF quality (14..32, lower=sharper, default 18)." }
+          crf: { type: "integer", description: "H.264 CRF quality (14..32, lower=sharper, default 18)." },
+          renderDevice: {
+            type: "string",
+            enum: ["cpu", "gpu", "auto"],
+            description: 'Blender render device: "cpu" (default, GPU-safe when local LLMs use VRAM), "gpu" (hardware GPU, 20-50x faster for 720p/1080p/cinema when VRAM is free, e.g. with remote models), or "auto" (inherit host env).'
+          }
         }
       },
       output: {
@@ -7226,6 +7256,7 @@ function buildToolDefs(service, ctx, visionProviders, maxVisualPerTurn) {
         }
         const preset = args.preset === "360p" || args.preset === "480p" || args.preset === "1080p" || args.preset === "square" ? args.preset : "720p";
         const quality = args.quality === "draft" || args.quality === "cinema" ? args.quality : "standard";
+        const renderDevice = args.renderDevice === "cpu" || args.renderDevice === "gpu" || args.renderDevice === "auto" ? args.renderDevice : void 0;
         return service.startExport({
           scene: strOpt(args.scene),
           reel: strOpt(args.reel),
@@ -7233,7 +7264,8 @@ function buildToolDefs(service, ctx, visionProviders, maxVisualPerTurn) {
           quality,
           fps: numOpt(args.fps),
           camera: cameraOpt(args.camera),
-          crf: numOpt(args.crf)
+          crf: numOpt(args.crf),
+          renderDevice
         });
       })
     }
@@ -7249,7 +7281,10 @@ function apply(ctx, rawConfig) {
     ...typeof rawConfig?.ffmpegBin === "string" && rawConfig.ffmpegBin.trim() ? { ffmpegBin: rawConfig.ffmpegBin.trim() } : {},
     ...rawConfig?.videoEncoder && typeof rawConfig.videoEncoder === "object" ? { videoEncoder: rawConfig.videoEncoder } : {},
     ...typeof rawConfig?.renderScriptPath === "string" && rawConfig.renderScriptPath.trim() ? { renderScriptPath: rawConfig.renderScriptPath.trim() } : {},
-    renderDevice: rawConfig?.renderDevice === "auto" || process.env.REEL_RENDER_DEVICE === "auto" || process.env.SPRUE_RENDER_DEVICE === "auto" ? "auto" : "cpu",
+    renderDevice: (() => {
+      const raw = rawConfig?.renderDevice ?? process.env.REEL_RENDER_DEVICE ?? process.env.SPRUE_RENDER_DEVICE;
+      return raw === "gpu" || raw === "auto" ? raw : "cpu";
+    })(),
     ...rawConfig?.pilot && typeof rawConfig.pilot === "object" ? { pilot: rawConfig.pilot } : {},
     ...typeof rawConfig?.renderFramesFn === "function" ? { renderFramesFn: rawConfig.renderFramesFn } : {},
     ...typeof rawConfig?.fetchImpl === "function" ? { fetchImpl: rawConfig.fetchImpl } : {}
@@ -7595,8 +7630,9 @@ function apply(ctx, rawConfig) {
           handler: async (req, res) => {
             try {
               const body = await readJsonBody(req);
-              const preset = body.preset === "1080p" || body.preset === "square" ? body.preset : "720p";
+              const preset = body.preset === "360p" || body.preset === "480p" || body.preset === "1080p" || body.preset === "square" ? body.preset : "720p";
               const quality = body.quality === "draft" || body.quality === "cinema" ? body.quality : "standard";
+              const renderDevice = body.renderDevice === "cpu" || body.renderDevice === "gpu" || body.renderDevice === "auto" ? body.renderDevice : void 0;
               const out = await service.startExport({
                 scene: strOpt(body.scene),
                 reel: strOpt(body.reel),
@@ -7606,7 +7642,8 @@ function apply(ctx, rawConfig) {
                 height: numOpt(body.height),
                 fps: numOpt(body.fps),
                 camera: cameraOpt(body.camera),
-                crf: numOpt(body.crf)
+                crf: numOpt(body.crf),
+                renderDevice
               });
               sendJson(res, out.ok ? 202 : 400, out);
             } catch (err) {
@@ -7732,8 +7769,10 @@ function apply(ctx, rawConfig) {
   );
 }
 export {
+  BLENDER_CPU_SAFE_ENV,
   ReelService,
   apply,
+  buildBlenderSpawnEnv,
   createFfmpegEncoder,
   encodeFrameSequence,
   inject,

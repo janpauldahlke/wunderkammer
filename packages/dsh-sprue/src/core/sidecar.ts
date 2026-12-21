@@ -27,7 +27,7 @@ export const BLENDER_CPU_SAFE_ENV: Readonly<Record<string, string>> = Object.fre
   __GLX_VENDOR_LIBRARY_NAME: 'mesa',
 })
 
-export type RenderDeviceMode = 'cpu' | 'auto'
+export type RenderDeviceMode = 'cpu' | 'gpu' | 'auto'
 
 export interface SidecarConfig {
   /** Absolute path to the sidecar venv python (e.g. .../sidecar/venv/bin/python). */

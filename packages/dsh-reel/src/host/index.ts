@@ -18,12 +18,13 @@ import {
   type ReelCue,
   type ReelExportPreset,
   type ReelExportQuality,
+  type ReelRenderDevice,
   type ReelShot,
   type ReelSpec,
 } from '../core/index.ts'
 import { ReelService, type KitboxPeerLike, type ReelServiceConfig, type SpruePeerLike } from './service.ts'
 
-export { ReelService } from './service.ts'
+export { BLENDER_CPU_SAFE_ENV, buildBlenderSpawnEnv, ReelService } from './service.ts'
 export { createFfmpegEncoder, encodeFrameSequence, probeFfmpeg, resolveFfmpegBin } from './ffmpeg.ts'
 export type { EncodeFramesInput, EncodeFramesResult, FfmpegHealth, VideoEncoder } from './ffmpeg.ts'
 export type { ExportReelInput, KitboxPeerLike, ReelRenderFn, ReelRenderReceipt, ReelServiceConfig, SpruePeerLike } from './service.ts'
@@ -629,6 +630,12 @@ function buildToolDefs(
             description: 'Camera mode: "director" (default when shots exist) or "auto".',
           },
           crf: { type: 'integer', description: 'H.264 CRF quality (14..32, lower=sharper, default 18).' },
+          renderDevice: {
+            type: 'string',
+            enum: ['cpu', 'gpu', 'auto'],
+            description:
+              'Blender render device: "cpu" (default, GPU-safe when local LLMs use VRAM), "gpu" (hardware GPU, 20-50x faster for 720p/1080p/cinema when VRAM is free, e.g. with remote models), or "auto" (inherit host env).',
+          },
         },
       },
       output: {
@@ -650,6 +657,10 @@ function buildToolDefs(
               : '720p'
           const quality: ReelExportQuality =
             args.quality === 'draft' || args.quality === 'cinema' ? (args.quality as ReelExportQuality) : 'standard'
+          const renderDevice: ReelRenderDevice | undefined =
+            args.renderDevice === 'cpu' || args.renderDevice === 'gpu' || args.renderDevice === 'auto'
+              ? (args.renderDevice as ReelRenderDevice)
+              : undefined
           return service.startExport({
             scene: strOpt(args.scene),
             reel: strOpt(args.reel),
@@ -658,6 +669,7 @@ function buildToolDefs(
             fps: numOpt(args.fps),
             camera: cameraOpt(args.camera),
             crf: numOpt(args.crf),
+            renderDevice,
           })
         }),
     },
@@ -684,10 +696,10 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
     ...(typeof rawConfig?.renderScriptPath === 'string' && rawConfig.renderScriptPath.trim()
       ? { renderScriptPath: rawConfig.renderScriptPath.trim() }
       : {}),
-    renderDevice:
-      rawConfig?.renderDevice === 'auto' || process.env.REEL_RENDER_DEVICE === 'auto' || process.env.SPRUE_RENDER_DEVICE === 'auto'
-        ? 'auto'
-        : 'cpu',
+    renderDevice: (() => {
+      const raw = rawConfig?.renderDevice ?? process.env.REEL_RENDER_DEVICE ?? process.env.SPRUE_RENDER_DEVICE
+      return raw === 'gpu' || raw === 'auto' ? raw : 'cpu'
+    })(),
     ...(rawConfig?.pilot && typeof rawConfig.pilot === 'object'
       ? { pilot: rawConfig.pilot as ReelServiceConfig['pilot'] }
       : {}),
@@ -1067,10 +1079,19 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
           handler: async (req, res) => {
             try {
               const body = await readJsonBody(req)
-              const preset =
-                body.preset === '1080p' || body.preset === 'square' ? (body.preset as ReelExportPreset) : '720p'
+              const preset: ReelExportPreset =
+                body.preset === '360p' ||
+                body.preset === '480p' ||
+                body.preset === '1080p' ||
+                body.preset === 'square'
+                  ? (body.preset as ReelExportPreset)
+                  : '720p'
               const quality: ReelExportQuality =
                 body.quality === 'draft' || body.quality === 'cinema' ? (body.quality as ReelExportQuality) : 'standard'
+              const renderDevice: ReelRenderDevice | undefined =
+                body.renderDevice === 'cpu' || body.renderDevice === 'gpu' || body.renderDevice === 'auto'
+                  ? (body.renderDevice as ReelRenderDevice)
+                  : undefined
               const out = await service.startExport({
                 scene: strOpt(body.scene),
                 reel: strOpt(body.reel),
@@ -1081,6 +1102,7 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
                 fps: numOpt(body.fps),
                 camera: cameraOpt(body.camera),
                 crf: numOpt(body.crf),
+                renderDevice,
               })
               sendJson(res, out.ok ? 202 : 400, out)
             } catch (err) {

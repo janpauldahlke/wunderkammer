@@ -41312,7 +41312,14 @@ void main() {
           <button id="wk-bg-upload" title="Upload 360\xB0 equirectangular panorama (.png/.jpg/.webp/.hdr)" style="padding:3px 7px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">\u{1F5BC} 360\xB0</button>
           <button id="wk-check" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">Check</button>
           <button id="wk-rec" title="Instant 1\xD7 real-time GPU WebGL recording (.webm)" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">\u26A1 Rec</button>
-          <button id="wk-export" title="Export Director Cut MP4 (720p fast Blender EEVEE + Skydome + FFmpeg)" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">\u{1F3AC} MP4</button>
+          <button id="wk-export-dev" title="Toggle CPU (GPU-safe) vs hardware GPU export rendering" style="padding:3px 7px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">CPU</button>
+          <select id="wk-export-prof" title="MP4 export resolution & Blender EEVEE quality" style="background:#14171c;color:#e8e2d5;border:1px solid #343946;border-radius:4px;padding:3px 6px;font-size:11px;cursor:pointer;">
+            <option value="480p-draft">480p Draft</option>
+            <option value="720p-standard" selected>720p Std</option>
+            <option value="1080p-standard">1080p Std</option>
+            <option value="1080p-cinema">1080p Cinema</option>
+          </select>
+          <button id="wk-export" title="Export Director Cut MP4 (Blender EEVEE + Skydome + FFmpeg)" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">\u{1F3AC} MP4</button>
           <a id="wk-export-dl" style="display:none;padding:3px 8px;border-radius:4px;border:1px solid #d4a14c;background:rgba(212,161,76,0.2);color:#d4a14c;text-decoration:none;font-size:11px;font-weight:600;">\u2B07 MP4</a>
           <button id="wk-reset" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">Reset</button>
         </div>
@@ -41359,6 +41366,8 @@ void main() {
     const bgUploadBtn = document.getElementById("wk-bg-upload");
     const checkBtn = document.getElementById("wk-check");
     const recBtn = document.getElementById("wk-rec");
+    const exportDevBtn = document.getElementById("wk-export-dev");
+    const exportProfSel = document.getElementById("wk-export-prof");
     const exportBtn = document.getElementById("wk-export");
     const exportDlLink = document.getElementById("wk-export-dl");
     const resetBtn = document.getElementById("wk-reset");
@@ -41814,13 +41823,51 @@ void main() {
         recBtn.style.color = "#e8e2d5";
       }
     };
+    let exportDevice = "cpu";
+    try {
+      const savedDev = globalThis.localStorage?.getItem("wunderkammer.reel.player.exportDevice");
+      if (savedDev === "gpu") exportDevice = "gpu";
+      const savedProf = globalThis.localStorage?.getItem("wunderkammer.reel.player.exportProfile");
+      if (savedProf && ["480p-draft", "720p-standard", "1080p-standard", "1080p-cinema"].includes(savedProf)) {
+        exportProfSel.value = savedProf;
+      }
+    } catch {
+    }
+    const paintExportDevice = () => {
+      exportDevBtn.textContent = exportDevice === "gpu" ? "\u26A1 GPU" : "CPU";
+      exportDevBtn.style.borderColor = exportDevice === "gpu" ? "#d4a14c" : "#343946";
+      exportDevBtn.style.background = exportDevice === "gpu" ? "rgba(212,161,76,0.2)" : "transparent";
+      exportDevBtn.style.color = exportDevice === "gpu" ? "#d4a14c" : "#e8e2d5";
+      exportDevBtn.title = exportDevice === "gpu" ? "GPU hardware render ON (20\u201350\xD7 faster; click to switch back to CPU GPU-safe)" : "CPU GPU-safe mode ON (click to enable fast hardware GPU rendering when VRAM is free)";
+    };
+    paintExportDevice();
+    exportDevBtn.onclick = () => {
+      exportDevice = exportDevice === "gpu" ? "cpu" : "gpu";
+      if (exportDevice === "gpu" && exportProfSel.value === "480p-draft") {
+        exportProfSel.value = "1080p-cinema";
+      } else if (exportDevice === "cpu" && exportProfSel.value === "1080p-cinema") {
+        exportProfSel.value = "480p-draft";
+      }
+      try {
+        globalThis.localStorage?.setItem("wunderkammer.reel.player.exportDevice", exportDevice);
+        globalThis.localStorage?.setItem("wunderkammer.reel.player.exportProfile", exportProfSel.value);
+      } catch {
+      }
+      paintExportDevice();
+    };
+    exportProfSel.onchange = () => {
+      try {
+        globalThis.localStorage?.setItem("wunderkammer.reel.player.exportProfile", exportProfSel.value);
+      } catch {
+      }
+    };
     let activeExportJob = null;
     let exportPollTimer = 0;
     const paintExportControls = (job) => {
       activeExportJob = job;
       const running = Boolean(job && (job.status === "queued" || job.status === "rendering" || job.status === "encoding"));
       if (running && job) {
-        exportBtn.textContent = `\u23F3 ${job.progressPct}% \u2715`;
+        exportBtn.textContent = `\u23F3 ${job.progressPct}%${job.etaMs ? ` \xB7 ${Math.ceil(job.etaMs / 1e3)}s` : ""} \u2715`;
         exportBtn.style.borderColor = "#d4a14c";
         exportBtn.style.background = "rgba(212,161,76,0.2)";
         exportBtn.style.color = "#d4a14c";
@@ -41876,7 +41923,8 @@ void main() {
         return;
       }
       if (!lastPayload) return;
-      showToast("Starting Director Cut MP4 export (720p)\u2026");
+      const [preset, quality] = exportProfSel.value.split("-");
+      showToast(`Starting ${exportDevice.toUpperCase()} MP4 export (${preset} ${quality})\u2026`);
       try {
         const res = await fetch("/api/reel/export", {
           method: "POST",
@@ -41884,7 +41932,9 @@ void main() {
           body: JSON.stringify({
             scene: lastPayload.scene,
             reel: lastPayload.activeReel,
-            preset: "720p",
+            preset,
+            quality,
+            renderDevice: exportDevice,
             camera: "director"
           })
         });

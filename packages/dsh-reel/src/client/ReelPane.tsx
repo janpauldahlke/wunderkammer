@@ -16,6 +16,8 @@ import {
   type ReelBackgroundSpec,
   type ReelCheckReport,
   type ReelExportJob,
+  type ReelExportPreset,
+  type ReelExportQuality,
   type ReelSpec,
   type ReelStatePayload,
 } from '../shared/types.ts'
@@ -201,10 +203,26 @@ const s: Record<string, React.CSSProperties> = {
 
 const REEL_UI_PREFS_KEY = 'wunderkammer.reel.ui.v1'
 
+type ExportProfileId = '480p-draft' | '720p-standard' | '1080p-standard' | '1080p-cinema'
+
+const EXPORT_PROFILES: ReadonlyArray<{
+  id: ExportProfileId
+  label: string
+  preset: ReelExportPreset
+  quality: ReelExportQuality
+}> = [
+  { id: '480p-draft', label: '480p Draft', preset: '480p', quality: 'draft' },
+  { id: '720p-standard', label: '720p Std', preset: '720p', quality: 'standard' },
+  { id: '1080p-standard', label: '1080p Std', preset: '1080p', quality: 'standard' },
+  { id: '1080p-cinema', label: '1080p Cinema', preset: '1080p', quality: 'cinema' },
+]
+
 interface ReelUiPrefs {
   cameraMode?: CameraMode
   drawerOpen?: boolean
   speedIdx?: number
+  exportDevice?: 'cpu' | 'gpu'
+  exportProfile?: ExportProfileId
 }
 
 function loadReelUiPrefs(): ReelUiPrefs {
@@ -253,13 +271,20 @@ export function ReelPane(): React.JSX.Element {
   const [drawerOpen, setDrawerOpen] = React.useState(Boolean(initialPrefsRef.current.drawerOpen))
   const [checkReport, setCheckReport] = React.useState<ReelCheckReport | null>(null)
   const [exportJob, setExportJob] = React.useState<ReelExportJob | null>(null)
+  const [exportDevice, setExportDevice] = React.useState<'cpu' | 'gpu'>(
+    initialPrefsRef.current.exportDevice === 'gpu' ? 'gpu' : 'cpu',
+  )
+  const [exportProfile, setExportProfile] = React.useState<ExportProfileId>(() => {
+    const saved = initialPrefsRef.current?.exportProfile
+    return EXPORT_PROFILES.some((p) => p.id === saved) ? saved! : '480p-draft'
+  })
   const [liveRecPct, setLiveRecPct] = React.useState<number | null>(null)
   const bgUploadInputRef = React.useRef<HTMLInputElement | null>(null)
   const [statusMsg, setStatusMsg] = React.useState<string>('')
 
   React.useEffect(() => {
-    saveReelUiPrefs({ cameraMode, drawerOpen, speedIdx })
-  }, [cameraMode, drawerOpen, speedIdx])
+    saveReelUiPrefs({ cameraMode, drawerOpen, speedIdx, exportDevice, exportProfile })
+  }, [cameraMode, drawerOpen, speedIdx, exportDevice, exportProfile])
 
   // Mount Three.js ReelStage once
   React.useEffect(() => {
@@ -432,7 +457,9 @@ export function ReelPane(): React.JSX.Element {
 
   const startDirectorExport = async () => {
     if (!state) return
-    setStatusMsg('Starting GPU-safe CPU MP4 export (480p draft)…')
+    const prof = EXPORT_PROFILES.find((p) => p.id === exportProfile) ?? EXPORT_PROFILES[0]!
+    const devLabel = exportDevice === 'gpu' ? 'GPU' : 'CPU'
+    setStatusMsg(`Starting ${devLabel} MP4 export (${prof.label})…`)
     try {
       const res = await fetch('/api/reel/export', {
         method: 'POST',
@@ -440,8 +467,9 @@ export function ReelPane(): React.JSX.Element {
         body: JSON.stringify({
           scene: state.scene,
           reel: state.activeReel,
-          preset: '480p',
-          quality: 'draft',
+          preset: prof.preset,
+          quality: prof.quality,
+          renderDevice: exportDevice,
           camera: 'director',
         }),
       })
@@ -450,7 +478,7 @@ export function ReelPane(): React.JSX.Element {
       if (!data.ok) {
         setStatusMsg(data.error ?? 'Export failed to start')
       } else {
-        setStatusMsg(`Exporting ${data.job?.totalFrames ?? 0} frames (480p · CPU)…`)
+        setStatusMsg(`Exporting ${data.job?.totalFrames ?? 0} frames (${prof.label} · ${devLabel})…`)
       }
     } catch {
       setStatusMsg('Export request failed')
@@ -796,12 +824,44 @@ export function ReelPane(): React.JSX.Element {
           >
             {liveRecPct !== null ? `⏺ ${liveRecPct}% ✕` : '⚡ Rec'}
           </button>
+          <button
+            type="button"
+            style={exportDevice === 'gpu' ? s.btnActive : s.btn}
+            onClick={() => {
+              const next: 'cpu' | 'gpu' = exportDevice === 'gpu' ? 'cpu' : 'gpu'
+              setExportDevice(next)
+              if (next === 'gpu' && exportProfile === '480p-draft') {
+                setExportProfile('1080p-cinema')
+              } else if (next === 'cpu' && exportProfile === '1080p-cinema') {
+                setExportProfile('480p-draft')
+              }
+            }}
+            title={
+              exportDevice === 'gpu'
+                ? 'GPU hardware render ON (20–50× faster; disable if a local LLM needs VRAM)'
+                : 'CPU GPU-safe mode ON (click to enable fast hardware GPU rendering when VRAM is free)'
+            }
+          >
+            {exportDevice === 'gpu' ? '⚡ GPU' : 'CPU'}
+          </button>
+          <select
+            style={s.select}
+            value={exportProfile}
+            onChange={(e) => setExportProfile(e.target.value as ExportProfileId)}
+            title="MP4 export resolution & Blender EEVEE quality"
+          >
+            {EXPORT_PROFILES.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.label}
+              </option>
+            ))}
+          </select>
           {exportJob && (exportJob.status === 'queued' || exportJob.status === 'rendering' || exportJob.status === 'encoding') ? (
             <button
               type="button"
               style={s.btnActive}
               onClick={() => void cancelDirectorExport()}
-              title={`Click to cancel (${exportJob.framesRendered}/${exportJob.totalFrames}f${exportJob.renderFps ? ` · ${exportJob.renderFps} fps` : ''}${exportJob.etaMs ? ` · ETA ${Math.ceil(exportJob.etaMs / 1000)}s` : ''})`}
+              title={`Click to cancel (${exportJob.framesRendered}/${exportJob.totalFrames}f · ${(exportJob.renderDevice ?? 'cpu').toUpperCase()}${exportJob.renderer ? ` · ${exportJob.renderer}` : ''}${exportJob.renderFps ? ` · ${exportJob.renderFps} fps` : ''}${exportJob.etaMs ? ` · ETA ${Math.ceil(exportJob.etaMs / 1000)}s` : ''})`}
             >
               ⏳ {exportJob.progressPct}%{exportJob.etaMs ? ` · ${Math.ceil(exportJob.etaMs / 1000)}s` : ''} ✕
             </button>
@@ -810,7 +870,7 @@ export function ReelPane(): React.JSX.Element {
               type="button"
               style={s.btn}
               onClick={() => void startDirectorExport()}
-              title="Export fast CPU-only Director Cut MP4 (480p draft · GPU-safe · Firefox-compatible)"
+              title={`Export Director Cut MP4 (${EXPORT_PROFILES.find((p) => p.id === exportProfile)?.label ?? '480p Draft'} · ${exportDevice.toUpperCase()})`}
             >
               🎬 MP4
             </button>

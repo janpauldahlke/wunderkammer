@@ -661,6 +661,8 @@ export type ReelExportPreset = '360p' | '480p' | '720p' | '1080p' | 'square'
 
 export type ReelExportQuality = 'draft' | 'standard' | 'cinema'
 
+export type ReelRenderDevice = 'cpu' | 'gpu' | 'auto'
+
 export type ReelExportStatus = 'queued' | 'rendering' | 'encoding' | 'done' | 'error' | 'cancelled'
 
 export interface ReelExportJob {
@@ -682,8 +684,10 @@ export interface ReelExportJob {
   renderFps?: number
   /** Estimated remaining wall time in milliseconds (null until first frame completes). */
   etaMs?: number | null
-  /** Active Blender render isolation mode ('cpu' protects local LLM GPUs). */
-  renderDevice?: 'cpu' | 'auto'
+  /** Active Blender render device mode ('cpu' protects local LLM GPUs; 'gpu' uses hardware GPU). */
+  renderDevice?: ReelRenderDevice
+  /** OpenGL/GPU renderer string reported by Blender (e.g. 'NVIDIA GeForce RTX 4080 SUPER' or 'llvmpipe'). */
+  renderer?: string | null
   createdAt: string
   updatedAt: string
   elapsedMs: number

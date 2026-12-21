@@ -39,6 +39,7 @@ import {
   type ReelPilotProviderConfig,
   type ReelPreviewLayout,
   type ReelPreviewReport,
+  type ReelRenderDevice,
   type ReelRenderPlan,
   type ReelSpec,
   type ReelStatePayload,
@@ -70,6 +71,7 @@ export interface ReelRenderReceipt {
   ok: boolean
   frames?: string[]
   contactSheet?: string | null
+  renderer?: string | null
   error?: string
   stage?: string
 }
@@ -86,6 +88,37 @@ export const BLENDER_CPU_SAFE_ENV: Readonly<Record<string, string>> = Object.fre
   __GLX_VENDOR_LIBRARY_NAME: 'mesa',
 })
 
+/**
+ * Build the child-process environment for headless Blender (`render-reel.py`).
+ * - `'cpu'`: injects software Mesa/llvmpipe isolation so local LLM GPUs stay untouched.
+ * - `'gpu'`: strips CPU-forcing vars and enables NVIDIA GLX/Prime offload when `/dev/nvidia0` is present
+ *   so Blender EEVEE uses the discrete GPU instead of falling back to an integrated CPU iGPU.
+ * - `'auto'`: inherits `baseEnv` unchanged.
+ */
+export function buildBlenderSpawnEnv(
+  renderDevice: ReelRenderDevice = 'cpu',
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  hasNvidiaDevice: boolean = existsSync('/dev/nvidia0'),
+): NodeJS.ProcessEnv {
+  if (renderDevice === 'cpu') {
+    return { ...baseEnv, ...BLENDER_CPU_SAFE_ENV }
+  }
+  if (renderDevice === 'gpu') {
+    const env: NodeJS.ProcessEnv = { ...baseEnv }
+    delete env.LIBGL_ALWAYS_SOFTWARE
+    delete env.GALLIUM_DRIVER
+    if (env.CUDA_VISIBLE_DEVICES === '') delete env.CUDA_VISIBLE_DEVICES
+    if (env.HIP_VISIBLE_DEVICES === '') delete env.HIP_VISIBLE_DEVICES
+    if (env.__GLX_VENDOR_LIBRARY_NAME === 'mesa') delete env.__GLX_VENDOR_LIBRARY_NAME
+    if (hasNvidiaDevice) {
+      env.__NV_PRIME_RENDER_OFFLOAD = '1'
+      env.__GLX_VENDOR_LIBRARY_NAME = 'nvidia'
+    }
+    return env
+  }
+  return { ...baseEnv }
+}
+
 export type ReelRenderFn = (args: {
   glbPath: string
   plan: ReelRenderPlan
@@ -93,9 +126,9 @@ export type ReelRenderFn = (args: {
   pythonBin: string
   scriptPath: string
   timeoutMs: number
-  renderDevice?: 'cpu' | 'auto'
+  renderDevice?: ReelRenderDevice
   signal?: AbortSignal
-  onProgress?: (done: number, total: number) => void
+  onProgress?: (done: number, total: number, renderer?: string | null) => void
 }) => Promise<ReelRenderReceipt>
 
 export interface ExportReelInput {
@@ -108,6 +141,8 @@ export interface ExportReelInput {
   fps?: number
   camera?: PreviewCameraOption
   crf?: number
+  /** Headless Blender render device: 'cpu' (default, GPU-safe), 'gpu' (hardware GPU, 20-50x faster), or 'auto'. */
+  renderDevice?: ReelRenderDevice
 }
 
 export interface ReelServiceConfig {
@@ -118,8 +153,8 @@ export interface ReelServiceConfig {
   pilot?: ReelPilotProviderConfig | null
   renderScriptPath?: string
   renderFramesFn?: ReelRenderFn
-  /** Headless Blender GPU isolation: 'cpu' (default, protects local LLM GPUs) or 'auto'. */
-  renderDevice?: 'cpu' | 'auto'
+  /** Headless Blender render device default: 'cpu' (protects local LLM GPUs), 'gpu', or 'auto'. */
+  renderDevice?: ReelRenderDevice
   fetchImpl?: typeof fetch
 }
 
@@ -161,9 +196,9 @@ async function runBlenderRenderScript(args: {
   pythonBin: string
   scriptPath: string
   timeoutMs: number
-  renderDevice?: 'cpu' | 'auto'
+  renderDevice?: ReelRenderDevice
   signal?: AbortSignal
-  onProgress?: (done: number, total: number) => void
+  onProgress?: (done: number, total: number, renderer?: string | null) => void
 }): Promise<ReelRenderReceipt> {
   if (args.signal?.aborted) {
     return { ok: false, stage: 'cancelled', error: 'render cancelled' }
@@ -187,8 +222,8 @@ async function runBlenderRenderScript(args: {
   const planPath = join(args.outDir, 'plan.json')
   await writeFile(planPath, JSON.stringify(args.plan), 'utf8')
 
-  const renderDevice = args.renderDevice ?? 'cpu'
-  const spawnEnv = renderDevice === 'cpu' ? { ...process.env, ...BLENDER_CPU_SAFE_ENV } : process.env
+  const renderDevice: ReelRenderDevice = args.renderDevice ?? 'cpu'
+  const spawnEnv = buildBlenderSpawnEnv(renderDevice, process.env)
 
   return new Promise<ReelRenderReceipt>((resolveReceipt) => {
     const child = nodeSpawn(
@@ -255,9 +290,9 @@ async function runBlenderRenderScript(args: {
           const t = line.trim()
           if (t.startsWith('{') && t.endsWith('}')) {
             try {
-              const p = JSON.parse(t) as { progress?: boolean; done?: number; total?: number }
+              const p = JSON.parse(t) as { progress?: boolean; done?: number; total?: number; renderer?: string }
               if (p.progress && typeof p.done === 'number' && typeof p.total === 'number') {
-                args.onProgress(p.done, p.total)
+                args.onProgress(p.done, p.total, typeof p.renderer === 'string' ? p.renderer : undefined)
               }
             } catch {
               /* ignore non-progress stderr */
@@ -1089,7 +1124,10 @@ export class ReelService {
     const outPath = join(exportsDir, filename)
     const tmpFramesDir = join(exportsDir, `.tmp-${id}`)
 
-    const renderDevice = this.cfg.renderDevice ?? 'cpu'
+    const renderDevice: ReelRenderDevice =
+      input.renderDevice === 'gpu' || input.renderDevice === 'cpu' || input.renderDevice === 'auto'
+        ? input.renderDevice
+        : (this.cfg.renderDevice ?? 'cpu')
     const job: ReelExportJob = {
       id,
       scene,
@@ -1108,6 +1146,7 @@ export class ReelService {
       renderFps: 0,
       etaMs: null,
       renderDevice,
+      renderer: null,
       createdAt: nowIso,
       updatedAt: nowIso,
       elapsedMs: 0,
@@ -1131,7 +1170,7 @@ export class ReelService {
       'export',
       scene,
       spec.name,
-      `exporting ${built.preset}/${built.quality} @ ${built.fps}fps (${job.totalFrames}f)`,
+      `exporting ${built.preset}/${built.quality} @ ${built.fps}fps (${renderDevice.toUpperCase()}, ${job.totalFrames}f)`,
     )
 
     // Run Blender frame render + FFmpeg H.264 mux asynchronously in the background
@@ -1152,9 +1191,10 @@ export class ReelService {
           timeoutMs,
           renderDevice,
           signal: abort.signal,
-          onProgress: (done, total) => {
+          onProgress: (done, total, renderer) => {
             const elapsed = Math.max(1, Date.now() - startedAtMs)
             job.framesRendered = done
+            if (renderer && !job.renderer) job.renderer = renderer
             // Frame rendering = 0..85%, FFmpeg encode = 85..100%
             job.progressPct = Math.min(85, Math.round((done / Math.max(1, total)) * 85))
             job.elapsedMs = elapsed
@@ -1167,6 +1207,10 @@ export class ReelService {
             job.updatedAt = new Date().toISOString()
           },
         })
+
+        if (renderRes.renderer && !job.renderer) {
+          job.renderer = renderRes.renderer
+        }
 
         if (abort.signal.aborted || renderRes.stage === 'cancelled') {
           job.status = 'cancelled'
