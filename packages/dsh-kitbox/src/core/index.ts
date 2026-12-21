@@ -1,5 +1,6 @@
 export {
   KitboxStore,
+  extractPartStandaloneSource,
   extractTopLevelDefs,
   normalizeSlug,
   resolveEntryDef,

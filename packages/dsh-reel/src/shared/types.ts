@@ -20,6 +20,10 @@ export interface BboxMm {
 
 export type AxisName = 'X' | 'Y' | 'Z'
 
+export type SignedAxisName = AxisName | '+X' | '-X' | '+Y' | '-Y' | '+Z' | '-Z'
+
+export type AxisSpec = SignedAxisName | Vec3
+
 export type EaseKind = 'linear' | 'in' | 'out' | 'in_out'
 
 export type InterpKind = 'catmull' | 'smoothstep' | 'linear'
@@ -115,8 +119,8 @@ export interface ReelCue {
   muted?: boolean
   note?: string
 
-  // spin
-  axis?: AxisName
+  // spin / pose axis override (Sand3D z-up: 'X'|'Y'|'Z'|'+X'|'-Z' or unit [x,y,z])
+  axis?: AxisSpec
   rpm?: number
   deg?: number
   /** Optional angular speed in deg/s (alternative to rpm; degPerS = rpm * 6). */
@@ -351,10 +355,19 @@ export interface CastJoint {
   node: string
   /** Full hierarchical path of the joint's GLB node (e.g. 'woman/torso/sh_l'). */
   nodePath?: string
+  /** Direct parent GLB node path (null for top-level joint). */
+  parentPath?: string | null
   /** Optional semantic IK role from s3d.joint(..., role="arm_l.shoulder" | "leg_l.knee" | ...). */
   role?: string | null
   kind: string | null
+  /** Resolved axis in Sand3D z-up coordinates (unit vector or cardinal string). */
   axis: Vec3 | string | null
+  /** Normalized Sand3D z-up world-space rotation axis unit vector. */
+  axisVec?: Vec3
+  /** Human-readable axis summary in Sand3D z-up (e.g. "+Z" or "15.0° from +Z"). */
+  axisLabel?: string | null
+  /** Rest tilt angle (deg) of this joint node's frame from identity, when >= 0.5°. */
+  frameTiltDeg?: number
   range: [number, number] | null
   follows: string | null
   ratio: number | null
@@ -398,6 +411,15 @@ export interface CastActor {
   joints: string[]
 }
 
+export interface CastCueSummary {
+  id: string
+  verb: ReelCueVerb
+  target?: string
+  joint?: string
+  t?: [number, number] | number
+  summary: string
+}
+
 export interface CastSheet {
   scene: string
   totalBboxMm: BboxMm | null
@@ -406,8 +428,13 @@ export interface CastSheet {
   actors: CastActor[]
   lights: CastLight[]
   joints: CastJoint[]
+  /** Compact scannable nested joint tree lines (`joint (parent) @ pivot · axis · range`). */
+  jointTree?: string[]
   /** Explicit IK/contact anchors (e.g. grip_l/r, sole_l/r, s3d_anchor extras) when present. */
   anchors?: CastAnchor[]
+  /** Active reel summary & cues when requested via reel_cast(). */
+  activeReel?: string
+  cues?: CastCueSummary[]
 }
 
 export type LintSeverity = 'error' | 'warn'
@@ -423,6 +450,7 @@ export interface LintFinding {
     | 'framing'
     | 'missing_target'
     | 'timing'
+    | 'double_rotation'
   id: string
   tS: number
   message: string
@@ -454,6 +482,16 @@ export interface ReelPilotVerdict {
   notes?: string | null
 }
 
+export interface NativeImageRef {
+  attachmentId: string
+  mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
+  bytes: number
+  width: number
+  height: number
+  name?: string
+  originalDimensions?: { width: number; height: number }
+}
+
 export interface ReelPreviewReport {
   ok: boolean
   scene: string
@@ -461,13 +499,21 @@ export interface ReelPreviewReport {
   times: number[]
   /** 'browser_webgl' (zero disk writes, <400ms, 1:1 viewport parity) | 'blender' (fixed overwrite slots). */
   source?: 'browser_webgl' | 'blender'
-  /** True when VLM call was skipped by the 1-shot advisory budget on an unchanged reel. */
+  /** True when call was skipped by the 1-shot per-reel-state cap on an unchanged reel. */
   skipped?: boolean
   advisoryOnly?: boolean
+  /** True when a native 2x2 contact sheet image block was attached directly for the calling model. */
+  visualAttached?: boolean
+  /** Explains why native image attachment was withheld (e.g. blocked provider or text-only model). */
+  visionBlockedReason?: string | null
   diskBytesAdded?: number
   operatorGateHint?: string
   frames?: string[]
   contactSheet?: string | null
+  /** Internal durable attachment ref rendered as a native image block by tool output.render. */
+  image?: NativeImageRef
+  /** Transient base64 data URL produced by service.preview() before host attachment commit (stripped from tool JSON). */
+  imageDataUrl?: string | null
   pilot?: ReelPilotVerdict | null
   pilotError?: string | null
   usage?: unknown

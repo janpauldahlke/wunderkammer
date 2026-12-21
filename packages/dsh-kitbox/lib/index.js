@@ -209,6 +209,76 @@ function normalizeSlug(raw) {
   }
   return s;
 }
+function extractPartStandaloneSource(fullSource, partName) {
+  const lines = fullSource.split(/\r?\n/);
+  const blocks = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const defM = /^def\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?:->[^:]+)?:/.exec(line);
+    if (defM) {
+      const start = i;
+      i++;
+      while (i < lines.length) {
+        const cur = lines[i];
+        if (cur.trim() === "" || /^\s/.test(cur)) {
+          i++;
+        } else {
+          break;
+        }
+      }
+      blocks.push({ kind: "def", name: defM[1], text: lines.slice(start, i).join("\n").trimEnd() });
+    } else {
+      const start = i;
+      i++;
+      while (i < lines.length && !/^def\s+[A-Za-z_]\w*\s*\(/.test(lines[i])) {
+        i++;
+      }
+      const chunk = lines.slice(start, i).join("\n").trimEnd();
+      if (chunk.trim()) blocks.push({ kind: "preamble", text: chunk });
+    }
+  }
+  const defMap = /* @__PURE__ */ new Map();
+  const defOrder = [];
+  for (const b of blocks) {
+    if (b.kind === "def" && b.name) {
+      defMap.set(b.name, b.text);
+      defOrder.push(b.name);
+    }
+  }
+  const needle = partName.trim();
+  const exact = defOrder.find((d) => d === needle) ?? defOrder.find((d) => d.toLowerCase() === needle.toLowerCase()) ?? defOrder.find((d) => d.replace(/^_+/, "").toLowerCase() === needle.replace(/^_+/, "").toLowerCase());
+  if (!exact) {
+    throw new Error(`kitbox: def "${partName}" not found in active program (defined: ${defOrder.join(", ") || "(none)"})`);
+  }
+  const needed = /* @__PURE__ */ new Set([exact]);
+  const queue = [exact];
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    const body = defMap.get(cur) ?? "";
+    for (const candidate of defOrder) {
+      if (needed.has(candidate)) continue;
+      const re = new RegExp(`\\b${candidate.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
+      if (re.test(body)) {
+        needed.add(candidate);
+        queue.push(candidate);
+      }
+    }
+  }
+  const preamble = blocks.filter((b) => b.kind === "preamble").map((b) => b.text).join("\n\n");
+  const includedDefs = defOrder.filter((d) => needed.has(d));
+  const defsCode = includedDefs.map((d) => defMap.get(d)).join("\n\n");
+  const wrapper = needed.has("scene") ? "" : `
+def scene():
+    return ${exact}()
+`;
+  const parts = [preamble, wrapper.trim(), defsCode].filter(Boolean);
+  return {
+    source: parts.join("\n\n") + "\n",
+    defName: exact,
+    includedDefs
+  };
+}
 function isCallableZeroArg(rawParams) {
   const cleaned = rawParams.replace(/#[^\n]*/g, "").trim();
   if (!cleaned) return true;
@@ -584,12 +654,16 @@ function apply(ctx, rawConfig) {
     },
     {
       name: "kitbox_stash_current",
-      description: "[kitbox \xB7 vault] Stash the current active dsh-sprue single-object draft straight into the Kitbox vault by slug (captures program.py + measured bboxMm with zero manual copy-paste).",
+      description: "[kitbox \xB7 vault] Stash the current active dsh-sprue scene (or a single named `def` via `part`) straight into the Kitbox vault by slug \u2014 extracts imports/constants/helper defs, compile-checks standalone, and captures measured bboxMm with zero manual copy-paste.",
       parameters: {
         type: "object",
         additionalProperties: false,
         properties: {
-          slug: { type: "string", description: 'Asset slug to save under (e.g. "gift_sled", "cafe_chair").' },
+          slug: { type: "string", description: 'Asset slug to save under (e.g. "gift_sled", "cafe_chair", "hero_moth").' },
+          part: {
+            type: "string",
+            description: "Optional top-level def name to extract standalone from a multi-part scene (includes transitive helpers & constants)."
+          },
           tags: { type: "array", items: { type: "string" }, description: "Optional theme/zone tags." },
           notes: { type: "string", description: "Optional note." }
         },
@@ -611,15 +685,44 @@ function apply(ctx, rawConfig) {
           }
           return { ok: false, error: loaded?.error ?? "no active sprue program to stash" };
         }
-        const st = await spruePeer.state().catch(() => ({ totalBboxMm: null }));
+        const partName = typeof args.part === "string" && args.part.trim() ? args.part.trim() : null;
+        let sourceToSave = loaded.source;
+        let bboxMm = null;
+        let extractedDefs;
+        if (partName) {
+          const extracted = extractPartStandaloneSource(loaded.source, partName);
+          sourceToSave = extracted.source;
+          extractedDefs = extracted.includedDefs;
+          if (typeof spruePeer.compileCheck === "function") {
+            const check = await spruePeer.compileCheck(sourceToSave);
+            if (!check.ok) {
+              return {
+                ok: false,
+                stage: check.stage ?? "build",
+                error: `extracted def "${extracted.defName}" failed standalone compileCheck: ${check.error ?? "build error"}`,
+                ...check.line !== void 0 ? { line: check.line } : {},
+                ...check.def !== void 0 ? { def: check.def } : {}
+              };
+            }
+            bboxMm = check.totalBboxMm ?? null;
+          }
+        } else {
+          const st = await spruePeer.state().catch(() => ({ totalBboxMm: null }));
+          bboxMm = st?.totalBboxMm ?? null;
+        }
         const asset = await store.save({
           slug: String(args.slug ?? ""),
-          source: loaded.source,
-          bboxMm: st?.totalBboxMm ?? null,
+          source: sourceToSave,
+          bboxMm,
           ...Array.isArray(args.tags) ? { tags: args.tags.map(String) } : {},
           ...typeof args.notes === "string" ? { notes: args.notes } : {}
         });
-        return { ok: true, fromRev: loaded.rev ?? null, asset };
+        return {
+          ok: true,
+          fromRev: loaded.rev ?? null,
+          ...extractedDefs ? { extractedPart: partName, includedDefs: extractedDefs } : {},
+          asset
+        };
       })
     },
     {

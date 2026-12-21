@@ -505,6 +505,17 @@ export class ReelStage {
           pivot.restPos.z + offsetGltf[2]! / sz,
         )
         const qDelta = pose ? eulerSand3dDegToThreeQuat(pose.rotationDeg) : new THREE.Quaternion()
+        if (pose?.axisRotations && pose.axisRotations.length > 0) {
+          for (const ar of pose.axisRotations) {
+            if (ar.deg === 0) continue
+            const axGltf = sand3dToGltfVec3(ar.axis)
+            const v = new THREE.Vector3(axGltf[0], axGltf[1], axGltf[2])
+            if (v.lengthSq() > 1e-10) {
+              v.normalize()
+              qDelta.multiply(new THREE.Quaternion().setFromAxisAngle(v, (ar.deg * Math.PI) / 180))
+            }
+          }
+        }
         const q = pivot.restQuat.clone().multiply(qDelta)
         quatBuffers.get(path)!.push(q.x, q.y, q.z, q.w)
       }
@@ -748,13 +759,31 @@ export class ReelStage {
     const prevPixelRatio = this.renderer.getPixelRatio()
 
     const out: string[] = []
-    const dim = Math.max(256, Math.min(768, Math.trunc(plan.size ?? 512)))
+    const dim = Math.max(256, Math.min(512, Math.trunc(plan.size ?? 448)))
+    const framesToRender = plan.frames.slice(0, 4)
+    // Composite up to 4 timestamps into ONE 2x2 JPEG contact sheet for native vision (4x fewer tokens!)
+    const cols = framesToRender.length <= 1 ? 1 : 2
+    const rows = Math.ceil(framesToRender.length / cols)
+    const gap = framesToRender.length <= 1 ? 0 : 4
+    let sheetCanvas: HTMLCanvasElement | null = null
+    let sheetCtx: CanvasRenderingContext2D | null = null
+    if (typeof document !== 'undefined' && framesToRender.length > 1) {
+      sheetCanvas = document.createElement('canvas')
+      sheetCanvas.width = cols * dim + (cols - 1) * gap
+      sheetCanvas.height = rows * dim + (rows - 1) * gap
+      sheetCtx = sheetCanvas.getContext('2d')
+      if (sheetCtx) {
+        sheetCtx.fillStyle = '#14171c'
+        sheetCtx.fillRect(0, 0, sheetCanvas.width, sheetCanvas.height)
+      }
+    }
     try {
       this.playing = false
       this.renderer.setPixelRatio(1)
       this.renderer.setSize(dim, dim, false)
       this.camera.aspect = 1
-      for (const fr of plan.frames) {
+      for (let i = 0; i < framesToRender.length; i++) {
+        const fr = framesToRender[i]!
         if (this.mixer) this.mixer.setTime(fr.tS)
         this.applyDynamicFrame(fr.tS)
         const eye = sand3dToGltfVec3(fr.camera.eyeMm)
@@ -764,7 +793,26 @@ export class ReelStage {
         this.camera.position.set(eye[0], eye[1], eye[2])
         this.camera.lookAt(tgt[0], tgt[1], tgt[2])
         this.renderer.render(this.scene, this.camera)
-        out.push(this.renderer.domElement.toDataURL('image/jpeg', 0.84))
+        if (sheetCtx && sheetCanvas) {
+          const r = Math.floor(i / cols)
+          const c = i % cols
+          const x = c * (dim + gap)
+          const y = r * (dim + gap)
+          sheetCtx.drawImage(this.renderer.domElement, x, y, dim, dim)
+          // Subtle timestamp pill in top-left of each tile
+          const label = `t=${fr.tS.toFixed(1)}s`
+          sheetCtx.font = 'bold 14px ui-monospace, monospace'
+          const tw = sheetCtx.measureText(label).width
+          sheetCtx.fillStyle = 'rgba(20, 23, 28, 0.78)'
+          sheetCtx.fillRect(x + 8, y + 8, tw + 12, 22)
+          sheetCtx.fillStyle = '#e8e2d5'
+          sheetCtx.fillText(label, x + 14, y + 24)
+        } else {
+          out.push(this.renderer.domElement.toDataURL('image/jpeg', 0.84))
+        }
+      }
+      if (sheetCanvas && sheetCtx) {
+        out.push(sheetCanvas.toDataURL('image/jpeg', 0.82))
       }
     } finally {
       this.renderer.setPixelRatio(prevPixelRatio)

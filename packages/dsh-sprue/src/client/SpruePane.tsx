@@ -156,6 +156,35 @@ const inputStyle: React.CSSProperties = {
 
 const LAYOUT_RATIOS = [0.7, 0.5, 1.0] as const
 const LAYOUT_LABELS = ['70/30', '50/50', 'Full'] as const
+const SPRUE_UI_PREFS_KEY = 'wunderkammer.sprue.ui.v1'
+
+interface SprueUiPrefs {
+  layoutIdx?: number
+  infoTab?: InfoTab
+  wireframe?: boolean
+  lightMode?: ViewerLightingMode
+  shadows?: boolean
+  exposureEv?: number
+}
+
+function loadSprueUiPrefs(): SprueUiPrefs {
+  try {
+    const raw = globalThis.localStorage?.getItem(SPRUE_UI_PREFS_KEY)
+    if (!raw) return {}
+    const p = JSON.parse(raw) as SprueUiPrefs
+    return p && typeof p === 'object' ? p : {}
+  } catch {
+    return {}
+  }
+}
+
+function saveSprueUiPrefs(prefs: SprueUiPrefs): void {
+  try {
+    globalThis.localStorage?.setItem(SPRUE_UI_PREFS_KEY, JSON.stringify(prefs))
+  } catch {
+    /* ignore storage quota / private mode errors */
+  }
+}
 
 // ------------------------------------------------------- composer insert
 
@@ -208,22 +237,50 @@ export function SpruePane(): React.JSX.Element {
   const [kitboxAssets, setKitboxAssets] = useState<KitboxAsset[] | null>(null)
   const [kitboxFilter, setKitboxFilter] = useState('')
   const [wright, setWright] = useState<WrightState | null>(null)
-  const [infoTab, setInfoTab] = useState<InfoTab>('parts')
+  const initialPrefs = useRef<SprueUiPrefs | null>(null)
+  if (initialPrefs.current === null) initialPrefs.current = loadSprueUiPrefs()
+  const [infoTab, setInfoTab] = useState<InfoTab>(
+    initialPrefs.current.infoTab === 'parts' ||
+      initialPrefs.current.infoTab === 'history' ||
+      initialPrefs.current.infoTab === 'kitbox'
+      ? initialPrefs.current.infoTab
+      : 'parts',
+  )
   const [busy, setBusy] = useState<Busy>(null)
   const [status, setStatus] = useState<string>('')
   const [error, setError] = useState<string | null>(null)
   const [prompt, setPrompt] = useState('')
-  const [wireframe, setWireframe] = useState(false)
-  const [lightMode, setLightMode] = useState<ViewerLightingMode>('auto')
-  const [shadows, setShadows] = useState(true)
-  const [exposureEv, setExposureEv] = useState(0)
+  const [wireframe, setWireframe] = useState(Boolean(initialPrefs.current.wireframe))
+  const [lightMode, setLightMode] = useState<ViewerLightingMode>(
+    initialPrefs.current.lightMode === 'auto' ||
+      initialPrefs.current.lightMode === 'scene' ||
+      initialPrefs.current.lightMode === 'studio'
+      ? initialPrefs.current.lightMode
+      : 'auto',
+  )
+  const [shadows, setShadows] = useState(
+    typeof initialPrefs.current.shadows === 'boolean' ? initialPrefs.current.shadows : true,
+  )
+  const [exposureEv, setExposureEv] = useState(
+    typeof initialPrefs.current.exposureEv === 'number' && Number.isFinite(initialPrefs.current.exposureEv)
+      ? Math.max(-2, Math.min(2, initialPrefs.current.exposureEv))
+      : 0,
+  )
   // Mirror wireframe into a ref so refreshGlb/poll keep stable identities —
   // toggling wireframe must not tear down and restart the poll interval.
   const wireframeRef = useRef(wireframe)
   useEffect(() => {
     wireframeRef.current = wireframe
   }, [wireframe])
-  const [layoutIdx, setLayoutIdx] = useState(0)
+  const [layoutIdx, setLayoutIdx] = useState(() => {
+    const idx = initialPrefs.current?.layoutIdx
+    return typeof idx === 'number' && idx >= 0 && idx < LAYOUT_RATIOS.length ? idx : 0
+  })
+
+  // Persist editor UI settings across tab switches & reloads
+  useEffect(() => {
+    saveSprueUiPrefs({ layoutIdx, infoTab, wireframe, lightMode, shadows, exposureEv })
+  }, [layoutIdx, infoTab, wireframe, lightMode, shadows, exposureEv])
   // Local Selection Pill (no auto-spam into main DSH chat composer).
   // Users send a ref to chat explicitly via the [→ Chat] button, or edit the
   // selected part inline via Sprue's own prompt bar (M7 contextPart).
@@ -243,6 +300,9 @@ export function SpruePane(): React.JSX.Element {
       setSelected(ref ? { partName: pick.partName, ref } : null)
     })
     viewerRef.current = viewer
+    viewer.setLightingMode(lightMode)
+    viewer.setShadows(shadows)
+    viewer.setExposureEv(exposureEv)
     return () => {
       viewerRef.current = null
       viewer.dispose()
@@ -325,9 +385,30 @@ export function SpruePane(): React.JSX.Element {
     const onWake = () => {
       if (!document.hidden) void poll()
     }
+    const snapTimer = window.setInterval(async () => {
+      const viewer = viewerRef.current
+      if (!viewer || !lastSigRef.current || (typeof document !== 'undefined' && document.hidden)) return
+      try {
+        const res = await fetch('/api/sprue/snapshot/pending', { cache: 'no-store' })
+        if (!res.ok) return
+        const data = (await res.json()) as { pending?: { id: string; scene: string; size?: number } | null }
+        if (!data.pending || !lastSigRef.current.startsWith(`${data.pending.scene}:`)) return
+        const image = viewer.renderContactSheet(data.pending.size ?? 448)
+        if (image) {
+          await fetch('/api/sprue/snapshot/submit', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ id: data.pending.id, image }),
+          })
+        }
+      } catch {
+        /* non-fatal */
+      }
+    }, 600)
     document.addEventListener('visibilitychange', onWake)
     window.addEventListener('focus', onWake)
     return () => {
+      window.clearInterval(snapTimer)
       document.removeEventListener('visibilitychange', onWake)
       window.removeEventListener('focus', onWake)
     }

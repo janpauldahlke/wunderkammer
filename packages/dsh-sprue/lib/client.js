@@ -35899,6 +35899,85 @@ var SprueViewer = class _SprueViewer {
     });
     this.requestRender();
   }
+  /**
+   * Render a 2x2 canonical contact sheet (3/4 Front, 3/4 Back, Side, Top) directly
+   * from the live Three.js WebGL stage (<200 ms, 0 bytes on disk, WYSIWYG lighting)
+   * and restore camera/controls/viewport size cleanly afterward.
+   */
+  renderContactSheet(tileSize = 448) {
+    if (this.disposed || this.modelRoot.children.length === 0) return null;
+    const box = new Box3().setFromObject(this.modelRoot);
+    if (box.isEmpty()) return null;
+    const center = box.getCenter(new Vector3());
+    const size = box.getSize(new Vector3());
+    const maxDim = Math.max(size.x, size.y, size.z, 20);
+    const dist = maxDim * 1.95;
+    const dim = Math.max(256, Math.min(512, Math.trunc(tileSize)));
+    const gap = 4;
+    const views = [
+      { label: "3/4 Front", offset: [dist * 0.72, dist * 0.52, dist * 0.72] },
+      { label: "3/4 Back", offset: [-dist * 0.72, dist * 0.52, -dist * 0.72] },
+      { label: "Side", offset: [dist * 1.05, dist * 0.25, 0] },
+      { label: "Top", offset: [0, dist * 1.15, dist * 0.08] }
+    ];
+    const prevPos = this.camera.position.clone();
+    const prevQuat = this.camera.quaternion.clone();
+    const prevTarget = this.controls.target.clone();
+    const prevFov = this.camera.fov;
+    const prevAspect = this.camera.aspect;
+    const prevNear = this.camera.near;
+    const prevFar = this.camera.far;
+    const prevSize = new Vector2();
+    this.renderer.getSize(prevSize);
+    const prevPixelRatio = this.renderer.getPixelRatio();
+    if (typeof document === "undefined") return null;
+    const sheet = document.createElement("canvas");
+    sheet.width = dim * 2 + gap;
+    sheet.height = dim * 2 + gap;
+    const sctx = sheet.getContext("2d");
+    if (!sctx) return null;
+    sctx.fillStyle = "#14171c";
+    sctx.fillRect(0, 0, sheet.width, sheet.height);
+    try {
+      this.renderer.setPixelRatio(1);
+      this.renderer.setSize(dim, dim, false);
+      this.camera.aspect = 1;
+      this.camera.fov = 42;
+      this.camera.near = Math.max(0.2, maxDim * 2e-3);
+      this.camera.far = Math.max(2e4, maxDim * 30);
+      this.camera.updateProjectionMatrix();
+      for (let i = 0; i < views.length; i++) {
+        const v = views[i];
+        this.camera.position.set(center.x + v.offset[0], center.y + v.offset[1], center.z + v.offset[2]);
+        this.camera.lookAt(center);
+        this.renderer.render(this.scene, this.camera);
+        const r = Math.floor(i / 2);
+        const c = i % 2;
+        const x = c * (dim + gap);
+        const y = r * (dim + gap);
+        sctx.drawImage(this.renderer.domElement, x, y, dim, dim);
+        sctx.font = "bold 14px ui-monospace, monospace";
+        const tw = sctx.measureText(v.label).width;
+        sctx.fillStyle = "rgba(20, 23, 28, 0.78)";
+        sctx.fillRect(x + 8, y + 8, tw + 12, 22);
+        sctx.fillStyle = "#e8e2d5";
+        sctx.fillText(v.label, x + 14, y + 24);
+      }
+      return sheet.toDataURL("image/jpeg", 0.8);
+    } finally {
+      this.renderer.setPixelRatio(prevPixelRatio);
+      this.renderer.setSize(Math.max(1, prevSize.x), Math.max(1, prevSize.y), false);
+      this.camera.aspect = prevAspect;
+      this.camera.fov = prevFov;
+      this.camera.near = prevNear;
+      this.camera.far = prevFar;
+      this.camera.updateProjectionMatrix();
+      this.camera.position.copy(prevPos);
+      this.camera.quaternion.copy(prevQuat);
+      this.controls.target.copy(prevTarget);
+      this.renderer.render(this.scene, this.camera);
+    }
+  }
   // ----------------------------------------------------------------- dispose
   dispose() {
     if (this.disposed) return;
@@ -35970,6 +36049,23 @@ var inputStyle = {
 };
 var LAYOUT_RATIOS = [0.7, 0.5, 1];
 var LAYOUT_LABELS = ["70/30", "50/50", "Full"];
+var SPRUE_UI_PREFS_KEY = "wunderkammer.sprue.ui.v1";
+function loadSprueUiPrefs() {
+  try {
+    const raw = globalThis.localStorage?.getItem(SPRUE_UI_PREFS_KEY);
+    if (!raw) return {};
+    const p = JSON.parse(raw);
+    return p && typeof p === "object" ? p : {};
+  } catch {
+    return {};
+  }
+}
+function saveSprueUiPrefs(prefs) {
+  try {
+    globalThis.localStorage?.setItem(SPRUE_UI_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+  }
+}
 function insertComposerRefText(text) {
   if (typeof document !== "undefined") {
     const el = document.querySelector("[data-composer-input]");
@@ -36012,20 +36108,36 @@ function SpruePane() {
   const [kitboxAssets, setKitboxAssets] = (0, import_react.useState)(null);
   const [kitboxFilter, setKitboxFilter] = (0, import_react.useState)("");
   const [wright, setWright] = (0, import_react.useState)(null);
-  const [infoTab, setInfoTab] = (0, import_react.useState)("parts");
+  const initialPrefs = (0, import_react.useRef)(null);
+  if (initialPrefs.current === null) initialPrefs.current = loadSprueUiPrefs();
+  const [infoTab, setInfoTab] = (0, import_react.useState)(
+    initialPrefs.current.infoTab === "parts" || initialPrefs.current.infoTab === "history" || initialPrefs.current.infoTab === "kitbox" ? initialPrefs.current.infoTab : "parts"
+  );
   const [busy, setBusy] = (0, import_react.useState)(null);
   const [status, setStatus] = (0, import_react.useState)("");
   const [error2, setError] = (0, import_react.useState)(null);
   const [prompt, setPrompt] = (0, import_react.useState)("");
-  const [wireframe, setWireframe] = (0, import_react.useState)(false);
-  const [lightMode, setLightMode] = (0, import_react.useState)("auto");
-  const [shadows, setShadows] = (0, import_react.useState)(true);
-  const [exposureEv, setExposureEv] = (0, import_react.useState)(0);
+  const [wireframe, setWireframe] = (0, import_react.useState)(Boolean(initialPrefs.current.wireframe));
+  const [lightMode, setLightMode] = (0, import_react.useState)(
+    initialPrefs.current.lightMode === "auto" || initialPrefs.current.lightMode === "scene" || initialPrefs.current.lightMode === "studio" ? initialPrefs.current.lightMode : "auto"
+  );
+  const [shadows, setShadows] = (0, import_react.useState)(
+    typeof initialPrefs.current.shadows === "boolean" ? initialPrefs.current.shadows : true
+  );
+  const [exposureEv, setExposureEv] = (0, import_react.useState)(
+    typeof initialPrefs.current.exposureEv === "number" && Number.isFinite(initialPrefs.current.exposureEv) ? Math.max(-2, Math.min(2, initialPrefs.current.exposureEv)) : 0
+  );
   const wireframeRef = (0, import_react.useRef)(wireframe);
   (0, import_react.useEffect)(() => {
     wireframeRef.current = wireframe;
   }, [wireframe]);
-  const [layoutIdx, setLayoutIdx] = (0, import_react.useState)(0);
+  const [layoutIdx, setLayoutIdx] = (0, import_react.useState)(() => {
+    const idx = initialPrefs.current?.layoutIdx;
+    return typeof idx === "number" && idx >= 0 && idx < LAYOUT_RATIOS.length ? idx : 0;
+  });
+  (0, import_react.useEffect)(() => {
+    saveSprueUiPrefs({ layoutIdx, infoTab, wireframe, lightMode, shadows, exposureEv });
+  }, [layoutIdx, infoTab, wireframe, lightMode, shadows, exposureEv]);
   const [selected, setSelected] = (0, import_react.useState)(null);
   (0, import_react.useEffect)(() => {
     const el = canvasRef.current;
@@ -36039,6 +36151,9 @@ function SpruePane() {
       setSelected(ref ? { partName: pick.partName, ref } : null);
     });
     viewerRef.current = viewer;
+    viewer.setLightingMode(lightMode);
+    viewer.setShadows(shadows);
+    viewer.setExposureEv(exposureEv);
     return () => {
       viewerRef.current = null;
       viewer.dispose();
@@ -36106,9 +36221,29 @@ function SpruePane() {
     const onWake = () => {
       if (!document.hidden) void poll();
     };
+    const snapTimer = window.setInterval(async () => {
+      const viewer = viewerRef.current;
+      if (!viewer || !lastSigRef.current || typeof document !== "undefined" && document.hidden) return;
+      try {
+        const res = await fetch("/api/sprue/snapshot/pending", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!data.pending || !lastSigRef.current.startsWith(`${data.pending.scene}:`)) return;
+        const image = viewer.renderContactSheet(data.pending.size ?? 448);
+        if (image) {
+          await fetch("/api/sprue/snapshot/submit", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ id: data.pending.id, image })
+          });
+        }
+      } catch {
+      }
+    }, 600);
     document.addEventListener("visibilitychange", onWake);
     window.addEventListener("focus", onWake);
     return () => {
+      window.clearInterval(snapTimer);
       document.removeEventListener("visibilitychange", onWake);
       window.removeEventListener("focus", onWake);
     };

@@ -48,7 +48,10 @@ export interface GlbJoint {
   node: string
   role?: string | null
   kind: string | null
+  /** Resolved axis in Sand3D z-up coordinates (unit vector or cardinal string). */
   axis: [number, number, number] | string | null
+  /** Human-readable axis summary in Sand3D z-up (e.g. "+Z" or "15.0° from +Z"). */
+  axisLabel?: string | null
   range: [number, number] | null
   follows: string | null
   ratio: number | null
@@ -92,8 +95,14 @@ interface GltfJointExtra {
   axis?: number[] | string
   range?: number[]
   limits?: number[]
+  lower?: number
+  upper?: number
   follows?: string
   ratio?: number
+  mimic?: {
+    joint?: string
+    multiplier?: number
+  }
 }
 
 interface GltfAnchorExtra {
@@ -246,6 +255,44 @@ function gltfBoxToSand3dMm(box: Bbox): Bbox {
   }
 }
 
+function round4(v: number): number {
+  const r = Math.round(v * 10_000) / 10_000
+  return r === 0 ? 0 : r
+}
+
+/**
+ * Transform a node-local glTF y-up direction vector (e.g. extras.s3d_joint.axis)
+ * into a normalized world-space Sand3D z-up unit vector.
+ * Sand3D's exporter (`sand3d/urdf.py`) writes `axis` in node-local glTF y-up:
+ *   worldGltf = normalize(R_world * localAxisGltf)
+ *   worldSand3d = [worldGltf.x, -worldGltf.z, worldGltf.y]
+ */
+function gltfLocalAxisToSand3dWorld(world: Mat4, localAxis: [number, number, number]): [number, number, number] {
+  const [lx, ly, lz] = localAxis
+  const wx = world[0]! * lx + world[4]! * ly + world[8]! * lz
+  const wy = world[1]! * lx + world[5]! * ly + world[9]! * lz
+  const wz = world[2]! * lx + world[6]! * ly + world[10]! * lz
+  const len = Math.hypot(wx, wy, wz)
+  if (!Number.isFinite(len) || len < 1e-8) return [0, 0, 1]
+  return [round4(wx / len), round4(-wz / len), round4(wy / len)]
+}
+
+function formatAxisLabel(axis: [number, number, number] | string | null): string | null {
+  if (typeof axis === 'string') return axis.trim().toUpperCase() || null
+  if (!Array.isArray(axis) || axis.length < 3) return null
+  const [x, y, z] = axis
+  const ax = Math.abs(x)
+  const ay = Math.abs(y)
+  const az = Math.abs(z)
+  const best = ax >= ay && ax >= az ? 0 : ay >= ax && ay >= az ? 1 : 2
+  const dom = best === 0 ? x : best === 1 ? y : z
+  const name = best === 0 ? 'X' : best === 1 ? 'Y' : 'Z'
+  const sign = dom < 0 ? '-' : '+'
+  const absDom = Math.min(1, Math.abs(dom))
+  const tiltDeg = Math.round(((Math.acos(absDom) * 180) / Math.PI) * 10) / 10
+  return tiltDeg <= 0.2 ? `${sign}${name}` : `${tiltDeg}° from ${sign}${name}`
+}
+
 /**
  * Parse a GLB buffer and summarize named mesh parts with world-space
  * bounding boxes in millimetres. Throws on malformed input.
@@ -373,27 +420,47 @@ export function parseGlbSummary(input: Uint8Array | ArrayBuffer): GlbSummary {
       const nodeName = node.name || `node_${nodeIndex}`
       for (const j of rawJoints) {
         if (!j || typeof j !== 'object') continue
+        const kind = j.kind ?? j.type ?? null
         const r = j.range ?? j.limits
-        const range: [number, number] | null =
+        let range: [number, number] | null =
           Array.isArray(r) && r.length >= 2 && Number.isFinite(r[0]) && Number.isFinite(r[1])
             ? [nz(r[0]!), nz(r[1]!)]
             : null
+        if (range === null && typeof j.lower === 'number' && typeof j.upper === 'number' && Number.isFinite(j.lower) && Number.isFinite(j.upper)) {
+          // Sand3D urdf.py exports revolute lower/upper in SI radians and prismatic in metres
+          const scale = kind === 'prismatic' ? 1000 : 180 / Math.PI
+          range = [round4(j.lower * scale), round4(j.upper * scale)]
+        }
         const axis: [number, number, number] | string | null =
           typeof j.axis === 'string'
             ? j.axis
             : Array.isArray(j.axis) && j.axis.length >= 3
-              ? [nz(j.axis[0]!), nz(j.axis[1]!), nz(j.axis[2]!)]
+              ? gltfLocalAxisToSand3dWorld(world, [Number(j.axis[0]), Number(j.axis[1]), Number(j.axis[2])])
               : null
+        const axisLabel = formatAxisLabel(axis)
         const role = typeof j.role === 'string' && j.role.trim() ? j.role.trim() : null
+        const follows =
+          typeof j.follows === 'string'
+            ? j.follows
+            : typeof j.mimic?.joint === 'string'
+              ? j.mimic.joint
+              : null
+        const ratio =
+          typeof j.ratio === 'number' && Number.isFinite(j.ratio)
+            ? nz(j.ratio)
+            : typeof j.mimic?.multiplier === 'number' && Number.isFinite(j.mimic.multiplier)
+              ? nz(j.mimic.multiplier)
+              : null
         joints.push({
           name: typeof j.name === 'string' && j.name ? j.name : nodeName,
           node: nodeName,
           ...(role ? { role } : {}),
-          kind: j.kind ?? j.type ?? null,
+          kind,
           axis,
+          ...(axisLabel ? { axisLabel } : {}),
           range,
-          follows: typeof j.follows === 'string' ? j.follows : null,
-          ratio: typeof j.ratio === 'number' && Number.isFinite(j.ratio) ? nz(j.ratio) : null,
+          follows,
+          ratio,
           positionMm: posMm,
         })
       }

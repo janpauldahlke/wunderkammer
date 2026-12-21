@@ -5,7 +5,7 @@
  */
 import { spawn as nodeSpawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -383,20 +383,47 @@ export class ReelService {
     return { scene, hierarchy, stamp }
   }
 
-  async cast(explicitScene?: string, expand?: string): Promise<CastSheet> {
+  async cast(explicitScene?: string, expand?: string, explicitReel?: string, includeCues = true): Promise<CastSheet> {
     const loaded = await this.loadHierarchy(explicitScene)
-    if (!loaded) {
-      const scene = await this.resolveSceneName(explicitScene)
-      return {
-        scene,
-        totalBboxMm: null,
-        totalMeshCount: 0,
-        actors: [],
-        lights: [],
-        joints: [],
+    const scene = loaded?.scene ?? (await this.resolveSceneName(explicitScene))
+    const sheet: CastSheet = loaded
+      ? buildCastSheet(loaded.scene, loaded.hierarchy, expand)
+      : {
+          scene,
+          totalBboxMm: null,
+          totalMeshCount: 0,
+          actors: [],
+          lights: [],
+          joints: [],
+        }
+    if (includeCues) {
+      try {
+        const spec = await this.reels.load(this.sceneDir(scene), explicitReel)
+        sheet.activeReel = spec.name
+        sheet.cues = spec.cues.map((c) => {
+          const parts: string[] = [c.verb]
+          if (c.target) parts.push(`target=${c.target}`)
+          if (c.joint && c.joint !== c.target) parts.push(`joint=${c.joint}`)
+          if (c.axis !== undefined) parts.push(`axis=${Array.isArray(c.axis) ? `[${c.axis.join(',')}]` : c.axis}`)
+          if (Array.isArray(c.keys)) parts.push(`keys=${c.keys.length}`)
+          if (typeof c.rpm === 'number') parts.push(`rpm=${c.rpm}`)
+          if (typeof c.deg === 'number') parts.push(`deg=${c.deg}`)
+          if (c.wave) parts.push(`wave=${c.wave}`)
+          if (c.muted) parts.push('muted')
+          return {
+            id: c.id,
+            verb: c.verb,
+            ...(c.target ? { target: c.target } : {}),
+            ...(c.joint ? { joint: c.joint } : {}),
+            ...(c.t !== undefined ? { t: c.t } : {}),
+            summary: parts.join(' '),
+          }
+        })
+      } catch {
+        /* non-fatal if reel store is uninitialized */
       }
     }
-    return buildCastSheet(loaded.scene, loaded.hierarchy, expand)
+    return sheet
   }
 
   async direct(input: DirectPatchInput & { scene?: string }): Promise<{
@@ -527,25 +554,26 @@ export class ReelService {
     const times = plan.frames.map((f) => f.tS)
     const previewKey = `${scene}:${spec.name}:${spec.updatedAt ?? ''}:${loaded.stamp}:${times.join(',')}`
     const operatorGateHint =
-      'Advisory visual observation only — reel_check (10 ms) is the deterministic gate and the human operator watching the live 60 FPS stage is the visual gate. Do not loop on reel_preview; present the live stage and ask the operator for feedback.'
+      'reel_check (10 ms) is the deterministic gate; this 2x2 contact sheet gives 1-shot visual confirmation per reel mutation.'
 
-    // Soft 1-shot advisory budget on an unchanged reel (prevents 6–12x VLM loops)
-    if (input.pilot !== false && !input.force && this.lastPreviewedKey === previewKey) {
+    // Mechanical 1-shot-per-reel-state cap (prevents duplicate image loops without prompt nudging)
+    if (!input.force && this.lastPreviewedKey === previewKey) {
       return {
         ok: true,
         scene,
         reel: spec.name,
         times,
         skipped: true,
+        visualAttached: false,
         advisoryOnly: true,
         diskBytesAdded: 0,
         pilot: null,
         operatorGateHint:
-          'Skipped duplicate VLM preview on unchanged reel — present the live 60 FPS stage to the human operator for eyes-on feedback (or pass force: true if explicitly asked).',
+          'Already visually previewed this unchanged reel — mutate cues/camera or present the live stage to the operator (pass force: true only if explicitly asked).',
       }
     }
 
-    // Fast path: Live Browser WebGL 4-frame snapshot relay (<400ms, 1:1 visual parity, ZERO bytes written to disk!)
+    // Fast path: Live Browser WebGL 2x2 contact-sheet relay (<300ms, 1:1 visual parity, ZERO bytes written to disk!)
     const sourcePref = input.source ?? 'auto'
     const browserLive = Date.now() - this.browserHeartbeatAt < 6_000
     const canTryBrowser =
@@ -605,18 +633,32 @@ export class ReelService {
       frames = renderRes.frames ?? []
       contactSheet = renderRes.contactSheet ?? null
       sourceUsed = 'blender'
-      const imagePaths = frames.length > 0 ? frames : contactSheet ? [contactSheet] : []
-      for (const fp of imagePaths) {
+      // Prefer the stitched 2x2 contact sheet as the single image for native vision,
+      // then sweep temporary Blender stills immediately so previews never accumulate on disk.
+      const primaryPaths = contactSheet ? [contactSheet] : frames
+      for (const fp of primaryPaths) {
         const data = await readFile(fp)
-        diskBytesAdded += data.byteLength
         const mime = fp.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg'
         images.push(`data:${mime};base64,${data.toString('base64')}`)
       }
+      if (!this.cfg.renderFramesFn) {
+        const toClean = new Set<string>([...frames, ...(contactSheet ? [contactSheet] : [])])
+        for (const fp of toClean) {
+          await rm(fp, { force: true }).catch(() => {})
+        }
+        frames = []
+        contactSheet = null
+      }
+      diskBytesAdded = 0
     }
 
-    // Optionally feed rendered frames (or live browser JPEGs) to the configured VLM pilot
-    const wantPilot = input.pilot !== false
-    const pilotCfg = wantPilot ? this.effectivePilotConfig() : null
+    const imageDataUrl = images[0] ?? null
+    this.lastPreviewedKey = previewKey
+
+    // Legacy VLM pilot only runs when pilotProvider is explicitly configured (and pilot !== false).
+    // On native-vision deployments (no pilotProvider configured), zero external VLM calls occur!
+    const pilotCfg = input.pilot === false ? null : this.effectivePilotConfig()
+    const wantPilot = input.pilot === true || Boolean(pilotCfg)
     if (!wantPilot || !pilotCfg) {
       return {
         ok: true,
@@ -629,11 +671,12 @@ export class ReelService {
         operatorGateHint,
         frames,
         contactSheet,
+        imageDataUrl,
         pilot: null,
         ...(wantPilot && !pilotCfg
           ? {
               pilotError:
-                'pilotProvider not configured — set pilotProvider.baseUrl (or SPRUE_PILOT_BASE_URL) to enable VLM critique',
+                'pilotProvider not configured — native vision returns the contact sheet directly without an external VLM',
             }
           : {}),
       }
@@ -652,7 +695,6 @@ export class ReelService {
         },
         this.cfg.fetchImpl,
       )
-      this.lastPreviewedKey = previewKey
       return {
         ok: true,
         scene,
@@ -664,6 +706,7 @@ export class ReelService {
         operatorGateHint,
         frames,
         contactSheet,
+        imageDataUrl,
         pilot: verdictRes.verdict,
         usage: verdictRes.usage,
       }
@@ -679,6 +722,7 @@ export class ReelService {
         operatorGateHint,
         frames,
         contactSheet,
+        imageDataUrl,
         pilot: null,
         pilotError: err instanceof Error ? err.message : String(err),
       }

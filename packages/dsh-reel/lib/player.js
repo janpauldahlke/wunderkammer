@@ -1014,12 +1014,49 @@
     }
     return m;
   }
-  function makeLocalTransformMatrix(pivot, rotDeg, offset) {
-    const hasRot = rotDeg[0] !== 0 || rotDeg[1] !== 0 || rotDeg[2] !== 0;
+  function matRotateAxisAngleDeg(axis, deg) {
+    if (deg === 0) return matIdentity();
+    const len = Math.hypot(axis[0], axis[1], axis[2]);
+    if (!Number.isFinite(len) || len < 1e-8) return matIdentity();
+    const ux = axis[0] / len;
+    const uy = axis[1] / len;
+    const uz = axis[2] / len;
+    const rad = deg * Math.PI / 180;
+    const c = Math.cos(rad);
+    const s = Math.sin(rad);
+    const t = 1 - c;
+    return [
+      nz(t * ux * ux + c),
+      nz(t * ux * uy + s * uz),
+      nz(t * ux * uz - s * uy),
+      0,
+      nz(t * ux * uy - s * uz),
+      nz(t * uy * uy + c),
+      nz(t * uy * uz + s * ux),
+      0,
+      nz(t * ux * uz + s * uy),
+      nz(t * uy * uz - s * ux),
+      nz(t * uz * uz + c),
+      0,
+      0,
+      0,
+      0,
+      1
+    ];
+  }
+  function makeLocalTransformMatrix(pivot, rotDeg, offset, axisRotations) {
+    const hasEuler = rotDeg[0] !== 0 || rotDeg[1] !== 0 || rotDeg[2] !== 0;
+    const hasAxis = Boolean(axisRotations && axisRotations.some((r2) => r2.deg !== 0));
+    const hasRot = hasEuler || hasAxis;
     const hasOff = offset[0] !== 0 || offset[1] !== 0 || offset[2] !== 0;
     if (!hasRot && !hasOff) return matIdentity();
     if (!hasRot) return matTranslate(offset[0], offset[1], offset[2]);
-    const r = matRotateEulerDeg(rotDeg);
+    let r = hasEuler ? matRotateEulerDeg(rotDeg) : matIdentity();
+    if (hasAxis && axisRotations) {
+      for (const ar of axisRotations) {
+        if (ar.deg !== 0) r = matMul(r, matRotateAxisAngleDeg(ar.axis, ar.deg));
+      }
+    }
     const tp = matTranslate(offset[0] + pivot[0], offset[1] + pivot[1], offset[2] + pivot[2]);
     const tm = matTranslate(-pivot[0], -pivot[1], -pivot[2]);
     return matMul(matMul(tp, r), tm);
@@ -1294,27 +1331,35 @@
     }
     return nz(offsetDeg + ampDeg * s * env);
   }
-  function resolveJointAxis(jointMeta, explicitAxis) {
-    if (explicitAxis === "X") return { idx: 0, sign: 1 };
-    if (explicitAxis === "Y") return { idx: 1, sign: 1 };
-    if (explicitAxis === "Z") return { idx: 2, sign: 1 };
-    const ax = jointMeta?.axis;
-    if (typeof ax === "string") {
-      const clean = ax.trim().toUpperCase();
+  function resolveAxisSpecToVec(spec) {
+    if (typeof spec === "string") {
+      const clean = spec.trim().toUpperCase();
       const sign = clean.startsWith("-") ? -1 : 1;
       const ch = clean.replace(/^[+-]/, "");
-      if (ch === "X") return { idx: 0, sign };
-      if (ch === "Y") return { idx: 1, sign };
-      if (ch === "Z") return { idx: 2, sign };
-    } else if (Array.isArray(ax) && ax.length >= 3) {
-      const abs = [Math.abs(ax[0]), Math.abs(ax[1]), Math.abs(ax[2])];
-      let best = 2;
-      if (abs[0] >= abs[1] && abs[0] >= abs[2]) best = 0;
-      else if (abs[1] >= abs[0] && abs[1] >= abs[2]) best = 1;
-      else best = 2;
-      return { idx: best, sign: ax[best] < 0 ? -1 : 1 };
+      if (ch === "X") return [sign, 0, 0];
+      if (ch === "Y") return [0, sign, 0];
+      if (ch === "Z") return [0, 0, sign];
+      return null;
     }
-    return { idx: 2, sign: 1 };
+    if (Array.isArray(spec) && spec.length >= 3) {
+      const x = Number(spec[0]);
+      const y = Number(spec[1]);
+      const z = Number(spec[2]);
+      const len = Math.hypot(x, y, z);
+      if (Number.isFinite(len) && len > 1e-8) {
+        return [nz(x / len), nz(y / len), nz(z / len)];
+      }
+    }
+    return null;
+  }
+  function cardinalFromUnitVec(v) {
+    const ax = Math.abs(v[0]);
+    const ay = Math.abs(v[1]);
+    const az = Math.abs(v[2]);
+    if (ax >= 0.9995 && ay < 0.01 && az < 0.01) return { idx: 0, sign: v[0] < 0 ? -1 : 1 };
+    if (ay >= 0.9995 && ax < 0.01 && az < 0.01) return { idx: 1, sign: v[1] < 0 ? -1 : 1 };
+    if (az >= 0.9995 && ax < 0.01 && ay < 0.01) return { idx: 2, sign: v[2] < 0 ? -1 : 1 };
+    return null;
   }
   function resolvePoseTarget(hierarchy, targetName, explicitJoint) {
     if (explicitJoint) {
@@ -1481,10 +1526,16 @@
       if (jointMeta?.range) {
         angle = Math.max(jointMeta.range[0], Math.min(jointMeta.range[1], angle));
       }
-      const { idx, sign } = resolveJointAxis(jointMeta, explicitAxis);
+      const axisVec = resolveAxisSpecToVec(explicitAxis) ?? resolveAxisSpecToVec(jointMeta?.axisVec) ?? resolveAxisSpecToVec(jointMeta?.axis) ?? [0, 0, 1];
       if (jointMeta) res.pose.pivotMm = [...jointMeta.positionMm];
       else res.pose.pivotMm = [...node.originMm];
-      res.pose.rotationDeg[idx] = nz(res.pose.rotationDeg[idx] + angle * sign);
+      const cardinal = cardinalFromUnitVec(axisVec);
+      if (cardinal) {
+        res.pose.rotationDeg[cardinal.idx] = nz(res.pose.rotationDeg[cardinal.idx] + angle * cardinal.sign);
+      } else {
+        if (!res.pose.axisRotations) res.pose.axisRotations = [];
+        res.pose.axisRotations.push({ axis: axisVec, deg: nz(angle) });
+      }
       res.pose.moved = true;
       res.pose.localMoved = true;
     };
@@ -1917,10 +1968,15 @@
           const u = Math.max(0, Math.min(1, elapsed / span));
           angleDeg = cue.deg * applyEase(u, cue.ease ?? "linear");
         }
-        const axis = cue.axis ?? "Z";
-        const idx = axis === "X" ? 0 : axis === "Y" ? 1 : 2;
+        const axisVec = resolveAxisSpecToVec(cue.axis) ?? [0, 0, 1];
+        const cardinal = cardinalFromUnitVec(axisVec);
         pose.pivotMm = resolvePivot(node, cue.pivot ?? "center");
-        pose.rotationDeg[idx] = nz(pose.rotationDeg[idx] + angleDeg);
+        if (cardinal) {
+          pose.rotationDeg[cardinal.idx] = nz(pose.rotationDeg[cardinal.idx] + angleDeg * cardinal.sign);
+        } else {
+          if (!pose.axisRotations) pose.axisRotations = [];
+          pose.axisRotations.push({ axis: axisVec, deg: nz(angleDeg) });
+        }
         pose.moved = true;
         pose.localMoved = true;
         spinDegByCueTarget.set(cueTarget, angleDeg);
@@ -1933,9 +1989,11 @@
         const phase = typeof cue.phaseDeg === "number" ? cue.phaseDeg * Math.PI / 180 : cue.phase ?? 0;
         const theta = 2 * Math.PI * (tS - t0) / period + phase;
         const amp = cue.ampMm ?? 40;
-        const axis = cue.axis ?? "Z";
-        const idx = axis === "X" ? 0 : axis === "Y" ? 1 : 2;
-        pose.offsetMm[idx] = nz(pose.offsetMm[idx] + amp * Math.sin(theta));
+        const axisVec = resolveAxisSpecToVec(cue.axis) ?? [0, 0, 1];
+        const delta = amp * Math.sin(theta);
+        pose.offsetMm[0] = nz(pose.offsetMm[0] + axisVec[0] * delta);
+        pose.offsetMm[1] = nz(pose.offsetMm[1] + axisVec[1] * delta);
+        pose.offsetMm[2] = nz(pose.offsetMm[2] + axisVec[2] * delta);
         if (typeof cue.pitchDeg === "number") {
           pose.rotationDeg[0] = nz(pose.rotationDeg[0] + cue.pitchDeg * Math.cos(theta));
         }
@@ -2141,7 +2199,7 @@
     }
     const propagateSubtree = (node, parentMatrix, parentMoved, parentVisible) => {
       const pose = actors.get(node.path);
-      const localMat = makeLocalTransformMatrix(pose.pivotMm, pose.rotationDeg, pose.offsetMm);
+      const localMat = makeLocalTransformMatrix(pose.pivotMm, pose.rotationDeg, pose.offsetMm, pose.axisRotations);
       const worldMat = matMul(parentMatrix, localMat);
       const moved = pose.moved || parentMoved;
       const visible = pose.visible && parentVisible;
@@ -38352,6 +38410,53 @@ void main() {
   // src/core/cast.ts
   var ANCHOR_NODE_NAME_RE = /(?:^|[_/-])(grip|sole|anchor|socket|palm_anchor)(?:$|[_/-]|[lr0-9])/i;
   var EXPLICIT_RIG_ANCHOR_RE = /(?:^|[_/-])(grip|sole)_[lr]$/i;
+  function round4(v) {
+    const r = Math.round(v * 1e4) / 1e4;
+    return r === 0 ? 0 : r;
+  }
+  function gltfLocalAxisToSand3dWorld(world, localAxis) {
+    const [lx, ly, lz] = localAxis;
+    const wx = world[0] * lx + world[4] * ly + world[8] * lz;
+    const wy = world[1] * lx + world[5] * ly + world[9] * lz;
+    const wz = world[2] * lx + world[6] * ly + world[10] * lz;
+    const len = Math.hypot(wx, wy, wz);
+    if (!Number.isFinite(len) || len < 1e-8) return [0, 0, 1];
+    return [round4(wx / len), round4(-wz / len), round4(wy / len)];
+  }
+  function axisStringToVec3(s) {
+    const clean = s.trim().toUpperCase();
+    const sign = clean.startsWith("-") ? -1 : 1;
+    const ch = clean.replace(/^[+-]/, "");
+    if (ch === "X") return [sign, 0, 0];
+    if (ch === "Y") return [0, sign, 0];
+    return [0, 0, sign];
+  }
+  function formatAxisLabel(axis, axisVec) {
+    if (typeof axis === "string") {
+      const clean = axis.trim().toUpperCase();
+      if (!clean) return null;
+      return /^[+-]/.test(clean) ? clean : `+${clean}`;
+    }
+    const [x, y, z] = axisVec;
+    const ax = Math.abs(x);
+    const ay = Math.abs(y);
+    const az = Math.abs(z);
+    const best = ax >= ay && ax >= az ? 0 : ay >= ax && ay >= az ? 1 : 2;
+    const dom = best === 0 ? x : best === 1 ? y : z;
+    const name = best === 0 ? "X" : best === 1 ? "Y" : "Z";
+    const sign = dom < 0 ? "-" : "+";
+    const tiltDeg = round1(Math.acos(Math.min(1, Math.abs(dom))) * 180 / Math.PI);
+    return tiltDeg <= 0.2 ? `${sign}${name}` : `${tiltDeg}\xB0 from ${sign}${name}`;
+  }
+  function nodeLocalTiltDeg(node) {
+    const r = node.rotation;
+    if (Array.isArray(r) && r.length >= 4) {
+      const qw = Math.min(1, Math.abs(Number(r[3]) || 1));
+      const deg = 2 * Math.acos(qw) * 180 / Math.PI;
+      return deg >= 0.5 ? round1(deg) : 0;
+    }
+    return 0;
+  }
   function parseNormalVec3(raw) {
     if (Array.isArray(raw) && raw.length >= 3) {
       const x = Number(raw[0]);
@@ -38563,6 +38668,7 @@ void main() {
       const world = mul(parentWorld, nodeMatrix(node));
       const nodeName = node.name && node.name.trim() || `node_${nodeIdx}`;
       const originMm = gltfPointToSand3dMm(transformPoint(world, [0, 0, 0]));
+      const tiltDeg = nodeLocalTiltDeg(node);
       const lightIdx = node.extensions?.KHR_lights_punctual?.light;
       if (typeof lightIdx === "number") {
         const def = lightDefs[lightIdx];
@@ -38587,20 +38693,32 @@ void main() {
       const jointArr = Array.isArray(rawJoints) ? rawJoints : rawJoints ? [rawJoints] : [];
       for (const j of jointArr) {
         const jName = j.name && j.name.trim() || `${nodeName}_joint`;
+        const kind = j.kind ?? j.type ?? null;
         const rangeRaw = j.range ?? j.limits;
-        const range = Array.isArray(rangeRaw) && rangeRaw.length >= 2 ? [nz(Number(rangeRaw[0])), nz(Number(rangeRaw[1]))] : null;
-        const axis = Array.isArray(j.axis) && j.axis.length >= 3 ? [nz(Number(j.axis[0])), nz(Number(j.axis[1])), nz(Number(j.axis[2]))] : typeof j.axis === "string" ? j.axis : null;
+        let range = Array.isArray(rangeRaw) && rangeRaw.length >= 2 ? [nz(Number(rangeRaw[0])), nz(Number(rangeRaw[1]))] : null;
+        if (range === null && typeof j.lower === "number" && typeof j.upper === "number" && Number.isFinite(j.lower) && Number.isFinite(j.upper)) {
+          const scale = kind === "prismatic" ? 1e3 : 180 / Math.PI;
+          range = [round1(j.lower * scale), round1(j.upper * scale)];
+        }
+        const axis = Array.isArray(j.axis) && j.axis.length >= 3 ? gltfLocalAxisToSand3dWorld(world, [Number(j.axis[0]), Number(j.axis[1]), Number(j.axis[2])]) : typeof j.axis === "string" ? j.axis : null;
+        const axisVec = Array.isArray(axis) ? axis : typeof axis === "string" ? axisStringToVec3(axis) : [0, 0, 1];
+        const axisLabel = formatAxisLabel(axis, axisVec);
         const role2 = typeof j.role === "string" && j.role.trim() ? j.role.trim() : null;
+        const follows = typeof j.follows === "string" ? j.follows : typeof j.mimic?.joint === "string" ? j.mimic.joint : null;
+        const ratio = typeof j.ratio === "number" && Number.isFinite(j.ratio) ? nz(j.ratio) : typeof j.mimic?.multiplier === "number" && Number.isFinite(j.mimic.multiplier) ? nz(j.mimic.multiplier) : null;
         nodeJointNames.push(jName);
         const cj = {
           name: jName,
           node: nodeName,
           ...role2 ? { role: role2 } : {},
-          kind: j.kind ?? j.type ?? null,
+          kind,
           axis,
+          axisVec,
+          ...axisLabel ? { axisLabel } : {},
+          ...tiltDeg >= 0.5 ? { frameTiltDeg: tiltDeg } : {},
           range,
-          follows: typeof j.follows === "string" ? j.follows : null,
-          ratio: typeof j.ratio === "number" ? nz(j.ratio) : null,
+          follows,
+          ratio,
           positionMm: originMm
         };
         ownJoints.push(cj);
@@ -38662,6 +38780,7 @@ void main() {
         isAnchor,
         anchorName,
         anchorNormal,
+        localTiltDeg: tiltDeg,
         hasStructuralDescendant,
         children: builtChildren
       };
@@ -38729,7 +38848,8 @@ void main() {
         joints: bn.joints,
         ...bn.role ? { role: bn.role } : {},
         ...bn.isAnchor ? { isAnchor: true } : {},
-        ...bn.anchorNormal ? { anchorNormal: bn.anchorNormal } : {}
+        ...bn.anchorNormal ? { anchorNormal: bn.anchorNormal } : {},
+        ...bn.localTiltDeg >= 0.5 ? { localTiltDeg: bn.localTiltDeg } : {}
       };
       byName.set(path, actor);
       if (!byName.has(bn.nodeName)) {
@@ -38740,6 +38860,7 @@ void main() {
       }
       for (const cj of bn.ownJoints) {
         cj.nodePath = path;
+        cj.parentPath = parentPath;
         jointByName.set(cj.name, cj);
         nodeByJointName.set(cj.name, actor);
       }
@@ -39187,6 +39308,17 @@ void main() {
             pivot.restPos.z + offsetGltf[2] / sz
           );
           const qDelta = pose ? eulerSand3dDegToThreeQuat(pose.rotationDeg) : new Quaternion();
+          if (pose?.axisRotations && pose.axisRotations.length > 0) {
+            for (const ar of pose.axisRotations) {
+              if (ar.deg === 0) continue;
+              const axGltf = sand3dToGltfVec3(ar.axis);
+              const v = new Vector3(axGltf[0], axGltf[1], axGltf[2]);
+              if (v.lengthSq() > 1e-10) {
+                v.normalize();
+                qDelta.multiply(new Quaternion().setFromAxisAngle(v, ar.deg * Math.PI / 180));
+              }
+            }
+          }
           const q = pivot.restQuat.clone().multiply(qDelta);
           quatBuffers.get(path).push(q.x, q.y, q.z, q.w);
         }
@@ -39392,13 +39524,30 @@ void main() {
       this.renderer.getSize(prevSize);
       const prevPixelRatio = this.renderer.getPixelRatio();
       const out = [];
-      const dim = Math.max(256, Math.min(768, Math.trunc(plan.size ?? 512)));
+      const dim = Math.max(256, Math.min(512, Math.trunc(plan.size ?? 448)));
+      const framesToRender = plan.frames.slice(0, 4);
+      const cols = framesToRender.length <= 1 ? 1 : 2;
+      const rows = Math.ceil(framesToRender.length / cols);
+      const gap = framesToRender.length <= 1 ? 0 : 4;
+      let sheetCanvas = null;
+      let sheetCtx = null;
+      if (typeof document !== "undefined" && framesToRender.length > 1) {
+        sheetCanvas = document.createElement("canvas");
+        sheetCanvas.width = cols * dim + (cols - 1) * gap;
+        sheetCanvas.height = rows * dim + (rows - 1) * gap;
+        sheetCtx = sheetCanvas.getContext("2d");
+        if (sheetCtx) {
+          sheetCtx.fillStyle = "#14171c";
+          sheetCtx.fillRect(0, 0, sheetCanvas.width, sheetCanvas.height);
+        }
+      }
       try {
         this.playing = false;
         this.renderer.setPixelRatio(1);
         this.renderer.setSize(dim, dim, false);
         this.camera.aspect = 1;
-        for (const fr of plan.frames) {
+        for (let i = 0; i < framesToRender.length; i++) {
+          const fr = framesToRender[i];
           if (this.mixer) this.mixer.setTime(fr.tS);
           this.applyDynamicFrame(fr.tS);
           const eye = sand3dToGltfVec3(fr.camera.eyeMm);
@@ -39408,7 +39557,25 @@ void main() {
           this.camera.position.set(eye[0], eye[1], eye[2]);
           this.camera.lookAt(tgt[0], tgt[1], tgt[2]);
           this.renderer.render(this.scene, this.camera);
-          out.push(this.renderer.domElement.toDataURL("image/jpeg", 0.84));
+          if (sheetCtx && sheetCanvas) {
+            const r = Math.floor(i / cols);
+            const c = i % cols;
+            const x = c * (dim + gap);
+            const y = r * (dim + gap);
+            sheetCtx.drawImage(this.renderer.domElement, x, y, dim, dim);
+            const label = `t=${fr.tS.toFixed(1)}s`;
+            sheetCtx.font = "bold 14px ui-monospace, monospace";
+            const tw = sheetCtx.measureText(label).width;
+            sheetCtx.fillStyle = "rgba(20, 23, 28, 0.78)";
+            sheetCtx.fillRect(x + 8, y + 8, tw + 12, 22);
+            sheetCtx.fillStyle = "#e8e2d5";
+            sheetCtx.fillText(label, x + 14, y + 24);
+          } else {
+            out.push(this.renderer.domElement.toDataURL("image/jpeg", 0.84));
+          }
+        }
+        if (sheetCanvas && sheetCtx) {
+          out.push(sheetCanvas.toDataURL("image/jpeg", 0.82));
         }
       } finally {
         this.renderer.setPixelRatio(prevPixelRatio);

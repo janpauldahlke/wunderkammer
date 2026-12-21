@@ -85,6 +85,84 @@ export function normalizeSlug(raw: string): string {
   return s
 }
 
+/**
+ * Extract one top-level `def <partName>():` (plus module-level imports, constants,
+ * and transitively called helper defs) from a multi-def Sand3D program so
+ * `kitbox_stash_current(part=...)` stashes a hero doll cleanly without manual retyping.
+ */
+export function extractPartStandaloneSource(fullSource: string, partName: string): { source: string; defName: string; includedDefs: string[] } {
+  const lines = fullSource.split(/\r?\n/)
+  const blocks: Array<{ kind: 'preamble' | 'def'; name?: string; text: string }> = []
+  let i = 0
+  while (i < lines.length) {
+    const line = lines[i]!
+    const defM = /^def\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?:->[^:]+)?:/.exec(line)
+    if (defM) {
+      const start = i
+      i++
+      while (i < lines.length) {
+        const cur = lines[i]!
+        if (cur.trim() === '' || /^\s/.test(cur)) {
+          i++
+        } else {
+          break
+        }
+      }
+      blocks.push({ kind: 'def', name: defM[1]!, text: lines.slice(start, i).join('\n').trimEnd() })
+    } else {
+      const start = i
+      i++
+      while (i < lines.length && !/^def\s+[A-Za-z_]\w*\s*\(/.test(lines[i]!)) {
+        i++
+      }
+      const chunk = lines.slice(start, i).join('\n').trimEnd()
+      if (chunk.trim()) blocks.push({ kind: 'preamble', text: chunk })
+    }
+  }
+
+  const defMap = new Map<string, string>()
+  const defOrder: string[] = []
+  for (const b of blocks) {
+    if (b.kind === 'def' && b.name) {
+      defMap.set(b.name, b.text)
+      defOrder.push(b.name)
+    }
+  }
+
+  const needle = partName.trim()
+  const exact = defOrder.find((d) => d === needle) ?? defOrder.find((d) => d.toLowerCase() === needle.toLowerCase()) ?? defOrder.find((d) => d.replace(/^_+/, '').toLowerCase() === needle.replace(/^_+/, '').toLowerCase())
+  if (!exact) {
+    throw new Error(`kitbox: def "${partName}" not found in active program (defined: ${defOrder.join(', ') || '(none)'})`)
+  }
+
+  // BFS transitive helper defs referenced inside the target def
+  const needed = new Set<string>([exact])
+  const queue = [exact]
+  while (queue.length > 0) {
+    const cur = queue.shift()!
+    const body = defMap.get(cur) ?? ''
+    for (const candidate of defOrder) {
+      if (needed.has(candidate)) continue
+      const re = new RegExp(`\\b${candidate.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`)
+      if (re.test(body)) {
+        needed.add(candidate)
+        queue.push(candidate)
+      }
+    }
+  }
+
+  const preamble = blocks.filter((b) => b.kind === 'preamble').map((b) => b.text).join('\n\n')
+  const includedDefs = defOrder.filter((d) => needed.has(d))
+  const defsCode = includedDefs.map((d) => defMap.get(d)!).join('\n\n')
+  const wrapper = needed.has('scene') ? '' : `\ndef scene():\n    return ${exact}()\n`
+  const parts = [preamble, wrapper.trim(), defsCode].filter(Boolean)
+  return {
+    source: parts.join('\n\n') + '\n',
+    defName: exact,
+    includedDefs,
+  }
+}
+
 /** True when a Python parameter list can be invoked with 0 positional arguments. */
 function isCallableZeroArg(rawParams: string): boolean {
   const cleaned = rawParams.replace(/#[^\n]*/g, '').trim()

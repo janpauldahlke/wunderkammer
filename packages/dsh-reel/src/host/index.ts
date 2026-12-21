@@ -33,6 +33,93 @@ function renderJson(_args: unknown, value: unknown) {
   return [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }]
 }
 
+const DEFAULT_VISION_PROVIDERS = ['llama-local', 'akqui-litellm'] as const
+const DEFAULT_MAX_VISUAL_PER_TURN = 2
+
+interface VisionGateResult {
+  allowed: boolean
+  reason?: string
+  attachments?: any
+  turnKey?: string
+}
+
+function parseDataUrl(dataUrl: string): { mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'; bytes: Uint8Array } | null {
+  const m = /^data:(image\/(?:png|jpeg|webp|gif));base64,(.+)$/i.exec(dataUrl.trim())
+  if (!m) return null
+  const mediaType = m[1]!.toLowerCase() as 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
+  return { mediaType, bytes: Uint8Array.from(Buffer.from(m[2]!, 'base64')) }
+}
+
+function getOptionalCtxService(ctx: any, key: string): any {
+  try {
+    if (typeof ctx?.get === 'function') return ctx.get(key)
+  } catch {
+    /* Cordis proxy may throw when unmounted */
+  }
+  try {
+    return ctx?.[key]
+  } catch {
+    return undefined
+  }
+}
+
+async function resolveNativeVisionGate(
+  ctx: any,
+  exec: any,
+  allowedProviders: readonly string[],
+  turnCounts: Map<string, number>,
+  maxPerTurn: number,
+): Promise<VisionGateResult> {
+  const attachments = getOptionalCtxService(ctx, 'attachments')
+  if (!attachments || typeof attachments.saveImage !== 'function') {
+    return { allowed: false, reason: 'attachment service not mounted' }
+  }
+  const routed = exec?.agent?.session?.requestHeader?.()?.config
+  const provider: string | undefined = routed?.provider ?? exec?.agent?.options?.provider
+  const model: string | undefined = routed?.model ?? exec?.agent?.options?.model
+  if (provider && !allowedProviders.includes(provider)) {
+    return {
+      allowed: false,
+      reason: `native vision disabled for provider "${provider}" (allowed: ${allowedProviders.join(', ')})`,
+    }
+  }
+  const llm = getOptionalCtxService(ctx, 'llm')
+  if (provider && model && llm && typeof llm.resolveModelInfo === 'function') {
+    try {
+      const info = await llm.resolveModelInfo(provider, model, exec?.signal)
+      if (!Array.isArray(info?.inputModalities) || !info.inputModalities.includes('image')) {
+        return {
+          allowed: false,
+          reason: `model "${model}" does not declare image input`,
+        }
+      }
+    } catch {
+      return { allowed: false, reason: `could not verify image capability for "${provider}/${model}"` }
+    }
+  }
+  const sessionId = exec?.agent?.session?.id ?? 'default'
+  const turnNum = exec?.agent?.session?.turn ?? exec?.turn ?? 0
+  const turnKey = `${sessionId}:t${turnNum}`
+  const used = turnCounts.get(turnKey) ?? 0
+  if (used >= maxPerTurn) {
+    return {
+      allowed: false,
+      reason: `per-turn visual preview cap reached (${maxPerTurn}/${maxPerTurn}) — mutate or ask the operator before inspecting again`,
+    }
+  }
+  return { allowed: true, attachments, turnKey }
+}
+
+function renderPreviewOutput(_args: unknown, value: any) {
+  if (!value || typeof value !== 'object') return renderJson(_args, value)
+  const { image, imageDataUrl: _drop, ...rest } = value
+  const blocks: any[] = [{ type: 'text', text: JSON.stringify(rest) }]
+  if (image && typeof image === 'object' && typeof image.attachmentId === 'string') {
+    blocks.push({ type: 'image', attachment: image })
+  }
+  return blocks
+}
+
 function sendJson(res: any, status: number, value: unknown): void {
   const body = JSON.stringify(value)
   res.statusCode = status
@@ -138,7 +225,12 @@ const STANDALONE_PLAYER_HTML = `<!doctype html>
 </html>
 `
 
-function buildToolDefs(service: ReelService) {
+function buildToolDefs(
+  service: ReelService,
+  ctx: any,
+  visionProviders: readonly string[],
+  maxVisualPerTurn: number,
+) {
   const wrap = async (run: () => Promise<unknown>) => {
     try {
       return await run()
@@ -146,6 +238,7 @@ function buildToolDefs(service: ReelService) {
       return { ok: false, error: msg(err) }
     }
   }
+  const visualTurnCounts = new Map<string, number>()
 
   return [
     {
@@ -172,15 +265,20 @@ function buildToolDefs(service: ReelService) {
     {
       name: 'reel_cast',
       description:
-        'Return the compact Director\'s Cast Sheet (<600 tokens) for the active (or named) scene\'s immutable asset.glb: top-level actors, world bboxes (z-up mm), pivots, s3d_joint names/roles/axes/ranges, IK/contact anchors (grip/sole), and lights. Pass `expand` to inspect sub-dolls inside one hero actor.',
+        'Return the compact Director\'s Cast Sheet (<600 tokens) for the active (or named) scene\'s asset.glb: top-level actors, world bboxes (z-up mm), pivots, resolved Sand3D z-up s3d_joint tree (parent, pivot, axisVec, axisLabel, frameTiltDeg, range), IK/contact anchors, lights, and active reel cues summary. Pass `expand` to inspect sub-dolls inside one hero actor.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
           scene: { type: 'string', description: 'Optional scene name (defaults to active scene).' },
+          reel: { type: 'string', description: 'Optional reel name whose cues summary to include (defaults to active reel).' },
           expand: {
             type: 'string',
             description: 'Optional actor name/path to expand into its direct sub-dolls (e.g. "orr_celestial_orrery_2").',
+          },
+          includeCues: {
+            type: 'boolean',
+            description: 'Include compact summary of current cues on the active/named reel (default true).',
           },
         },
       },
@@ -190,7 +288,12 @@ function buildToolDefs(service: ReelService) {
       },
       execute: (args: Json) =>
         wrap(async () => {
-          const sheet = await service.cast(strOpt(args.scene), strOpt(args.expand))
+          const sheet = await service.cast(
+            strOpt(args.scene),
+            strOpt(args.expand),
+            strOpt(args.reel),
+            args.includeCues !== false,
+          )
           return { ok: true, ...sheet }
         }),
     },
@@ -348,7 +451,7 @@ function buildToolDefs(service: ReelService) {
     {
       name: 'reel_preview',
       description:
-        'Optional 1-shot advisory visual sanity check (at most 1 call per reel mutation — reel_check is the hard gate and the human operator in the live 60 FPS stage is the visual gate). Uses the open browser Three.js WebGL stage when available (<400 ms, 1:1 parity, 0 bytes disk growth) and falls back to headless Blender.',
+        'Render a 2x2 animated contact sheet (up to 4 timestamps) via the live browser WebGL stage (<300 ms, 0 bytes disk growth, 1:1 viewport parity) or headless Blender fallback. On vision-capable local models, attaches the 2x2 sheet natively so you can visually verify poses, framing, and motion directly (capped to 1 shot per unchanged reel state).',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -358,7 +461,7 @@ function buildToolDefs(service: ReelService) {
           times: {
             type: 'array',
             items: { type: 'number' },
-            description: 'Up to 6 timestamps in seconds to render (default: 4 evenly spread timestamps).',
+            description: 'Up to 4 timestamps in seconds to render into the 2x2 sheet (default: 4 evenly spread timestamps).',
           },
           camera: {
             description: 'Camera mode: "director" (default when shots exist), "auto" (studio 3/4 framing), or { azimuthDeg, elevationDeg, subject?, lensMm? }.',
@@ -377,24 +480,24 @@ function buildToolDefs(service: ReelService) {
               },
             ],
           },
-          size: { type: 'integer', description: 'Per-frame render resolution in px (256..1024, default 512).' },
-          pilot: { type: 'boolean', description: 'Send rendered frames to pilotProvider VLM for advisory observations (default true).' },
-          focus: { type: 'string', description: 'Optional observation focus hint for the VLM.' },
+          size: { type: 'integer', description: 'Per-tile render resolution in px (256..512, default 448).' },
+          pilot: { type: 'boolean', description: 'Optional legacy external VLM critique (default false — native vision attaches the image directly).' },
+          focus: { type: 'string', description: 'Optional focus hint when pilot: true.' },
           source: {
             type: 'string',
             enum: ['auto', 'browser', 'blender'],
             description: 'Snapshot source: "auto" (default: live browser WebGL canvas if open, else Blender), "browser", or "blender".',
           },
-          force: { type: 'boolean', description: 'Bypass 1-shot advisory cap on an unchanged reel (use only if explicitly requested).' },
+          force: { type: 'boolean', description: 'Bypass 1-shot-per-reel cap on an unchanged reel.' },
         },
       },
       output: {
         schema: { type: 'object', additionalProperties: true },
-        render: renderJson,
+        render: renderPreviewOutput,
       },
-      execute: (args: Json) =>
-        wrap(() =>
-          service.preview({
+      execute: (args: Json, exec?: any) =>
+        wrap(async () => {
+          const report = await service.preview({
             scene: strOpt(args.scene),
             reel: strOpt(args.reel),
             times: numArrayOpt(args.times),
@@ -407,8 +510,53 @@ function buildToolDefs(service: ReelService) {
                 ? args.source
                 : undefined,
             force: typeof args.force === 'boolean' ? args.force : undefined,
-          }),
-        ),
+          })
+          const { imageDataUrl, ...clean } = report
+          if (!report.ok || report.skipped || !imageDataUrl) {
+            return { ...clean, visualAttached: false }
+          }
+          const gate = await resolveNativeVisionGate(ctx, exec, visionProviders, visualTurnCounts, maxVisualPerTurn)
+          if (!gate.allowed || !gate.attachments) {
+            return {
+              ...clean,
+              visualAttached: false,
+              visionBlockedReason: gate.reason ?? 'native vision unavailable',
+            }
+          }
+          const parsed = parseDataUrl(imageDataUrl)
+          if (!parsed) {
+            return { ...clean, visualAttached: false, visionBlockedReason: 'invalid snapshot image encoding' }
+          }
+          try {
+            const ref = await gate.attachments.saveImage({
+              data: parsed.bytes,
+              mediaType: parsed.mediaType,
+              name: `${report.scene}-${report.reel}-preview.${parsed.mediaType === 'image/png' ? 'png' : 'jpg'}`,
+            })
+            if (gate.turnKey) {
+              visualTurnCounts.set(gate.turnKey, (visualTurnCounts.get(gate.turnKey) ?? 0) + 1)
+            }
+            return {
+              ...clean,
+              visualAttached: true,
+              image: {
+                attachmentId: ref.attachmentId,
+                mediaType: ref.mediaType,
+                bytes: ref.bytes,
+                width: ref.width,
+                height: ref.height,
+                ...(ref.name !== undefined ? { name: ref.name } : {}),
+                ...(ref.originalDimensions !== undefined ? { originalDimensions: { ...ref.originalDimensions } } : {}),
+              },
+            }
+          } catch (err) {
+            return {
+              ...clean,
+              visualAttached: false,
+              visionBlockedReason: `attachment save failed: ${msg(err)}`,
+            }
+          }
+        }),
     },
   ]
 }
@@ -460,13 +608,21 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
     },
   )
 
+  const visionProviders: string[] = Array.isArray(rawConfig?.visionProviders)
+    ? (rawConfig.visionProviders as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+    : [...DEFAULT_VISION_PROVIDERS]
+  const maxVisualPerTurn =
+    typeof rawConfig?.maxVisualPerTurn === 'number' && Number.isFinite(rawConfig.maxVisualPerTurn) && rawConfig.maxVisualPerTurn >= 1
+      ? Math.trunc(rawConfig.maxVisualPerTurn)
+      : DEFAULT_MAX_VISUAL_PER_TURN
+
   // Register 7 closed-schema agent tools
   withOptionalService<{ register: (def: any) => () => void }>(
     ctx,
     'tools',
     (v): v is { register: (def: any) => () => void } => Boolean(v && typeof (v as any).register === 'function'),
     (innerCtx, tools) => {
-      const defs = buildToolDefs(service)
+      const defs = buildToolDefs(service, innerCtx, visionProviders, maxVisualPerTurn)
       const disposers = defs.map((def) => tools.register(def))
       if (typeof innerCtx.effect === 'function') {
         innerCtx.effect(() => () => {

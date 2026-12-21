@@ -192,6 +192,33 @@ const s: Record<string, React.CSSProperties> = {
   },
 }
 
+const REEL_UI_PREFS_KEY = 'wunderkammer.reel.ui.v1'
+
+interface ReelUiPrefs {
+  cameraMode?: CameraMode
+  drawerOpen?: boolean
+  speedIdx?: number
+}
+
+function loadReelUiPrefs(): ReelUiPrefs {
+  try {
+    const raw = globalThis.localStorage?.getItem(REEL_UI_PREFS_KEY)
+    if (!raw) return {}
+    const p = JSON.parse(raw) as ReelUiPrefs
+    return p && typeof p === 'object' ? p : {}
+  } catch {
+    return {}
+  }
+}
+
+function saveReelUiPrefs(prefs: ReelUiPrefs): void {
+  try {
+    globalThis.localStorage?.setItem(REEL_UI_PREFS_KEY, JSON.stringify(prefs))
+  } catch {
+    /* ignore storage quota / private mode errors */
+  }
+}
+
 export function ReelPane(): React.JSX.Element {
   const stageContainerRef = React.useRef<HTMLDivElement | null>(null)
   const stageRef = React.useRef<ReelStage | null>(null)
@@ -199,19 +226,30 @@ export function ReelPane(): React.JSX.Element {
   const loadedReelKeyRef = React.useRef<string>('')
   const loadedStepKeyRef = React.useRef<string>('')
   const fetchSeqRef = React.useRef<number>(0)
+  const initialPrefsRef = React.useRef<ReelUiPrefs | null>(null)
+  if (initialPrefsRef.current === null) initialPrefsRef.current = loadReelUiPrefs()
 
   const [state, setState] = React.useState<ReelStatePayload | null>(null)
   const [playing, setPlaying] = React.useState(true)
   const [loop, setLoop] = React.useState(true)
-  const [speedIdx, setSpeedIdx] = React.useState(1)
+  const [speedIdx, setSpeedIdx] = React.useState(() => {
+    const idx = initialPrefsRef.current?.speedIdx
+    return typeof idx === 'number' && idx >= 0 && idx < SPEEDS.length ? idx : 1
+  })
   const [tickModeIdx, setTickModeIdx] = React.useState(0)
   const [tickOverride, setTickOverride] = React.useState<number | null | undefined>(undefined)
-  const [cameraMode, setCameraMode] = React.useState<CameraMode>('free')
+  const [cameraMode, setCameraMode] = React.useState<CameraMode>(
+    initialPrefsRef.current.cameraMode === 'director' ? 'director' : 'free',
+  )
   const [timeS, setTimeS] = React.useState(0)
   const [activeShotId, setActiveShotId] = React.useState<string | null>(null)
-  const [drawerOpen, setDrawerOpen] = React.useState(false)
+  const [drawerOpen, setDrawerOpen] = React.useState(Boolean(initialPrefsRef.current.drawerOpen))
   const [checkReport, setCheckReport] = React.useState<ReelCheckReport | null>(null)
   const [statusMsg, setStatusMsg] = React.useState<string>('')
+
+  React.useEffect(() => {
+    saveReelUiPrefs({ cameraMode, drawerOpen, speedIdx })
+  }, [cameraMode, drawerOpen, speedIdx])
 
   // Mount Three.js ReelStage once
   React.useEffect(() => {
@@ -225,6 +263,8 @@ export function ReelPane(): React.JSX.Element {
       onCameraModeChange: (m) => setCameraMode(m),
       onPlayingChange: (p) => setPlaying(p),
     })
+    stage.setCameraMode(cameraMode)
+    stage.setSpeed(SPEEDS[speedIdx] ?? 1)
     stageRef.current = stage
     return () => {
       stage.dispose()

@@ -37,8 +37,14 @@ interface GltfJointExtra {
   axis?: number[] | string
   range?: number[]
   limits?: number[]
+  lower?: number
+  upper?: number
   follows?: string
   ratio?: number
+  mimic?: {
+    joint?: string
+    multiplier?: number
+  }
 }
 
 interface GltfAnchorExtra {
@@ -114,6 +120,8 @@ export interface ParsedActorNode {
   isAnchor?: boolean
   /** Optional rest contact/palm normal in Sand3D z-up coordinates (from s3d_anchor.normal). */
   anchorNormal?: Vec3 | null
+  /** Rest local rotation angle (deg) from identity on this glTF node (for double-rotation linting). */
+  localTiltDeg?: number
 }
 
 export interface ParsedGlbHierarchy {
@@ -134,6 +142,64 @@ export interface ParsedGlbHierarchy {
 
 const ANCHOR_NODE_NAME_RE = /(?:^|[_/-])(grip|sole|anchor|socket|palm_anchor)(?:$|[_/-]|[lr0-9])/i
 const EXPLICIT_RIG_ANCHOR_RE = /(?:^|[_/-])(grip|sole)_[lr]$/i
+
+function round4(v: number): number {
+  const r = Math.round(v * 10_000) / 10_000
+  return r === 0 ? 0 : r
+}
+
+/**
+ * Convert a node-local glTF y-up direction vector (e.g. extras.s3d_joint.axis from sand3d/urdf.py)
+ * into a normalized world-space Sand3D z-up unit vector:
+ *   worldGltf = normalize(R_world * localAxisGltf)
+ *   worldSand3d = [worldGltf.x, -worldGltf.z, worldGltf.y]
+ */
+function gltfLocalAxisToSand3dWorld(world: Mat4, localAxis: Vec3): Vec3 {
+  const [lx, ly, lz] = localAxis
+  const wx = world[0]! * lx + world[4]! * ly + world[8]! * lz
+  const wy = world[1]! * lx + world[5]! * ly + world[9]! * lz
+  const wz = world[2]! * lx + world[6]! * ly + world[10]! * lz
+  const len = Math.hypot(wx, wy, wz)
+  if (!Number.isFinite(len) || len < 1e-8) return [0, 0, 1]
+  return [round4(wx / len), round4(-wz / len), round4(wy / len)]
+}
+
+function axisStringToVec3(s: string): Vec3 {
+  const clean = s.trim().toUpperCase()
+  const sign = clean.startsWith('-') ? -1 : 1
+  const ch = clean.replace(/^[+-]/, '')
+  if (ch === 'X') return [sign, 0, 0]
+  if (ch === 'Y') return [0, sign, 0]
+  return [0, 0, sign]
+}
+
+function formatAxisLabel(axis: Vec3 | string | null, axisVec: Vec3): string | null {
+  if (typeof axis === 'string') {
+    const clean = axis.trim().toUpperCase()
+    if (!clean) return null
+    return /^[+-]/.test(clean) ? clean : `+${clean}`
+  }
+  const [x, y, z] = axisVec
+  const ax = Math.abs(x)
+  const ay = Math.abs(y)
+  const az = Math.abs(z)
+  const best = ax >= ay && ax >= az ? 0 : ay >= ax && ay >= az ? 1 : 2
+  const dom = best === 0 ? x : best === 1 ? y : z
+  const name = best === 0 ? 'X' : best === 1 ? 'Y' : 'Z'
+  const sign = dom < 0 ? '-' : '+'
+  const tiltDeg = round1((Math.acos(Math.min(1, Math.abs(dom))) * 180) / Math.PI)
+  return tiltDeg <= 0.2 ? `${sign}${name}` : `${tiltDeg}° from ${sign}${name}`
+}
+
+function nodeLocalTiltDeg(node: GltfNode): number {
+  const r = node.rotation
+  if (Array.isArray(r) && r.length >= 4) {
+    const qw = Math.min(1, Math.abs(Number(r[3]) || 1))
+    const deg = (2 * Math.acos(qw) * 180) / Math.PI
+    return deg >= 0.5 ? round1(deg) : 0
+  }
+  return 0
+}
 
 function parseNormalVec3(raw: number[] | string | undefined): Vec3 | null {
   if (Array.isArray(raw) && raw.length >= 3) {
@@ -382,6 +448,7 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
     isAnchor: boolean
     anchorName: string | null
     anchorNormal: Vec3 | null
+    localTiltDeg: number
     hasStructuralDescendant: boolean
     children: BuiltNode[]
   }
@@ -392,6 +459,7 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
     const world = mul(parentWorld, nodeMatrix(node))
     const nodeName = (node.name && node.name.trim()) || `node_${nodeIdx}`
     const originMm = gltfPointToSand3dMm(transformPoint(world, [0, 0, 0]))
+    const tiltDeg = nodeLocalTiltDeg(node)
 
     // Lights
     const lightIdx = node.extensions?.KHR_lights_punctual?.light
@@ -425,27 +493,53 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
     const jointArr = Array.isArray(rawJoints) ? rawJoints : rawJoints ? [rawJoints] : []
     for (const j of jointArr) {
       const jName = (j.name && j.name.trim()) || `${nodeName}_joint`
+      const kind = j.kind ?? j.type ?? null
       const rangeRaw = j.range ?? j.limits
-      const range: [number, number] | null =
+      let range: [number, number] | null =
         Array.isArray(rangeRaw) && rangeRaw.length >= 2
           ? [nz(Number(rangeRaw[0])), nz(Number(rangeRaw[1]))]
           : null
+      if (range === null && typeof j.lower === 'number' && typeof j.upper === 'number' && Number.isFinite(j.lower) && Number.isFinite(j.upper)) {
+        const scale = kind === 'prismatic' ? 1000 : 180 / Math.PI
+        range = [round1(j.lower * scale), round1(j.upper * scale)]
+      }
       const axis: Vec3 | string | null = Array.isArray(j.axis) && j.axis.length >= 3
-        ? [nz(Number(j.axis[0])), nz(Number(j.axis[1])), nz(Number(j.axis[2]))]
+        ? gltfLocalAxisToSand3dWorld(world, [Number(j.axis[0]), Number(j.axis[1]), Number(j.axis[2])])
         : typeof j.axis === 'string'
           ? j.axis
           : null
+      const axisVec: Vec3 = Array.isArray(axis)
+        ? axis
+        : typeof axis === 'string'
+          ? axisStringToVec3(axis)
+          : [0, 0, 1]
+      const axisLabel = formatAxisLabel(axis, axisVec)
       const role = typeof j.role === 'string' && j.role.trim() ? j.role.trim() : null
+      const follows =
+        typeof j.follows === 'string'
+          ? j.follows
+          : typeof j.mimic?.joint === 'string'
+            ? j.mimic.joint
+            : null
+      const ratio =
+        typeof j.ratio === 'number' && Number.isFinite(j.ratio)
+          ? nz(j.ratio)
+          : typeof j.mimic?.multiplier === 'number' && Number.isFinite(j.mimic.multiplier)
+            ? nz(j.mimic.multiplier)
+            : null
       nodeJointNames.push(jName)
       const cj: CastJoint = {
         name: jName,
         node: nodeName,
         ...(role ? { role } : {}),
-        kind: j.kind ?? j.type ?? null,
+        kind,
         axis,
+        axisVec,
+        ...(axisLabel ? { axisLabel } : {}),
+        ...(tiltDeg >= 0.5 ? { frameTiltDeg: tiltDeg } : {}),
         range,
-        follows: typeof j.follows === 'string' ? j.follows : null,
-        ratio: typeof j.ratio === 'number' ? nz(j.ratio) : null,
+        follows,
+        ratio,
         positionMm: originMm,
       }
       ownJoints.push(cj)
@@ -522,6 +616,7 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
       isAnchor,
       anchorName,
       anchorNormal,
+      localTiltDeg: tiltDeg,
       hasStructuralDescendant,
       children: builtChildren,
     }
@@ -603,6 +698,7 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
       ...(bn.role ? { role: bn.role } : {}),
       ...(bn.isAnchor ? { isAnchor: true } : {}),
       ...(bn.anchorNormal ? { anchorNormal: bn.anchorNormal } : {}),
+      ...(bn.localTiltDeg >= 0.5 ? { localTiltDeg: bn.localTiltDeg } : {}),
     }
     byName.set(path, actor)
     if (!byName.has(bn.nodeName)) {
@@ -613,6 +709,7 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
     }
     for (const cj of bn.ownJoints) {
       cj.nodePath = path
+      cj.parentPath = parentPath
       jointByName.set(cj.name, cj)
       nodeByJointName.set(cj.name, actor)
     }
@@ -698,6 +795,16 @@ export function buildCastSheet(
       ? list
       : [...list].sort((a, b) => volume(b) - volume(a)).slice(0, MAX_CAST_ACTORS)
 
+  const jointTree = hierarchy.joints.map((j) => {
+    const parent = j.parentPath ?? '(root)'
+    const pos = `[${j.positionMm.map((v) => round1(v)).join(', ')}]`
+    const axStr = j.axisLabel ?? (Array.isArray(j.axis) ? `[${j.axis.join(', ')}]` : String(j.axis ?? '+Z'))
+    const vecStr = j.axisVec ? ` [${j.axisVec.join(', ')}]` : ''
+    const tiltStr = j.frameTiltDeg ? ` frameTilt=${j.frameTiltDeg}°` : ''
+    const rangeStr = j.range ? ` range=[${j.range[0]}°, ${j.range[1]}°]` : ` ${j.kind ?? 'continuous'}`
+    return `${j.name} (parent: ${parent}) @ ${pos}mm · axis=${axStr}${vecStr}${tiltStr} ·${rangeStr}`
+  })
+
   return {
     scene,
     totalBboxMm: hierarchy.totalBboxMm,
@@ -706,6 +813,7 @@ export function buildCastSheet(
     actors: capped.map(toCastActor),
     lights: hierarchy.lights,
     joints: hierarchy.joints,
+    ...(jointTree.length > 0 ? { jointTree } : {}),
     ...(hierarchy.anchors.length > 0 ? { anchors: hierarchy.anchors } : {}),
   }
 }

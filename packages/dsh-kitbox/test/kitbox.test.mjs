@@ -278,3 +278,52 @@ test('kitbox_save(source=...) runs headless sprue.compileCheck gate before savin
   assert.deepEqual(okRes.asset.bboxMm, { min: [-120, -120, 0], max: [120, 120, 380] })
   assert.equal(compileCalls, 2)
 })
+
+test('kitbox_stash_current(part=...) extracts one def + transitive helpers + constants and compile-checks standalone', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kitbox-stash-def-'))
+  dirs.push(dir)
+  const tools = []
+  const multiScene = [
+    'import sand3d as s3d',
+    'BRASS_R = 0.44',
+    'def _wing():',
+    '    return s3d.box("wing", 20, 5, 1)',
+    'def _moth():',
+    '    return s3d.group("moth", _wing())',
+    'def _table():',
+    '    return s3d.box("table", 200, 100, 10)',
+    'def scene():',
+    '    return s3d.group("scene", _moth(), _table())',
+  ].join('\n')
+
+  let checkedSource = ''
+  hostMod.apply(
+    {
+      provide: () => {},
+      effect: (fn) => fn(),
+      tools: { register: (t) => { tools.push(t); return () => {} } },
+      webServer: { register: () => () => {} },
+      sprue: {
+        load: async () => ({ ok: true, rev: 7, source: multiScene }),
+        state: async () => ({ hasBuild: true, totalBboxMm: { min: [-100, -50, 0], max: [100, 50, 10] } }),
+        compileCheck: async (src) => {
+          checkedSource = src
+          return { ok: true, partCount: 1, totalBboxMm: { min: [-10, -2.5, 0], max: [10, 2.5, 1] }, buildMs: 12 }
+        },
+      },
+    },
+    { storeDir: dir },
+  )
+
+  const stash = tools.find((t) => t.name === 'kitbox_stash_current')
+  const res = await stash.execute({ slug: 'hero_moth', part: '_moth', tags: ['insect'] })
+  assert.equal(res.ok, true)
+  assert.equal(res.extractedPart, '_moth')
+  assert.deepEqual(res.includedDefs, ['_wing', '_moth'])
+  assert.match(checkedSource, /BRASS_R = 0\.44/)
+  assert.match(checkedSource, /def _wing\(\):/)
+  assert.match(checkedSource, /def _moth\(\):/)
+  assert.match(checkedSource, /def scene\(\):\n    return _moth\(\)/)
+  assert.doesNotMatch(checkedSource, /def _table/)
+  assert.deepEqual(res.asset.bboxMm, { min: [-10, -2.5, 0], max: [10, 2.5, 1] })
+})

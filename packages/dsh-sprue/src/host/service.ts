@@ -138,8 +138,9 @@ export const TOOL_PARTS_CAP = 60
 /** Compact parts/partHints for LLM tool outputs while preserving totals and bbox. */
 export function compactBuildForTool<T extends Record<string, unknown>>(out: T): T {
   const parts = Array.isArray(out.parts) ? (out.parts as GlbPart[]) : null
+  const preservedCount = typeof out.partCount === 'number' ? out.partCount : parts?.length
   if (!parts || parts.length <= TOOL_PARTS_CAP) {
-    return parts ? ({ ...out, partCount: parts.length } as T) : out
+    return parts ? ({ ...out, partCount: preservedCount } as T) : out
   }
   const kept = parts.slice(0, TOOL_PARTS_CAP)
   const keptNames = new Set(kept.map((p) => p.name))
@@ -152,7 +153,7 @@ export function compactBuildForTool<T extends Record<string, unknown>>(out: T): 
     : undefined
   return {
     ...out,
-    partCount: parts.length,
+    partCount: preservedCount,
     partsTruncated: true,
     parts: kept,
     ...(compactHints !== undefined ? { partHints: compactHints } : {}),
@@ -194,7 +195,7 @@ export const SAND3D_MATERIAL_PRESETS =
 
 /** Self-contained agent hint surfaced by sprue_inspect so any LLM drives sprue_* without reading workspace code. */
 export const SPRUE_WORKFLOW_HINT =
-  `Use studio tools only (never read workspace source or .dsh/sprue files). Primary loop: sprue_patch_part (omit part for full program, or target one def) → verify numeric world bboxes (z-up mm) → sprue_preview (ephemeral internal stills; NEVER sprue_export to check work) → kitbox_stash_current / kitbox_fork → plinth_compose. Scene safety: sprue_scene(save_as) snapshots and stays on the active scene by default; pass expectedScene on patches to guard against concurrent switches. Imports allowed: sand3d, numpy, math, random. Material presets: ${SAND3D_MATERIAL_PRESETS}.`
+  `Use studio tools only (never read workspace source or .dsh/sprue files). Primary loop: sprue_patch_part (omit part for full program, or pass part for surgical def edits — compact output by default; failed patches do not bump rev) → verify numeric world bboxes (z-up mm) & sprue_inspect(part=...) → sprue_preview (fast 2x2 native-vision contact sheet, 1 shot per rev) → kitbox_stash_current(part=...) / kitbox_fork → plinth_compose. Scene safety: sprue_scene(action="scratch") for safe probes; sprue_scene(save_as) snapshots and stays on the active scene by default; pass expectedScene on patches to guard against concurrent switches. Imports allowed: sand3d, numpy, math, random. Material presets: ${SAND3D_MATERIAL_PRESETS}.`
 
 function msg(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
@@ -212,8 +213,63 @@ export class SprueService {
   private glbSummaryCache: { key: string; parts: GlbPart[]; lights: GlbLight[]; joints: GlbJoint[]; totalBboxMm: Bbox | null } | null = null
   /** Hot cache for state(): partHints + partsDefined, keyed by (programKey:glbKey). */
   private partHintsCache: { key: string; partsDefined: string[]; partHints: Record<string, unknown> } | null = null
+  /** Live Browser WebGL 2x2 contact-sheet snapshot relay for sprue_preview (<250ms, 0 disk bytes). */
+  private browserHeartbeatAt = 0
+  private browserHeartbeatScene: string | null = null
+  private snapshotSeq = 0
+  private pendingSnapshot: {
+    id: string
+    scene: string
+    size: number
+    resolve: (dataUrl: string | null) => void
+    timer: ReturnType<typeof setTimeout>
+  } | null = null
+  /** Mechanical 1-shot-per-(scene,rev,stamp) cap for sprue_preview. */
+  private lastPreviewedKey: string | null = null
   /** Per-service promise-queue write mutex (M4): serializes store mutations. */
   private writeChain: Promise<void> = Promise.resolve()
+
+  recordBrowserHeartbeat(scene?: string): void {
+    this.browserHeartbeatAt = Date.now()
+    if (scene && scene.trim()) this.browserHeartbeatScene = scene.trim()
+  }
+
+  pollPendingSnapshot(): { id: string; scene: string; size: number } | null {
+    this.recordBrowserHeartbeat()
+    if (!this.pendingSnapshot) return null
+    return {
+      id: this.pendingSnapshot.id,
+      scene: this.pendingSnapshot.scene,
+      size: this.pendingSnapshot.size,
+    }
+  }
+
+  submitBrowserSnapshot(id: string, imageDataUrl: string | null): boolean {
+    if (!this.pendingSnapshot || this.pendingSnapshot.id !== id) return false
+    const pending = this.pendingSnapshot
+    this.pendingSnapshot = null
+    clearTimeout(pending.timer)
+    pending.resolve(typeof imageDataUrl === 'string' && imageDataUrl.startsWith('data:image/') ? imageDataUrl : null)
+    return true
+  }
+
+  private requestBrowserSnapshot(scene: string, size = 448, timeoutMs = 4_500): Promise<string | null> {
+    if (this.pendingSnapshot) {
+      clearTimeout(this.pendingSnapshot.timer)
+      this.pendingSnapshot.resolve(null)
+      this.pendingSnapshot = null
+    }
+    const id = `sprue-snap-${++this.snapshotSeq}-${Date.now()}`
+    return new Promise<string | null>((resolveSnap) => {
+      const timer = setTimeout(() => {
+        if (this.pendingSnapshot?.id === id) {
+          this.pendingSnapshot = null
+          resolveSnap(null)
+        }
+      }, timeoutMs)
+      this.pendingSnapshot = { id, scene, size, resolve: resolveSnap, timer }
+    })
+  }
 
   private withWriteLock<T>(fn: () => Promise<T>): Promise<T> {
     const prev = this.writeChain
@@ -309,12 +365,22 @@ export class SprueService {
     const fetchImpl = this.deps.fetchImpl ?? fetch
     let providerProbe: Record<string, unknown> | undefined
     let pilotProbe: Record<string, unknown> | undefined
+    let localLlmProbe: Record<string, unknown> | undefined
     if (opts?.probeProviders) {
       if (this.cfg.provider?.baseUrl) {
         providerProbe = await probeOpenAiEndpoint(this.cfg.provider.baseUrl, fetchImpl)
       }
       if (this.cfg.pilot?.baseUrl) {
         pilotProbe = await probeOpenAiEndpoint(this.cfg.pilot.baseUrl, fetchImpl)
+      }
+      const localBaseUrl = process.env.SPRUE_LOCAL_LLM_URL?.trim() || 'http://127.0.0.1:8080/v1'
+      const probe = await probeOpenAiEndpoint(localBaseUrl, fetchImpl)
+      localLlmProbe = {
+        baseUrl: localBaseUrl,
+        reachable: probe.reachable,
+        activeModel: probe.models[0] ?? null,
+        models: probe.models,
+        ...(probe.error ? { error: probe.error } : {}),
       }
     }
     const compilerHealth = await this.compiler.health({ probe: opts?.probeProviders })
@@ -346,6 +412,7 @@ export class SprueService {
             ...(pilotProbe !== undefined ? { live: pilotProbe } : {}),
           }
         : null,
+      ...(localLlmProbe !== undefined ? { localLlm: localLlmProbe } : {}),
       observerErrors: this.deps.observer?.list().length ?? 0,
       lastObserverError: this.deps.observer?.last() ?? null,
     }
@@ -453,44 +520,146 @@ export class SprueService {
     }
   }
 
+  /** Targeted inspection filter for `sprue_inspect(part=...)` — cuts context noise ~90%. */
+  async inspect(partFilter?: string): Promise<Record<string, unknown>> {
+    const st = await this.state()
+    const needle = partFilter?.trim()
+    if (!needle) return st
+    const low = needle.toLowerCase()
+    const allParts = (st.parts as GlbPart[]) ?? []
+    const allJoints = (st.joints as GlbJoint[]) ?? []
+    const allHints = (st.partHints as Record<string, { def?: string }>) ?? {}
+    const matchedParts = allParts.filter((p) => {
+      const hintDef = allHints[p.name]?.def?.toLowerCase()
+      return p.name.toLowerCase() === low || p.name.toLowerCase().includes(low) || hintDef === low || hintDef?.includes(low)
+    })
+    const matchedJoints = allJoints.filter(
+      (j) => j.name.toLowerCase().includes(low) || j.node.toLowerCase().includes(low),
+    )
+    const matchedHints = Object.fromEntries(
+      Object.entries(allHints).filter(
+        ([k, v]) => k.toLowerCase().includes(low) || (typeof v?.def === 'string' && v.def.toLowerCase().includes(low)),
+      ),
+    )
+    return {
+      activeScene: st.activeScene,
+      rev: st.rev,
+      hasBuild: st.hasBuild,
+      buildKind: st.buildKind,
+      partFilter: needle,
+      partCount: st.partCount,
+      matchedPartCount: matchedParts.length,
+      parts: matchedParts,
+      joints: matchedJoints,
+      totalBboxMm: st.totalBboxMm,
+      partsDefined: st.partsDefined,
+      partHints: matchedHints,
+    }
+  }
+
   // --------------------------------------------------------------- preview
 
   /**
-   * Ephemeral visual check ([sprue · pilot]): render the current build into
-   * the store-internal `stills/` directory (overwritten in place) — NEVER
-   * writes to `<cwd>/sprue-exports/` or pollutes the user's project disk.
+   * Native-vision visual preview (`sprue_preview`):
+   * - Fast path: live browser Three.js WebGL 2x2 contact sheet (<250 ms, 0 disk bytes, WYSIWYG lighting).
+   * - Fallback: headless Blender canonical stills (stitched into 2x2 contact sheet or primary still).
+   * Mechanically capped to 1 visual shot per unchanged (scene, rev, buildStamp) unless force=true.
    */
-  async preview(): Promise<Record<string, unknown>> {
+  async preview(opts?: { source?: 'auto' | 'browser' | 'blender'; size?: number; force?: boolean }): Promise<Record<string, unknown>> {
     const store = await this.ensure()
     const meta = await store.meta()
     const hasGlb = await store.hasBuildFile('asset.glb')
     const hasStl = !hasGlb && (await store.hasBuildFile('asset.stl'))
     if (!hasGlb && !hasStl) {
-      return { ok: false, stage: 'store', error: 'no build yet — call sprue_generate first' }
+      return { ok: false, stage: 'store', error: 'no build yet — call sprue_patch_part first' }
     }
     const buildKind = hasGlb ? 'glb' : 'stl'
-    const inputPath = join(store.buildDir, `asset.${buildKind}`)
-    const views = await this.compiler.renderViews(inputPath, store.stillsDir, {
-      timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 180_000),
-    })
-    if (!views.ok) {
-      return { ok: false, rev: meta.rev, stage: views.stage ?? 'render', error: views.error ?? 'preview render failed' }
+    const activeStat = await store.statBuildFile(`asset.${buildKind}`)
+    const buildStamp = activeStat ? `${activeStat.mtimeMs}:${activeStat.size}` : 'none'
+    const previewKey = `${this.modelId}:${meta.rev}:${buildStamp}`
+
+    if (!opts?.force && this.lastPreviewedKey === previewKey) {
+      return {
+        ok: true,
+        activeScene: this.modelId,
+        rev: meta.rev,
+        buildKind,
+        skipped: true,
+        visualAttached: false,
+        note: `Already visually previewed rev ${meta.rev} — mutate the scene before previewing again (or pass force: true if explicitly asked).`,
+      }
     }
-    let parts: GlbPart[] = []
-    let totalBboxMm: Bbox | null = null
-    if (hasGlb) {
-      const st = await this.state()
-      parts = (st.parts as GlbPart[]) ?? []
-      totalBboxMm = (st.totalBboxMm as Bbox | null) ?? null
+
+    const st = hasGlb ? await this.state() : null
+    const partCount = typeof st?.partCount === 'number' ? st.partCount : 0
+    const totalBboxMm = (st?.totalBboxMm as Bbox | null) ?? null
+    const sourcePref = opts?.source ?? 'auto'
+    const tileSize = Math.max(256, Math.min(512, Math.trunc(opts?.size ?? 448)))
+    const browserLive = Date.now() - this.browserHeartbeatAt < 6_000
+    const canTryBrowser =
+      sourcePref !== 'blender' &&
+      (browserLive || sourcePref === 'browser')
+
+    let imageDataUrl: string | null = null
+    let sourceUsed: 'browser_webgl' | 'blender' = 'blender'
+    let stills: string[] = []
+    let diskBytesAdded = 0
+
+    if (canTryBrowser) {
+      const snapped = await this.requestBrowserSnapshot(this.modelId, tileSize, 4_500)
+      if (snapped) {
+        imageDataUrl = snapped
+        sourceUsed = 'browser_webgl'
+      } else if (sourcePref === 'browser') {
+        return {
+          ok: false,
+          activeScene: this.modelId,
+          rev: meta.rev,
+          stage: 'browser_snapshot',
+          error: 'no open browser SpruePane responded within 4.5s — open The Sprue pane or omit source for Blender fallback',
+        }
+      }
     }
+
+    if (!imageDataUrl) {
+      const inputPath = join(store.buildDir, `asset.${buildKind}`)
+      const views = await this.compiler.renderViews(inputPath, store.stillsDir, {
+        timeoutMs: Math.max(this.cfg.sidecarTimeoutMs, 180_000),
+      })
+      if (!views.ok) {
+        return { ok: false, rev: meta.rev, stage: views.stage ?? 'render', error: views.error ?? 'preview render failed' }
+      }
+      stills = views.views ?? []
+      sourceUsed = 'blender'
+      const primaryStill = stills[0]
+      if (primaryStill) {
+        try {
+          const data = await readFile(primaryStill)
+          const mime = primaryStill.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg'
+          imageDataUrl = `data:${mime};base64,${data.toString('base64')}`
+        } catch {
+          /* non-fatal */
+        }
+      }
+      // Sweep temporary Blender stills immediately after loading bytes so previews never pile up on disk
+      for (const fp of stills) {
+        await rm(fp, { force: true }).catch(() => {})
+      }
+      diskBytesAdded = 0
+    }
+
+    this.lastPreviewedKey = previewKey
     return {
       ok: true,
       activeScene: this.modelId,
       rev: meta.rev,
       buildKind,
-      parts,
+      source: sourceUsed,
+      partCount,
       totalBboxMm,
-      stills: views.views ?? [],
+      stills,
+      diskBytesAdded,
+      imageDataUrl,
       ephemeral: true,
     }
   }
@@ -1180,7 +1349,14 @@ export class SprueService {
     return null
   }
 
-  async patch(input: { part?: string; source: string; note?: string; expectedScene?: string }): Promise<BuildOutput> {
+  async patch(input: {
+    part?: string
+    source: string
+    note?: string
+    expectedScene?: string
+    replaceWhole?: boolean
+    fullParts?: boolean
+  }): Promise<BuildOutput> {
     return this.withWriteLock(async () => {
       const store = await this.ensure()
       const mismatch = this.checkExpectedScene(input.expectedScene)
@@ -1194,6 +1370,23 @@ export class SprueService {
           error: 'no program yet — call sprue_patch_part with part omitted (whole program) first',
         }
       }
+      // Overwrite guard: prevent accidental probe scripts from wiping out a multi-def non-scratch scene
+      if (!input.part && !input.replaceWhole && current) {
+        const isScratch = /^(?:scratch|probe)(?:$|[_-])/i.test(this.modelId)
+        if (!isScratch) {
+          const oldDefs = listParts(current.source)
+          const newDefs = listParts(input.source)
+          if (current.rev >= 2 && oldDefs.length >= 4 && newDefs.length < Math.ceil(oldDefs.length * 0.4)) {
+            return {
+              ok: false,
+              activeScene: this.modelId,
+              rev: current.rev,
+              stage: 'overwrite_guard',
+              error: `Refused to overwrite multi-def scene "${this.modelId}" (${oldDefs.length} defs -> ${newDefs.length} defs). Use sprue_scene(action="scratch") for probes, pass part="..." for surgical edits, or pass replaceWhole=true to overwrite intentionally.`,
+            }
+          }
+        }
+      }
       let next: string
       try {
         next = input.part
@@ -1202,8 +1395,48 @@ export class SprueService {
       } catch (err) {
         return { ok: false, activeScene: this.modelId, rev: current?.rev ?? 0, stage: 'patch', error: msg(err) }
       }
+      // Pre-compile before saving so failed patches NEVER bump rev or pollute revs/!
+      const key = programKey(next)
+      if (!this.buildCache.get(key)) {
+        const t0 = Date.now()
+        const pre = await this.compiler.compile(next)
+        if (!pre.receipt.ok || !pre.glb) {
+          return {
+            ok: false,
+            activeScene: this.modelId,
+            rev: current?.rev ?? 0,
+            stage: pre.receipt.stage ?? 'build',
+            error: pre.receipt.error ?? 'build failed (revision unchanged)',
+            ...(pre.receipt.line !== undefined ? { line: pre.receipt.line } : {}),
+            ...(pre.receipt.def !== undefined ? { def: pre.receipt.def } : {}),
+            buildMs: pre.receipt.ms?.total ?? Date.now() - t0,
+          }
+        }
+        this.buildCache.set(key, { glb: pre.glb, parts: pre.parts, totalBboxMm: pre.totalBboxMm })
+      }
       const rev = await store.saveProgram(next, input.note ?? (input.part ? `patch:${input.part}` : 'patch:full'))
-      return this.runBuild(store, rev)
+      const out = await this.runBuild(store, rev)
+      // Context diet (Glimmer #1): for surgical single-part patches, return only changed def's matching parts + totals
+      if (out.ok && input.part && !input.fullParts && Array.isArray(out.parts) && out.parts.length > 8) {
+        const low = input.part.trim().toLowerCase()
+        const hints = buildPartLocationHints(next, out.parts.map((p) => p.name)) as Record<string, { def?: string }>
+        const ctxResolved = resolvePartContext(next, input.part)
+        const targetDef = ctxResolved?.defName?.toLowerCase() ?? low
+        const matched = out.parts.filter((p) => {
+          const hDef = hints[p.name]?.def?.toLowerCase()
+          return hDef === targetDef || p.name.toLowerCase() === low || p.name.toLowerCase().includes(low)
+        })
+        if (matched.length > 0 && matched.length < out.parts.length) {
+          return {
+            ...out,
+            partCount: out.parts.length,
+            compactMode: true,
+            patchedPart: ctxResolved?.defName ?? input.part,
+            parts: matched,
+          } as BuildOutput
+        }
+      }
+      return out
     })
   }
 
@@ -1339,7 +1572,7 @@ export class SprueService {
   /** List all named scenes under storeDir + which one is active. */
   async listScenes(): Promise<Record<string, unknown>> {
     await this.ensure()
-    const scenes: Array<{ id: string; rev: number; hasBuild: boolean; updatedAt: string | null }> = []
+    const scenes: Array<{ id: string; rev: number; hasBuild: boolean; reelCount: number; updatedAt: string | null }> = []
     try {
       const entries = await readdir(this.cfg.storeDir, { withFileTypes: true })
       for (const ent of entries) {
@@ -1353,16 +1586,26 @@ export class SprueService {
         try {
           const meta = await s.meta()
           const hasBuild = (await s.hasBuildFile('asset.glb')) || (await s.hasBuildFile('asset.stl'))
-          scenes.push({ id: ent.name, rev: meta.rev, hasBuild, updatedAt: meta.updatedAt ?? null })
+          let reelCount = 0
+          const reelsDir = join(s.dir, 'reels')
+          if (existsSync(reelsDir)) {
+            try {
+              const rEntries = await readdir(reelsDir, { withFileTypes: true })
+              reelCount = rEntries.filter((e) => e.isFile() && e.name.endsWith('.json') && e.name !== 'active.json').length
+            } catch {
+              /* ignore */
+            }
+          }
+          scenes.push({ id: ent.name, rev: meta.rev, hasBuild, reelCount, updatedAt: meta.updatedAt ?? null })
         } catch {
-          scenes.push({ id: ent.name, rev: 0, hasBuild: false, updatedAt: null })
+          scenes.push({ id: ent.name, rev: 0, hasBuild: false, reelCount: 0, updatedAt: null })
         }
       }
     } catch {
       /* empty storeDir */
     }
     if (!scenes.some((s) => s.id === this.modelId)) {
-      scenes.push({ id: this.modelId, rev: 0, hasBuild: false, updatedAt: null })
+      scenes.push({ id: this.modelId, rev: 0, hasBuild: false, reelCount: 0, updatedAt: null })
     }
     scenes.sort((a, b) => a.id.localeCompare(b.id))
     return { ok: true, activeScene: this.modelId, count: scenes.length, scenes }
@@ -1388,6 +1631,15 @@ export class SprueService {
       const hasBuild = (await target.hasBuildFile('asset.glb')) || (await target.hasBuildFile('asset.stl'))
       return { ok: true, activeScene: id, rev: meta.rev, hasBuild }
     })
+  }
+
+  /** Open or reuse a scratch scene (`scratch` or `scratch_<slug>`) for safe axis/geometry probes without risking live scenes. */
+  async scratchScene(slug?: string): Promise<Record<string, unknown>> {
+    const raw = slug?.trim()
+    const id = raw
+      ? (/^(?:scratch|probe)(?:$|[_-])/i.test(raw) ? raw : `scratch_${raw}`)
+      : 'scratch'
+    return this.switchScene(id)
   }
 
   /** Create a fresh empty scene and make it active (fails if non-empty scene already exists). */

@@ -223,33 +223,33 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
   2. Puppenhaus / Diorama-Podest Rule: in enclosed interiors/streets, keep camera distance proportional to open air (tighter framing + 38–50 mm lens) instead of pulling back through walls/roofs.`,
 
   joints: `## Articulated Skeletons, FK Propagation & Foot Contact
-- Call reel_cast() first to see top-level actors, lights, and ALL s3d_joint names, axes, ranges, and world positions. Pass expand: "actorName" to inspect sub-dolls.
+- Call reel_cast() first to see top-level actors, lights, the resolved Sand3D z-up jointTree (parent, pivot mm, axisLabel, unit axisVec, frameTiltDeg, range), and current active reel cues. Pass expand: "actorName" to inspect sub-dolls.
 - pose target can be EITHER the joint's GLB node name/path OR the s3d_joint name directly.
-- Axis & sign: dsh-reel reads s3d_joint.axis automatically — string ('X', '+X', '-X', 'Y', 'Z') OR vector ([1,0,0], [0,-1,0]). Joint range [minDeg, maxDeg] is enforced automatically.
+- Axis & sign (100% Sand3D z-up): dsh-reel automatically converts glTF y-up s3d_joint.axis into Sand3D z-up world vectors and rotates around arbitrary inclined/tilted axes via exact axis-angle kinematics (so inclined joints like rx=15° work automatically!). You can also override axis on pose/spin with 'X'|'Y'|'Z'|'+X'|'-Z' or a Sand3D unit [x,y,z] vector. Joint range [minDeg, maxDeg] is enforced automatically.
 - Full Forward Kinematics (FK): parent move/spin/couple transforms propagate down the entire joint chain (torso → shoulder → elbow → hand, hip → knee → foot) in BOTH playback AND reel_check!
-- Sibling joints on the same body (same root actor) NEVER trigger self-collision noise in reel_check.
-- Grounding & Gravity (NO MORE "HANGING ON A HOOK"):
-  - Smart Default Grounding: articulated dolls resting on the floor auto-enable footContact=true when posed/moved! Pass airborne: true ONLY for deliberate jumps, flights, or underwater swimming.
-  - pelvisIsolate: true on pose_frame/couple_orbit auto-counter-rotates hip yaw/roll when pelvis twists/sways so legs stay planted instead of swinging like a pendulum.
+- Sibling joints on the same body (same root actor) and compressed __static_merged_* static buckets NEVER trigger collision spam in reel_check.
+- Grounding & Gravity:
+  - Smart Default Grounding applies ONLY to humanoid/biped actors with foot/leg nodes (mechanical rigs like gears, clocks, and orreries are excluded automatically). Pass airborne: true for deliberate jumps, flights, or swimming.
+  - pelvisIsolate: true on pose_frame/couple_orbit auto-counter-rotates hip yaw/roll when pelvis twists/sways so legs stay planted.
   - flatFeet: true counter-rotates ankles so soles remain flat against z=groundZ.
   - verb: "foot_lock" runs analytical 2-bone Leg-IK (hip→knee→ankle→sole) to lock left/right/both soles onto world floor targets during kneels, squats, and grooves!
   - verb: "turn" rotates any doll in place around its bottom-bbox center toward face: "+Y"|"-Y"|"+X"|"-X"|actor|[x,y,z] while snapping feet to z=groundZ.`,
 
-  preview: `## Advisory Visual Sanity Check (reel_preview) & Cloning (reel_clone)
-1. reel_preview({ reel?, times?, camera?, size?, pilot?, focus?, source?, force? }):
-   - Fast Live-Canvas Path (default when browser stage is open): grabs 4 frames directly from Three.js WebGL (<400 ms, 1:1 visual parity with the operator's screen, ZERO disk growth!) and falls back to headless Blender if no browser tab is open.
-   - ADVISORY ONLY: reel_check (10 ms) is the hard deterministic gate and the HUMAN OPERATOR watching live is the visual gate. Call reel_preview at most ONCE per reel change (never loop 2+ times on VLM observations!).
+  preview: `## Native Vision Preview (reel_preview) & Cloning (reel_clone)
+1. reel_preview({ reel?, times?, camera?, size?, source?, force? }):
+   - Fast Live-Canvas Path (default when browser stage is open): grabs up to 4 timestamps directly from Three.js WebGL (<300 ms, 1:1 visual parity with the operator's screen, ZERO disk growth), stitches them into ONE 2x2 JPEG contact sheet, and attaches it natively for vision-capable local models (falls back to headless Blender when no browser tab is open).
+   - Mechanically capped at 1 visual shot per unchanged reel state (and blocked on external paid routes like OpenRouter).
 2. reel_clone({ from, to, includeCues?, includeShots?, loop?, overwrite? }):
    - Clones choreography (cues, durationS, optionally shots) from one named reel to another in 1 tool call (e.g. from: "trailer", to: "idle", includeShots: false, loop: true).`,
 
   gotchas: `## High-Frequency Gotchas (Read Once, Save 10 Minutes!)
-1. Coordinate space: ALL units are Sand3D z-up millimetres (X right, Y depth, Z up), angles in degrees, times in seconds.
+1. Coordinate space: ALL units and joint axes in dsh-sprue and dsh-reel are Sand3D z-up millimetres (X right, Y depth, Z up), angles in degrees, times in seconds.
 2. Additive vs. Absolute move:
    - Chained move cues with by: or to: ADD their deltas together.
    - Use ONE move cue with waypoints: [[t, x, y, z, rz?], ...] for absolute floor paths — zero manual delta math!
 3. Floor height & facing: default waypoint anchor is 'bottom' (z=0 = feet on floor); pass forwardAxis ('+Y' default) if a fish/vehicle was sculpted facing '+X' or '-Y'; use verb: "turn" for clean in-place rotations.
-4. Do NOT duplicate 200 cues between "trailer" and "idle": author once, then call reel_clone({ from: "trailer", to: "idle", includeShots: false, loop: true }).
-5. Fast Human-in-the-Loop Workflow: reel_api() → reel_cast() → reel_direct() + reel_camera() → reel_check() (10 ms deterministic gate) → OPTIONAL single reel_preview() sanity check → present the live 60 FPS stage to the human operator for eyes-on feedback!`,
+4. Do NOT duplicate cues between "trailer" and "idle": author once, then call reel_clone({ from: "trailer", to: "idle", includeShots: false, loop: true }).
+5. Fast Workflow: reel_api() → reel_cast() → reel_direct() + reel_camera() → reel_check() (10 ms deterministic gate) → reel_preview() (native 2x2 contact sheet when visual confirmation helps) → present the live 60 FPS stage to the human operator!`,
 }
 
 export function getReelApiRef(topic?: string): ReelApiRef {

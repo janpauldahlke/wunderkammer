@@ -1831,3 +1831,174 @@ test('Wave 6: core-anchor steady camera, sightline pullback, in-place turn, Leg-
     await rm(tmpDir, { recursive: true, force: true })
   }
 })
+
+test('Wave 7 stabilization: glTF->Sand3D joint axis conversion, inclined Rodrigues rotation, merged-bucket skip, machine footContact skip & OpenRouter vision block', async () => {
+  // Build a mechanical orrery-like GLB using real Sand3D glTF y-up axis exports:
+  // - gear_spin: glTF axis [0,1,0] -> Sand3D +Z [0,0,1]
+  // - moon_joint: rx=+15° in glTF + axis="normal" ([0,1,0] node-local) -> Sand3D tilted axis [0, -sin15, cos15]
+  // - __static_merged_mat_0: huge merged background bucket overlapping everything
+  const sin7_5 = Math.sin((7.5 * Math.PI) / 180)
+  const cos7_5 = Math.cos((7.5 * Math.PI) / 180)
+  const gltf = {
+    asset: { version: '2.0' },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    accessors: [
+      { min: [-0.04, -0.005, -0.04], max: [0.04, 0.005, 0.04] }, // gear disc (80mm x 80mm x 10mm)
+      { min: [0.03, -0.005, -0.005], max: [0.04, 0.005, 0.005] }, // moon sphere at x=+35mm
+      { min: [-0.2, 0, -0.2], max: [0.2, 0.2, 0.2] }, // giant merged static bucket
+    ],
+    meshes: [
+      { name: 'gear_mesh', primitives: [{ attributes: { POSITION: 0 } }] },
+      { name: 'moon_mesh', primitives: [{ attributes: { POSITION: 1 } }] },
+      { name: 'merged_mesh', primitives: [{ attributes: { POSITION: 2 } }] },
+    ],
+    nodes: [
+      { name: 'scene', children: [1, 2, 4] },
+      {
+        name: 'gear_spin',
+        mesh: 0,
+        translation: [0, 0.05, 0], // Sand3D (0, 0, 50)
+        extras: { s3d_joint: { name: 'gear_spin', type: 'continuous', axis: [0, 1, 0] } },
+      },
+      {
+        name: 'moon_joint',
+        translation: [0.1, 0.14, 0], // Sand3D (100, 0, 140)
+        rotation: [sin7_5, 0, 0, cos7_5], // +15 deg around X
+        extras: { s3d_joint: { name: 'moon_joint', type: 'continuous', axis: [0, 1, 0] } },
+        children: [3],
+      },
+      { name: 'moon_body', mesh: 1, rotation: [sin7_5, 0, 0, cos7_5] }, // pre-rotated child -> triggers double_rotation warn
+      { name: '__static_merged_mat_0', mesh: 2 },
+    ],
+  }
+  const glb = makeGlb(gltf)
+  const h = parseGlbHierarchy(glb)
+
+  // 1. glTF [0,1,0] resolves to Sand3D +Z [0,0,1] (NOT Y!)
+  const gearJ = h.jointByName.get('gear_spin')
+  assert.ok(gearJ)
+  assert.deepEqual(gearJ.axis, [0, 0, 1])
+  assert.equal(gearJ.axisLabel, '+Z')
+
+  // 2. Tilted moon_joint (rx=+15°, axis="normal"=[0,1,0] local) resolves to Sand3D [0, -sin15, cos15]
+  const moonJ = h.jointByName.get('moon_joint')
+  assert.ok(moonJ)
+  assert.ok(Math.abs(moonJ.axisVec[1] - -Math.sin((15 * Math.PI) / 180)) < 0.002)
+  assert.ok(Math.abs(moonJ.axisVec[2] - Math.cos((15 * Math.PI) / 180)) < 0.002)
+  assert.equal(moonJ.frameTiltDeg, 15)
+
+  // 3. Rotating moon_joint by 90° around its 15°-tilted axis uses axisRotations (Rodrigues) & tilts Z properly
+  const spec = {
+    version: 1,
+    name: 'idle',
+    durationS: 12,
+    loop: true,
+    cues: [
+      { id: 'c_gear', verb: 'pose', target: 'gear_spin', ease: 'linear', keys: [[0, 0], [12, 360]] },
+      { id: 'c_moon', verb: 'pose', target: 'moon_joint', ease: 'linear', keys: [[0, 0], [12, 360]] },
+    ],
+    shots: [],
+    updatedAt: new Date().toISOString(),
+  }
+  const f3 = evaluateReelAt(spec, h, 3) // 90 deg rotation
+  const gearPose = f3.actors.get('gear_spin')
+  assert.equal(gearPose.rotationDeg[2], 90, 'gear_spin rotates around Sand3D Z, NOT Y!')
+  assert.equal(gearPose.rotationDeg[1], 0)
+  const moonPose = f3.actors.get('moon_joint')
+  assert.ok(Array.isArray(moonPose.axisRotations) && moonPose.axisRotations.length === 1)
+  assert.equal(moonPose.axisRotations[0].deg, 90)
+
+  // 4. Linter ignores __static_merged_mat_0 collisions, skips machine foot_contact, and flags double_rotation
+  const report = lintReel('orrery', spec, h, 4)
+  assert.equal(report.errorCount, 0)
+  assert.equal(
+    report.findings.some((f) => f.kind === 'collision' && f.message.includes('__static_merged_')),
+    false,
+    'merged static buckets must not spam collisions',
+  )
+  assert.equal(
+    report.findings.some((f) => f.kind === 'foot_contact'),
+    false,
+    'mechanical rigs with no feet must not emit foot_contact warnings',
+  )
+  assert.equal(
+    report.findings.some((f) => f.kind === 'double_rotation' && f.id === 'moon_joint'),
+    true,
+    'pre-rotated child inside tilted joint frame must emit double_rotation warning',
+  )
+
+  // 5. Native vision tool gate: allows llama-local image route, hard-blocks openrouter!
+  const tmpDir = await mkdtemp(join(tmpdir(), 'dsh-reel-vision-gate-'))
+  try {
+    await mkdir(join(tmpDir, 'vscene', 'build'), { recursive: true })
+    await writeFile(join(tmpDir, 'vscene', 'build', 'asset.glb'), glb)
+    await writeFile(join(tmpDir, 'active-scene.json'), JSON.stringify({ activeScene: 'vscene' }))
+    const registeredTools = new Map()
+    let savedImages = 0
+    const fakeCtx = {
+      get: (k) => {
+        if (k === 'attachments') {
+          return {
+            saveImage: async () => ({
+              attachmentId: `att-${++savedImages}`,
+              mediaType: 'image/jpeg',
+              bytes: 1234,
+              width: 896,
+              height: 896,
+            }),
+          }
+        }
+        if (k === 'llm') {
+          return {
+            resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }),
+          }
+        }
+        return undefined
+      },
+      tools: {
+        register: (def) => {
+          registeredTools.set(def.name, def)
+          return () => {}
+        },
+      },
+      provide: () => {},
+      effect: () => {},
+    }
+    const { apply: applyReel } = await import('../lib/index.js')
+    applyReel(fakeCtx, {
+      storeDir: tmpDir,
+      renderFramesFn: async ({ outDir }) => {
+        await mkdir(outDir, { recursive: true })
+        const sheet = join(outDir, 'contact-sheet.png')
+        await writeFile(sheet, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+        return { ok: true, frames: [], contactSheet: sheet }
+      },
+    })
+    const previewTool = registeredTools.get('reel_preview')
+    // Blocked on openrouter!
+    const orRes = await previewTool.execute(
+      { reel: 'idle', force: true },
+      { agent: { session: { id: 's1', turn: 1, requestHeader: () => ({ config: { provider: 'openrouter', model: 'deepseek/deepseek-v4.1-flash-1017' } }) } } },
+    )
+    assert.equal(orRes.ok, true)
+    assert.equal(orRes.visualAttached, false)
+    assert.match(orRes.visionBlockedReason, /openrouter/)
+    assert.equal(savedImages, 0)
+
+    // Allowed on llama-local!
+    const localRes = await previewTool.execute(
+      { reel: 'idle', force: true },
+      { agent: { session: { id: 's1', turn: 1, requestHeader: () => ({ config: { provider: 'llama-local', model: 'Muse-Glimmer-1.5' } }) } } },
+    )
+    assert.equal(localRes.ok, true)
+    assert.equal(localRes.visualAttached, true)
+    assert.equal(savedImages, 1)
+    const rendered = previewTool.output.render({}, localRes)
+    assert.equal(rendered.length, 2)
+    assert.equal(rendered[1].type, 'image')
+    assert.equal(rendered[1].attachment.attachmentId, 'att-1')
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true })
+  }
+})

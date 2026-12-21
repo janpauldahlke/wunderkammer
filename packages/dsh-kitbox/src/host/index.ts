@@ -7,6 +7,7 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import {
   KitboxStore,
+  extractPartStandaloneSource,
   normalizeSlug,
   resolveEntryDef,
   validateKitboxSource,
@@ -257,12 +258,16 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
     {
       name: 'kitbox_stash_current',
       description:
-        '[kitbox · vault] Stash the current active dsh-sprue single-object draft straight into the Kitbox vault by slug (captures program.py + measured bboxMm with zero manual copy-paste).',
+        '[kitbox · vault] Stash the current active dsh-sprue scene (or a single named `def` via `part`) straight into the Kitbox vault by slug — extracts imports/constants/helper defs, compile-checks standalone, and captures measured bboxMm with zero manual copy-paste.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
-          slug: { type: 'string', description: 'Asset slug to save under (e.g. "gift_sled", "cafe_chair").' },
+          slug: { type: 'string', description: 'Asset slug to save under (e.g. "gift_sled", "cafe_chair", "hero_moth").' },
+          part: {
+            type: 'string',
+            description: 'Optional top-level def name to extract standalone from a multi-part scene (includes transitive helpers & constants).',
+          },
           tags: { type: 'array', items: { type: 'string' }, description: 'Optional theme/zone tags.' },
           notes: { type: 'string', description: 'Optional note.' },
         },
@@ -286,15 +291,44 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
             }
             return { ok: false, error: loaded?.error ?? 'no active sprue program to stash' }
           }
-          const st = await spruePeer.state().catch(() => ({ totalBboxMm: null }))
+          const partName = typeof args.part === 'string' && args.part.trim() ? args.part.trim() : null
+          let sourceToSave = loaded.source
+          let bboxMm: KitboxBboxMm | null = null
+          let extractedDefs: string[] | undefined
+          if (partName) {
+            const extracted = extractPartStandaloneSource(loaded.source, partName)
+            sourceToSave = extracted.source
+            extractedDefs = extracted.includedDefs
+            if (typeof spruePeer.compileCheck === 'function') {
+              const check = await spruePeer.compileCheck(sourceToSave)
+              if (!check.ok) {
+                return {
+                  ok: false,
+                  stage: check.stage ?? 'build',
+                  error: `extracted def "${extracted.defName}" failed standalone compileCheck: ${check.error ?? 'build error'}`,
+                  ...(check.line !== undefined ? { line: check.line } : {}),
+                  ...(check.def !== undefined ? { def: check.def } : {}),
+                }
+              }
+              bboxMm = check.totalBboxMm ?? null
+            }
+          } else {
+            const st = await spruePeer.state().catch(() => ({ totalBboxMm: null }))
+            bboxMm = st?.totalBboxMm ?? null
+          }
           const asset = await store.save({
             slug: String(args.slug ?? ''),
-            source: loaded.source,
-            bboxMm: st?.totalBboxMm ?? null,
+            source: sourceToSave,
+            bboxMm,
             ...(Array.isArray(args.tags) ? { tags: args.tags.map(String) } : {}),
             ...(typeof args.notes === 'string' ? { notes: args.notes } : {}),
           })
-          return { ok: true, fromRev: loaded.rev ?? null, asset }
+          return {
+            ok: true,
+            fromRev: loaded.rev ?? null,
+            ...(extractedDefs ? { extractedPart: partName, includedDefs: extractedDefs } : {}),
+            asset,
+          }
         }),
     },
     {
