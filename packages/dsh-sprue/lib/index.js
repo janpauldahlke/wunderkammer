@@ -146,6 +146,8 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+var DEFAULT_VISION_PROVIDERS = ["llama-local", "akqui-litellm"];
+var DEFAULT_MAX_VISUAL_PER_TURN = 2;
 var KNOWN_KEYS = /* @__PURE__ */ new Set([
   "draftProvider",
   "draft_provider",
@@ -166,7 +168,9 @@ var KNOWN_KEYS = /* @__PURE__ */ new Set([
   "temperature",
   "draftShots",
   "maxUploadBytes",
-  "studioMode"
+  "studioMode",
+  "visionProviders",
+  "maxVisualPerTurn"
 ]);
 var PROVIDER_KEYS = /* @__PURE__ */ new Set(["baseUrl", "model", "apiKey", "systemMessage"]);
 var PILOT_KEYS = /* @__PURE__ */ new Set(["baseUrl", "model", "apiKey", "maxTokens", "maxShots"]);
@@ -300,7 +304,25 @@ function resolveSprueConfig(raw, env = process.env) {
     })(),
     draftShots: intInRange(num(src.draftShots) ?? num(env.SPRUE_DRAFT_SHOTS) ?? 1, 1, 4, "draftShots"),
     maxUploadBytes: intInRange(num(src.maxUploadBytes) ?? 64 * 1024 * 1024, 1, 512 * 1024 * 1024, "maxUploadBytes"),
-    studioMode: src.studioMode === true || env.SPRUE_STUDIO_MODE === "1"
+    studioMode: src.studioMode === true || env.SPRUE_STUDIO_MODE === "1",
+    visionProviders: (() => {
+      if (src.visionProviders === void 0) return [...DEFAULT_VISION_PROVIDERS];
+      if (!Array.isArray(src.visionProviders)) {
+        throw new Error("sprue config: visionProviders must be an array of provider ids");
+      }
+      return src.visionProviders.map((x) => {
+        if (typeof x !== "string" || x.trim().length === 0) {
+          throw new Error("sprue config: visionProviders entries must be non-empty strings");
+        }
+        return x.trim();
+      });
+    })(),
+    maxVisualPerTurn: intInRange(
+      num(src.maxVisualPerTurn) ?? DEFAULT_MAX_VISUAL_PER_TURN,
+      1,
+      10,
+      "maxVisualPerTurn"
+    )
   };
 }
 
@@ -4577,8 +4599,8 @@ var inject = [];
 function renderJson(_args, value) {
   return [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }];
 }
-var DEFAULT_VISION_PROVIDERS = ["llama-local", "akqui-litellm"];
-var DEFAULT_MAX_VISUAL_PER_TURN = 2;
+var DEFAULT_VISION_PROVIDERS2 = ["llama-local", "akqui-litellm"];
+var DEFAULT_MAX_VISUAL_PER_TURN2 = 2;
 function parseDataUrl(dataUrl) {
   const m = /^data:(image\/(?:png|jpeg|webp|gif));base64,(.+)$/i.exec(dataUrl.trim());
   if (!m) return null;
@@ -4699,7 +4721,7 @@ function strOpt(v) {
 function intOpt(v) {
   return typeof v === "number" && Number.isFinite(v) ? Math.trunc(v) : void 0;
 }
-function buildToolDefs(service, observer, ctx, visionProviders = DEFAULT_VISION_PROVIDERS, maxVisualPerTurn = DEFAULT_MAX_VISUAL_PER_TURN) {
+function buildToolDefs(service, observer, ctx, visionProviders = DEFAULT_VISION_PROVIDERS2, maxVisualPerTurn = DEFAULT_MAX_VISUAL_PER_TURN2) {
   const guard = async (where, run) => {
     try {
       return await run();
@@ -5151,7 +5173,7 @@ function buildToolDefs(service, observer, ctx, visionProviders = DEFAULT_VISION_
     }
   ];
 }
-function registerSprueTools(ctx, tools, service, observer, visionProviders = DEFAULT_VISION_PROVIDERS, maxVisualPerTurn = DEFAULT_MAX_VISUAL_PER_TURN) {
+function registerSprueTools(ctx, tools, service, observer, visionProviders = DEFAULT_VISION_PROVIDERS2, maxVisualPerTurn = DEFAULT_MAX_VISUAL_PER_TURN2) {
   const studioMode = service.cfg.studioMode === true;
   const draftEnabled = service.cfg.provider !== null;
   const pilotEnabled = service.cfg.pilot !== null;
@@ -5461,8 +5483,8 @@ function apply(ctx, rawConfig) {
       observer.record("provide:sprue", err);
     }
   }
-  const visionProviders = Array.isArray(rawConfig?.visionProviders) ? rawConfig.visionProviders.filter((x) => typeof x === "string" && x.trim().length > 0) : [...DEFAULT_VISION_PROVIDERS];
-  const maxVisualPerTurn = typeof rawConfig?.maxVisualPerTurn === "number" && Number.isFinite(rawConfig.maxVisualPerTurn) && rawConfig.maxVisualPerTurn >= 1 ? Math.trunc(rawConfig.maxVisualPerTurn) : DEFAULT_MAX_VISUAL_PER_TURN;
+  const visionProviders = cfg.visionProviders;
+  const maxVisualPerTurn = cfg.maxVisualPerTurn;
   withOptionalService(
     ctx,
     "tools",

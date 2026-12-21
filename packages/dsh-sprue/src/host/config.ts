@@ -65,7 +65,14 @@ export interface SprueConfig {
   maxUploadBytes: number
   /** When true (Wunderkammer Studio), hide low-level sprue_save/load/remove superseded by kitbox_* & sprue_scene. */
   studioMode?: boolean
+  /** Provider IDs allowed to receive native tool-result images from sprue_preview (OpenRouter stays blocked). */
+  visionProviders: string[]
+  /** Hard mechanical cap on attached visual previews per agent turn. */
+  maxVisualPerTurn: number
 }
+
+const DEFAULT_VISION_PROVIDERS = ['llama-local', 'akqui-litellm'] as const
+const DEFAULT_MAX_VISUAL_PER_TURN = 2
 
 const KNOWN_KEYS = new Set([
   'draftProvider',
@@ -88,6 +95,8 @@ const KNOWN_KEYS = new Set([
   'draftShots',
   'maxUploadBytes',
   'studioMode',
+  'visionProviders',
+  'maxVisualPerTurn',
 ])
 
 const PROVIDER_KEYS = new Set(['baseUrl', 'model', 'apiKey', 'systemMessage'])
@@ -247,5 +256,24 @@ export function resolveSprueConfig(
     draftShots: intInRange(num(src.draftShots) ?? num(env.SPRUE_DRAFT_SHOTS) ?? 1, 1, 4, 'draftShots'),
     maxUploadBytes: intInRange(num(src.maxUploadBytes) ?? 64 * 1024 * 1024, 1, 512 * 1024 * 1024, 'maxUploadBytes'),
     studioMode: src.studioMode === true || env.SPRUE_STUDIO_MODE === '1',
+    visionProviders: (() => {
+      if (src.visionProviders === undefined) return [...DEFAULT_VISION_PROVIDERS]
+      if (!Array.isArray(src.visionProviders)) {
+        throw new Error('sprue config: visionProviders must be an array of provider ids')
+      }
+      return src.visionProviders
+        .map((x) => {
+          if (typeof x !== 'string' || x.trim().length === 0) {
+            throw new Error('sprue config: visionProviders entries must be non-empty strings')
+          }
+          return x.trim()
+        })
+    })(),
+    maxVisualPerTurn: intInRange(
+      num(src.maxVisualPerTurn) ?? DEFAULT_MAX_VISUAL_PER_TURN,
+      1,
+      10,
+      'maxVisualPerTurn',
+    ),
   }
 }

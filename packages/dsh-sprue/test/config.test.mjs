@@ -139,3 +139,33 @@ test('pilot: unknown key, bad baseUrl, and bad ranges throw', () => {
     /pilotProvider\.maxTokens/,
   )
 })
+
+test('native vision config: defaults, live studio profile shape, and validation', () => {
+  const def = resolveSprueConfig({}, EMPTY_ENV)
+  assert.deepEqual(def.visionProviders, ['llama-local', 'akqui-litellm'])
+  assert.equal(def.maxVisualPerTurn, 2)
+
+  const live = resolveSprueConfig(
+    {
+      studioMode: true,
+      visionProviders: ['llama-local', 'akqui-litellm'],
+      maxVisualPerTurn: 2,
+      draftShots: 1,
+      temperature: 0.6,
+      pythonBin: '/usr/bin/python3',
+    },
+    EMPTY_ENV,
+  )
+  assert.equal(live.studioMode, true)
+  assert.deepEqual(live.visionProviders, ['llama-local', 'akqui-litellm'])
+  assert.equal(live.maxVisualPerTurn, 2)
+
+  const disabled = resolveSprueConfig({ visionProviders: [], maxVisualPerTurn: 1 }, EMPTY_ENV)
+  assert.deepEqual(disabled.visionProviders, [])
+  assert.equal(disabled.maxVisualPerTurn, 1)
+
+  assert.throws(() => resolveSprueConfig({ visionProviders: 'llama-local' }, EMPTY_ENV), /visionProviders/)
+  assert.throws(() => resolveSprueConfig({ visionProviders: [''] }, EMPTY_ENV), /visionProviders/)
+  assert.throws(() => resolveSprueConfig({ maxVisualPerTurn: 0 }, EMPTY_ENV), /maxVisualPerTurn/)
+  assert.throws(() => resolveSprueConfig({ maxVisualPerTurn: 99 }, EMPTY_ENV), /maxVisualPerTurn/)
+})

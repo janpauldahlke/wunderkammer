@@ -1058,13 +1058,8 @@ export function apply(ctx: Context, rawConfig?: Record<string, unknown>): void {
     }
   }
 
-  const visionProviders: string[] = Array.isArray(rawConfig?.visionProviders)
-    ? (rawConfig.visionProviders as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
-    : [...DEFAULT_VISION_PROVIDERS]
-  const maxVisualPerTurn =
-    typeof rawConfig?.maxVisualPerTurn === 'number' && Number.isFinite(rawConfig.maxVisualPerTurn) && rawConfig.maxVisualPerTurn >= 1
-      ? Math.trunc(rawConfig.maxVisualPerTurn)
-      : DEFAULT_MAX_VISUAL_PER_TURN
+  const visionProviders = cfg.visionProviders
+  const maxVisualPerTurn = cfg.maxVisualPerTurn
 
   withOptionalService<ToolsLike>(
     ctx,
