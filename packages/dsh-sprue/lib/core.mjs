@@ -416,6 +416,13 @@ import { spawn as nodeSpawn } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+var BLENDER_CPU_SAFE_ENV = Object.freeze({
+  CUDA_VISIBLE_DEVICES: "",
+  HIP_VISIBLE_DEVICES: "",
+  LIBGL_ALWAYS_SOFTWARE: "1",
+  GALLIUM_DRIVER: "llvmpipe",
+  __GLX_VENDOR_LIBRARY_NAME: "mesa"
+});
 function wrapNodeSpawn(command, args, options) {
   const child = nodeSpawn(command, args, {
     cwd: options.cwd,
@@ -598,10 +605,12 @@ async function compileProgram(source, cfg, workDir) {
 }
 async function renderGlbViews(inputPath, outDir, cfg) {
   const renderPath = cfg.renderPath ?? join(cfg.runnerPath, "..", "render-views.py");
+  const renderDevice = cfg.renderDevice ?? "cpu";
+  const mergedEnv = renderDevice === "cpu" ? { ...BLENDER_CPU_SAFE_ENV, ...cfg.env } : cfg.env;
   const receipt = await runPythonScript(
     renderPath,
     [inputPath, "--out-dir", outDir, "--size", String(cfg.size ?? 512)],
-    { ...cfg, timeoutMs: cfg.timeoutMs ?? 6e4 }
+    { ...cfg, env: mergedEnv, timeoutMs: cfg.timeoutMs ?? 6e4 }
   );
   return receipt;
 }
@@ -615,6 +624,7 @@ function createLocalPythonBackend(cfg) {
     pythonBin: cfg.pythonBin,
     runnerPath: cfg.runnerPath,
     timeoutMs: timeoutMs ?? cfg.timeoutMs,
+    renderDevice: cfg.renderDevice ?? "cpu",
     ...cfg.spawnFn ? { spawnFn: cfg.spawnFn } : {}
   });
   return {
@@ -2839,6 +2849,7 @@ function compressGlbStaticMeshes(bytes, opts) {
   };
 }
 export {
+  BLENDER_CPU_SAFE_ENV,
   BuildCache,
   COMPRESS_THRESHOLDS,
   DEFAULT_DRAFT_TEMPERATURE,

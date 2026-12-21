@@ -211,7 +211,13 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
   - azimuthDeg: horizontal angle in Sand3D XY plane (0\xB0 = +X, 90\xB0 = +Y, 180\xB0 = -X, -90\xB0 = -Y). Default 35\xB0.
   - azimuthSpanDeg: [startAzDeg, endAzDeg] for 'orbit' and 'establishing'.
   - elevationDeg: vertical angle above XY plane in degrees (overrides angle preset).
-  - lensMm: 35mm full-frame focal length (default 35; 24 wide, 50 portrait, 85 tight).
+  - lensMm: 35mm full-frame focal length (default 35; 24 wide, 50 portrait, 85 tight), OR [startMm, endMm] focal-length ramp (Vertigo / dolly-zoom).
+  - attachTo: actor name whose live 4x4 FK worldMatrix carries the camera rigidly (e.g. mounted on a ship bow or carriage).
+  - dof: { fStop: 0.7..32, focus?: "subject" | actorName | [x,y,z] | distMm, observerScale?: 1.0, sensorHeightMm?: 24 } \u2014 deterministic thin-lens Tiefensch\xE4rfe (Blender EEVEE DoF + reel_check optics telemetry).
+  - flythrough: pass waypoints: [[x,y,z], ...] (\u22653 waypoints interpolate smoothly via Catmull-Rom spline!).
+- Additional verbs:
+  - verb: "scale" \u2014 uniform actor scaling (scale: target | [s0, s1], from + toScale, or keys: [[t, s], ...], propagated through 4x4 FK worldMatrix; avoid overlapping active IK).
+  - verb: "action" \u2014 replay a sealed wk.action.v1 motion clip from Kitbox vault.db ({ verb: "action", target, clip: "<slug>", clipSha256?, trim?: [t0, t1], speed?, loopClip?, gain?, jointMap? }). reel_check verifies clipSha256 & rigFingerprint!
 - Auto-clearance: nudges camera out of solid obstacles, keeps eye above groundZ + 25 mm, AND pulls eye inward along the sightline whenever a roof, wall, or frame bar slices between camera and subject.
 - Filmmaker Craft Rules (learned from live dogfood):
   1. Prefer crisp 2\u20134 s closeups & mediums from multiple angles over long wandering camera drives \u2014 let the SUBJECT move while the camera holds steady or dollies gently.
@@ -502,7 +508,6 @@ function inferAnchorRoleFromName(nodeName) {
   if (mSole) return `foot_${mSole[1].toLowerCase()}.sole`;
   return null;
 }
-var MAX_CAST_ACTORS = 40;
 function identity() {
   return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 }
@@ -916,6 +921,10 @@ function parseGlbHierarchy(input) {
     joints
   };
 }
+
+// src/core/cast-sheet.ts
+import { createHash } from "node:crypto";
+var MAX_CAST_ACTORS = 40;
 function toCastActor(node) {
   return {
     name: node.path,
@@ -928,6 +937,26 @@ function toCastActor(node) {
     originMm: node.originMm,
     joints: node.joints
   };
+}
+function computeJointsRigFingerprint(joints) {
+  if (!joints || joints.length === 0) return null;
+  const quantAxis = (v) => {
+    if (!v || v.length !== 3) return null;
+    const len = Math.hypot(v[0], v[1], v[2]);
+    if (!Number.isFinite(len) || len < 1e-6) return null;
+    return [
+      Math.round(v[0] / len * 100) / 100,
+      Math.round(v[1] / len * 100) / 100,
+      Math.round(v[2] / len * 100) / 100
+    ];
+  };
+  const canonical = [...joints].filter((j) => typeof j.name === "string" && j.name.trim().length > 0).map((j) => ({
+    name: j.name.trim(),
+    parent: j.parentPath ? j.parentPath.trim() : null,
+    axis: quantAxis(j.axisVec),
+    range: j.range && j.range.length === 2 && Number.isFinite(j.range[0]) && Number.isFinite(j.range[1]) ? [round1(j.range[0]), round1(j.range[1])] : null
+  })).sort((a, b) => a.name.localeCompare(b.name));
+  return createHash("sha256").update(JSON.stringify(canonical), "utf8").digest("hex");
 }
 function buildCastSheet(scene, hierarchy, expand) {
   let list;
@@ -954,6 +983,7 @@ function buildCastSheet(scene, hierarchy, expand) {
     const rangeStr = j.range ? ` range=[${j.range[0]}\xB0, ${j.range[1]}\xB0]` : ` ${j.kind ?? "continuous"}`;
     return `${j.name} (parent: ${parent}) @ ${pos}mm \xB7 axis=${axStr}${vecStr}${tiltStr} \xB7${rangeStr}`;
   });
+  const rigFingerprint = computeJointsRigFingerprint(hierarchy.joints);
   return {
     scene,
     totalBboxMm: hierarchy.totalBboxMm,
@@ -963,13 +993,14 @@ function buildCastSheet(scene, hierarchy, expand) {
     lights: hierarchy.lights,
     joints: hierarchy.joints,
     ...jointTree.length > 0 ? { jointTree } : {},
+    ...rigFingerprint ? { rigFingerprint } : {},
     ...hierarchy.anchors.length > 0 ? { anchors: hierarchy.anchors } : {}
   };
 }
 
 // src/core/store.ts
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 // src/core/ik.ts
 var HAND_PRESETS = {
@@ -2010,22 +2041,29 @@ function matRotateAxisAngleDeg(axis, deg) {
     1
   ];
 }
-function makeLocalTransformMatrix(pivot, rotDeg, offset, axisRotations) {
+function matScale(s) {
+  return [s, 0, 0, 0, 0, s, 0, 0, 0, 0, s, 0, 0, 0, 0, 1];
+}
+function makeLocalTransformMatrix(pivot, rotDeg, offset, axisRotations, scale = 1) {
   const hasEuler = rotDeg[0] !== 0 || rotDeg[1] !== 0 || rotDeg[2] !== 0;
-  const hasAxis = Boolean(axisRotations && axisRotations.some((r2) => r2.deg !== 0));
+  const hasAxis = Boolean(axisRotations && axisRotations.some((r) => r.deg !== 0));
   const hasRot = hasEuler || hasAxis;
+  const hasScale = Math.abs(scale - 1) > 1e-6;
   const hasOff = offset[0] !== 0 || offset[1] !== 0 || offset[2] !== 0;
-  if (!hasRot && !hasOff) return matIdentity();
-  if (!hasRot) return matTranslate(offset[0], offset[1], offset[2]);
-  let r = hasEuler ? matRotateEulerDeg(rotDeg) : matIdentity();
+  if (!hasRot && !hasOff && !hasScale) return matIdentity();
+  if (!hasRot && !hasScale) return matTranslate(offset[0], offset[1], offset[2]);
+  let rs = hasEuler ? matRotateEulerDeg(rotDeg) : matIdentity();
   if (hasAxis && axisRotations) {
     for (const ar of axisRotations) {
-      if (ar.deg !== 0) r = matMul(r, matRotateAxisAngleDeg(ar.axis, ar.deg));
+      if (ar.deg !== 0) rs = matMul(rs, matRotateAxisAngleDeg(ar.axis, ar.deg));
     }
+  }
+  if (hasScale) {
+    rs = matMul(rs, matScale(scale));
   }
   const tp = matTranslate(offset[0] + pivot[0], offset[1] + pivot[1], offset[2] + pivot[2]);
   const tm = matTranslate(-pivot[0], -pivot[1], -pivot[2]);
-  return matMul(matMul(tp, r), tm);
+  return matMul(matMul(tp, rs), tm);
 }
 function matTransformPoint(m, p) {
   const [x, y, z] = p;
@@ -2403,7 +2441,7 @@ function resolveScopedJoint(hierarchy, actorNode, key) {
   }
   return null;
 }
-function evaluateReelAt(spec, hierarchy, rawTS) {
+function evaluateReelAt(spec, hierarchy, rawTS, opts) {
   const durationS = Math.max(0.1, spec.durationS);
   const { tS, tickIndex } = quantizeReelTime(spec, rawTS);
   const groundZ = hierarchy.totalBboxMm?.min[2] ?? 0;
@@ -2420,6 +2458,7 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
         rootPath: node.rootPath,
         offsetMm: [0, 0, 0],
         rotationDeg: [0, 0, 0],
+        scale: 1,
         pivotMm: [...node.centerMm],
         worldMatrix: matIdentity(),
         worldOriginMm: [...node.originMm],
@@ -2925,10 +2964,63 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
       applyJointAngle(node2, jointMeta, angle, cue.axis);
       continue;
     }
+    if (cue.verb === "action") {
+      const clipSlug = typeof cue.clip === "string" ? cue.clip.trim() : "";
+      const clip = clipSlug ? opts?.actionClips?.[clipSlug] : void 0;
+      if (!clip || !clip.channels) continue;
+      const hasWindow = Array.isArray(cue.t) || Array.isArray(cue.beats);
+      if (hasWindow && tS < t0) continue;
+      const clampedT = Math.min(tS, t1);
+      const trimStart = Math.max(0, cue.trim?.[0] ?? 0);
+      const trimEnd = Math.max(trimStart + 1e-3, cue.trim?.[1] ?? Math.max(1e-3, clip.durationS));
+      const clipSpan = Math.max(1e-3, trimEnd - trimStart);
+      const speed = Math.max(0.05, Math.min(20, cue.speed ?? 1));
+      const rawElapsed = Math.max(0, (clampedT - t0) * speed);
+      const localT = cue.loopClip ? trimStart + (rawElapsed % clipSpan + clipSpan) % clipSpan : trimStart + Math.min(clipSpan, rawElapsed);
+      const gain = typeof cue.gain === "number" && Number.isFinite(cue.gain) ? cue.gain : 1;
+      let env = 1;
+      if (cue.fadeInS && cue.fadeInS > 0) env *= Math.min(1, Math.max(0, (clampedT - t0) / cue.fadeInS));
+      if (cue.fadeOutS && cue.fadeOutS > 0 && hasWindow) env *= Math.min(1, Math.max(0, (t1 - clampedT) / cue.fadeOutS));
+      const mult = gain * env;
+      if (Math.abs(mult) < 1e-6) continue;
+      const targetActor = cue.target ?? cue.actor ?? "";
+      for (const [chName, keys] of Object.entries(clip.channels)) {
+        if (!Array.isArray(keys) || keys.length === 0) continue;
+        const mapped = cue.jointMap?.[chName] ?? chName;
+        const resolvedJoint = resolvePoseTarget(hierarchy, targetActor, mapped);
+        if (!resolvedJoint) continue;
+        const angle = evalPoseKeys(keys, localT, "linear", "linear") * mult;
+        applyJointAngle(resolvedJoint.node, resolvedJoint.jointMeta, angle);
+      }
+      continue;
+    }
     const cueTarget = cue.target ?? "";
     const resolved = ensureActor(cueTarget);
     if (!resolved) continue;
     const { node, pose } = resolved;
+    if (cue.verb === "scale") {
+      const hasWindow = Array.isArray(cue.t) || Array.isArray(cue.beats);
+      if (hasWindow && tS < t0) continue;
+      const clampedT = Math.min(tS, t1);
+      let s = 1;
+      if (Array.isArray(cue.keys) && cue.keys.length > 0) {
+        s = evalPoseKeys(cue.keys, clampedT, cue.ease, cue.interp);
+      } else if (Array.isArray(cue.scale) && cue.scale.length >= 2) {
+        const u = applyEase(Math.max(0, Math.min(1, (clampedT - t0) / span)), cue.ease ?? "in_out");
+        s = cue.scale[0] + (cue.scale[1] - cue.scale[0]) * u;
+      } else {
+        const s0 = typeof cue.from === "number" ? cue.from : 1;
+        const s1 = typeof cue.toScale === "number" ? cue.toScale : typeof cue.scale === "number" ? cue.scale : 1;
+        const u = applyEase(Math.max(0, Math.min(1, (clampedT - t0) / span)), cue.ease ?? "in_out");
+        s = s0 + (s1 - s0) * u;
+      }
+      const clampedScale = Math.max(5e-3, Math.min(100, Number.isFinite(s) ? s : 1));
+      pose.scale = nz(pose.scale * clampedScale);
+      pose.pivotMm = cue.pivot === "origin" ? [...node.originMm] : cue.pivot === "bottom" ? [node.centerMm[0], node.centerMm[1], node.bboxMm.min[2]] : Array.isArray(cue.pivot) ? [...cue.pivot] : [...node.centerMm];
+      pose.moved = true;
+      pose.localMoved = true;
+      continue;
+    }
     if (cue.verb === "spin") {
       if (tS < t0) continue;
       const elapsed = Math.min(tS, t1) - t0;
@@ -3174,7 +3266,7 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
   }
   const propagateSubtree = (node, parentMatrix, parentMoved, parentVisible) => {
     const pose = actors.get(node.path);
-    const localMat = makeLocalTransformMatrix(pose.pivotMm, pose.rotationDeg, pose.offsetMm, pose.axisRotations);
+    const localMat = makeLocalTransformMatrix(pose.pivotMm, pose.rotationDeg, pose.offsetMm, pose.axisRotations, pose.scale);
     const worldMat = matMul(parentMatrix, localMat);
     const moved = pose.moved || parentMoved;
     const visible = pose.visible && parentVisible;
@@ -3519,6 +3611,56 @@ function lensMmToFovDeg(lensMm = 35) {
   const f = Math.max(12, Math.min(200, lensMm));
   return 2 * Math.atan(24 / (2 * f)) * 180 / Math.PI;
 }
+function dist3(a, b) {
+  return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+}
+function catmullRom3(p0, p1, p2, p3, t) {
+  const t2 = t * t;
+  const t3 = t2 * t;
+  const eval1 = (v0, v1, v2, v3) => 0.5 * (2 * v1 + (-v0 + v2) * t + (2 * v0 - 5 * v1 + 4 * v2 - v3) * t2 + (-v0 + 3 * v1 - 3 * v2 + v3) * t3);
+  return [
+    nz(eval1(p0[0], p1[0], p2[0], p3[0])),
+    nz(eval1(p0[1], p1[1], p2[1], p3[1])),
+    nz(eval1(p0[2], p1[2], p2[2], p3[2]))
+  ];
+}
+function computeDofMetrics(dof, lensMm, eyeMm, targetMm, hierarchy, frame) {
+  const fStop = Math.max(0.7, Math.min(32, Number.isFinite(dof.fStop) ? dof.fStop : 4));
+  const f = Math.max(12, Math.min(200, lensMm));
+  const observerScale = Math.max(1e-3, Math.min(1e3, dof.observerScale ?? 1));
+  const sensorHeightMm = Math.max(4, Math.min(70, dof.sensorHeightMm ?? 24));
+  let focusDistanceMm = Math.max(10, dist3(eyeMm, targetMm));
+  if (typeof dof.focus === "number" && Number.isFinite(dof.focus)) {
+    focusDistanceMm = Math.max(10, dof.focus);
+  } else if (Array.isArray(dof.focus) && dof.focus.length === 3) {
+    focusDistanceMm = Math.max(10, dist3(eyeMm, dof.focus));
+  } else if (typeof dof.focus === "string" && dof.focus !== "subject") {
+    const sub = resolveSubject(dof.focus, hierarchy, frame, "core");
+    focusDistanceMm = Math.max(10, dist3(eyeMm, sub.center));
+  }
+  const effDist = focusDistanceMm * observerScale;
+  const cocMm = sensorHeightMm / 800;
+  const hyperfocalEff = f * f / (fStop * cocMm) + f;
+  const nearEff = effDist * Math.max(1, hyperfocalEff - f) / Math.max(1e-3, hyperfocalEff + effDist - 2 * f);
+  const farEff = effDist < hyperfocalEff ? effDist * Math.max(1, hyperfocalEff - f) / Math.max(1e-3, hyperfocalEff - effDist) : null;
+  const dofNearMm = round1(nearEff / observerScale);
+  const dofFarMm = farEff !== null ? round1(farEff / observerScale) : null;
+  const dofSpanMm = dofFarMm !== null ? round1(Math.max(0, dofFarMm - dofNearMm)) : null;
+  const hyperfocalMm = round1(hyperfocalEff / observerScale);
+  const regime = effDist < 600 ? "macro_miniature" : effDist < 2500 ? "tabletop" : effDist < 15e3 ? "human" : "monumental";
+  return {
+    fStop: round1(fStop),
+    lensMm: round1(f),
+    focusDistanceMm: round1(focusDistanceMm),
+    dofNearMm,
+    dofFarMm,
+    dofSpanMm,
+    hyperfocalMm,
+    circleOfConfusionMm: Math.round(cocMm * 1e3) / 1e3,
+    observerScale,
+    regime
+  };
+}
 function bboxRadius(b) {
   const dx = b.max[0] - b.min[0];
   const dy = b.max[1] - b.min[1];
@@ -3749,8 +3891,9 @@ function evaluateCameraAt(spec, hierarchy, frame, rawTS) {
   const startSub = resolveSubject(shot.subject, hierarchy, frame, trackAnchor);
   const endSub = shot.endSubject !== void 0 ? resolveSubject(shot.endSubject, hierarchy, frame, trackAnchor) : startSub;
   const target = lerp3(startSub.center, endSub.center, u);
-  const radius = startSub.radius + (endSub.radius - startSub.radius) * u;
-  const lensMm = shot.lensMm ?? 35;
+  const autoRadius = startSub.radius + (endSub.radius - startSub.radius) * u;
+  const radius = typeof shot.subjectRadiusMm === "number" && Number.isFinite(shot.subjectRadiusMm) && shot.subjectRadiusMm > 0 ? Math.max(10, shot.subjectRadiusMm) : autoRadius;
+  const lensMm = Array.isArray(shot.lensMm) ? shot.lensMm[0] + (shot.lensMm[1] - shot.lensMm[0]) * u : shot.lensMm ?? 35;
   const fovDeg = lensMmToFovDeg(lensMm);
   const halfFovRad = fovDeg * Math.PI / 360;
   const framingFactor = FRAMING_FACTOR[shot.framing ?? "medium"] ?? 1.65;
@@ -3804,7 +3947,15 @@ function evaluateCameraAt(spec, hierarchy, frame, rawTS) {
         const scaled = u * (pts.length - 1);
         const idx = Math.min(pts.length - 2, Math.floor(scaled));
         const frac = scaled - idx;
-        eye = lerp3(pts[idx], pts[idx + 1], frac);
+        if (pts.length >= 3) {
+          const p0 = pts[Math.max(0, idx - 1)];
+          const p1 = pts[idx];
+          const p2 = pts[idx + 1];
+          const p3 = pts[Math.min(pts.length - 1, idx + 2)];
+          eye = catmullRom3(p0, p1, p2, p3, frac);
+        } else {
+          eye = lerp3(pts[idx], pts[idx + 1], frac);
+        }
       } else {
         eye = sphericalEye(target, baseDist * (1.2 - 0.4 * u), baseAz + 30 * u, baseEl);
       }
@@ -3813,16 +3964,30 @@ function evaluateCameraAt(spec, hierarchy, frame, rawTS) {
     default:
       eye = sphericalEye(target, baseDist, baseAz, baseEl);
   }
+  let finalTarget = target;
+  if (typeof shot.attachTo === "string" && shot.attachTo.trim()) {
+    const mountNode = hierarchy.byName.get(shot.attachTo.trim());
+    const mountPose = mountNode ? frame.actors.get(mountNode.path) : void 0;
+    if (mountPose) {
+      eye = matTransformPoint(mountPose.worldMatrix, eye);
+      if (shot.subject !== shot.attachTo.trim()) {
+      } else {
+        finalTarget = mountPose.worldCenterMm;
+      }
+    }
+  }
   const subjectRootPath = startSub.actorPath ? hierarchy.byName.get(startSub.actorPath)?.rootPath ?? startSub.actorPath : null;
-  const cleared = applyAutoClearance(eye, target, frame, groundZ, subjectRootPath);
+  const cleared = shot.sightlineClearance === "off" ? { eye, nudged: false } : applyAutoClearance(eye, finalTarget, frame, groundZ, subjectRootPath);
+  const dof = shot.dof ? computeDofMetrics(shot.dof, lensMm, cleared.eye, finalTarget, hierarchy, frame) : void 0;
   return {
     shotId: shot.id,
     eyeMm: cleared.eye,
-    targetMm: target,
+    targetMm: finalTarget,
     fovDeg,
     lensMm,
     subjectRadiusMm: radius,
-    nudged: cleared.nudged
+    nudged: cleared.nudged,
+    ...dof ? { dof } : {}
   };
 }
 
@@ -3863,20 +4028,21 @@ var ReelStore = class {
   /** Per-scene FIFO mutex preventing read-modify-write races during parallel tool bursts. */
   sceneLocks = /* @__PURE__ */ new Map();
   async withSceneLock(sceneDir, fn) {
-    const prev = this.sceneLocks.get(sceneDir) ?? Promise.resolve();
+    const key = resolve(sceneDir);
+    const prev = this.sceneLocks.get(key) ?? Promise.resolve();
     let release;
-    const gate = new Promise((resolve) => {
-      release = resolve;
+    const gate = new Promise((resolveGate) => {
+      release = resolveGate;
     });
     const tail = prev.then(() => gate, () => gate);
-    this.sceneLocks.set(sceneDir, tail);
+    this.sceneLocks.set(key, tail);
     await prev.catch(() => void 0);
     try {
       return await fn();
     } finally {
       release();
-      if (this.sceneLocks.get(sceneDir) === tail) {
-        this.sceneLocks.delete(sceneDir);
+      if (this.sceneLocks.get(key) === tail) {
+        this.sceneLocks.delete(key);
       }
     }
   }
@@ -4261,7 +4427,7 @@ function closestName(needle, candidates) {
   const sub = candidates.find((c) => c.toLowerCase().includes(low) || low.includes(c.toLowerCase()));
   return sub ?? candidates[0];
 }
-function lintReel(scene, spec, hierarchy, sampleHz = 10) {
+function lintReel(scene, spec, hierarchy, sampleHz = 10, opts) {
   const tStart = performance.now();
   const hz = Math.max(2, Math.min(20, Math.round(sampleHz)));
   const durationS = Math.max(0.1, spec.durationS);
@@ -4288,6 +4454,51 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10) {
           message: `light_cue "${cue.id}" targets unknown light "${cueTarget}"`,
           fix: hint ? `replace target with "${hint}" or call reel_cast() to list lights` : "call reel_cast() \u2014 scene has no punctual lights"
         });
+      }
+    } else if (cue.verb === "action") {
+      const clipSlug = typeof cue.clip === "string" ? cue.clip.trim() : "";
+      if (!clipSlug) {
+        findings.push({
+          severity: "error",
+          kind: "action_seal",
+          id: cue.id,
+          tS: startT,
+          message: `action cue "${cue.id}" is missing required "clip" slug`,
+          fix: 'set clip: "<kitbox_action_slug>" (call kitbox_action_list() to see sealed clips)'
+        });
+      } else {
+        const clip = opts?.actionClips?.[clipSlug];
+        if (!clip) {
+          findings.push({
+            severity: "error",
+            kind: "action_seal",
+            id: cue.id,
+            tS: startT,
+            message: `action cue "${cue.id}" references sealed clip "${clipSlug}" which is not in Kitbox vault.db`,
+            fix: `import "${clipSlug}" via kitbox_action_import() or check kitbox_action_list()`
+          });
+        } else {
+          if (cue.clipSha256 && clip.clipSha256 !== cue.clipSha256.trim().toLowerCase()) {
+            findings.push({
+              severity: "error",
+              kind: "action_seal",
+              id: cue.id,
+              tS: startT,
+              message: `action cue "${cue.id}" pinned clipSha256 ${cue.clipSha256.slice(0, 12)}\u2026 does not match vault clip "${clipSlug}" (${clip.clipSha256.slice(0, 12)}\u2026)`,
+              fix: `update clipSha256 to "${clip.clipSha256}" or import the expected immutable clip version`
+            });
+          }
+          if (clip.rigFingerprint && opts?.rigFingerprint && clip.rigFingerprint !== opts.rigFingerprint) {
+            findings.push({
+              severity: "warn",
+              kind: "action_rig",
+              id: cue.id,
+              tS: startT,
+              message: `action cue "${cue.id}" clip "${clipSlug}" rigFingerprint (${clip.rigFingerprint.slice(0, 10)}\u2026) differs from scene rig (${opts.rigFingerprint.slice(0, 10)}\u2026)`,
+              fix: "verify jointMap bindings or re-import clip against the current rig fingerprint"
+            });
+          }
+        }
       }
     } else if (cue.verb === "pose") {
       if (!resolvePoseTarget(hierarchy, cueTarget, cue.joint)) {
@@ -4708,9 +4919,34 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10) {
       groundedArticulatedRoots.add(top.path);
     }
   }
+  const scaleCues = spec.cues.filter((c) => !c.muted && c.verb === "scale" && c.target);
+  const ikCues = spec.cues.filter((c) => !c.muted && (c.verb === "hand_lock" || c.verb === "foot_lock"));
+  for (const sc of scaleCues) {
+    const [st0, st1] = resolveCueWindow(sc, spec);
+    for (const ik of ikCues) {
+      const ikTarget = ik.target ?? (typeof ik.from === "string" ? ik.from : "");
+      if (!ikTarget) continue;
+      const sameRoot = ikTarget === sc.target || ikTarget.startsWith(`${sc.target}/`) || hierarchy.byName.get(ikTarget)?.rootPath === hierarchy.byName.get(sc.target)?.rootPath;
+      if (!sameRoot) continue;
+      const [it0, it1] = resolveCueWindow(ik, spec);
+      if (st0 < it1 && it0 < st1) {
+        findings.push({
+          severity: "warn",
+          kind: "scale_ik_conflict",
+          id: sc.id,
+          tS: round1(Math.max(st0, it0)),
+          message: `scale cue "${sc.id}" overlaps active ${ik.verb} "${ik.id}" on "${sc.target}"`,
+          fix: "avoid scaling a rig while 2-bone IK is locked, or end the IK cue before scaling"
+        });
+      }
+    }
+  }
+  const optics = [];
+  const recordedOpticsShots = /* @__PURE__ */ new Set();
+  const reportedThinDof = /* @__PURE__ */ new Set();
   for (let s = 0; s < samples; s++) {
     const tS = samples === 1 ? 0 : durationS * s / (samples - 1);
-    const frame = evaluateReelAt(spec, hierarchy, tS);
+    const frame = evaluateReelAt(spec, hierarchy, tS, { actionClips: opts?.actionClips });
     const poses = [...frame.actors.values()];
     const colliders = [];
     for (const p of poses) {
@@ -4839,24 +5075,41 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10) {
       const shot = spec.shots.find((sh) => sh.id === shotId);
       const subjectPath = shot && typeof shot.subject === "string" && shot.subject !== "__scene__" ? hierarchy.byName.get(shot.subject)?.path ?? null : null;
       const subjectRoot = subjectPath ? hierarchy.byName.get(subjectPath)?.rootPath ?? subjectPath : null;
-      if (!reportedOcclusion.has(shotId)) {
-        for (const top of hierarchy.topActors) {
-          if (subjectRoot && top.path === subjectRoot) continue;
-          const p = frame.actors.get(top.path);
-          if (!p) continue;
-          if (segmentIntersectsBox(cam.eyeMm, cam.targetMm, p.worldBboxMm)) {
+      const pointInsideBox2 = (pt, b, margin = 0) => pt[0] >= b.min[0] - margin && pt[0] <= b.max[0] + margin && pt[1] >= b.min[1] - margin && pt[1] <= b.max[1] + margin && pt[2] >= b.min[2] - margin && pt[2] <= b.max[2] + margin;
+      if (!reportedOcclusion.has(shotId) && shot?.sightlineClearance !== "off") {
+        for (const c of colliders) {
+          if (subjectRoot && (c.name === subjectRoot || c.rootPath === subjectRoot)) continue;
+          const box = c.directWorldBboxMm ?? c.worldBboxMm;
+          if (box.max[2] - box.min[2] < 40) continue;
+          if (pointInsideBox2(cam.targetMm, box, 10) || pointInsideBox2(cam.eyeMm, box, 10)) continue;
+          if (segmentIntersectsBox(cam.eyeMm, cam.targetMm, box)) {
             reportedOcclusion.add(shotId);
             findings.push({
               severity: "warn",
               kind: "camera_occlusion",
               id: shotId,
               tS: round1(tS),
-              message: `shot "${shotId}" occluded by "${p.name}" at t=${round1(tS)}s`,
-              fix: `patch "${shotId}" with azimuthDeg +35 or elevationDeg +15`
+              message: `shot "${shotId}" occluded by "${c.name}" at t=${round1(tS)}s`,
+              fix: `adjust "${shotId}" azimuth/elevation around "${c.name}" or set sightlineClearance: "off" if foreground framing is intentional`
             });
             break;
           }
         }
+      }
+      if (cam.dof && !recordedOpticsShots.has(shotId)) {
+        recordedOpticsShots.add(shotId);
+        optics.push({ shotId, tS: round1(tS), ...cam.dof });
+      }
+      if (cam.dof && !reportedThinDof.has(shotId) && cam.dof.dofSpanMm !== null && cam.dof.dofSpanMm < 5) {
+        reportedThinDof.add(shotId);
+        findings.push({
+          severity: "warn",
+          kind: "optics",
+          id: shotId,
+          tS: round1(tS),
+          message: `shot "${shotId}" has razor-thin DoF span (${cam.dof.dofSpanMm}mm at f/${cam.dof.fStop}, ${cam.dof.lensMm}mm)`,
+          fix: `stop down dof.fStop (e.g. f/4..f/8) or adjust dof.observerScale if macro blur is too extreme`
+        });
       }
       if (!reportedFraming.has(shotId) && subjectPath) {
         const dist = Math.max(
@@ -4906,7 +5159,8 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10) {
     elapsedMs,
     errorCount,
     warnCount,
-    findings
+    findings,
+    ...optics.length > 0 ? { optics } : {}
   };
 }
 
@@ -4928,20 +5182,30 @@ function sphericalEye2(target, dist, azimuthDeg, elevationDeg) {
     nz(target[2] + dist * Math.sin(el))
   ];
 }
-function resolvePreviewTimes(durationS, times) {
+function resolvePreviewTimes(durationS, times, layout = "2x2") {
   const dur = Math.max(0.1, durationS);
+  const maxFrames = layout === "3x3" ? 9 : layout === "4x2" ? 8 : 6;
   if (Array.isArray(times) && times.length > 0) {
-    const valid = times.filter((t) => typeof t === "number" && Number.isFinite(t)).map((t) => round1(Math.max(0, Math.min(dur, t)))).slice(0, 6);
+    const valid = times.filter((t) => typeof t === "number" && Number.isFinite(t)).map((t) => round1(Math.max(0, Math.min(dur, t)))).slice(0, maxFrames);
     if (valid.length > 0) return valid;
   }
-  return [0.1, 0.37, 0.65, 0.9].map((f) => round1(dur * f));
+  const targetCount = layout === "3x3" ? 9 : layout === "4x2" ? 8 : 4;
+  if (targetCount === 4) {
+    return [0.1, 0.37, 0.65, 0.9].map((f) => round1(dur * f));
+  }
+  return Array.from(
+    { length: targetCount },
+    (_, i) => round1(dur * (0.05 + 0.9 * i / Math.max(1, targetCount - 1)))
+  );
 }
 function buildReelRenderPlan(scene, spec, hierarchy, opts) {
-  const times = resolvePreviewTimes(spec.durationS, opts?.times);
-  const size = Math.max(256, Math.min(1024, Math.trunc(opts?.size ?? 512)));
+  const layout = opts?.layout === "3x3" || opts?.layout === "4x2" ? opts.layout : "2x2";
+  const times = resolvePreviewTimes(spec.durationS, opts?.times, layout);
+  const defaultTile = layout === "2x2" ? 512 : 320;
+  const size = Math.max(256, Math.min(1024, Math.trunc(opts?.size ?? defaultTile)));
   const cameraMode = opts?.camera ?? (spec.shots.some((s) => !s.muted) ? "director" : "auto");
   const frames = times.map((tS, index) => {
-    const frame = evaluateReelAt(spec, hierarchy, tS);
+    const frame = evaluateReelAt(spec, hierarchy, tS, { actionClips: opts?.actionClips });
     const transforms = {};
     const hiddenSet = /* @__PURE__ */ new Set();
     for (const [path, pose] of frame.actors) {
@@ -4969,7 +5233,8 @@ function buildReelRenderPlan(scene, spec, hierarchy, opts) {
         targetMm: cp.targetMm,
         lensMm: cp.lensMm,
         fovDeg: cp.fovDeg,
-        shotId: cp.shotId
+        shotId: cp.shotId,
+        ...cp.dof ? { dof: { fStop: cp.dof.fStop, focusDistanceMm: cp.dof.focusDistanceMm } } : {}
       };
     } else {
       const ov = typeof cameraMode === "object" && cameraMode !== null ? cameraMode : {};
@@ -5040,22 +5305,25 @@ function buildReelRenderPlan(scene, spec, hierarchy, opts) {
     reel: spec.name,
     durationS: spec.durationS,
     size,
+    layout,
     background,
     frames
   };
 }
 var REEL_EXPORT_PRESETS = {
+  "360p": { width: 640, height: 360 },
+  "480p": { width: 854, height: 480 },
   "720p": { width: 1280, height: 720 },
   "1080p": { width: 1920, height: 1080 },
   square: { width: 720, height: 720 }
 };
 var REEL_EXPORT_QUALITIES = {
-  draft: { samples: 8, defaultFps: 15 },
+  draft: { samples: 8, defaultFps: 12 },
   standard: { samples: 16, defaultFps: 24 },
   cinema: { samples: 48, defaultFps: 24 }
 };
 function buildReelExportPlan(scene, spec, hierarchy, opts) {
-  const preset = opts?.preset === "1080p" || opts?.preset === "square" ? opts.preset : "720p";
+  const preset = opts?.preset === "360p" || opts?.preset === "480p" || opts?.preset === "1080p" || opts?.preset === "square" ? opts.preset : "720p";
   const quality = opts?.quality === "draft" || opts?.quality === "cinema" ? opts.quality : "standard";
   const qualSpec = REEL_EXPORT_QUALITIES[quality];
   const baseDims = REEL_EXPORT_PRESETS[preset];
@@ -5070,7 +5338,7 @@ function buildReelExportPlan(scene, spec, hierarchy, opts) {
   const frames = [];
   for (let i = 0; i < totalFrames; i++) {
     const tS = Math.min(durationS, i / fps);
-    const frame = evaluateReelAt(spec, hierarchy, tS);
+    const frame = evaluateReelAt(spec, hierarchy, tS, { actionClips: opts?.actionClips });
     const transforms = {};
     const hiddenSet = /* @__PURE__ */ new Set();
     for (const [path, pose] of frame.actors) {
@@ -5098,7 +5366,8 @@ function buildReelExportPlan(scene, spec, hierarchy, opts) {
         targetMm: cp.targetMm,
         lensMm: cp.lensMm,
         fovDeg: cp.fovDeg,
-        shotId: cp.shotId
+        shotId: cp.shotId,
+        ...cp.dof ? { dof: { fStop: cp.dof.fStop, focusDistanceMm: cp.dof.focusDistanceMm } } : {}
       };
     } else {
       const ov = typeof cameraMode === "object" && cameraMode !== null ? cameraMode : {};
@@ -5290,6 +5559,8 @@ export {
   buildReelExportPlan,
   buildReelPilotMessages,
   buildReelRenderPlan,
+  computeDofMetrics,
+  computeJointsRigFingerprint,
   createEmptyReel,
   decomposeThreeAxisGimbal,
   discoverArmChain,
@@ -5308,6 +5579,7 @@ export {
   makeLocalTransformMatrix,
   matIdentity,
   matMul,
+  matScale,
   matTransformPoint,
   normalizeBackgroundSpec,
   nz,

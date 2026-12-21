@@ -2129,11 +2129,20 @@ test('Director Cut MP4 export: buildReelExportPlan, reel_export tool lifecycle, 
   assert.equal(built.plan.skipContactSheet, true)
   assert.equal(built.plan.background?.preset, 'golden_hour')
 
-  // Draft quality defaults to 8 samples & 15 fps when stepFps is not set
+  // Draft quality defaults to 8 samples & 12 fps when stepFps is not set
   const builtDraft = buildReelExportPlan('demo', { ...spec, stepFps: null }, h, { preset: '720p', quality: 'draft' })
   assert.equal(builtDraft.quality, 'draft')
   assert.equal(builtDraft.plan.samples, 8)
-  assert.equal(builtDraft.fps, 15)
+  assert.equal(builtDraft.fps, 12)
+
+  // Fast 480p & 360p presets + 3x3 motion filmstrip layout
+  const built480 = buildReelExportPlan('demo', { ...spec, stepFps: null }, h, { preset: '480p', quality: 'draft' })
+  assert.equal(built480.width, 854)
+  assert.equal(built480.height, 480)
+  const filmstrip = buildReelRenderPlan('demo', spec, h, { layout: '3x3' })
+  assert.equal(filmstrip.layout, '3x3')
+  assert.equal(filmstrip.frames.length, 9)
+  assert.equal(filmstrip.size, 320)
 
   // Rich 360° skydome fields (milkyWay, starDensity, clouds, horizonSilhouette) normalize cleanly
   const richNight = normalizeBackgroundSpec({
@@ -2234,4 +2243,116 @@ test('Director Cut MP4 export: buildReelExportPlan, reel_export tool lifecycle, 
   } finally {
     await rm(tmpDir, { recursive: true, force: true })
   }
+})
+
+test('Wave 8 Pillar 2 & 3: verb action (sealed wk.action.v1 + hash/rig lint), verb scale, DoF optics, lensMm ramp, attachTo & flythrough spline', () => {
+  const glb = makeDioramaGlb()
+  const h = parseGlbHierarchy(glb)
+  const cast = buildCastSheet('wave8_demo', h)
+  assert.ok(cast.rigFingerprint && cast.rigFingerprint.length === 64)
+
+  const clip = {
+    schema: 'wk.action.v1',
+    slug: 'crane_salute',
+    rigFamily: 'mech_crane',
+    rigFingerprint: cast.rigFingerprint,
+    clipSha256: 'a'.repeat(64),
+    durationS: 2,
+    channels: {
+      crane_arm: [
+        [0, 0],
+        [1, 60],
+        [2, 20],
+      ],
+    },
+  }
+
+  const spec = {
+    name: 'wave8',
+    durationS: 4,
+    cues: [
+      {
+        id: 'act1',
+        verb: 'action',
+        target: 'crane_arm',
+        clip: 'crane_salute',
+        clipSha256: 'a'.repeat(64),
+        t: [0, 2],
+      },
+      {
+        id: 'sc1',
+        verb: 'scale',
+        target: 'orrery',
+        scale: [1, 2],
+        t: [0, 4],
+        ease: 'linear',
+      },
+    ],
+    shots: [
+      {
+        id: 'vertigo_dof',
+        t: [0, 2],
+        move: 'static',
+        subject: 'orrery',
+        lensMm: [24, 84],
+        ease: 'linear',
+        dof: { fStop: 1.8, focus: 'subject', observerScale: 0.2 },
+      },
+      {
+        id: 'fly_catmull',
+        t: [2, 4],
+        move: 'flythrough',
+        subject: 'orrery',
+        attachTo: 'orrery',
+        waypoints: [
+          [1000, 0, 500],
+          [0, 1000, 600],
+          [-1000, 0, 700],
+        ],
+      },
+    ],
+  }
+
+  // 1. Sealed action replay + uniform scale FK
+  const f1 = evaluateReelAt(spec, h, 1, { actionClips: { crane_salute: clip } })
+  assert.equal(f1.actors.get('crane_arm').rotationDeg[2], 60)
+  assert.ok(Math.abs(f1.actors.get('orrery').scale - 1.25) < 1e-4)
+
+  // 2. lensMm ramp + deterministic thin-lens DoF
+  const camStart = evaluateCameraAt(spec, h, f1, 0)
+  const camMid = evaluateCameraAt(spec, h, f1, 1)
+  assert.equal(camStart.lensMm, 24)
+  assert.equal(camMid.lensMm, 54)
+  assert.ok(camMid.dof && camMid.dof.fStop === 1.8 && camMid.dof.observerScale === 0.2)
+  assert.ok(camMid.dof.dofNearMm < camMid.dof.focusDistanceMm)
+
+  // 3. flythrough Catmull-Rom spline + attachTo
+  const f3 = evaluateReelAt(spec, h, 3, { actionClips: { crane_salute: clip } })
+  const camFly = evaluateCameraAt(spec, h, f3, 3)
+  assert.equal(camFly.shotId, 'fly_catmull')
+  assert.ok(Number.isFinite(camFly.eyeMm[0]))
+
+  // 4. Linter passes with matching clipSha256 + rigFingerprint & emits optics[]
+  const okReport = lintReel('wave8_demo', spec, h, 5, {
+    actionClips: { crane_salute: clip },
+    rigFingerprint: cast.rigFingerprint,
+  })
+  assert.equal(okReport.ok, true)
+  assert.ok(Array.isArray(okReport.optics) && okReport.optics.length === 1)
+  assert.equal(okReport.optics[0].shotId, 'vertigo_dof')
+
+  // 5. Linter flags action_seal error on sha mismatch and action_rig warning on rig mismatch
+  const badReport = lintReel(
+    'wave8_demo',
+    { ...spec, cues: [{ ...spec.cues[0], clipSha256: 'b'.repeat(64) }] },
+    h,
+    5,
+    {
+      actionClips: { crane_salute: { ...clip, rigFingerprint: 'f'.repeat(64) } },
+      rigFingerprint: cast.rigFingerprint,
+    },
+  )
+  assert.equal(badReport.ok, false)
+  assert.ok(badReport.findings.some((f) => f.kind === 'action_seal'))
+  assert.ok(badReport.findings.some((f) => f.kind === 'action_rig'))
 })

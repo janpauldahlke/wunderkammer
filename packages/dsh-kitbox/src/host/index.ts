@@ -3,6 +3,7 @@
  * Provides `ctx.provide('kitbox', store)` and 5 closed-schema tools so agents
  * stash single-object Sand3D drafts cleanly and compose them on dsh-plinth.
  */
+import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import {
@@ -495,6 +496,110 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
           return { ok: removed, slug: String(args.slug ?? '') }
         }),
     },
+    {
+      name: 'kitbox_import_action',
+      description:
+        '[kitbox · motion vault] Deterministically import, clean (idle trim, single-frame spike filter, error-bounded keyframe decimation), rig-bind, and SHA-256 seal a reusable motion clip (`wk.action.v1`) into the embedded SQLite vault (`vault.db`). Accepts CSV, pose_frame JSON, or wk.action.v1 JSON via inline `data` or local `filePath`. Never throws or crashes on bad data; pass `dryRun: true` to inspect cleanup stats before committing.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          slug: { type: 'string', description: 'Unique action clip slug (e.g. "shaolin_bow_stance", "wave_hello").' },
+          data: { type: 'string', description: 'Inline UTF-8 CSV or JSON pose track (omit when using filePath).' },
+          filePath: { type: 'string', description: 'Optional path to a local CSV/JSON pose track file (e.g. uploaded attachment path).' },
+          format: { type: 'string', enum: ['auto', 'csv', 'json'], description: 'Input format hint (default "auto").' },
+          rigFamily: { type: 'string', description: 'Target rig family label (e.g. "puppenspiel_cast", "doll_v0_human_31dof").' },
+          rigFingerprint: { type: 'string', description: 'Optional canonical SHA-256 rig fingerprint binding.' },
+          fps: { type: 'number', description: 'Fallback FPS when CSV uses a frame index column (default 10).' },
+          trimIdle: { type: 'boolean', description: 'Trim leading/trailing flat idle spans like intro talking (default true).' },
+          maxSpikeDeg: { type: 'number', description: 'Isolated single-frame jump spike filter threshold in deg (default 45; 0 disables).' },
+          epsilonDeg: { type: 'number', description: 'Ramer-Douglas-Peucker decimation max error in deg (default 1.0; 0 keeps all keys).' },
+          allowedJoints: { type: 'array', items: { type: 'string' }, description: 'Optional target rig joint allowlist.' },
+          jointMap: { type: 'object', additionalProperties: { type: 'string' }, description: 'Optional source->target joint rename map.' },
+          tags: { type: 'array', items: { type: 'string' }, description: 'Search tags (e.g. ["shaolin", "puppenspiel", "stance"]).' },
+          notes: { type: 'string', description: 'Optional human notes.' },
+          dryRun: { type: 'boolean', description: 'When true, run parse/filter/decimation and return stats without saving.' },
+        },
+        required: ['slug'],
+      },
+      output: { schema: { type: 'object', additionalProperties: true }, render: renderJson },
+      execute: (args: Json) =>
+        guard('kitbox_import_action', async () => {
+          let payload = typeof args.data === 'string' ? args.data : ''
+          if (!payload.trim() && typeof args.filePath === 'string' && args.filePath.trim()) {
+            try {
+              payload = await readFile(args.filePath.trim(), 'utf8')
+            } catch (err) {
+              return {
+                ok: false,
+                stage: 'parse',
+                saved: false,
+                warnings: [],
+                errors: [`cannot read filePath "${args.filePath.trim()}": ${msg(err)}`],
+              }
+            }
+          }
+          const res = await store.importAction({
+            slug: String(args.slug ?? ''),
+            data: payload,
+            format: args.format === 'csv' || args.format === 'json' ? args.format : 'auto',
+            rigFamily: typeof args.rigFamily === 'string' ? args.rigFamily : undefined,
+            rigFingerprint: typeof args.rigFingerprint === 'string' ? args.rigFingerprint : undefined,
+            fps: typeof args.fps === 'number' && Number.isFinite(args.fps) ? args.fps : undefined,
+            trimIdle: typeof args.trimIdle === 'boolean' ? args.trimIdle : undefined,
+            maxSpikeDeg: typeof args.maxSpikeDeg === 'number' && Number.isFinite(args.maxSpikeDeg) ? args.maxSpikeDeg : undefined,
+            epsilonDeg: typeof args.epsilonDeg === 'number' && Number.isFinite(args.epsilonDeg) ? args.epsilonDeg : undefined,
+            allowedJoints: Array.isArray(args.allowedJoints) ? args.allowedJoints.map(String) : undefined,
+            jointMap:
+              args.jointMap && typeof args.jointMap === 'object' && !Array.isArray(args.jointMap)
+                ? (args.jointMap as Record<string, string>)
+                : undefined,
+            tags: Array.isArray(args.tags) ? args.tags.map(String) : undefined,
+            notes: typeof args.notes === 'string' ? args.notes : undefined,
+            dryRun: args.dryRun === true,
+          })
+          // Strip raw channels from tool output so LLM context stays tiny (~10 lines!)
+          const { clip: _omit, ...compact } = res
+          return compact
+        }),
+    },
+    {
+      name: 'kitbox_query',
+      description:
+        '[kitbox · sqlite vault] Safe read-only structured query over the embedded SQLite Kitbox vault (`vault.db`) across Sand3D Musterstück assets and sealed `wk.action.v1` motion clips. Filter by text, tag, rigFamily, rigFingerprint, joint name, or duration without dumping the whole vault into context.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          kind: { type: 'string', enum: ['assets', 'actions', 'all'], description: 'What to search: "assets", "actions", or "all" (default).' },
+          text: { type: 'string', description: 'Substring match across slug, notes, tags, defs, rigFamily, or segment labels.' },
+          tag: { type: 'string', description: 'Exact tag filter.' },
+          rigFamily: { type: 'string', description: 'Rig family substring filter for motion clips (e.g. "puppenspiel").' },
+          rigFingerprint: { type: 'string', description: 'Rig fingerprint hex prefix filter.' },
+          joint: { type: 'string', description: 'Joint channel substring filter for motion clips (e.g. "hum_knee_L").' },
+          minDurationS: { type: 'number', description: 'Minimum clip duration in seconds.' },
+          maxDurationS: { type: 'number', description: 'Maximum clip duration in seconds.' },
+          limit: { type: 'integer', description: 'Max rows per kind (1..100, default 30).' },
+        },
+      },
+      output: { schema: { type: 'object', additionalProperties: true }, render: renderJson },
+      execute: (args: Json) =>
+        guard('kitbox_query', async () => {
+          const kind = args.kind === 'assets' || args.kind === 'actions' ? args.kind : 'all'
+          const result = store.queryVault({
+            kind,
+            text: typeof args.text === 'string' ? args.text : undefined,
+            tag: typeof args.tag === 'string' ? args.tag : undefined,
+            rigFamily: typeof args.rigFamily === 'string' ? args.rigFamily : undefined,
+            rigFingerprint: typeof args.rigFingerprint === 'string' ? args.rigFingerprint : undefined,
+            joint: typeof args.joint === 'string' ? args.joint : undefined,
+            minDurationS: typeof args.minDurationS === 'number' && Number.isFinite(args.minDurationS) ? args.minDurationS : undefined,
+            maxDurationS: typeof args.maxDurationS === 'number' && Number.isFinite(args.maxDurationS) ? args.maxDurationS : undefined,
+            limit: typeof args.limit === 'number' && Number.isFinite(args.limit) ? args.limit : undefined,
+          })
+          return { ok: true, ...result }
+        }),
+    },
   ]
 
   withOptionalService<{ register(t: any): () => void }>(
@@ -518,13 +623,16 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
         kind: 'exact',
         path: '/api/kitbox/health',
         handler: async (_req: any, res: any) => {
-          const assets = await store.list()
+          const q = store.queryVault({ limit: 1 })
           sendJson(res, 200, {
             ok: true,
             plugin: name,
-            version: '0.1.0',
+            version: '0.2.0',
             storeDir,
-            assetCount: assets.length,
+            vaultDb: store.vault.dbPath,
+            assetCount: q.totals.assets,
+            actionCount: q.totals.actions,
+            actionVersionCount: q.totals.actionVersions,
             sprueConnected: spruePeer !== null,
             observerErrors: errors.length,
             lastObserverError: errors[errors.length - 1] ?? null,
@@ -577,6 +685,86 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
         },
       })
       routeCtx.effect(() => disposeLoad, `${name}: route /api/kitbox/load`)
+
+      const disposeActions = webServer.register({
+        kind: 'exact',
+        path: '/api/kitbox/actions',
+        handler: async (req: any, res: any) => {
+          try {
+            const url = new URL(req.url || '/', 'http://127.0.0.1')
+            const q = store.queryVault({
+              kind: 'actions',
+              text: url.searchParams.get('text') ?? undefined,
+              tag: url.searchParams.get('tag') ?? undefined,
+              rigFamily: url.searchParams.get('rigFamily') ?? undefined,
+              joint: url.searchParams.get('joint') ?? undefined,
+            })
+            sendJson(res, 200, { ok: true, actions: q.actions, totals: q.totals })
+          } catch (err) {
+            sendJson(res, 400, { ok: false, error: msg(err) })
+          }
+        },
+      })
+      routeCtx.effect(() => disposeActions, `${name}: route /api/kitbox/actions`)
+
+      const disposeActionGet = webServer.register({
+        kind: 'exact',
+        path: '/api/kitbox/action',
+        handler: async (req: any, res: any) => {
+          try {
+            const url = new URL(req.url || '/', 'http://127.0.0.1')
+            const slug = url.searchParams.get('slug')?.trim() ?? ''
+            const hash = url.searchParams.get('hash')?.trim() ?? undefined
+            if (!slug && !hash) {
+              sendJson(res, 400, { ok: false, error: 'slug or hash query param required' })
+              return
+            }
+            const clip = store.getAction(slug, hash)
+            if (!clip) {
+              sendJson(res, 404, { ok: false, error: `action clip "${slug || hash}" not found` })
+              return
+            }
+            sendJson(res, 200, { ok: true, clip })
+          } catch (err) {
+            sendJson(res, 400, { ok: false, error: msg(err) })
+          }
+        },
+      })
+      routeCtx.effect(() => disposeActionGet, `${name}: route /api/kitbox/action`)
+
+      const disposeActionImport = webServer.register({
+        kind: 'exact',
+        path: '/api/kitbox/action/import',
+        handler: async (req: any, res: any) => {
+          if (req.method !== 'POST') {
+            sendJson(res, 405, { ok: false, error: 'POST required' })
+            return
+          }
+          try {
+            const body = await readJsonBody(req, 8 * 1024 * 1024)
+            const receipt = await store.importAction({
+              slug: typeof body.slug === 'string' ? body.slug : '',
+              data: typeof body.data === 'string' ? body.data : '',
+              format: body.format === 'csv' || body.format === 'json' ? body.format : 'auto',
+              rigFamily: typeof body.rigFamily === 'string' ? body.rigFamily : undefined,
+              rigFingerprint: typeof body.rigFingerprint === 'string' ? body.rigFingerprint : undefined,
+              fps: typeof body.fps === 'number' ? body.fps : undefined,
+              trimIdle: typeof body.trimIdle === 'boolean' ? body.trimIdle : undefined,
+              maxSpikeDeg: typeof body.maxSpikeDeg === 'number' ? body.maxSpikeDeg : undefined,
+              epsilonDeg: typeof body.epsilonDeg === 'number' ? body.epsilonDeg : undefined,
+              allowedJoints: Array.isArray(body.allowedJoints) ? body.allowedJoints.map(String) : undefined,
+              tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
+              notes: typeof body.notes === 'string' ? body.notes : undefined,
+              dryRun: body.dryRun === true,
+            })
+            const { clip: _omit, ...compact } = receipt
+            sendJson(res, receipt.ok ? 200 : 422, compact)
+          } catch (err) {
+            sendJson(res, 400, { ok: false, stage: 'parse', saved: false, warnings: [], errors: [msg(err)] })
+          }
+        },
+      })
+      routeCtx.effect(() => disposeActionImport, `${name}: route /api/kitbox/action/import`)
     },
   )
 }

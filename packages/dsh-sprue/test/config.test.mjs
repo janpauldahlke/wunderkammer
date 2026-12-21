@@ -143,7 +143,8 @@ test('pilot: unknown key, bad baseUrl, and bad ranges throw', () => {
 test('native vision config: defaults, live studio profile shape, and validation', () => {
   const def = resolveSprueConfig({}, EMPTY_ENV)
   assert.deepEqual(def.visionProviders, ['llama-local', 'akqui-litellm'])
-  assert.equal(def.maxVisualPerTurn, 2)
+  assert.equal(def.maxVisualPerTurn, 4)
+  assert.equal(def.renderDevice, 'cpu')
 
   const live = resolveSprueConfig(
     {

@@ -18,6 +18,7 @@
  */
 import {
   nz,
+  type ActionClipData,
   type AxisName,
   type AxisSpec,
   type BboxMm,
@@ -56,6 +57,8 @@ export interface ActorPose {
   offsetMm: Vec3
   /** Local Euler rotation in degrees around [X, Y, Z] (Sand3D z-up) about pivotMm. */
   rotationDeg: Vec3
+  /** Uniform local scale multiplier about pivotMm (default 1.0, propagated through FK worldMatrix). */
+  scale: number
   /** Optional arbitrary-axis rotations in Sand3D z-up (used for inclined/oblique s3d_joint axes). */
   axisRotations?: Array<{ axis: Vec3; deg: number }>
   /** Local pivot point in Sand3D rest world mm. */
@@ -271,28 +274,37 @@ function matRotateAxisAngleDeg(axis: Vec3, deg: number): Mat4 {
   ]
 }
 
+export function matScale(s: number): Mat4 {
+  return [s, 0, 0, 0, 0, s, 0, 0, 0, 0, s, 0, 0, 0, 0, 1]
+}
+
 export function makeLocalTransformMatrix(
   pivot: Vec3,
   rotDeg: Vec3,
   offset: Vec3,
   axisRotations?: Array<{ axis: Vec3; deg: number }>,
+  scale = 1,
 ): Mat4 {
   const hasEuler = rotDeg[0] !== 0 || rotDeg[1] !== 0 || rotDeg[2] !== 0
   const hasAxis = Boolean(axisRotations && axisRotations.some((r) => r.deg !== 0))
   const hasRot = hasEuler || hasAxis
+  const hasScale = Math.abs(scale - 1) > 1e-6
   const hasOff = offset[0] !== 0 || offset[1] !== 0 || offset[2] !== 0
-  if (!hasRot && !hasOff) return matIdentity()
-  if (!hasRot) return matTranslate(offset[0], offset[1], offset[2])
-  let r = hasEuler ? matRotateEulerDeg(rotDeg) : matIdentity()
+  if (!hasRot && !hasOff && !hasScale) return matIdentity()
+  if (!hasRot && !hasScale) return matTranslate(offset[0], offset[1], offset[2])
+  let rs = hasEuler ? matRotateEulerDeg(rotDeg) : matIdentity()
   if (hasAxis && axisRotations) {
     for (const ar of axisRotations) {
-      if (ar.deg !== 0) r = matMul(r, matRotateAxisAngleDeg(ar.axis, ar.deg))
+      if (ar.deg !== 0) rs = matMul(rs, matRotateAxisAngleDeg(ar.axis, ar.deg))
     }
   }
-  // M = T(offset + pivot) * R * T(-pivot)
+  if (hasScale) {
+    rs = matMul(rs, matScale(scale))
+  }
+  // M = T(offset + pivot) * R * S * T(-pivot)
   const tp = matTranslate(offset[0] + pivot[0], offset[1] + pivot[1], offset[2] + pivot[2])
   const tm = matTranslate(-pivot[0], -pivot[1], -pivot[2])
-  return matMul(matMul(tp, r), tm)
+  return matMul(matMul(tp, rs), tm)
 }
 
 export function matTransformPoint(m: Mat4, p: Vec3): Vec3 {
@@ -796,10 +808,16 @@ export function resolveScopedJoint(
  * Evaluate all unmuted cues in `spec` at time `tS` against `hierarchy`,
  * including full top-down FK propagation and floor/foot contact resolution.
  */
+export interface EvaluateReelOptions {
+  /** Pre-resolved sealed `wk.action.v1` motion clips keyed by clip slug. */
+  actionClips?: Record<string, ActionClipData>
+}
+
 export function evaluateReelAt(
   spec: ReelSpec,
   hierarchy: ParsedGlbHierarchy,
   rawTS: number,
+  opts?: EvaluateReelOptions,
 ): ReelFrame {
   const durationS = Math.max(0.1, spec.durationS)
   const { tS, tickIndex } = quantizeReelTime(spec, rawTS)
@@ -818,6 +836,7 @@ export function evaluateReelAt(
         rootPath: node.rootPath,
         offsetMm: [0, 0, 0],
         rotationDeg: [0, 0, 0],
+        scale: 1,
         pivotMm: [...node.centerMm],
         worldMatrix: matIdentity(),
         worldOriginMm: [...node.originMm],
@@ -1440,10 +1459,74 @@ export function evaluateReelAt(
       continue
     }
 
+    // ---- action (sealed wk.action.v1 motion clip replay)
+    if (cue.verb === 'action') {
+      const clipSlug = typeof cue.clip === 'string' ? cue.clip.trim() : ''
+      const clip = clipSlug ? opts?.actionClips?.[clipSlug] : undefined
+      if (!clip || !clip.channels) continue
+      const hasWindow = Array.isArray(cue.t) || Array.isArray(cue.beats)
+      if (hasWindow && tS < t0) continue
+      const clampedT = Math.min(tS, t1)
+      const trimStart = Math.max(0, cue.trim?.[0] ?? 0)
+      const trimEnd = Math.max(trimStart + 0.001, cue.trim?.[1] ?? Math.max(0.001, clip.durationS))
+      const clipSpan = Math.max(0.001, trimEnd - trimStart)
+      const speed = Math.max(0.05, Math.min(20, cue.speed ?? 1))
+      const rawElapsed = Math.max(0, (clampedT - t0) * speed)
+      const localT = cue.loopClip
+        ? trimStart + (((rawElapsed % clipSpan) + clipSpan) % clipSpan)
+        : trimStart + Math.min(clipSpan, rawElapsed)
+      const gain = typeof cue.gain === 'number' && Number.isFinite(cue.gain) ? cue.gain : 1
+      let env = 1
+      if (cue.fadeInS && cue.fadeInS > 0) env *= Math.min(1, Math.max(0, (clampedT - t0) / cue.fadeInS))
+      if (cue.fadeOutS && cue.fadeOutS > 0 && hasWindow) env *= Math.min(1, Math.max(0, (t1 - clampedT) / cue.fadeOutS))
+      const mult = gain * env
+      if (Math.abs(mult) < 1e-6) continue
+
+      const targetActor = cue.target ?? cue.actor ?? ''
+      for (const [chName, keys] of Object.entries(clip.channels)) {
+        if (!Array.isArray(keys) || keys.length === 0) continue
+        const mapped = cue.jointMap?.[chName] ?? chName
+        const resolvedJoint = resolvePoseTarget(hierarchy, targetActor, mapped)
+        if (!resolvedJoint) continue
+        const angle = evalPoseKeys(keys, localT, 'linear', 'linear') * mult
+        applyJointAngle(resolvedJoint.node, resolvedJoint.jointMeta, angle)
+      }
+      continue
+    }
+
     const cueTarget = cue.target ?? ''
     const resolved = ensureActor(cueTarget)
     if (!resolved) continue
     const { node, pose } = resolved
+
+    if (cue.verb === 'scale') {
+      const hasWindow = Array.isArray(cue.t) || Array.isArray(cue.beats)
+      if (hasWindow && tS < t0) continue
+      const clampedT = Math.min(tS, t1)
+      let s = 1
+      if (Array.isArray(cue.keys) && cue.keys.length > 0) {
+        s = evalPoseKeys(cue.keys, clampedT, cue.ease, cue.interp)
+      } else if (Array.isArray(cue.scale) && cue.scale.length >= 2) {
+        const u = applyEase(Math.max(0, Math.min(1, (clampedT - t0) / span)), cue.ease ?? 'in_out')
+        s = cue.scale[0]! + (cue.scale[1]! - cue.scale[0]!) * u
+      } else {
+        const s0 = typeof cue.from === 'number' ? cue.from : 1
+        const s1 =
+          typeof cue.toScale === 'number'
+            ? cue.toScale
+            : typeof cue.scale === 'number'
+              ? cue.scale
+              : 1
+        const u = applyEase(Math.max(0, Math.min(1, (clampedT - t0) / span)), cue.ease ?? 'in_out')
+        s = s0 + (s1 - s0) * u
+      }
+      const clampedScale = Math.max(0.005, Math.min(100, Number.isFinite(s) ? s : 1))
+      pose.scale = nz(pose.scale * clampedScale)
+      pose.pivotMm = cue.pivot === 'origin' ? [...node.originMm] : cue.pivot === 'bottom' ? [node.centerMm[0], node.centerMm[1], node.bboxMm.min[2]] : Array.isArray(cue.pivot) ? [...cue.pivot] : [...node.centerMm]
+      pose.moved = true
+      pose.localMoved = true
+      continue
+    }
 
     if (cue.verb === 'spin') {
       if (tS < t0) continue
@@ -1721,7 +1804,7 @@ export function evaluateReelAt(
     parentVisible: boolean,
   ): BboxMm => {
     const pose = actors.get(node.path)!
-    const localMat = makeLocalTransformMatrix(pose.pivotMm, pose.rotationDeg, pose.offsetMm, pose.axisRotations)
+    const localMat = makeLocalTransformMatrix(pose.pivotMm, pose.rotationDeg, pose.offsetMm, pose.axisRotations, pose.scale)
     const worldMat = matMul(parentMatrix, localMat)
     const moved = pose.moved || parentMoved
     const visible = pose.visible && parentVisible

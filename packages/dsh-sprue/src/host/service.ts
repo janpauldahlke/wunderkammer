@@ -301,6 +301,7 @@ export class SprueService {
             runnerPath: cfg.runnerPath,
             exportMeshPath: cfg.exportMeshPath,
             timeoutMs: cfg.sidecarTimeoutMs,
+            renderDevice: cfg.renderDevice,
             ...(deps.spawnFn ? { spawnFn: deps.spawnFn } : {}),
           }))
   }
@@ -520,12 +521,13 @@ export class SprueService {
     }
   }
 
-  /** Targeted inspection filter for `sprue_inspect(part=...)` — cuts context noise ~90%. */
+  /** Targeted inspection filter for `sprue_inspect(part=...)` — cuts context noise ~90% and preserves pre-compression def/@part aliases. */
   async inspect(partFilter?: string): Promise<Record<string, unknown>> {
     const st = await this.state()
     const needle = partFilter?.trim()
     if (!needle) return st
-    const low = needle.toLowerCase()
+    const cleanNeedle = needle.replace(/^@part:/i, '').trim()
+    const low = cleanNeedle.toLowerCase()
     const allParts = (st.parts as GlbPart[]) ?? []
     const allJoints = (st.joints as GlbJoint[]) ?? []
     const allHints = (st.partHints as Record<string, { def?: string }>) ?? {}
@@ -541,12 +543,39 @@ export class SprueService {
         ([k, v]) => k.toLowerCase().includes(low) || (typeof v?.def === 'string' && v.def.toLowerCase().includes(low)),
       ),
     )
+    // Pre-compression def/@part alias lookup so `@part:<name>` keeps resolving after `sprue_compress`.
+    let aliasMatches: Array<{
+      part: string
+      def?: string
+      lineStart?: number
+      lineEnd?: number
+      bboxMm?: Bbox
+      mergedInto?: string
+    }> = []
+    try {
+      const store = await this.ensure()
+      const raw = await readFile(join(store.buildDir, 'aliases.json'), 'utf8')
+      const table = JSON.parse(raw) as Record<
+        string,
+        { def?: string; lineStart?: number; lineEnd?: number; bboxMm?: Bbox; mergedInto?: string }
+      >
+      for (const [partName, entry] of Object.entries(table)) {
+        const pn = partName.toLowerCase()
+        const dn = (entry?.def ?? '').toLowerCase()
+        if (pn === low || pn.includes(low) || dn === low || dn.includes(low)) {
+          aliasMatches.push({ part: partName, ...entry })
+        }
+      }
+      if (aliasMatches.length > 40) aliasMatches = aliasMatches.slice(0, 40)
+    } catch {
+      /* no compression alias table present */
+    }
     return {
       activeScene: st.activeScene,
       rev: st.rev,
       hasBuild: st.hasBuild,
       buildKind: st.buildKind,
-      partFilter: needle,
+      partFilter: cleanNeedle,
       partCount: st.partCount,
       matchedPartCount: matchedParts.length,
       parts: matchedParts,
@@ -554,6 +583,7 @@ export class SprueService {
       totalBboxMm: st.totalBboxMm,
       partsDefined: st.partsDefined,
       partHints: matchedHints,
+      ...(aliasMatches.length > 0 ? { preCompressionAliases: aliasMatches } : {}),
     }
   }
 
@@ -946,6 +976,7 @@ export class SprueService {
       const rev = await store.saveProgram(program, note)
       await store.writeBuildFile('asset.glb', glb)
       await store.removeBuildFile('asset.stl')
+      await store.removeBuildFile('aliases.json')
       return { ok: true, rev, parts, totalBboxMm, buildMs }
     }
 
@@ -1019,6 +1050,7 @@ export class SprueService {
     })
     await store.writeBuildFile('asset.glb', best.result.glb!)
     await store.removeBuildFile('asset.stl')
+    await store.removeBuildFile('aliases.json')
     return {
       ok: true,
       rev,
@@ -1137,6 +1169,7 @@ export class SprueService {
     }
     await store.writeBuildFile('asset.glb', glb)
     await store.removeBuildFile('asset.stl') // a glb build supersedes an imported stl
+    await store.removeBuildFile('aliases.json')
     const warnings = lintRussianDollStructure(current.source, parts)
     const updatedMeta = await store.updateCompressionMeta({
       incrementBuildCounter: true,
@@ -1261,9 +1294,39 @@ export class SprueService {
         }
       }
 
+      // Capture pre-compression def/@part alias map before static meshes merge into __static_merged_* buckets
+      let preAliases: Record<string, { def?: string; lineStart?: number; lineEnd?: number; bboxMm?: Bbox }> | null = null
+      try {
+        const preSummary = (this.deps.parseGlbSummary ?? parseGlbSummary)(glb)
+        const prog = await store.loadProgram()
+        const preHints = prog
+          ? buildPartLocationHints(
+              prog.source,
+              preSummary.parts.map((p) => p.name),
+            )
+          : {}
+        const map: Record<string, { def?: string; lineStart?: number; lineEnd?: number; bboxMm?: Bbox }> = {}
+        for (const p of preSummary.parts) {
+          if (p.name.startsWith('__static_merged_')) continue
+          const hint = preHints[p.name]
+          map[p.name] = {
+            ...(hint?.defName ? { def: hint.defName } : {}),
+            ...(typeof hint?.lineStart === 'number' ? { lineStart: hint.lineStart } : {}),
+            ...(typeof hint?.lineEnd === 'number' ? { lineEnd: hint.lineEnd } : {}),
+            bboxMm: p.bboxMm,
+          }
+        }
+        if (Object.keys(map).length > 0) preAliases = map
+      } catch {
+        preAliases = null
+      }
+
       const res = compressGlbStaticMeshes(glb, { protectedNames })
       if (res.changed) {
         await store.writeBuildFile('asset.glb', res.glb)
+        if (preAliases) {
+          await writeFile(join(store.buildDir, 'aliases.json'), JSON.stringify(preAliases), 'utf8').catch(() => undefined)
+        }
         this.glbSummaryCache = null
         await store.updateCompressionMeta({
           lastCompression: {

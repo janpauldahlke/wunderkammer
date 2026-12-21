@@ -5,7 +5,10 @@
  */
 import {
   nz,
+  round1,
   type BboxMm,
+  type ReelDofMetrics,
+  type ReelDofSpec,
   type ReelShot,
   type ReelSpec,
   type ShotAngleKind,
@@ -13,7 +16,13 @@ import {
   type Vec3,
 } from '../shared/types.ts'
 import type { ParsedGlbHierarchy } from './cast.ts'
-import { applyEase, beatToSeconds, quantizeReelTime, type ReelFrame } from './kinematics.ts'
+import {
+  applyEase,
+  beatToSeconds,
+  matTransformPoint,
+  quantizeReelTime,
+  type ReelFrame,
+} from './kinematics.ts'
 
 export interface CameraPose {
   shotId: string | null
@@ -23,6 +32,7 @@ export interface CameraPose {
   lensMm: number
   subjectRadiusMm: number
   nudged: boolean
+  dof?: ReelDofMetrics
 }
 
 const FRAMING_FACTOR: Record<ShotFramingKind, number> = {
@@ -45,6 +55,93 @@ const ANGLE_ELEVATION_DEG: Record<ShotAngleKind, number> = {
 export function lensMmToFovDeg(lensMm = 35): number {
   const f = Math.max(12, Math.min(200, lensMm))
   return (2 * Math.atan(24 / (2 * f)) * 180) / Math.PI
+}
+
+function dist3(a: Vec3, b: Vec3): number {
+  return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2])
+}
+
+function catmullRom3(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, t: number): Vec3 {
+  const t2 = t * t
+  const t3 = t2 * t
+  const eval1 = (v0: number, v1: number, v2: number, v3: number) =>
+    0.5 *
+    (2 * v1 +
+      (-v0 + v2) * t +
+      (2 * v0 - 5 * v1 + 4 * v2 - v3) * t2 +
+      (-v0 + 3 * v1 - 3 * v2 + v3) * t3)
+  return [
+    nz(eval1(p0[0], p1[0], p2[0], p3[0])),
+    nz(eval1(p0[1], p1[1], p2[1], p3[1])),
+    nz(eval1(p0[2], p1[2], p2[2], p3[2])),
+  ]
+}
+
+/**
+ * Deterministic thin-lens Depth-of-Field (Tiefenschärfe) optics solver.
+ * Supports `observerScale` (e.g. 0.05 for miniature/ant-scale bokeh) and sensor height.
+ */
+export function computeDofMetrics(
+  dof: ReelDofSpec,
+  lensMm: number,
+  eyeMm: Vec3,
+  targetMm: Vec3,
+  hierarchy: ParsedGlbHierarchy,
+  frame: ReelFrame,
+): ReelDofMetrics {
+  const fStop = Math.max(0.7, Math.min(32, Number.isFinite(dof.fStop) ? dof.fStop : 4))
+  const f = Math.max(12, Math.min(200, lensMm))
+  const observerScale = Math.max(0.001, Math.min(1000, dof.observerScale ?? 1))
+  const sensorHeightMm = Math.max(4, Math.min(70, dof.sensorHeightMm ?? 24))
+
+  let focusDistanceMm = Math.max(10, dist3(eyeMm, targetMm))
+  if (typeof dof.focus === 'number' && Number.isFinite(dof.focus)) {
+    focusDistanceMm = Math.max(10, dof.focus)
+  } else if (Array.isArray(dof.focus) && dof.focus.length === 3) {
+    focusDistanceMm = Math.max(10, dist3(eyeMm, dof.focus))
+  } else if (typeof dof.focus === 'string' && dof.focus !== 'subject') {
+    const sub = resolveSubject(dof.focus, hierarchy, frame, 'core')
+    focusDistanceMm = Math.max(10, dist3(eyeMm, sub.center))
+  }
+
+  // Thin-lens equations in observer-scaled mm
+  const effDist = focusDistanceMm * observerScale
+  const cocMm = sensorHeightMm / 800 // 0.03 mm on 24 mm full-frame
+  const hyperfocalEff = (f * f) / (fStop * cocMm) + f
+  const nearEff =
+    (effDist * Math.max(1, hyperfocalEff - f)) /
+    Math.max(1e-3, hyperfocalEff + effDist - 2 * f)
+  const farEff =
+    effDist < hyperfocalEff
+      ? (effDist * Math.max(1, hyperfocalEff - f)) / Math.max(1e-3, hyperfocalEff - effDist)
+      : null
+
+  const dofNearMm = round1(nearEff / observerScale)
+  const dofFarMm = farEff !== null ? round1(farEff / observerScale) : null
+  const dofSpanMm = dofFarMm !== null ? round1(Math.max(0, dofFarMm - dofNearMm)) : null
+  const hyperfocalMm = round1(hyperfocalEff / observerScale)
+
+  const regime: ReelDofMetrics['regime'] =
+    effDist < 600
+      ? 'macro_miniature'
+      : effDist < 2500
+        ? 'tabletop'
+        : effDist < 15000
+          ? 'human'
+          : 'monumental'
+
+  return {
+    fStop: round1(fStop),
+    lensMm: round1(f),
+    focusDistanceMm: round1(focusDistanceMm),
+    dofNearMm,
+    dofFarMm,
+    dofSpanMm,
+    hyperfocalMm,
+    circleOfConfusionMm: Math.round(cocMm * 1000) / 1000,
+    observerScale,
+    regime,
+  }
 }
 
 function bboxRadius(b: BboxMm): number {
@@ -344,9 +441,15 @@ export function evaluateCameraAt(
   const endSub = shot.endSubject !== undefined ? resolveSubject(shot.endSubject, hierarchy, frame, trackAnchor) : startSub
 
   const target = lerp3(startSub.center, endSub.center, u)
-  const radius = startSub.radius + (endSub.radius - startSub.radius) * u
+  const autoRadius = startSub.radius + (endSub.radius - startSub.radius) * u
+  const radius =
+    typeof shot.subjectRadiusMm === 'number' && Number.isFinite(shot.subjectRadiusMm) && shot.subjectRadiusMm > 0
+      ? Math.max(10, shot.subjectRadiusMm)
+      : autoRadius
 
-  const lensMm = shot.lensMm ?? 35
+  const lensMm = Array.isArray(shot.lensMm)
+    ? shot.lensMm[0] + (shot.lensMm[1] - shot.lensMm[0]) * u
+    : (shot.lensMm ?? 35)
   const fovDeg = lensMmToFovDeg(lensMm)
   const halfFovRad = (fovDeg * Math.PI) / 360
   const framingFactor = FRAMING_FACTOR[shot.framing ?? 'medium'] ?? 1.65
@@ -402,7 +505,15 @@ export function evaluateCameraAt(
         const scaled = u * (pts.length - 1)
         const idx = Math.min(pts.length - 2, Math.floor(scaled))
         const frac = scaled - idx
-        eye = lerp3(pts[idx]!, pts[idx + 1]!, frac)
+        if (pts.length >= 3) {
+          const p0 = pts[Math.max(0, idx - 1)]!
+          const p1 = pts[idx]!
+          const p2 = pts[idx + 1]!
+          const p3 = pts[Math.min(pts.length - 1, idx + 2)]!
+          eye = catmullRom3(p0, p1, p2, p3, frac)
+        } else {
+          eye = lerp3(pts[idx]!, pts[idx + 1]!, frac)
+        }
       } else {
         eye = sphericalEye(target, baseDist * (1.2 - 0.4 * u), baseAz + 30 * u, baseEl)
       }
@@ -412,16 +523,37 @@ export function evaluateCameraAt(
       eye = sphericalEye(target, baseDist, baseAz, baseEl)
   }
 
+  let finalTarget = target
+  if (typeof shot.attachTo === 'string' && shot.attachTo.trim()) {
+    const mountNode = hierarchy.byName.get(shot.attachTo.trim())
+    const mountPose = mountNode ? frame.actors.get(mountNode.path) : undefined
+    if (mountPose) {
+      eye = matTransformPoint(mountPose.worldMatrix, eye)
+      if (shot.subject !== shot.attachTo.trim()) {
+        // Keep looking at live world target; only ride eye rigidly with mount
+      } else {
+        finalTarget = mountPose.worldCenterMm
+      }
+    }
+  }
+
   const subjectRootPath =
     startSub.actorPath ? (hierarchy.byName.get(startSub.actorPath)?.rootPath ?? startSub.actorPath) : null
-  const cleared = applyAutoClearance(eye, target, frame, groundZ, subjectRootPath)
+  const cleared =
+    shot.sightlineClearance === 'off'
+      ? { eye, nudged: false }
+      : applyAutoClearance(eye, finalTarget, frame, groundZ, subjectRootPath)
+  const dof = shot.dof
+    ? computeDofMetrics(shot.dof, lensMm, cleared.eye, finalTarget, hierarchy, frame)
+    : undefined
   return {
     shotId: shot.id,
     eyeMm: cleared.eye,
-    targetMm: target,
+    targetMm: finalTarget,
     fovDeg,
     lensMm,
     subjectRadiusMm: radius,
     nudged: cleared.nudged,
+    ...(dof ? { dof } : {}),
   }
 }

@@ -15,9 +15,11 @@
  */
 import {
   round1,
+  type ActionClipData,
   type BboxMm,
   type LintFinding,
   type ReelCheckReport,
+  type ReelDofMetrics,
   type ReelSpec,
   type Vec3,
 } from '../shared/types.ts'
@@ -87,11 +89,19 @@ function closestName(needle: string, candidates: string[]): string | null {
   return sub ?? candidates[0]!
 }
 
+export interface LintReelOptions {
+  /** Pre-resolved sealed `wk.action.v1` motion clips keyed by slug. */
+  actionClips?: Record<string, ActionClipData>
+  /** Canonical SHA-256 rig fingerprint of the current scene's joint hierarchy. */
+  rigFingerprint?: string | null
+}
+
 export function lintReel(
   scene: string,
   spec: ReelSpec,
   hierarchy: ParsedGlbHierarchy,
   sampleHz = 10,
+  opts?: LintReelOptions,
 ): ReelCheckReport {
   const tStart = performance.now()
   const hz = Math.max(2, Math.min(20, Math.round(sampleHz)))
@@ -124,6 +134,51 @@ export function lintReel(
           message: `light_cue "${cue.id}" targets unknown light "${cueTarget}"`,
           fix: hint ? `replace target with "${hint}" or call reel_cast() to list lights` : 'call reel_cast() — scene has no punctual lights',
         })
+      }
+    } else if (cue.verb === 'action') {
+      const clipSlug = typeof cue.clip === 'string' ? cue.clip.trim() : ''
+      if (!clipSlug) {
+        findings.push({
+          severity: 'error',
+          kind: 'action_seal',
+          id: cue.id,
+          tS: startT,
+          message: `action cue "${cue.id}" is missing required "clip" slug`,
+          fix: 'set clip: "<kitbox_action_slug>" (call kitbox_action_list() to see sealed clips)',
+        })
+      } else {
+        const clip = opts?.actionClips?.[clipSlug]
+        if (!clip) {
+          findings.push({
+            severity: 'error',
+            kind: 'action_seal',
+            id: cue.id,
+            tS: startT,
+            message: `action cue "${cue.id}" references sealed clip "${clipSlug}" which is not in Kitbox vault.db`,
+            fix: `import "${clipSlug}" via kitbox_action_import() or check kitbox_action_list()`,
+          })
+        } else {
+          if (cue.clipSha256 && clip.clipSha256 !== cue.clipSha256.trim().toLowerCase()) {
+            findings.push({
+              severity: 'error',
+              kind: 'action_seal',
+              id: cue.id,
+              tS: startT,
+              message: `action cue "${cue.id}" pinned clipSha256 ${cue.clipSha256.slice(0, 12)}… does not match vault clip "${clipSlug}" (${clip.clipSha256.slice(0, 12)}…)`,
+              fix: `update clipSha256 to "${clip.clipSha256}" or import the expected immutable clip version`,
+            })
+          }
+          if (clip.rigFingerprint && opts?.rigFingerprint && clip.rigFingerprint !== opts.rigFingerprint) {
+            findings.push({
+              severity: 'warn',
+              kind: 'action_rig',
+              id: cue.id,
+              tS: startT,
+              message: `action cue "${cue.id}" clip "${clipSlug}" rigFingerprint (${clip.rigFingerprint.slice(0, 10)}…) differs from scene rig (${opts.rigFingerprint.slice(0, 10)}…)`,
+              fix: 'verify jointMap bindings or re-import clip against the current rig fingerprint',
+            })
+          }
+        }
       }
     } else if (cue.verb === 'pose') {
       if (!resolvePoseTarget(hierarchy, cueTarget, cue.joint)) {
@@ -562,10 +617,41 @@ export function lintReel(
     }
   }
 
+  // Check for scale + active IK (hand_lock / foot_lock) overlap on the same actor
+  const scaleCues = spec.cues.filter((c) => !c.muted && c.verb === 'scale' && c.target)
+  const ikCues = spec.cues.filter((c) => !c.muted && (c.verb === 'hand_lock' || c.verb === 'foot_lock'))
+  for (const sc of scaleCues) {
+    const [st0, st1] = resolveCueWindow(sc, spec)
+    for (const ik of ikCues) {
+      const ikTarget = ik.target ?? (typeof ik.from === 'string' ? ik.from : '')
+      if (!ikTarget) continue
+      const sameRoot =
+        ikTarget === sc.target ||
+        ikTarget.startsWith(`${sc.target}/`) ||
+        hierarchy.byName.get(ikTarget)?.rootPath === hierarchy.byName.get(sc.target!)?.rootPath
+      if (!sameRoot) continue
+      const [it0, it1] = resolveCueWindow(ik, spec)
+      if (st0 < it1 && it0 < st1) {
+        findings.push({
+          severity: 'warn',
+          kind: 'scale_ik_conflict',
+          id: sc.id,
+          tS: round1(Math.max(st0, it0)),
+          message: `scale cue "${sc.id}" overlaps active ${ik.verb} "${ik.id}" on "${sc.target}"`,
+          fix: 'avoid scaling a rig while 2-bone IK is locked, or end the IK cue before scaling',
+        })
+      }
+    }
+  }
+
+  const optics: Array<{ shotId: string; tS: number } & ReelDofMetrics> = []
+  const recordedOpticsShots = new Set<string>()
+  const reportedThinDof = new Set<string>()
+
   // 2. Kinematic sampling at `hz`
   for (let s = 0; s < samples; s++) {
     const tS = samples === 1 ? 0 : (durationS * s) / (samples - 1)
-    const frame = evaluateReelAt(spec, hierarchy, tS)
+    const frame = evaluateReelAt(spec, hierarchy, tS, { actionClips: opts?.actionClips })
     const poses = [...frame.actors.values()]
 
     // Build leaf/mesh collider set so articulated skeletons test true limb geometry
@@ -740,25 +826,53 @@ export function lintReel(
       const subjectRoot =
         subjectPath ? hierarchy.byName.get(subjectPath)?.rootPath ?? subjectPath : null
 
-      // Sightline occlusion (test top-level actors excluding subject's character)
-      if (!reportedOcclusion.has(shotId)) {
-        for (const top of hierarchy.topActors) {
-          if (subjectRoot && top.path === subjectRoot) continue
-          const p = frame.actors.get(top.path)
-          if (!p) continue
-          if (segmentIntersectsBox(cam.eyeMm, cam.targetMm, p.worldBboxMm)) {
+      // Sightline occlusion (test leaf mesh colliders — never giant enclosing root/cavern bboxes —
+      // skipping thin ground slabs, merged static buckets, shells containing eye/target, and sightlineClearance:'off').
+      const pointInsideBox = (pt: Vec3, b: BboxMm, margin = 0): boolean =>
+        pt[0] >= b.min[0] - margin &&
+        pt[0] <= b.max[0] + margin &&
+        pt[1] >= b.min[1] - margin &&
+        pt[1] <= b.max[1] + margin &&
+        pt[2] >= b.min[2] - margin &&
+        pt[2] <= b.max[2] + margin
+
+      if (!reportedOcclusion.has(shotId) && shot?.sightlineClearance !== 'off') {
+        for (const c of colliders) {
+          if (subjectRoot && (c.name === subjectRoot || c.rootPath === subjectRoot)) continue
+          const box = c.directWorldBboxMm ?? c.worldBboxMm
+          // Skip thin floor slabs and enclosing diorama shells that contain eye or target
+          if (box.max[2] - box.min[2] < 40) continue
+          if (pointInsideBox(cam.targetMm, box, 10) || pointInsideBox(cam.eyeMm, box, 10)) continue
+          if (segmentIntersectsBox(cam.eyeMm, cam.targetMm, box)) {
             reportedOcclusion.add(shotId)
             findings.push({
               severity: 'warn',
               kind: 'camera_occlusion',
               id: shotId,
               tS: round1(tS),
-              message: `shot "${shotId}" occluded by "${p.name}" at t=${round1(tS)}s`,
-              fix: `patch "${shotId}" with azimuthDeg +35 or elevationDeg +15`,
+              message: `shot "${shotId}" occluded by "${c.name}" at t=${round1(tS)}s`,
+              fix: `adjust "${shotId}" azimuth/elevation around "${c.name}" or set sightlineClearance: "off" if foreground framing is intentional`,
             })
             break
           }
         }
+      }
+
+      // Deterministic thin-lens Depth-of-Field (Tiefenschärfe) telemetry
+      if (cam.dof && !recordedOpticsShots.has(shotId)) {
+        recordedOpticsShots.add(shotId)
+        optics.push({ shotId, tS: round1(tS), ...cam.dof })
+      }
+      if (cam.dof && !reportedThinDof.has(shotId) && cam.dof.dofSpanMm !== null && cam.dof.dofSpanMm < 5) {
+        reportedThinDof.add(shotId)
+        findings.push({
+          severity: 'warn',
+          kind: 'optics',
+          id: shotId,
+          tS: round1(tS),
+          message: `shot "${shotId}" has razor-thin DoF span (${cam.dof.dofSpanMm}mm at f/${cam.dof.fStop}, ${cam.dof.lensMm}mm)`,
+          fix: `stop down dof.fStop (e.g. f/4..f/8) or adjust dof.observerScale if macro blur is too extreme`,
+        })
       }
 
       // Vertical screen framing ratio
@@ -813,5 +927,6 @@ export function lintReel(
     errorCount,
     warnCount,
     findings,
+    ...(optics.length > 0 ? { optics } : {}),
   }
 }

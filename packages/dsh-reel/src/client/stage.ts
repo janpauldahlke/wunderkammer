@@ -102,6 +102,9 @@ export class ReelStage {
   private lastBbox: THREE.Box3 | null = null
 
   private rafId = 0
+  private loopActive = false
+  private interacting = false
+  private idleFrames = 0
   private lastFrameMs = 0
   private lastHudEmitMs = 0
   private disposed = false
@@ -110,20 +113,30 @@ export class ReelStage {
   private onKeyDown: (ev: KeyboardEvent) => void
   private onKeyUp: (ev: KeyboardEvent) => void
   private onWindowBlur: () => void
+  private onVisibilityChange: () => void
   private onWheel: (ev: WheelEvent) => void
   private onControlsStart = (): void => {
+    this.interacting = true
     if (this.cameraMode === 'director') {
       this.cameraMode = 'free'
       this.callbacks.onCameraModeChange?.('free')
     }
+    this.ensureLoop()
+  }
+  private onControlsEnd = (): void => {
+    this.interacting = false
+    this.ensureLoop()
+  }
+  private onControlsChange = (): void => {
+    this.ensureLoop()
   }
 
   constructor(container: HTMLElement, callbacks: ReelStageCallbacks = {}) {
     this.container = container
     this.callbacks = callbacks
 
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: 'high-performance' })
-    this.renderer.setPixelRatio(Math.min(globalThis.devicePixelRatio ?? 1, 2))
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: 'default' })
+    this.renderer.setPixelRatio(Math.min(globalThis.devicePixelRatio ?? 1, 1.5))
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping
     this.renderer.toneMappingExposure = 1.0
     this.renderer.outputColorSpace = THREE.SRGBColorSpace
@@ -158,6 +171,8 @@ export class ReelStage {
     this.controls.rotateSpeed = 1.1
     this.controls.enableZoom = false
     this.controls.addEventListener('start', this.onControlsStart)
+    this.controls.addEventListener('end', this.onControlsEnd)
+    this.controls.addEventListener('change', this.onControlsChange)
 
     this.studioHemi = new THREE.HemisphereLight(0xdce8ff, 0x262932, 0.85)
     this.studioKey = new THREE.DirectionalLight(0xfff6ea, 1.35)
@@ -188,6 +203,7 @@ export class ReelStage {
       offset.setLength(nextLen)
       this.camera.position.copy(this.controls.target).add(offset)
       this.controls.update()
+      this.ensureLoop()
     }
     this.renderer.domElement.addEventListener('wheel', this.onWheel, { passive: false })
 
@@ -199,6 +215,7 @@ export class ReelStage {
           this.cameraMode = 'free'
           this.callbacks.onCameraModeChange?.('free')
         }
+        this.ensureLoop()
       } else if (ev.code === 'Space' && document.activeElement === this.renderer.domElement) {
         ev.preventDefault()
         this.setPlaying(!this.playing)
@@ -210,9 +227,19 @@ export class ReelStage {
     this.onWindowBlur = () => {
       this.pressedKeys.clear()
     }
+    this.onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.hidden && !this.activeRecorder) {
+        cancelAnimationFrame(this.rafId)
+        this.loopActive = false
+        this.pressedKeys.clear()
+      } else {
+        this.ensureLoop()
+      }
+    }
     this.renderer.domElement.addEventListener('keydown', this.onKeyDown)
     this.renderer.domElement.addEventListener('keyup', this.onKeyUp)
     window.addEventListener('blur', this.onWindowBlur)
+    document.addEventListener('visibilitychange', this.onVisibilityChange)
 
     this.resize()
     if (typeof ResizeObserver !== 'undefined') {
@@ -221,7 +248,17 @@ export class ReelStage {
     }
 
     this.lastFrameMs = performance.now()
-    this.tick()
+    this.ensureLoop()
+  }
+
+  /** Demand-driven rAF wake: protects GPU by sleeping at 0% draw when paused, idle, or tab-hidden. */
+  private ensureLoop(): void {
+    if (this.disposed || this.loopActive) return
+    if (typeof document !== 'undefined' && document.hidden && !this.activeRecorder) return
+    this.loopActive = true
+    this.idleFrames = 0
+    this.lastFrameMs = performance.now()
+    this.rafId = requestAnimationFrame(this.tick)
   }
 
   private resize(): void {
@@ -230,6 +267,7 @@ export class ReelStage {
     this.renderer.setSize(w, h, false)
     this.camera.aspect = w / h
     this.camera.updateProjectionMatrix()
+    this.ensureLoop()
   }
 
   async loadGlb(buffer: ArrayBuffer): Promise<void> {
@@ -741,6 +779,7 @@ export class ReelStage {
     this.renderer.toneMappingExposure = 1.0
     this.scene.background = new THREE.Color(resolved.topColor ?? STAGE_BG)
     rebuildRoomEnv(Math.max(0.25, Math.min(0.9, 0.5 * strength)))
+    this.ensureLoop()
   }
 
   setReel(spec: ReelSpec, sceneBackground?: ReelBackgroundSpec | null, opts?: { backgroundImageUrl?: string }): void {
@@ -758,6 +797,7 @@ export class ReelStage {
     if (this.hierarchy && this.modelRoot.children.length > 0) {
       this.compileReel(this.effectiveSpec()!)
     }
+    this.ensureLoop()
   }
 
   setStepFps(fps: number | null | undefined): void {
@@ -832,6 +872,7 @@ export class ReelStage {
 
     const posBuffers = new Map<string, number[]>()
     const quatBuffers = new Map<string, number[]>()
+    const scaleBuffers = new Map<string, number[]>()
     const pivotByPath = new Map<string, PivotEntry>()
 
     for (const path of sortedPaths) {
@@ -842,6 +883,7 @@ export class ReelStage {
         pivotByPath.set(path, pivot)
         posBuffers.set(path, [])
         quatBuffers.set(path, [])
+        scaleBuffers.set(path, [])
       }
     }
 
@@ -876,6 +918,8 @@ export class ReelStage {
         }
         const q = pivot.restQuat.clone().multiply(qDelta)
         quatBuffers.get(path)!.push(q.x, q.y, q.z, q.w)
+        const sc = pose ? pose.scale : 1
+        scaleBuffers.get(path)!.push(sc, sc, sc)
       }
     }
 
@@ -885,6 +929,10 @@ export class ReelStage {
       const wName = pivot.wrapper.name
       tracks.push(new THREE.VectorKeyframeTrack(`${wName}.position`, times, posBuffers.get(path)!, interp))
       tracks.push(new THREE.QuaternionKeyframeTrack(`${wName}.quaternion`, times, quatBuffers.get(path)!, interp))
+      const sb = scaleBuffers.get(path)!
+      if (sb.some((v) => Math.abs(v - 1) > 1e-5)) {
+        tracks.push(new THREE.VectorKeyframeTrack(`${wName}.scale`, times, sb, interp))
+      }
     }
 
     if (this.mixer) {
@@ -979,13 +1027,21 @@ export class ReelStage {
   }
 
   private tick = (): void => {
-    if (this.disposed) return
-    this.rafId = requestAnimationFrame(this.tick)
+    if (this.disposed) {
+      this.loopActive = false
+      return
+    }
+    if (typeof document !== 'undefined' && document.hidden && !this.activeRecorder) {
+      this.loopActive = false
+      return
+    }
     const now = performance.now()
     const dtS = Math.min(0.1, (now - this.lastFrameMs) / 1000)
     this.lastFrameMs = now
 
+    let activeMotion = false
     if (this.spec && this.playing) {
+      activeMotion = true
       const durationS = Math.max(0.1, this.spec.durationS)
       let nextT = this.currentTimeS + dtS * this.speed
       if (this.loop) {
@@ -1002,9 +1058,11 @@ export class ReelStage {
       this.applyDynamicFrame(tEval)
     }
 
+    let movedCam = false
     if (this.cameraMode === 'free') {
+      const hadKeys = this.pressedKeys.size > 0
       this.applyKeyboardFly(dtS)
-      this.controls.update()
+      movedCam = this.controls.update() || hadKeys
     }
 
     if (this.skyDome) {
@@ -1017,11 +1075,24 @@ export class ReelStage {
       this.lastHudEmitMs = now
       this.callbacks.onTimeUpdate?.(this.currentTimeS, this.lastShotId)
     }
+
+    if (activeMotion || movedCam || this.interacting || this.pressedKeys.size > 0 || this.activeRecorder) {
+      this.idleFrames = 0
+      this.rafId = requestAnimationFrame(this.tick)
+      return
+    }
+    this.idleFrames += 1
+    if (this.idleFrames > 6) {
+      this.loopActive = false
+      return
+    }
+    this.rafId = requestAnimationFrame(this.tick)
   }
 
   setPlaying(playing: boolean): void {
     this.playing = playing
     this.callbacks.onPlayingChange?.(playing)
+    this.ensureLoop()
   }
 
   seek(tS: number): void {
@@ -1032,6 +1103,7 @@ export class ReelStage {
     if (this.mixer) this.mixer.setTime(tEval)
     this.applyDynamicFrame(tEval)
     this.callbacks.onTimeUpdate?.(this.currentTimeS, this.lastShotId)
+    this.ensureLoop()
   }
 
   setLoop(loop: boolean): void {
@@ -1050,6 +1122,7 @@ export class ReelStage {
     this.cameraMode = mode
     this.callbacks.onCameraModeChange?.(mode)
     this.applyDynamicFrame(this.currentTimeS)
+    this.ensureLoop()
   }
 
   /** Return current Free-Orbit / Director camera pose in Sand3D z-up mm for 1-click human angle capture. */
@@ -1094,6 +1167,7 @@ export class ReelStage {
       this.cameraMode = 'free'
       this.callbacks.onCameraModeChange?.('free')
     }
+    this.ensureLoop()
     return true
   }
 
@@ -1103,6 +1177,7 @@ export class ReelStage {
    */
   renderSnapshotPlan(plan: {
     size?: number
+    layout?: '2x2' | '3x3' | '4x2'
     frames: Array<{
       tS: number
       camera: { eyeMm: [number, number, number]; targetMm: [number, number, number]; fovDeg: number }
@@ -1121,10 +1196,19 @@ export class ReelStage {
     const prevPixelRatio = this.renderer.getPixelRatio()
 
     const out: string[] = []
-    const dim = Math.max(256, Math.min(512, Math.trunc(plan.size ?? 448)))
-    const framesToRender = plan.frames.slice(0, 4)
-    // Composite up to 4 timestamps into ONE 2x2 JPEG contact sheet for native vision (4x fewer tokens!)
-    const cols = framesToRender.length <= 1 ? 1 : 2
+    const maxN = plan.layout === '3x3' ? 9 : plan.layout === '4x2' ? 8 : Math.min(9, plan.frames.length)
+    const framesToRender = plan.frames.slice(0, maxN)
+    const defaultDim = framesToRender.length > 4 ? 320 : 448
+    const dim = Math.max(256, Math.min(512, Math.trunc(plan.size ?? defaultDim)))
+    // Composite up to 9 timestamps into ONE JPEG contact sheet (2x2, 4x2, or 3x3 motion filmstrip)
+    const cols =
+      framesToRender.length <= 1
+        ? 1
+        : plan.layout === '4x2'
+          ? 4
+          : framesToRender.length <= 4
+            ? 2
+            : 3
     const rows = Math.ceil(framesToRender.length / cols)
     const gap = framesToRender.length <= 1 ? 0 : 4
     let sheetCanvas: HTMLCanvasElement | null = null
@@ -1217,6 +1301,7 @@ export class ReelStage {
       this.cameraMode = 'free'
       this.callbacks.onCameraModeChange?.('free')
     }
+    this.ensureLoop()
   }
 
   /**
@@ -1338,11 +1423,14 @@ export class ReelStage {
     cancelAnimationFrame(this.rafId)
     this.resizeObserver?.disconnect()
     this.controls.removeEventListener('start', this.onControlsStart)
+    this.controls.removeEventListener('end', this.onControlsEnd)
+    this.controls.removeEventListener('change', this.onControlsChange)
     this.controls.dispose()
     this.renderer.domElement.removeEventListener('wheel', this.onWheel)
     this.renderer.domElement.removeEventListener('keydown', this.onKeyDown)
     this.renderer.domElement.removeEventListener('keyup', this.onKeyUp)
     window.removeEventListener('blur', this.onWindowBlur)
+    document.removeEventListener('visibilitychange', this.onVisibilityChange)
     this.clearModel()
     if (this.skyDome) {
       this.scene.remove(this.skyDome)

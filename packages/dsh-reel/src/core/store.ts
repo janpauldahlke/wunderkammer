@@ -3,7 +3,7 @@
  * under `<sceneDir>/reels/<name>.json` with atomic writes and an active-reel pointer.
  */
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import {
   DEFAULT_DURATION_S,
   DEFAULT_REEL_NAME,
@@ -115,20 +115,21 @@ export class ReelStore {
   private readonly sceneLocks = new Map<string, Promise<void>>()
 
   private async withSceneLock<T>(sceneDir: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.sceneLocks.get(sceneDir) ?? Promise.resolve()
+    const key = resolve(sceneDir)
+    const prev = this.sceneLocks.get(key) ?? Promise.resolve()
     let release!: () => void
-    const gate = new Promise<void>((resolve) => {
-      release = resolve
+    const gate = new Promise<void>((resolveGate) => {
+      release = resolveGate
     })
     const tail = prev.then(() => gate, () => gate)
-    this.sceneLocks.set(sceneDir, tail)
+    this.sceneLocks.set(key, tail)
     await prev.catch(() => undefined)
     try {
       return await fn()
     } finally {
       release()
-      if (this.sceneLocks.get(sceneDir) === tail) {
-        this.sceneLocks.delete(sceneDir)
+      if (this.sceneLocks.get(key) === tail) {
+        this.sceneLocks.delete(key)
       }
     }
   }

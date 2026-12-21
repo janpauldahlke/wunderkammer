@@ -9,11 +9,9 @@ import {
   nz,
   round1,
   type BboxMm,
-  type CastActor,
   type CastAnchor,
   type CastJoint,
   type CastLight,
-  type CastSheet,
   type Vec3,
 } from '../shared/types.ts'
 
@@ -749,71 +747,3 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
   }
 }
 
-function toCastActor(node: ParsedActorNode): CastActor {
-  return {
-    name: node.path,
-    nodeName: node.nodeName,
-    meshCount: node.meshCount,
-    childCount: node.children.length,
-    bboxMm: node.bboxMm,
-    centerMm: node.centerMm,
-    sizeMm: node.sizeMm,
-    originMm: node.originMm,
-    joints: node.joints,
-  }
-}
-
-/**
- * Build a compact Director's Cast Sheet (<600 tokens) from a parsed GLB hierarchy.
- * Pass `expand` to inspect the direct sub-dolls of one hero actor.
- */
-export function buildCastSheet(
-  scene: string,
-  hierarchy: ParsedGlbHierarchy,
-  expand?: string,
-): CastSheet {
-  let list: ParsedActorNode[]
-  let expanded: string | undefined
-
-  if (expand && expand.trim()) {
-    const needle = expand.trim()
-    const target = hierarchy.byName.get(needle)
-    if (!target) {
-      throw new Error(`reel_cast: actor ${JSON.stringify(needle)} not found in scene ${JSON.stringify(scene)}`)
-    }
-    expanded = target.path
-    list = target.children.length > 0 ? target.children : [target]
-  } else {
-    list = hierarchy.topActors
-  }
-
-  // Keep cast sheet compact: cap at MAX_CAST_ACTORS sorted by bounding volume desc
-  const volume = (a: ParsedActorNode) =>
-    Math.max(1, a.sizeMm[0]) * Math.max(1, a.sizeMm[1]) * Math.max(1, a.sizeMm[2])
-  const capped =
-    list.length <= MAX_CAST_ACTORS
-      ? list
-      : [...list].sort((a, b) => volume(b) - volume(a)).slice(0, MAX_CAST_ACTORS)
-
-  const jointTree = hierarchy.joints.map((j) => {
-    const parent = j.parentPath ?? '(root)'
-    const pos = `[${j.positionMm.map((v) => round1(v)).join(', ')}]`
-    const axStr = j.axisLabel ?? (Array.isArray(j.axis) ? `[${j.axis.join(', ')}]` : String(j.axis ?? '+Z'))
-    const vecStr = j.axisVec ? ` [${j.axisVec.join(', ')}]` : ''
-    const tiltStr = j.frameTiltDeg ? ` frameTilt=${j.frameTiltDeg}°` : ''
-    const rangeStr = j.range ? ` range=[${j.range[0]}°, ${j.range[1]}°]` : ` ${j.kind ?? 'continuous'}`
-    return `${j.name} (parent: ${parent}) @ ${pos}mm · axis=${axStr}${vecStr}${tiltStr} ·${rangeStr}`
-  })
-
-  return {
-    scene,
-    totalBboxMm: hierarchy.totalBboxMm,
-    totalMeshCount: hierarchy.totalMeshCount,
-    ...(expanded ? { expanded } : {}),
-    actors: capped.map(toCastActor),
-    lights: hierarchy.lights,
-    joints: hierarchy.joints,
-    ...(jointTree.length > 0 ? { jointTree } : {}),
-    ...(hierarchy.anchors.length > 0 ? { anchors: hierarchy.anchors } : {}),
-  }
-}

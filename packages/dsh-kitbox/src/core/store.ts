@@ -7,7 +7,15 @@
  */
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import {
+  importMotionTrack,
+  type ActionClipEnvelope,
+  type ActionClipSummary,
+  type ImportActionReceipt,
+  type ImportMotionTrackInput,
+} from './action.ts'
 import { BUILTIN_PATTERN_MAP, BUILTIN_PATTERNS } from './patterns.ts'
+import { KitboxVaultDb, type VaultQueryInput, type VaultQueryResult } from './vault-db.ts'
 
 export interface KitboxBboxMm {
   min: [number, number, number]
@@ -207,10 +215,12 @@ export function resolveEntryDef(source: string): string | null {
 
 export class KitboxStore {
   readonly rootDir: string
+  readonly vault: KitboxVaultDb
   private writeChain: Promise<void> = Promise.resolve()
 
   constructor(rootDir: string) {
     this.rootDir = rootDir
+    this.vault = new KitboxVaultDb(rootDir)
   }
 
   private withLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -222,30 +232,8 @@ export class KitboxStore {
     return prev.then(fn).finally(release)
   }
 
-  private indexPath(): string {
-    return join(this.rootDir, 'index.json')
-  }
-
   private assetPath(slug: string): string {
     return join(this.rootDir, 'assets', `${slug}.py`)
-  }
-
-  private async readIndex(): Promise<KitboxIndex> {
-    try {
-      const raw = await readFile(this.indexPath(), 'utf8')
-      const parsed = JSON.parse(raw) as KitboxIndex
-      if (parsed && parsed.version === 1 && parsed.assets && typeof parsed.assets === 'object') {
-        return parsed
-      }
-    } catch {
-      /* empty index */
-    }
-    return { version: 1, assets: {} }
-  }
-
-  private async writeIndex(idx: KitboxIndex): Promise<void> {
-    await mkdir(join(this.rootDir, 'assets'), { recursive: true })
-    await atomicWrite(this.indexPath(), JSON.stringify(idx, null, 2))
   }
 
   async save(input: {
@@ -267,7 +255,6 @@ export class KitboxStore {
       }
       await mkdir(join(this.rootDir, 'assets'), { recursive: true })
       await atomicWrite(this.assetPath(slug), source)
-      const idx = await this.readIndex()
       const meta: KitboxAssetMeta = {
         slug,
         entryDef: resolveEntryDef(source) ?? defs[0]!,
@@ -278,21 +265,19 @@ export class KitboxStore {
         chars: source.length,
         updatedAt: new Date().toISOString(),
       }
-      idx.assets[slug] = meta
-      await this.writeIndex(idx)
+      this.vault.upsertAsset(meta)
       return meta
     })
   }
 
   async list(tag?: string, opts?: { includePatterns?: boolean }): Promise<KitboxAssetMeta[]> {
-    const idx = await this.readIndex()
     const cleanTag = tag?.trim().toLowerCase()
     const merged = new Map<string, KitboxAssetMeta>()
     const wantPatterns = cleanTag === 'pattern' || opts?.includePatterns === true
     if (wantPatterns) {
       for (const p of BUILTIN_PATTERNS) merged.set(p.meta.slug, p.meta)
     }
-    for (const a of Object.values(idx.assets)) merged.set(a.slug, a)
+    for (const a of this.vault.listAssets()) merged.set(a.slug, a)
     return Array.from(merged.values())
       .filter((a) => (!cleanTag ? true : a.tags.includes(cleanTag)))
       .sort((a, b) => a.slug.localeCompare(b.slug))
@@ -300,8 +285,7 @@ export class KitboxStore {
 
   async get(slugRaw: string): Promise<{ meta: KitboxAssetMeta; source: string } | null> {
     const slug = normalizeSlug(slugRaw)
-    const idx = await this.readIndex()
-    const meta = idx.assets[slug]
+    const meta = this.vault.getAsset(slug)
     if (meta) {
       try {
         const source = await readFile(this.assetPath(slug), 'utf8')
@@ -325,12 +309,12 @@ export class KitboxStore {
     return this.withLock(async () => {
       const fromSlug = normalizeSlug(input.fromSlug)
       const toSlug = normalizeSlug(input.toSlug)
-      const idx = await this.readIndex()
-      const baseMeta = idx.assets[fromSlug] ?? BUILTIN_PATTERN_MAP.get(fromSlug)?.meta
+      const dbMeta = this.vault.getAsset(fromSlug)
+      const baseMeta = dbMeta ?? BUILTIN_PATTERN_MAP.get(fromSlug)?.meta
       if (!baseMeta) {
         throw new Error(`kitbox: source asset "${fromSlug}" not found`)
       }
-      let source = idx.assets[fromSlug]
+      let source = dbMeta
         ? await readFile(this.assetPath(fromSlug), 'utf8')
         : BUILTIN_PATTERN_MAP.get(fromSlug)!.source
       let replacementsApplied = 0
@@ -365,8 +349,7 @@ export class KitboxStore {
         chars: source.length,
         updatedAt: new Date().toISOString(),
       }
-      idx.assets[toSlug] = meta
-      await this.writeIndex(idx)
+      this.vault.upsertAsset(meta)
       return { meta, source, replacementsApplied }
     })
   }
@@ -374,12 +357,53 @@ export class KitboxStore {
   async remove(slugRaw: string): Promise<boolean> {
     return this.withLock(async () => {
       const slug = normalizeSlug(slugRaw)
-      const idx = await this.readIndex()
-      if (!(slug in idx.assets)) return false
-      delete idx.assets[slug]
+      const removed = this.vault.deleteAsset(slug)
+      if (!removed) return false
       await rm(this.assetPath(slug), { force: true })
-      await this.writeIndex(idx)
       return true
     })
+  }
+
+  // --------------------------------------------------- Sealed Motion Clips
+
+  async importAction(
+    input: ImportMotionTrackInput & { dryRun?: boolean },
+  ): Promise<ImportActionReceipt & { saved: boolean }> {
+    const receipt = importMotionTrack(input)
+    if (!receipt.ok || !receipt.clip || input.dryRun) {
+      return { ...receipt, saved: false }
+    }
+    try {
+      const summary = await this.withLock(async () => this.vault.saveAction(receipt.clip!))
+      return { ...receipt, summary, saved: true }
+    } catch (err) {
+      return {
+        ok: false,
+        stage: 'seal',
+        warnings: receipt.warnings,
+        errors: [err instanceof Error ? err.message : String(err)],
+        saved: false,
+      }
+    }
+  }
+
+  getAction(slugOrHash: string, pinnedHash?: string): ActionClipEnvelope | null {
+    return this.vault.getAction(slugOrHash, pinnedHash)
+  }
+
+  listActions(opts?: { rigFamily?: string; tag?: string }): ActionClipSummary[] {
+    return this.vault.listActions(opts)
+  }
+
+  async deleteAction(slugRaw: string): Promise<boolean> {
+    return this.withLock(async () => this.vault.deleteAction(normalizeSlug(slugRaw)))
+  }
+
+  queryVault(input?: VaultQueryInput): VaultQueryResult {
+    return this.vault.query(input)
+  }
+
+  close(): void {
+    this.vault.close()
   }
 }

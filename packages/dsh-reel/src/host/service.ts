@@ -13,12 +13,15 @@ import {
   buildCastSheet,
   buildReelExportPlan,
   buildReelRenderPlan,
+  computeJointsRigFingerprint,
   getReelApiRef,
   lintReel,
   parseGlbHierarchy,
   ReelStore,
   requestReelPilotVerdict,
   resolveBackgroundSpec,
+  round1,
+  type ActionClipData,
   type BackgroundPatchInput,
   type CameraPatchInput,
   type CastSheet,
@@ -34,6 +37,7 @@ import {
   type ReelExportPreset,
   type ReelExportQuality,
   type ReelPilotProviderConfig,
+  type ReelPreviewLayout,
   type ReelPreviewReport,
   type ReelRenderPlan,
   type ReelSpec,
@@ -58,6 +62,10 @@ export interface SpruePeerLike {
   state?: () => Promise<Record<string, unknown>>
 }
 
+export interface KitboxPeerLike {
+  getAction?: (slug: string, clipSha256?: string) => Promise<ActionClipData | null> | ActionClipData | null
+}
+
 export interface ReelRenderReceipt {
   ok: boolean
   frames?: string[]
@@ -66,6 +74,18 @@ export interface ReelRenderReceipt {
   stage?: string
 }
 
+/**
+ * GPU-isolation environment for headless Blender (`render-reel.py`) so EEVEE/EGL
+ * never allocates VRAM or stalls local LLMs running on NVIDIA/AMD GPUs.
+ */
+export const BLENDER_CPU_SAFE_ENV: Readonly<Record<string, string>> = Object.freeze({
+  CUDA_VISIBLE_DEVICES: '',
+  HIP_VISIBLE_DEVICES: '',
+  LIBGL_ALWAYS_SOFTWARE: '1',
+  GALLIUM_DRIVER: 'llvmpipe',
+  __GLX_VENDOR_LIBRARY_NAME: 'mesa',
+})
+
 export type ReelRenderFn = (args: {
   glbPath: string
   plan: ReelRenderPlan
@@ -73,6 +93,7 @@ export type ReelRenderFn = (args: {
   pythonBin: string
   scriptPath: string
   timeoutMs: number
+  renderDevice?: 'cpu' | 'auto'
   signal?: AbortSignal
   onProgress?: (done: number, total: number) => void
 }) => Promise<ReelRenderReceipt>
@@ -97,6 +118,8 @@ export interface ReelServiceConfig {
   pilot?: ReelPilotProviderConfig | null
   renderScriptPath?: string
   renderFramesFn?: ReelRenderFn
+  /** Headless Blender GPU isolation: 'cpu' (default, protects local LLM GPUs) or 'auto'. */
+  renderDevice?: 'cpu' | 'auto'
   fetchImpl?: typeof fetch
 }
 
@@ -104,6 +127,8 @@ export interface PreviewInput {
   scene?: string
   reel?: string
   times?: number[]
+  /** Contact-sheet grid layout: '2x2' (default 4 frames), '4x2' (8-frame filmstrip), or '3x3' (9-frame filmstrip). */
+  layout?: ReelPreviewLayout
   camera?: PreviewCameraOption
   size?: number
   pilot?: boolean
@@ -136,6 +161,7 @@ async function runBlenderRenderScript(args: {
   pythonBin: string
   scriptPath: string
   timeoutMs: number
+  renderDevice?: 'cpu' | 'auto'
   signal?: AbortSignal
   onProgress?: (done: number, total: number) => void
 }): Promise<ReelRenderReceipt> {
@@ -161,11 +187,14 @@ async function runBlenderRenderScript(args: {
   const planPath = join(args.outDir, 'plan.json')
   await writeFile(planPath, JSON.stringify(args.plan), 'utf8')
 
+  const renderDevice = args.renderDevice ?? 'cpu'
+  const spawnEnv = renderDevice === 'cpu' ? { ...process.env, ...BLENDER_CPU_SAFE_ENV } : process.env
+
   return new Promise<ReelRenderReceipt>((resolveReceipt) => {
     const child = nodeSpawn(
       args.pythonBin,
       [args.scriptPath, args.glbPath, '--plan', planPath, '--out-dir', args.outDir],
-      { stdio: ['ignore', 'pipe', 'pipe'] },
+      { stdio: ['ignore', 'pipe', 'pipe'], env: spawnEnv },
     )
     let stdout = ''
     let stderr = ''
@@ -275,6 +304,7 @@ export class ReelService {
   readonly reels = new ReelStore()
   private readonly cfg: ReelServiceConfig
   private spruePeer: SpruePeerLike | null = null
+  private kitboxPeer: KitboxPeerLike | null = null
   private hierarchyCache: { key: string; hierarchy: ParsedGlbHierarchy } | null = null
   /** Last live agent/UI mutation stamp for the Follow-Agent monitor. */
   private lastActivity: ReelActivityStamp | null = null
@@ -354,6 +384,27 @@ export class ReelService {
 
   attachSpruePeer(peer: SpruePeerLike | null): void {
     this.spruePeer = peer
+  }
+
+  attachKitboxPeer(peer: KitboxPeerLike | null): void {
+    this.kitboxPeer = peer
+  }
+
+  private async resolveActionClips(spec: ReelSpec): Promise<Record<string, ActionClipData>> {
+    const out: Record<string, ActionClipData> = {}
+    if (!this.kitboxPeer?.getAction) return out
+    for (const cue of spec.cues) {
+      if (cue.muted || cue.verb !== 'action' || typeof cue.clip !== 'string' || !cue.clip.trim()) continue
+      const slug = cue.clip.trim()
+      if (slug in out) continue
+      try {
+        const clip = await this.kitboxPeer.getAction(slug, cue.clipSha256)
+        if (clip && clip.schema === 'wk.action.v1') out[slug] = clip
+      } catch {
+        // linter reports missing clip cleanly
+      }
+    }
+    return out
   }
 
   private effectiveStoreDir(): string {
@@ -607,7 +658,9 @@ export class ReelService {
         ],
       }
     }
-    return lintReel(scene, spec, loaded.hierarchy, sampleHz)
+    const actionClips = await this.resolveActionClips(spec)
+    const rigFingerprint = computeJointsRigFingerprint(loaded.hierarchy.joints)
+    return lintReel(scene, spec, loaded.hierarchy, sampleHz, { actionClips, rigFingerprint })
   }
 
   async preview(input: PreviewInput = {}): Promise<ReelPreviewReport> {
@@ -628,15 +681,18 @@ export class ReelService {
     }
 
     const sceneBg = await this.reels.getSceneBackground(dir)
+    const actionClips = await this.resolveActionClips(spec)
     const plan = buildReelRenderPlan(scene, spec, loaded.hierarchy, {
       times: input.times,
+      layout: input.layout,
       camera: input.camera,
       size: input.size,
       background: sceneBg,
+      actionClips,
     })
     const times = plan.frames.map((f) => f.tS)
     const bgStamp = plan.background ? `${plan.background.mode}:${plan.background.preset ?? ''}:${plan.background.showGrid ? 1 : 0}` : ''
-    const previewKey = `${scene}:${spec.name}:${spec.updatedAt ?? ''}:${bgStamp}:${loaded.stamp}:${times.join(',')}`
+    const previewKey = `${scene}:${spec.name}:${spec.updatedAt ?? ''}:${bgStamp}:${loaded.stamp}:${plan.layout ?? '2x2'}:${times.join(',')}`
     const operatorGateHint =
       'reel_check (10 ms) is the deterministic gate; this 2x2 contact sheet gives 1-shot visual confirmation per reel mutation.'
 
@@ -701,6 +757,7 @@ export class ReelService {
         pythonBin: this.effectivePythonBin(),
         scriptPath: this.cfg.renderScriptPath ?? defaultRenderScriptPath(),
         timeoutMs,
+        renderDevice: this.cfg.renderDevice ?? 'cpu',
       })
 
       if (!renderRes.ok) {
@@ -1011,6 +1068,7 @@ export class ReelService {
       this.reels.getSceneBackground(dir),
     ])
 
+    const actionClips = await this.resolveActionClips(spec)
     const built = buildReelExportPlan(scene, spec, loaded.hierarchy, {
       preset: input.preset,
       quality: input.quality,
@@ -1019,6 +1077,7 @@ export class ReelService {
       fps: input.fps,
       camera: input.camera,
       background: sceneBg,
+      actionClips,
     })
 
     const id = `exp-${randomUUID().slice(0, 8)}`
@@ -1030,6 +1089,7 @@ export class ReelService {
     const outPath = join(exportsDir, filename)
     const tmpFramesDir = join(exportsDir, `.tmp-${id}`)
 
+    const renderDevice = this.cfg.renderDevice ?? 'cpu'
     const job: ReelExportJob = {
       id,
       scene,
@@ -1045,6 +1105,9 @@ export class ReelService {
       framesRendered: 0,
       framesEncoded: 0,
       progressPct: 0,
+      renderFps: 0,
+      etaMs: null,
+      renderDevice,
       createdAt: nowIso,
       updatedAt: nowIso,
       elapsedMs: 0,
@@ -1087,12 +1150,20 @@ export class ReelService {
           pythonBin: this.effectivePythonBin(),
           scriptPath: this.cfg.renderScriptPath ?? defaultRenderScriptPath(),
           timeoutMs,
+          renderDevice,
           signal: abort.signal,
           onProgress: (done, total) => {
+            const elapsed = Math.max(1, Date.now() - startedAtMs)
             job.framesRendered = done
             // Frame rendering = 0..85%, FFmpeg encode = 85..100%
             job.progressPct = Math.min(85, Math.round((done / Math.max(1, total)) * 85))
-            job.elapsedMs = Date.now() - startedAtMs
+            job.elapsedMs = elapsed
+            if (done > 0) {
+              const fpsMeasured = done / (elapsed / 1000)
+              job.renderFps = round1(fpsMeasured)
+              const remaining = Math.max(0, total - done)
+              job.etaMs = fpsMeasured > 0 ? Math.round((remaining / fpsMeasured) * 1000) : null
+            }
             job.updatedAt = new Date().toISOString()
           },
         })
@@ -1145,6 +1216,7 @@ export class ReelService {
         job.status = 'done'
         job.framesEncoded = job.totalFrames
         job.progressPct = 100
+        job.etaMs = 0
         job.bytes = encRes.bytes
         job.elapsedMs = Date.now() - startedAtMs
         job.updatedAt = new Date().toISOString()

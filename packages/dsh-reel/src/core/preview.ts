@@ -10,11 +10,13 @@
 import {
   nz,
   round1,
+  type ActionClipData,
   type BboxMm,
   type ReelBackgroundSpec,
   type ReelExportPreset,
   type ReelExportQuality,
   type ReelPilotVerdict,
+  type ReelPreviewLayout,
   type ReelSpec,
   type Vec3,
 } from '../shared/types.ts'
@@ -50,6 +52,7 @@ export interface PlannedFrame {
     lensMm: number
     fovDeg: number
     shotId: string | null
+    dof?: { fStop: number; focusDistanceMm: number }
   }
 }
 
@@ -58,6 +61,7 @@ export interface ReelRenderPlan {
   reel: string
   durationS: number
   size: number
+  layout?: ReelPreviewLayout
   width?: number
   height?: number
   zeroPad?: boolean
@@ -107,21 +111,33 @@ function sphericalEye(target: Vec3, dist: number, azimuthDeg: number, elevationD
   ]
 }
 
-export function resolvePreviewTimes(durationS: number, times?: number[]): number[] {
+export function resolvePreviewTimes(
+  durationS: number,
+  times?: number[],
+  layout: ReelPreviewLayout = '2x2',
+): number[] {
   const dur = Math.max(0.1, durationS)
+  const maxFrames = layout === '3x3' ? 9 : layout === '4x2' ? 8 : 6
   if (Array.isArray(times) && times.length > 0) {
     const valid = times
       .filter((t) => typeof t === 'number' && Number.isFinite(t))
       .map((t) => round1(Math.max(0, Math.min(dur, t))))
-      .slice(0, 6)
+      .slice(0, maxFrames)
     if (valid.length > 0) return valid
   }
-  // Default 4 canonical timestamps spread cleanly across the reel
-  return [0.1, 0.37, 0.65, 0.9].map((f) => round1(dur * f))
+  const targetCount = layout === '3x3' ? 9 : layout === '4x2' ? 8 : 4
+  if (targetCount === 4) {
+    // Default 4 canonical timestamps spread cleanly across the reel
+    return [0.1, 0.37, 0.65, 0.9].map((f) => round1(dur * f))
+  }
+  // Evenly spread motion filmstrip from 5%..95% of duration
+  return Array.from({ length: targetCount }, (_, i) =>
+    round1(dur * (0.05 + (0.9 * i) / Math.max(1, targetCount - 1))),
+  )
 }
 
 /**
- * Compile a deterministic per-timestamp render plan for `sidecar/render-reel.py`.
+ * Compile a deterministic per-timestamp render plan for `sidecar/render-reel.py` & live WebGL relay.
  */
 export function buildReelRenderPlan(
   scene: string,
@@ -129,17 +145,21 @@ export function buildReelRenderPlan(
   hierarchy: ParsedGlbHierarchy,
   opts?: {
     times?: number[]
+    layout?: ReelPreviewLayout
     camera?: PreviewCameraOption
     size?: number
     background?: ReelBackgroundSpec | null
+    actionClips?: Record<string, ActionClipData>
   },
 ): ReelRenderPlan {
-  const times = resolvePreviewTimes(spec.durationS, opts?.times)
-  const size = Math.max(256, Math.min(1024, Math.trunc(opts?.size ?? 512)))
+  const layout: ReelPreviewLayout = opts?.layout === '3x3' || opts?.layout === '4x2' ? opts.layout : '2x2'
+  const times = resolvePreviewTimes(spec.durationS, opts?.times, layout)
+  const defaultTile = layout === '2x2' ? 512 : 320
+  const size = Math.max(256, Math.min(1024, Math.trunc(opts?.size ?? defaultTile)))
   const cameraMode = opts?.camera ?? (spec.shots.some((s) => !s.muted) ? 'director' : 'auto')
 
   const frames: PlannedFrame[] = times.map((tS, index) => {
-    const frame = evaluateReelAt(spec, hierarchy, tS)
+    const frame = evaluateReelAt(spec, hierarchy, tS, { actionClips: opts?.actionClips })
     const transforms: Record<string, Mat4> = {}
     const hiddenSet = new Set<string>()
     for (const [path, pose] of frame.actors) {
@@ -170,6 +190,7 @@ export function buildReelRenderPlan(
         lensMm: cp.lensMm,
         fovDeg: cp.fovDeg,
         shotId: cp.shotId,
+        ...(cp.dof ? { dof: { fStop: cp.dof.fStop, focusDistanceMm: cp.dof.focusDistanceMm } } : {}),
       }
     } else {
       const ov = typeof cameraMode === 'object' && cameraMode !== null ? cameraMode : {}
@@ -246,12 +267,15 @@ export function buildReelRenderPlan(
     reel: spec.name,
     durationS: spec.durationS,
     size,
+    layout,
     background,
     frames,
   }
 }
 
 export const REEL_EXPORT_PRESETS: Readonly<Record<ReelExportPreset, { width: number; height: number }>> = {
+  '360p': { width: 640, height: 360 },
+  '480p': { width: 854, height: 480 },
   '720p': { width: 1280, height: 720 },
   '1080p': { width: 1920, height: 1080 },
   square: { width: 720, height: 720 },
@@ -260,7 +284,7 @@ export const REEL_EXPORT_PRESETS: Readonly<Record<ReelExportPreset, { width: num
 export const REEL_EXPORT_QUALITIES: Readonly<
   Record<ReelExportQuality, { samples: number; defaultFps: number }>
 > = {
-  draft: { samples: 8, defaultFps: 15 },
+  draft: { samples: 8, defaultFps: 12 },
   standard: { samples: 16, defaultFps: 24 },
   cinema: { samples: 48, defaultFps: 24 },
 }
@@ -273,6 +297,7 @@ export interface BuildExportPlanOptions {
   fps?: number
   camera?: PreviewCameraOption
   background?: ReelBackgroundSpec | null
+  actionClips?: Record<string, ActionClipData>
 }
 
 /**
@@ -292,7 +317,9 @@ export function buildReelExportPlan(
   quality: ReelExportQuality
 } {
   const preset: ReelExportPreset =
-    opts?.preset === '1080p' || opts?.preset === 'square' ? opts.preset : '720p'
+    opts?.preset === '360p' || opts?.preset === '480p' || opts?.preset === '1080p' || opts?.preset === 'square'
+      ? opts.preset
+      : '720p'
   const quality: ReelExportQuality =
     opts?.quality === 'draft' || opts?.quality === 'cinema' ? opts.quality : 'standard'
   const qualSpec = REEL_EXPORT_QUALITIES[quality]
@@ -312,7 +339,7 @@ export function buildReelExportPlan(
   const frames: PlannedFrame[] = []
   for (let i = 0; i < totalFrames; i++) {
     const tS = Math.min(durationS, i / fps)
-    const frame = evaluateReelAt(spec, hierarchy, tS)
+    const frame = evaluateReelAt(spec, hierarchy, tS, { actionClips: opts?.actionClips })
     const transforms: Record<string, Mat4> = {}
     const hiddenSet = new Set<string>()
     for (const [path, pose] of frame.actors) {
@@ -343,6 +370,7 @@ export function buildReelExportPlan(
         lensMm: cp.lensMm,
         fovDeg: cp.fovDeg,
         shotId: cp.shotId,
+        ...(cp.dof ? { dof: { fStop: cp.dof.fStop, focusDistanceMm: cp.dof.focusDistanceMm } } : {}),
       }
     } else {
       const ov = typeof cameraMode === 'object' && cameraMode !== null ? cameraMode : {}

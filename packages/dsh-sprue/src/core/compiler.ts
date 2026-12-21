@@ -20,6 +20,7 @@ import {
   renderGlbViews,
   runPythonScript,
   type CompileResult,
+  type RenderDeviceMode,
   type SidecarConfig,
   type SidecarReceipt,
   type SpawnFn,
@@ -49,6 +50,7 @@ export interface LocalPythonBackendConfig {
   runnerPath: string
   exportMeshPath: string
   timeoutMs: number
+  renderDevice?: RenderDeviceMode
   spawnFn?: SpawnFn
 }
 
@@ -57,6 +59,7 @@ export function createLocalPythonBackend(cfg: LocalPythonBackendConfig): Compile
     pythonBin: cfg.pythonBin,
     runnerPath: cfg.runnerPath,
     timeoutMs: timeoutMs ?? cfg.timeoutMs,
+    renderDevice: cfg.renderDevice ?? 'cpu',
     ...(cfg.spawnFn ? { spawnFn: cfg.spawnFn } : {}),
   })
 

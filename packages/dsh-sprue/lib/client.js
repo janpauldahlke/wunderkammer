@@ -35064,6 +35064,7 @@ var SprueViewer = class _SprueViewer {
   onKeyDown;
   onKeyUp;
   onWindowBlur;
+  onVisibilityChange;
   pressedKeys = /* @__PURE__ */ new Set();
   lastLoopTime = 0;
   downPos = null;
@@ -35176,9 +35177,19 @@ var SprueViewer = class _SprueViewer {
     this.onKeyDown = (ev) => this.handleKeyDown(ev);
     this.onKeyUp = (ev) => this.handleKeyUp(ev);
     this.onWindowBlur = () => this.pressedKeys.clear();
+    this.onVisibilityChange = () => {
+      if (typeof document !== "undefined" && document.hidden) {
+        cancelAnimationFrame(this.rafId);
+        this.loopActive = false;
+        this.pressedKeys.clear();
+      } else {
+        this.ensureLoop();
+      }
+    };
     globalThis.addEventListener?.("keydown", this.onKeyDown);
     globalThis.addEventListener?.("keyup", this.onKeyUp);
     globalThis.addEventListener?.("blur", this.onWindowBlur);
+    globalThis.document?.addEventListener?.("visibilitychange", this.onVisibilityChange);
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(container);
     this.resize();
@@ -35186,6 +35197,7 @@ var SprueViewer = class _SprueViewer {
   /** Start the rAF chain if it is not already running (idempotent). */
   ensureLoop() {
     if (this.disposed || this.loopActive) return;
+    if (typeof document !== "undefined" && document.hidden) return;
     this.loopActive = true;
     this.idleFrames = 0;
     this.lastLoopTime = performance.now();
@@ -35996,6 +36008,7 @@ var SprueViewer = class _SprueViewer {
     globalThis.removeEventListener?.("keydown", this.onKeyDown);
     globalThis.removeEventListener?.("keyup", this.onKeyUp);
     globalThis.removeEventListener?.("blur", this.onWindowBlur);
+    globalThis.document?.removeEventListener?.("visibilitychange", this.onVisibilityChange);
     this.controls.removeEventListener("start", this.onControlsStart);
     this.controls.removeEventListener("end", this.onControlsEnd);
     this.controls.removeEventListener("change", this.onControlsChange);

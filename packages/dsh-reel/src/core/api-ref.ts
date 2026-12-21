@@ -216,7 +216,13 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
   - azimuthDeg: horizontal angle in Sand3D XY plane (0° = +X, 90° = +Y, 180° = -X, -90° = -Y). Default 35°.
   - azimuthSpanDeg: [startAzDeg, endAzDeg] for 'orbit' and 'establishing'.
   - elevationDeg: vertical angle above XY plane in degrees (overrides angle preset).
-  - lensMm: 35mm full-frame focal length (default 35; 24 wide, 50 portrait, 85 tight).
+  - lensMm: 35mm full-frame focal length (default 35; 24 wide, 50 portrait, 85 tight), OR [startMm, endMm] focal-length ramp (Vertigo / dolly-zoom).
+  - attachTo: actor name whose live 4x4 FK worldMatrix carries the camera rigidly (e.g. mounted on a ship bow or carriage).
+  - dof: { fStop: 0.7..32, focus?: "subject" | actorName | [x,y,z] | distMm, observerScale?: 1.0, sensorHeightMm?: 24 } — deterministic thin-lens Tiefenschärfe (Blender EEVEE DoF + reel_check optics telemetry).
+  - flythrough: pass waypoints: [[x,y,z], ...] (≥3 waypoints interpolate smoothly via Catmull-Rom spline!).
+- Additional verbs:
+  - verb: "scale" — uniform actor scaling (scale: target | [s0, s1], from + toScale, or keys: [[t, s], ...], propagated through 4x4 FK worldMatrix; avoid overlapping active IK).
+  - verb: "action" — replay a sealed wk.action.v1 motion clip from Kitbox vault.db ({ verb: "action", target, clip: "<slug>", clipSha256?, trim?: [t0, t1], speed?, loopClip?, gain?, jointMap? }). reel_check verifies clipSha256 & rigFingerprint!
 - Auto-clearance: nudges camera out of solid obstacles, keeps eye above groundZ + 25 mm, AND pulls eye inward along the sightline whenever a roof, wall, or frame bar slices between camera and subject.
 - Filmmaker Craft Rules (learned from live dogfood):
   1. Prefer crisp 2–4 s closeups & mediums from multiple angles over long wandering camera drives — let the SUBJECT move while the camera holds steady or dollies gently.

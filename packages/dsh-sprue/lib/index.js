@@ -147,7 +147,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 var DEFAULT_VISION_PROVIDERS = ["llama-local", "akqui-litellm"];
-var DEFAULT_MAX_VISUAL_PER_TURN = 2;
+var DEFAULT_MAX_VISUAL_PER_TURN = 4;
 var KNOWN_KEYS = /* @__PURE__ */ new Set([
   "draftProvider",
   "draft_provider",
@@ -170,7 +170,8 @@ var KNOWN_KEYS = /* @__PURE__ */ new Set([
   "maxUploadBytes",
   "studioMode",
   "visionProviders",
-  "maxVisualPerTurn"
+  "maxVisualPerTurn",
+  "renderDevice"
 ]);
 var PROVIDER_KEYS = /* @__PURE__ */ new Set(["baseUrl", "model", "apiKey", "systemMessage"]);
 var PILOT_KEYS = /* @__PURE__ */ new Set(["baseUrl", "model", "apiKey", "maxTokens", "maxShots"]);
@@ -322,7 +323,14 @@ function resolveSprueConfig(raw, env = process.env) {
       1,
       10,
       "maxVisualPerTurn"
-    )
+    ),
+    renderDevice: (() => {
+      const rawDev = str(src.renderDevice) ?? str(env.SPRUE_RENDER_DEVICE) ?? "cpu";
+      if (rawDev !== "cpu" && rawDev !== "auto") {
+        throw new Error(`sprue config: renderDevice must be "cpu" or "auto", got "${rawDev}"`);
+      }
+      return rawDev;
+    })()
   };
 }
 
@@ -735,6 +743,13 @@ import { spawn as nodeSpawn } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join as join2 } from "node:path";
+var BLENDER_CPU_SAFE_ENV = Object.freeze({
+  CUDA_VISIBLE_DEVICES: "",
+  HIP_VISIBLE_DEVICES: "",
+  LIBGL_ALWAYS_SOFTWARE: "1",
+  GALLIUM_DRIVER: "llvmpipe",
+  __GLX_VENDOR_LIBRARY_NAME: "mesa"
+});
 function wrapNodeSpawn(command, args, options) {
   const child = nodeSpawn(command, args, {
     cwd: options.cwd,
@@ -917,10 +932,12 @@ async function compileProgram(source, cfg, workDir) {
 }
 async function renderGlbViews(inputPath, outDir, cfg) {
   const renderPath = cfg.renderPath ?? join2(cfg.runnerPath, "..", "render-views.py");
+  const renderDevice = cfg.renderDevice ?? "cpu";
+  const mergedEnv = renderDevice === "cpu" ? { ...BLENDER_CPU_SAFE_ENV, ...cfg.env } : cfg.env;
   const receipt = await runPythonScript(
     renderPath,
     [inputPath, "--out-dir", outDir, "--size", String(cfg.size ?? 512)],
-    { ...cfg, timeoutMs: cfg.timeoutMs ?? 6e4 }
+    { ...cfg, env: mergedEnv, timeoutMs: cfg.timeoutMs ?? 6e4 }
   );
   return receipt;
 }
@@ -934,6 +951,7 @@ function createLocalPythonBackend(cfg) {
     pythonBin: cfg.pythonBin,
     runnerPath: cfg.runnerPath,
     timeoutMs: timeoutMs ?? cfg.timeoutMs,
+    renderDevice: cfg.renderDevice ?? "cpu",
     ...cfg.spawnFn ? { spawnFn: cfg.spawnFn } : {}
   });
   return {
@@ -3013,6 +3031,7 @@ var SprueService = class {
       runnerPath: cfg.runnerPath,
       exportMeshPath: cfg.exportMeshPath,
       timeoutMs: cfg.sidecarTimeoutMs,
+      renderDevice: cfg.renderDevice,
       ...deps.spawnFn ? { spawnFn: deps.spawnFn } : {}
     }));
   }
@@ -3205,12 +3224,13 @@ var SprueService = class {
       } : null
     };
   }
-  /** Targeted inspection filter for `sprue_inspect(part=...)` — cuts context noise ~90%. */
+  /** Targeted inspection filter for `sprue_inspect(part=...)` — cuts context noise ~90% and preserves pre-compression def/@part aliases. */
   async inspect(partFilter) {
     const st = await this.state();
     const needle = partFilter?.trim();
     if (!needle) return st;
-    const low = needle.toLowerCase();
+    const cleanNeedle = needle.replace(/^@part:/i, "").trim();
+    const low = cleanNeedle.toLowerCase();
     const allParts = st.parts ?? [];
     const allJoints = st.joints ?? [];
     const allHints = st.partHints ?? {};
@@ -3226,19 +3246,35 @@ var SprueService = class {
         ([k, v]) => k.toLowerCase().includes(low) || typeof v?.def === "string" && v.def.toLowerCase().includes(low)
       )
     );
+    let aliasMatches = [];
+    try {
+      const store = await this.ensure();
+      const raw = await readFile4(join5(store.buildDir, "aliases.json"), "utf8");
+      const table = JSON.parse(raw);
+      for (const [partName, entry] of Object.entries(table)) {
+        const pn = partName.toLowerCase();
+        const dn = (entry?.def ?? "").toLowerCase();
+        if (pn === low || pn.includes(low) || dn === low || dn.includes(low)) {
+          aliasMatches.push({ part: partName, ...entry });
+        }
+      }
+      if (aliasMatches.length > 40) aliasMatches = aliasMatches.slice(0, 40);
+    } catch {
+    }
     return {
       activeScene: st.activeScene,
       rev: st.rev,
       hasBuild: st.hasBuild,
       buildKind: st.buildKind,
-      partFilter: needle,
+      partFilter: cleanNeedle,
       partCount: st.partCount,
       matchedPartCount: matchedParts.length,
       parts: matchedParts,
       joints: matchedJoints,
       totalBboxMm: st.totalBboxMm,
       partsDefined: st.partsDefined,
-      partHints: matchedHints
+      partHints: matchedHints,
+      ...aliasMatches.length > 0 ? { preCompressionAliases: aliasMatches } : {}
     };
   }
   // --------------------------------------------------------------- preview
@@ -3582,6 +3618,7 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
       const rev2 = await store.saveProgram(program, note);
       await store.writeBuildFile("asset.glb", glb);
       await store.removeBuildFile("asset.stl");
+      await store.removeBuildFile("aliases.json");
       return { ok: true, rev: rev2, parts, totalBboxMm, buildMs };
     }
     const baseTemp = Math.max(this.cfg.temperature, 0.5);
@@ -3645,6 +3682,7 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
     });
     await store.writeBuildFile("asset.glb", best.result.glb);
     await store.removeBuildFile("asset.stl");
+    await store.removeBuildFile("aliases.json");
     return {
       ok: true,
       rev,
@@ -3747,6 +3785,7 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
     }
     await store.writeBuildFile("asset.glb", glb);
     await store.removeBuildFile("asset.stl");
+    await store.removeBuildFile("aliases.json");
     const warnings = lintRussianDollStructure(current.source, parts);
     const updatedMeta = await store.updateCompressionMeta({
       incrementBuildCounter: true,
@@ -3857,9 +3896,35 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
           advisory
         };
       }
+      let preAliases = null;
+      try {
+        const preSummary = (this.deps.parseGlbSummary ?? parseGlbSummary)(glb);
+        const prog = await store.loadProgram();
+        const preHints = prog ? buildPartLocationHints(
+          prog.source,
+          preSummary.parts.map((p) => p.name)
+        ) : {};
+        const map = {};
+        for (const p of preSummary.parts) {
+          if (p.name.startsWith("__static_merged_")) continue;
+          const hint = preHints[p.name];
+          map[p.name] = {
+            ...hint?.defName ? { def: hint.defName } : {},
+            ...typeof hint?.lineStart === "number" ? { lineStart: hint.lineStart } : {},
+            ...typeof hint?.lineEnd === "number" ? { lineEnd: hint.lineEnd } : {},
+            bboxMm: p.bboxMm
+          };
+        }
+        if (Object.keys(map).length > 0) preAliases = map;
+      } catch {
+        preAliases = null;
+      }
       const res = compressGlbStaticMeshes(glb, { protectedNames });
       if (res.changed) {
         await store.writeBuildFile("asset.glb", res.glb);
+        if (preAliases) {
+          await writeFile4(join5(store.buildDir, "aliases.json"), JSON.stringify(preAliases), "utf8").catch(() => void 0);
+        }
         this.glbSummaryCache = null;
         await store.updateCompressionMeta({
           lastCompression: {

@@ -21,12 +21,12 @@ import {
   type ReelShot,
   type ReelSpec,
 } from '../core/index.ts'
-import { ReelService, type ReelServiceConfig, type SpruePeerLike } from './service.ts'
+import { ReelService, type KitboxPeerLike, type ReelServiceConfig, type SpruePeerLike } from './service.ts'
 
 export { ReelService } from './service.ts'
 export { createFfmpegEncoder, encodeFrameSequence, probeFfmpeg, resolveFfmpegBin } from './ffmpeg.ts'
 export type { EncodeFramesInput, EncodeFramesResult, FfmpegHealth, VideoEncoder } from './ffmpeg.ts'
-export type { ExportReelInput, ReelRenderFn, ReelRenderReceipt, ReelServiceConfig, SpruePeerLike } from './service.ts'
+export type { ExportReelInput, KitboxPeerLike, ReelRenderFn, ReelRenderReceipt, ReelServiceConfig, SpruePeerLike } from './service.ts'
 export const name = PLUGIN_NAME
 export const inject: string[] = []
 
@@ -41,7 +41,7 @@ function renderJson(_args: unknown, value: unknown) {
 }
 
 const DEFAULT_VISION_PROVIDERS = ['llama-local', 'akqui-litellm'] as const
-const DEFAULT_MAX_VISUAL_PER_TURN = 2
+const DEFAULT_MAX_VISUAL_PER_TURN = 4
 
 interface VisionGateResult {
   allowed: boolean
@@ -191,7 +191,7 @@ function cameraOpt(v: unknown): PreviewCameraOption | undefined {
 
 function withOptionalService<T>(
   ctx: any,
-  key: 'tools' | 'webServer' | 'sprue',
+  key: 'tools' | 'webServer' | 'sprue' | 'kitbox',
   isValid: (v: unknown) => v is T,
   fn: (innerCtx: any, svc: T) => void,
 ): void {
@@ -508,7 +508,12 @@ function buildToolDefs(
               },
             ],
           },
-          size: { type: 'integer', description: 'Per-tile render resolution in px (256..512, default 448).' },
+          size: { type: 'integer', description: 'Per-tile render resolution in px (256..512, default 448 for 2x2 or 320 for 3x3/4x2).' },
+          layout: {
+            type: 'string',
+            enum: ['2x2', '3x3', '4x2'],
+            description: 'Contact-sheet grid layout: "2x2" (default 4 frames), "4x2" (8-frame motion filmstrip), or "3x3" (9-frame motion filmstrip).',
+          },
           pilot: { type: 'boolean', description: 'Optional legacy external VLM critique (default false — native vision attaches the image directly).' },
           focus: { type: 'string', description: 'Optional focus hint when pilot: true.' },
           source: {
@@ -529,6 +534,10 @@ function buildToolDefs(
             scene: strOpt(args.scene),
             reel: strOpt(args.reel),
             times: numArrayOpt(args.times),
+            layout:
+              args.layout === '2x2' || args.layout === '3x3' || args.layout === '4x2'
+                ? args.layout
+                : undefined,
             camera: cameraOpt(args.camera),
             size: numOpt(args.size),
             pilot: typeof args.pilot === 'boolean' ? args.pilot : undefined,
@@ -604,14 +613,14 @@ function buildToolDefs(
           reel: { type: 'string', description: 'Optional reel name (defaults to active reel).' },
           preset: {
             type: 'string',
-            enum: ['720p', '1080p', 'square'],
-            description: 'Resolution preset: "720p" (1280x720, default), "1080p" (1920x1080), or "square" (720x720).',
+            enum: ['360p', '480p', '720p', '1080p', 'square'],
+            description: 'Resolution preset: "360p" (640x360), "480p" (854x480, fast CPU dailies), "720p" (1280x720, default), "1080p" (1920x1080), or "square" (720x720).',
           },
           quality: {
             type: 'string',
             enum: ['draft', 'standard', 'cinema'],
             description:
-              'Render speed/quality: "draft" (8 EEVEE samples, 15fps default, fastest), "standard" (16 samples, raytracing off, default), or "cinema" (48 samples, full EEVEE).',
+              'Render speed/quality: "draft" (8 EEVEE samples, 12fps default, fastest), "standard" (16 samples, raytracing off, default), or "cinema" (48 samples, full EEVEE).',
           },
           fps: { type: 'integer', description: 'Frames per second (6..60; defaults to reel.stepFps or 24; 15 for draft).' },
           camera: {
@@ -635,8 +644,10 @@ function buildToolDefs(
           if (action === 'cancel') {
             return service.cancelExport(strOpt(args.jobId))
           }
-          const preset =
-            args.preset === '1080p' || args.preset === 'square' ? (args.preset as ReelExportPreset) : '720p'
+          const preset: ReelExportPreset =
+            args.preset === '360p' || args.preset === '480p' || args.preset === '1080p' || args.preset === 'square'
+              ? (args.preset as ReelExportPreset)
+              : '720p'
           const quality: ReelExportQuality =
             args.quality === 'draft' || args.quality === 'cinema' ? (args.quality as ReelExportQuality) : 'standard'
           return service.startExport({
@@ -673,6 +684,10 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
     ...(typeof rawConfig?.renderScriptPath === 'string' && rawConfig.renderScriptPath.trim()
       ? { renderScriptPath: rawConfig.renderScriptPath.trim() }
       : {}),
+    renderDevice:
+      rawConfig?.renderDevice === 'auto' || process.env.REEL_RENDER_DEVICE === 'auto' || process.env.SPRUE_RENDER_DEVICE === 'auto'
+        ? 'auto'
+        : 'cpu',
     ...(rawConfig?.pilot && typeof rawConfig.pilot === 'object'
       ? { pilot: rawConfig.pilot as ReelServiceConfig['pilot'] }
       : {}),
@@ -702,6 +717,19 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
       service.attachSpruePeer(sprueSvc)
       if (typeof innerCtx.effect === 'function') {
         innerCtx.effect(() => () => service.attachSpruePeer(null))
+      }
+    },
+  )
+
+  // Attach dsh-kitbox peer when present so verb:"action" hydrates sealed wk.action.v1 clips from vault.db
+  withOptionalService<KitboxPeerLike>(
+    ctx,
+    'kitbox',
+    (v): v is KitboxPeerLike => Boolean(v && typeof v === 'object'),
+    (innerCtx, kitboxSvc) => {
+      service.attachKitboxPeer(kitboxSvc)
+      if (typeof innerCtx.effect === 'function') {
+        innerCtx.effect(() => () => service.attachKitboxPeer(null))
       }
     },
   )
@@ -1093,11 +1121,27 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
               if (!id) return sendJson(res, 400, { ok: false, error: 'missing export job id' })
               const file = await service.readExportFile(id)
               if (!file) return sendJson(res, 404, { ok: false, error: 'export MP4 not found or not finished yet' })
-              res.statusCode = 200
+              const total = file.bytes.byteLength
+              const inline = q.get('inline') === '1'
+              const disp = inline ? 'inline' : `attachment; filename="${file.filename.replace(/"/g, '')}"`
               res.setHeader('cache-control', 'no-store')
               res.setHeader('content-type', 'video/mp4')
-              res.setHeader('content-disposition', `attachment; filename="${file.filename.replace(/"/g, '')}"`)
-              res.setHeader('content-length', file.bytes.byteLength)
+              res.setHeader('accept-ranges', 'bytes')
+              res.setHeader('content-disposition', disp)
+              const rangeHdr = typeof req.headers?.range === 'string' ? req.headers.range : ''
+              const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHdr.trim())
+              if (m) {
+                const start = m[1] ? Math.min(total - 1, Math.max(0, Number(m[1]))) : Math.max(0, total - Number(m[2] || 0))
+                const end = m[2] && m[1] ? Math.min(total - 1, Math.max(start, Number(m[2]))) : total - 1
+                const slice = file.bytes.subarray(start, end + 1)
+                res.statusCode = 206
+                res.setHeader('content-range', `bytes ${start}-${end}/${total}`)
+                res.setHeader('content-length', slice.byteLength)
+                res.end(slice)
+                return
+              }
+              res.statusCode = 200
+              res.setHeader('content-length', total)
               res.end(file.bytes)
             } catch (err) {
               sendJson(res, 500, { ok: false, error: msg(err) })

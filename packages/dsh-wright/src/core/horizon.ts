@@ -344,11 +344,29 @@ export class HorizonStore {
       const rawSummary = typeof opts.summary === 'string' ? opts.summary.trim() : ''
       if (rawSummary) {
         beat = parseBeatInput(rawSummary, opts.gate)
-        if (
-          remainingNext.length > 0 &&
-          remainingNext[0].summary.toLowerCase() === beat.summary.toLowerCase()
-        ) {
-          remainingNext = remainingNext.slice(1)
+        if (remainingNext.length > 0) {
+          const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+          const targetNorm = norm(beat.summary)
+          const targetWords = new Set(targetNorm.split(' ').filter((w) => w.length >= 3))
+          // Exact match anywhere in next[] first
+          const exactIdx = remainingNext.findIndex((b) => norm(b.summary) === targetNorm)
+          if (exactIdx >= 0) {
+            remainingNext.splice(exactIdx, 1)
+          } else {
+            // Prefix or high word-overlap match against next[0] (avoids stale next[0] when agent expands a queued beat)
+            const headNorm = norm(remainingNext[0]!.summary)
+            const headWords = headNorm.split(' ').filter((w) => w.length >= 3)
+            const overlap =
+              headWords.length > 0
+                ? headWords.filter((w) => targetWords.has(w)).length / headWords.length
+                : 0
+            if (
+              (headNorm.length >= 8 && (targetNorm.startsWith(headNorm) || headNorm.startsWith(targetNorm))) ||
+              overlap >= 0.65
+            ) {
+              remainingNext = remainingNext.slice(1)
+            }
+          }
         }
       } else if (remainingNext.length > 0) {
         beat = remainingNext.shift()!

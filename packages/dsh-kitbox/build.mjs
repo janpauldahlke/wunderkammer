@@ -1,6 +1,7 @@
-import { buildDshPlugin } from 'dsh-build-tools'
+import { buildDshPlugin, DEFAULT_HOST_EXTERNALS } from 'dsh-build-tools'
 
 await buildDshPlugin({
   client: false,
-  modules: [{ entry: 'src/core/index.ts', out: 'core.mjs' }],
+  host: { externals: [...DEFAULT_HOST_EXTERNALS, 'node:sqlite'] },
+  modules: [{ entry: 'src/core/index.ts', out: 'core.mjs', externals: ['node:sqlite'] }],
 })

@@ -62,7 +62,7 @@ const s: Record<string, React.CSSProperties> = {
     height: '100%',
     width: '100%',
     background: 'var(--dsw-alias-bg-base, #17181c)',
-    color: 'var(--dsw-alias-text-primary, #e8e2d5)',
+    color: 'var(--dsw-alias-label-primary, inherit)',
     fontSize: 12,
     overflow: 'hidden',
   },
@@ -71,16 +71,16 @@ const s: Record<string, React.CSSProperties> = {
     alignItems: 'center',
     gap: 6,
     padding: '6px 8px',
-    borderBottom: '1px solid var(--dsw-alias-border-subtle, #2a2d36)',
-    background: 'var(--dsw-alias-bg-surface, #202229)',
+    borderBottom: '1px solid var(--dsw-alias-border-l3, rgba(128,128,128,0.35))',
+    background: 'var(--dsw-alias-bg-layer-1, rgba(128,128,128,0.08))',
     flexWrap: 'wrap',
   },
   badge: {
     fontSize: 11,
     padding: '2px 6px',
     borderRadius: 4,
-    background: 'rgba(212, 161, 76, 0.16)',
-    color: 'var(--dsw-accent, #d4a14c)',
+    background: 'rgba(212, 161, 76, 0.18)',
+    color: 'var(--dsw-accent, #b07d24)',
     fontWeight: 600,
     maxWidth: 120,
     overflow: 'hidden',
@@ -91,26 +91,26 @@ const s: Record<string, React.CSSProperties> = {
     fontSize: 11,
     padding: '2px 6px',
     borderRadius: 4,
-    border: '1px solid var(--dsw-alias-border-subtle, #343844)',
-    background: 'var(--dsw-alias-bg-base, #17181c)',
-    color: 'inherit',
+    border: '1px solid var(--dsw-alias-border-l3, rgba(128,128,128,0.4))',
+    background: 'var(--dsw-alias-bg-base, transparent)',
+    color: 'var(--dsw-alias-label-primary, inherit)',
   },
   btn: {
     fontSize: 11,
     padding: '3px 7px',
     borderRadius: 4,
-    border: '1px solid var(--dsw-alias-border-subtle, #343844)',
-    background: 'transparent',
-    color: 'inherit',
+    border: '1px solid var(--dsw-alias-border-l3, rgba(128,128,128,0.4))',
+    background: 'var(--dsw-alias-bg-layer-1, transparent)',
+    color: 'var(--dsw-alias-label-primary, inherit)',
     cursor: 'pointer',
   },
   btnActive: {
     fontSize: 11,
     padding: '3px 7px',
     borderRadius: 4,
-    border: '1px solid var(--dsw-accent, #d4a14c)',
-    background: 'rgba(212, 161, 76, 0.2)',
-    color: 'var(--dsw-accent, #d4a14c)',
+    border: '1px solid var(--dsw-accent, #b07d24)',
+    background: 'rgba(212, 161, 76, 0.22)',
+    color: 'var(--dsw-alias-label-primary, inherit)',
     cursor: 'pointer',
     fontWeight: 600,
   },
@@ -151,8 +151,9 @@ const s: Record<string, React.CSSProperties> = {
     flexDirection: 'column',
     gap: 5,
     padding: '6px 8px',
-    borderTop: '1px solid var(--dsw-alias-border-subtle, #2a2d36)',
-    background: 'var(--dsw-alias-bg-surface, #202229)',
+    borderTop: '1px solid var(--dsw-alias-border-l3, rgba(128,128,128,0.35))',
+    background: 'var(--dsw-alias-bg-layer-1, rgba(128,128,128,0.08))',
+    color: 'var(--dsw-alias-label-primary, inherit)',
   },
   transportRow: {
     display: 'flex',
@@ -179,20 +180,22 @@ const s: Record<string, React.CSSProperties> = {
     paddingBottom: 2,
   },
   drawer: {
-    maxHeight: 190,
+    maxHeight: 200,
     overflowY: 'auto',
-    borderTop: '1px solid var(--dsw-alias-border-subtle, #2a2d36)',
+    borderTop: '1px solid var(--dsw-alias-border-l3, rgba(128,128,128,0.35))',
     padding: '6px 8px',
-    background: 'var(--dsw-alias-bg-base, #17181c)',
+    background: 'var(--dsw-alias-bg-layer-1, #17181c)',
+    color: 'var(--dsw-alias-label-primary, inherit)',
   },
   rowItem: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 6,
-    padding: '3px 4px',
-    borderBottom: '1px solid rgba(255,255,255,0.05)',
+    padding: '4px 6px',
+    borderBottom: '1px solid var(--dsw-alias-border-l3, rgba(128,128,128,0.22))',
     fontSize: 11,
+    color: 'var(--dsw-alias-label-primary, inherit)',
   },
 }
 
@@ -429,7 +432,7 @@ export function ReelPane(): React.JSX.Element {
 
   const startDirectorExport = async () => {
     if (!state) return
-    setStatusMsg('Starting Director Cut MP4 export…')
+    setStatusMsg('Starting GPU-safe CPU MP4 export (480p draft)…')
     try {
       const res = await fetch('/api/reel/export', {
         method: 'POST',
@@ -437,8 +440,8 @@ export function ReelPane(): React.JSX.Element {
         body: JSON.stringify({
           scene: state.scene,
           reel: state.activeReel,
-          preset: '720p',
-          quality: 'standard',
+          preset: '480p',
+          quality: 'draft',
           camera: 'director',
         }),
       })
@@ -447,7 +450,7 @@ export function ReelPane(): React.JSX.Element {
       if (!data.ok) {
         setStatusMsg(data.error ?? 'Export failed to start')
       } else {
-        setStatusMsg(`Exporting ${data.job?.totalFrames ?? 0} frames (720p)…`)
+        setStatusMsg(`Exporting ${data.job?.totalFrames ?? 0} frames (480p · CPU)…`)
       }
     } catch {
       setStatusMsg('Export request failed')
@@ -798,16 +801,16 @@ export function ReelPane(): React.JSX.Element {
               type="button"
               style={s.btnActive}
               onClick={() => void cancelDirectorExport()}
-              title="Click to cancel running Director Cut MP4 export"
+              title={`Click to cancel (${exportJob.framesRendered}/${exportJob.totalFrames}f${exportJob.renderFps ? ` · ${exportJob.renderFps} fps` : ''}${exportJob.etaMs ? ` · ETA ${Math.ceil(exportJob.etaMs / 1000)}s` : ''})`}
             >
-              ⏳ {exportJob.progressPct}% ✕
+              ⏳ {exportJob.progressPct}%{exportJob.etaMs ? ` · ${Math.ceil(exportJob.etaMs / 1000)}s` : ''} ✕
             </button>
           ) : (
             <button
               type="button"
               style={s.btn}
               onClick={() => void startDirectorExport()}
-              title="Export Director Cut MP4 (720p fast Blender EEVEE + Skydome + FFmpeg)"
+              title="Export fast CPU-only Director Cut MP4 (480p draft · GPU-safe · Firefox-compatible)"
             >
               🎬 MP4
             </button>

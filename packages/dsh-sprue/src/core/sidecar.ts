@@ -15,6 +15,20 @@ import { join } from 'node:path'
 import { formatViolations, guardProgram } from './ast-guard.ts'
 import { parseGlbSummary, type Bbox, type GlbPart } from './glb.ts'
 
+/**
+ * GPU-isolation environment for headless Blender sidecars so EEVEE/OpenGL EGL
+ * never allocates VRAM or stalls local LLMs running on NVIDIA/AMD GPUs.
+ */
+export const BLENDER_CPU_SAFE_ENV: Readonly<Record<string, string>> = Object.freeze({
+  CUDA_VISIBLE_DEVICES: '',
+  HIP_VISIBLE_DEVICES: '',
+  LIBGL_ALWAYS_SOFTWARE: '1',
+  GALLIUM_DRIVER: 'llvmpipe',
+  __GLX_VENDOR_LIBRARY_NAME: 'mesa',
+})
+
+export type RenderDeviceMode = 'cpu' | 'auto'
+
 export interface SidecarConfig {
   /** Absolute path to the sidecar venv python (e.g. .../sidecar/venv/bin/python). */
   pythonBin: string
@@ -24,6 +38,8 @@ export interface SidecarConfig {
   timeoutMs?: number
   /** Explicit RNG seed passed to runner.py via --seed (default: omitted -> runner default 0). */
   seed?: number
+  /** Headless Blender render isolation: 'cpu' (default, GPU-safe) or 'auto'. */
+  renderDevice?: RenderDeviceMode
   env?: Record<string, string>
   /** Injectable spawner for unit tests; defaults to child_process.spawn. */
   spawnFn?: SpawnFn
@@ -317,10 +333,12 @@ export async function renderGlbViews(
   cfg: SidecarConfig & { renderPath?: string; size?: number },
 ): Promise<ViewReceipt> {
   const renderPath = cfg.renderPath ?? join(cfg.runnerPath, '..', 'render-views.py')
+  const renderDevice = cfg.renderDevice ?? 'cpu'
+  const mergedEnv = renderDevice === 'cpu' ? { ...BLENDER_CPU_SAFE_ENV, ...cfg.env } : cfg.env
   const receipt = await runPythonScript(
     renderPath,
     [inputPath, '--out-dir', outDir, '--size', String(cfg.size ?? 512)],
-    { ...cfg, timeoutMs: cfg.timeoutMs ?? 60_000 },
+    { ...cfg, env: mergedEnv, timeoutMs: cfg.timeoutMs ?? 60_000 },
   )
   return receipt as ViewReceipt
 }
