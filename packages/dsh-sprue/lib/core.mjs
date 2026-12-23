@@ -916,18 +916,39 @@ var ProgramStore = class {
     return join3(this.dir, "revs", `rev-${String(rev).padStart(3, "0")}.py`);
   }
   async readMeta() {
+    const metaPath = join3(this.dir, "meta.json");
+    let raw;
     try {
-      const raw = await readFile3(join3(this.dir, "meta.json"), "utf8");
-      return JSON.parse(raw);
-    } catch {
-      return {
-        id: this.id,
-        createdAt: (/* @__PURE__ */ new Date()).toISOString(),
-        updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
-        rev: 0,
-        history: []
-      };
+      raw = await readFile3(metaPath, "utf8");
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        const existingRevs = await this.listRevs();
+        const maxRev = existingRevs.length > 0 ? existingRevs[existingRevs.length - 1] : 0;
+        const now = (/* @__PURE__ */ new Date()).toISOString();
+        return {
+          id: this.id,
+          createdAt: now,
+          updatedAt: now,
+          rev: maxRev,
+          history: existingRevs.map((r) => ({ rev: r, at: now, note: "reconstructed" }))
+        };
+      }
+      throw err;
     }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new Error(
+        `ProgramStore(${this.id}): corrupt meta.json (invalid JSON) \u2014 refusing to overwrite; repair meta.json or reconstruct from revs/`
+      );
+    }
+    if (!parsed || typeof parsed !== "object" || typeof parsed.rev !== "number" || !Number.isInteger(parsed.rev) || parsed.rev < 0 || !Array.isArray(parsed.history)) {
+      throw new Error(
+        `ProgramStore(${this.id}): corrupt meta.json (invalid schema) \u2014 refusing to overwrite; repair meta.json or reconstruct from revs/`
+      );
+    }
+    return parsed;
   }
   async writeMeta(meta) {
     await atomicWriteFile(join3(this.dir, "meta.json"), JSON.stringify(meta, null, 2));
@@ -936,8 +957,18 @@ var ProgramStore = class {
     await mkdir2(join3(this.dir, "revs"), { recursive: true });
     await mkdir2(join3(this.dir, "build"), { recursive: true });
     await mkdir2(join3(this.dir, "stills"), { recursive: true });
-    const meta = await this.readMeta();
-    await this.writeMeta(meta);
+    const metaPath = join3(this.dir, "meta.json");
+    try {
+      await stat(metaPath);
+      await this.readMeta();
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        const meta = await this.readMeta();
+        await this.writeMeta(meta);
+      } else {
+        throw err;
+      }
+    }
   }
   /**
    * Logical undo/redo position. Legacy metas (no stacks) migrate to a linear
@@ -956,9 +987,11 @@ var ProgramStore = class {
   async appendRev(source, note, stacks) {
     await this.init();
     const meta = await this.readMeta();
-    const rev = meta.rev + 1;
+    const existingRevs = await this.listRevs();
+    const maxExisting = existingRevs.length > 0 ? existingRevs[existingRevs.length - 1] : 0;
+    const rev = Math.max(meta.rev, maxExisting) + 1;
+    await writeFile3(this.revPath(rev), source, { encoding: "utf8", flag: "wx" });
     await atomicWriteFile(join3(this.dir, "program.py"), source);
-    await writeFile3(this.revPath(rev), source, "utf8");
     const at = (/* @__PURE__ */ new Date()).toISOString();
     meta.rev = rev;
     meta.head = rev;
@@ -980,13 +1013,15 @@ var ProgramStore = class {
     return this.appendRev(source, note, { undoStack, redoStack: [] });
   }
   async loadProgram() {
+    let source;
     try {
-      const source = await readFile3(join3(this.dir, "program.py"), "utf8");
-      const meta = await this.readMeta();
-      return { source, rev: meta.rev };
-    } catch {
-      return null;
+      source = await readFile3(join3(this.dir, "program.py"), "utf8");
+    } catch (err) {
+      if (err?.code === "ENOENT") return null;
+      throw err;
     }
+    const meta = await this.readMeta();
+    return { source, rev: meta.rev };
   }
   async listRevs() {
     try {

@@ -2375,11 +2375,56 @@ function resolveJointAxis(jointMeta, explicitAxis) {
   else best = 2;
   return { idx: best, sign: vec[best] < 0 ? -1 : 1 };
 }
+function isDescendantOrSelf(node, ancestor) {
+  return node.path === ancestor.path || node.path.startsWith(`${ancestor.path}/`);
+}
+function resolveStrictScopedJoint(hierarchy, actorNode, key) {
+  const cleanKey = key.trim();
+  if (!cleanKey) return { ok: false, reason: "missing" };
+  const candidates = [];
+  const seenPaths = /* @__PURE__ */ new Set();
+  for (const j of hierarchy.joints) {
+    const jNode = (j.nodePath ? hierarchy.byName.get(j.nodePath) : null) ?? hierarchy.nodeByJointName.get(j.name);
+    if (!jNode || !isDescendantOrSelf(jNode, actorNode)) continue;
+    const dedupKey = `${jNode.path}::${j.name}`;
+    if (seenPaths.has(dedupKey)) continue;
+    seenPaths.add(dedupKey);
+    candidates.push({ node: jNode, jointMeta: j });
+  }
+  if (candidates.length === 0) return { ok: false, reason: "missing" };
+  const prefixed = `${actorNode.nodeName}_${cleanKey}`;
+  const scopedPath = `${actorNode.path}/${cleanKey}`;
+  const suffix = `_${cleanKey}`;
+  const tiers = [
+    (c) => c.jointMeta.name === cleanKey,
+    (c) => c.jointMeta.name === prefixed,
+    (c) => c.node.path === scopedPath || c.node.path === cleanKey || c.node.nodeName === cleanKey || c.jointMeta.node === cleanKey,
+    (c) => c.jointMeta.name.endsWith(suffix) || c.node.nodeName.endsWith(suffix)
+  ];
+  for (const match of tiers) {
+    const hits = candidates.filter(match);
+    if (hits.length === 1) {
+      return { ok: true, node: hits[0].node, jointMeta: hits[0].jointMeta };
+    }
+    if (hits.length > 1) {
+      return { ok: false, reason: "ambiguous", matches: hits.map((h) => h.jointMeta.name) };
+    }
+  }
+  return { ok: false, reason: "missing" };
+}
 function resolvePoseTarget(hierarchy, targetName, explicitJoint) {
   if (explicitJoint) {
-    const jm2 = hierarchy.jointByName.get(explicitJoint) ?? hierarchy.joints.find((j) => j.name === explicitJoint) ?? null;
-    const jNode = hierarchy.nodeByJointName.get(explicitJoint) ?? hierarchy.byName.get(targetName) ?? null;
-    if (jNode) return { node: jNode, jointMeta: jm2 };
+    const actorNode = targetName ? hierarchy.byName.get(targetName) : void 0;
+    if (actorNode) {
+      const strict = resolveStrictScopedJoint(hierarchy, actorNode, explicitJoint);
+      return strict.ok ? { node: strict.node, jointMeta: strict.jointMeta } : null;
+    }
+    const byJoint2 = hierarchy.nodeByJointName.get(explicitJoint);
+    if (byJoint2) {
+      const jm2 = hierarchy.jointByName.get(explicitJoint) ?? hierarchy.joints.find((j) => j.name === explicitJoint) ?? null;
+      return { node: byJoint2, jointMeta: jm2 };
+    }
+    return null;
   }
   const byJoint = hierarchy.nodeByJointName.get(targetName);
   if (byJoint) {
@@ -2534,25 +2579,61 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
     const targetYaw = Math.atan2(dy, dx) * 180 / Math.PI;
     return normalizeAngleDeltaDeg(targetYaw - restYaw);
   };
+  const jointAccum = /* @__PURE__ */ new Map();
   const applyJointAngle = (node, jointMeta, rawAngleDeg, explicitAxis) => {
     const res = ensureActor(node.path);
     if (!res) return;
-    let angle = rawAngleDeg;
-    if (jointMeta?.range) {
-      angle = Math.max(jointMeta.range[0], Math.min(jointMeta.range[1], angle));
-    }
     const axisVec = resolveAxisSpecToVec(explicitAxis) ?? resolveAxisSpecToVec(jointMeta?.axisVec) ?? resolveAxisSpecToVec(jointMeta?.axis) ?? [0, 0, 1];
     if (jointMeta) res.pose.pivotMm = [...jointMeta.positionMm];
     else res.pose.pivotMm = [...node.originMm];
-    const cardinal = cardinalFromUnitVec(axisVec);
-    if (cardinal) {
-      res.pose.rotationDeg[cardinal.idx] = nz(res.pose.rotationDeg[cardinal.idx] + angle * cardinal.sign);
-    } else {
-      if (!res.pose.axisRotations) res.pose.axisRotations = [];
-      res.pose.axisRotations.push({ axis: axisVec, deg: nz(angle) });
+    const dofKey = `${node.path}|${axisVec[0].toFixed(3)},${axisVec[1].toFixed(3)},${axisVec[2].toFixed(3)}`;
+    let entry = jointAccum.get(dofKey);
+    if (!entry) {
+      entry = {
+        node,
+        jointMeta,
+        axisVec,
+        deg: 0,
+        committedDeg: 0,
+        appliedOnce: false,
+        axisRotIdx: -1
+      };
+      jointAccum.set(dofKey, entry);
+    } else if (!entry.jointMeta && jointMeta) {
+      entry.jointMeta = jointMeta;
     }
+    entry.deg = nz(entry.deg + rawAngleDeg);
     res.pose.moved = true;
     res.pose.localMoved = true;
+  };
+  const commitJointAccum = () => {
+    for (const entry of jointAccum.values()) {
+      const res = ensureActor(entry.node.path);
+      if (!res) continue;
+      let clamped = entry.deg;
+      if (entry.jointMeta?.range) {
+        clamped = Math.max(entry.jointMeta.range[0], Math.min(entry.jointMeta.range[1], clamped));
+      }
+      clamped = nz(clamped);
+      const delta = nz(clamped - entry.committedDeg);
+      if (entry.appliedOnce && Math.abs(delta) < 1e-9) continue;
+      const cardinal = cardinalFromUnitVec(entry.axisVec);
+      if (cardinal) {
+        res.pose.rotationDeg[cardinal.idx] = nz(res.pose.rotationDeg[cardinal.idx] + delta * cardinal.sign);
+      } else {
+        if (!res.pose.axisRotations) res.pose.axisRotations = [];
+        if (entry.axisRotIdx >= 0 && entry.axisRotIdx < res.pose.axisRotations.length) {
+          res.pose.axisRotations[entry.axisRotIdx] = { axis: entry.axisVec, deg: clamped };
+        } else {
+          entry.axisRotIdx = res.pose.axisRotations.length;
+          res.pose.axisRotations.push({ axis: entry.axisVec, deg: clamped });
+        }
+      }
+      entry.committedDeg = clamped;
+      entry.appliedOnce = true;
+      res.pose.moved = true;
+      res.pose.localMoved = true;
+    }
   };
   for (const cue of activeCues) {
     const [t0, t1] = resolveCueWindow(cue, spec);
@@ -2967,7 +3048,8 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
     }
     if (cue.verb === "action") {
       const clipSlug = typeof cue.clip === "string" ? cue.clip.trim() : "";
-      const clip = clipSlug ? opts?.actionClips?.[clipSlug] : void 0;
+      const pinKey = clipSlug && typeof cue.clipSha256 === "string" && cue.clipSha256.trim() ? `${clipSlug}@${cue.clipSha256.trim()}` : "";
+      const clip = opts?.actionClips?.[`__cue__:${cue.id}`] ?? (pinKey ? opts?.actionClips?.[pinKey] : void 0) ?? (clipSlug ? opts?.actionClips?.[clipSlug] : void 0);
       if (!clip || !clip.channels) continue;
       const hasWindow = Array.isArray(cue.t) || Array.isArray(cue.beats);
       if (hasWindow && tS < t0) continue;
@@ -2985,13 +3067,15 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
       const mult = gain * env;
       if (Math.abs(mult) < 1e-6) continue;
       const targetActor = cue.target ?? cue.actor ?? "";
+      const actorNode = targetActor ? hierarchy.byName.get(targetActor) ?? null : null;
+      if (!actorNode) continue;
       for (const [chName, keys] of Object.entries(clip.channels)) {
         if (!Array.isArray(keys) || keys.length === 0) continue;
         const mapped = cue.jointMap?.[chName] ?? chName;
-        const resolvedJoint = resolvePoseTarget(hierarchy, targetActor, mapped);
-        if (!resolvedJoint) continue;
+        const bound = resolveStrictScopedJoint(hierarchy, actorNode, mapped);
+        if (!bound.ok) continue;
         const angle = evalPoseKeys(keys, localT, "linear", "linear") * mult;
-        applyJointAngle(resolvedJoint.node, resolvedJoint.jointMeta, angle);
+        applyJointAngle(bound.node, bound.jointMeta, angle);
       }
       continue;
     }
@@ -3118,7 +3202,11 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
         const refAnchor = resolveAnchor(node, cue.anchor ?? "bottom");
         pose.pivotMm = [...refAnchor];
         pose.offsetMm = sub3(wp.pos, refAnchor);
-        if (wp.rzDeg !== null) {
+        if (cue.autoYaw && wp.tangentXY) {
+          const headingDeg = Math.atan2(wp.tangentXY[1], wp.tangentXY[0]) * 180 / Math.PI;
+          const restOffset = forwardAxisToYawDeg(cue.forwardAxis ?? "+Y");
+          pose.rotationDeg[2] = nz(normalizeAngleDeltaDeg(headingDeg - restOffset));
+        } else if (wp.rzDeg !== null) {
           pose.rotationDeg[2] = wp.rzDeg;
         } else if (cue.faceMotion && wp.tangentXY) {
           const headingDeg = Math.atan2(wp.tangentXY[1], wp.tangentXY[0]) * 180 / Math.PI;
@@ -3159,7 +3247,11 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
         pose.hasVerticalLift = true;
       }
       pose.offsetMm = add3(pose.offsetMm, [delta[0] * eu, delta[1] * eu, delta[2] * eu + arcZ]);
-      if (cue.faceMotion && (Math.abs(delta[0]) > 1e-3 || Math.abs(delta[1]) > 1e-3)) {
+      if (cue.autoYaw && (Math.abs(delta[0]) > 1e-3 || Math.abs(delta[1]) > 1e-3)) {
+        const headingDeg = Math.atan2(delta[1], delta[0]) * 180 / Math.PI;
+        const restOffset = forwardAxisToYawDeg(cue.forwardAxis ?? "+Y");
+        pose.rotationDeg[2] = nz(normalizeAngleDeltaDeg(headingDeg - restOffset));
+      } else if (cue.faceMotion && (Math.abs(delta[0]) > 1e-3 || Math.abs(delta[1]) > 1e-3)) {
         const headingDeg = Math.atan2(delta[1], delta[0]) * 180 / Math.PI;
         const restOffset = cue.forwardAxis ? forwardAxisToYawDeg(cue.forwardAxis) : 0;
         pose.rotationDeg[2] = nz(restOffset ? normalizeAngleDeltaDeg(headingDeg - restOffset) : headingDeg);
@@ -3215,6 +3307,7 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
       applyJointAngle(resolved.node, resolved.jointMeta, angle);
     }
   }
+  commitJointAccum();
   for (const cue of activeCues) {
     if (cue.verb !== "attach" || !cue.parent) continue;
     const [t0, t1] = resolveCueWindow(cue, spec);
@@ -3332,6 +3425,7 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
     walk(node);
     return best;
   };
+  commitJointAccum();
   for (const rootPath of pelvisIsolateActors) {
     const rootActor = hierarchy.byName.get(rootPath);
     if (!rootActor) continue;
@@ -3384,6 +3478,7 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
       }
     }
   }
+  commitJointAccum();
   for (const top of hierarchy.topActors) {
     propagateSubtree(top, matIdentity(), false, true);
     const rootPose = actors.get(top.path);
@@ -3564,6 +3659,26 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
       });
     }
   }
+  const worldDirToParentLocal = (parentMat, dir) => {
+    const s0 = Math.hypot(parentMat[0], parentMat[1], parentMat[2]) || 1;
+    const s1 = Math.hypot(parentMat[4], parentMat[5], parentMat[6]) || 1;
+    const s2 = Math.hypot(parentMat[8], parentMat[9], parentMat[10]) || 1;
+    const u0x = parentMat[0] / s0;
+    const u0y = parentMat[1] / s0;
+    const u0z = parentMat[2] / s0;
+    const u1x = parentMat[4] / s1;
+    const u1y = parentMat[5] / s1;
+    const u1z = parentMat[6] / s1;
+    const u2x = parentMat[8] / s2;
+    const u2y = parentMat[9] / s2;
+    const u2z = parentMat[10] / s2;
+    return [
+      nz(u0x * dir[0] + u0y * dir[1] + u0z * dir[2]),
+      nz(u1x * dir[0] + u1y * dir[1] + u1z * dir[2]),
+      nz(u2x * dir[0] + u2y * dir[1] + u2z * dir[2])
+    ];
+  };
+  const pendingLookAts = [];
   for (const cue of activeCues) {
     if (cue.verb !== "look_at" || cue.aimAt === void 0) continue;
     const [t0, t1] = resolveCueWindow(cue, spec);
@@ -3581,13 +3696,39 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
       }
     }
     if (!aimPoint) continue;
-    const dir = sub3(aimPoint, res.pose.worldCenterMm);
-    const horiz = Math.hypot(dir[0], dir[1]);
-    if (horiz > 1e-3 || Math.abs(dir[2]) > 1e-3) {
-      res.pose.rotationDeg[2] = nz(Math.atan2(dir[1], dir[0]) * 180 / Math.PI);
-      res.pose.rotationDeg[0] = nz(Math.atan2(dir[2], Math.max(1e-3, horiz)) * 180 / Math.PI);
-      res.pose.moved = true;
-      res.pose.localMoved = true;
+    const worldDir = sub3(aimPoint, res.pose.worldCenterMm);
+    const parentPose = res.node.parentPath ? actors.get(res.node.parentPath) : void 0;
+    const localDir = parentPose ? worldDirToParentLocal(parentPose.worldMatrix, worldDir) : worldDir;
+    pendingLookAts.push({
+      node: res.node,
+      pose: res.pose,
+      localDir,
+      pivot: cue.pivot,
+      forwardAxis: cue.forwardAxis
+    });
+  }
+  if (pendingLookAts.length > 0) {
+    const affectedRoots = /* @__PURE__ */ new Set();
+    for (const la of pendingLookAts) {
+      const horiz = Math.hypot(la.localDir[0], la.localDir[1]);
+      if (horiz > 1e-3 || Math.abs(la.localDir[2]) > 1e-3) {
+        if (la.pivot !== void 0) {
+          la.pose.pivotMm = resolvePivot(la.node, la.pivot);
+        }
+        const rawYawDeg = Math.atan2(la.localDir[1], la.localDir[0]) * 180 / Math.PI;
+        const yawOffset = la.forwardAxis ? forwardAxisToYawDeg(la.forwardAxis) : 0;
+        la.pose.rotationDeg[2] = nz(yawOffset ? normalizeAngleDeltaDeg(rawYawDeg - yawOffset) : rawYawDeg);
+        la.pose.rotationDeg[0] = nz(Math.atan2(la.localDir[2], Math.max(1e-3, horiz)) * 180 / Math.PI);
+        la.pose.moved = true;
+        la.pose.localMoved = true;
+        affectedRoots.add(la.node.rootPath);
+      }
+    }
+    for (const rootPath of affectedRoots) {
+      const rootActor = hierarchy.byName.get(rootPath);
+      if (!rootActor) continue;
+      ensureSubtree(rootActor);
+      propagateSubtree(rootActor, matIdentity(), false, true);
     }
   }
   return { tS, tickIndex, actors, lights, handLinks };
@@ -3692,9 +3833,32 @@ function findCoreAnchorPath(actorPath, hierarchy) {
   }
   return secondary;
 }
+function isFiniteVec3(v) {
+  return Array.isArray(v) && v.length === 3 && typeof v[0] === "number" && Number.isFinite(v[0]) && typeof v[1] === "number" && Number.isFinite(v[1]) && typeof v[2] === "number" && Number.isFinite(v[2]);
+}
+function rigidRotateDir(m, v) {
+  const s0 = Math.hypot(m[0], m[1], m[2]) || 1;
+  const s1 = Math.hypot(m[4], m[5], m[6]) || 1;
+  const s2 = Math.hypot(m[8], m[9], m[10]) || 1;
+  const r00 = m[0] / s0;
+  const r10 = m[1] / s0;
+  const r20 = m[2] / s0;
+  const r01 = m[4] / s1;
+  const r11 = m[5] / s1;
+  const r21 = m[6] / s1;
+  const r02 = m[8] / s2;
+  const r12 = m[9] / s2;
+  const r22 = m[10] / s2;
+  return [
+    nz(r00 * v[0] + r01 * v[1] + r02 * v[2]),
+    nz(r10 * v[0] + r11 * v[1] + r12 * v[2]),
+    nz(r20 * v[0] + r21 * v[1] + r22 * v[2])
+  ];
+}
 function resolveSubject(subject, hierarchy, frame, trackAnchor = "core") {
   if (Array.isArray(subject) && subject.length === 3) {
-    const fallbackR = hierarchy.totalBboxMm ? bboxRadius(hierarchy.totalBboxMm) * 0.25 : 500;
+    const sceneR = hierarchy.totalBboxMm ? bboxRadius(hierarchy.totalBboxMm) : 2e3;
+    const fallbackR = sceneR > 4800 ? 800 : Math.min(1200, sceneR * 0.25);
     return { center: [nz(subject[0]), nz(subject[1]), nz(subject[2])], radius: fallbackR, actorPath: null };
   }
   if (typeof subject === "string" && subject !== "__scene__") {
@@ -3891,90 +4055,107 @@ function evaluateCameraAt(spec, hierarchy, frame, rawTS) {
   const trackAnchor = shot.trackAnchor ?? "core";
   const startSub = resolveSubject(shot.subject, hierarchy, frame, trackAnchor);
   const endSub = shot.endSubject !== void 0 ? resolveSubject(shot.endSubject, hierarchy, frame, trackAnchor) : startSub;
-  const target = lerp3(startSub.center, endSub.center, u);
+  const hasExplicitTarget = isFiniteVec3(shot.target);
+  const hasExplicitEye = isFiniteVec3(shot.eye);
+  const liveTarget = hasExplicitTarget ? [nz(shot.target[0]), nz(shot.target[1]), nz(shot.target[2])] : lerp3(startSub.center, endSub.center, u);
   const autoRadius = startSub.radius + (endSub.radius - startSub.radius) * u;
   const radius = typeof shot.subjectRadiusMm === "number" && Number.isFinite(shot.subjectRadiusMm) && shot.subjectRadiusMm > 0 ? Math.max(10, shot.subjectRadiusMm) : autoRadius;
   const lensMm = Array.isArray(shot.lensMm) ? shot.lensMm[0] + (shot.lensMm[1] - shot.lensMm[0]) * u : shot.lensMm ?? 35;
   const fovDeg = lensMmToFovDeg(lensMm);
   const halfFovRad = fovDeg * Math.PI / 360;
   const framingFactor = FRAMING_FACTOR[shot.framing ?? "medium"] ?? 1.65;
-  const baseDist = radius * framingFactor / Math.max(0.1, Math.sin(halfFovRad));
+  const baseDist = typeof shot.distanceMm === "number" && Number.isFinite(shot.distanceMm) && shot.distanceMm > 0 ? Math.max(10, shot.distanceMm) : radius * framingFactor / Math.max(0.1, Math.sin(halfFovRad));
   const baseAz = shot.azimuthDeg ?? 35;
   const baseEl = shot.elevationDeg ?? ANGLE_ELEVATION_DEG[shot.angle ?? "eye_level"] ?? 12;
+  const mountName = typeof shot.attachTo === "string" && shot.attachTo.trim() ? shot.attachTo.trim() : null;
+  const mountNode = mountName ? hierarchy.byName.get(mountName) ?? null : null;
+  const mountPose = mountNode ? frame.actors.get(mountNode.path) ?? null : null;
+  const mountRestCenter = mountNode ? bboxCenter2(mountNode.bboxMm) : null;
+  const eyeAnchor = mountRestCenter && mountPose ? mountRestCenter : liveTarget;
   let eye;
-  switch (shot.move) {
-    case "static":
-    case "track": {
-      eye = sphericalEye(target, baseDist, baseAz, baseEl);
-      break;
-    }
-    case "establishing": {
-      const span = shot.azimuthSpanDeg ?? [baseAz - 15, baseAz + 15];
-      const az = span[0] + (span[1] - span[0]) * u;
-      eye = sphericalEye(target, baseDist * (1.15 - 0.1 * u), az, baseEl + 8);
-      break;
-    }
-    case "orbit": {
-      const span = shot.azimuthSpanDeg ?? [baseAz - 45, baseAz + 45];
-      const az = span[0] + (span[1] - span[0]) * u;
-      eye = sphericalEye(target, baseDist, az, baseEl);
-      break;
-    }
-    case "dolly_in": {
-      const d = baseDist * (1.35 - 0.55 * u);
-      eye = sphericalEye(target, d, baseAz, baseEl);
-      break;
-    }
-    case "dolly_out": {
-      const d = baseDist * (0.85 + 0.65 * u);
-      eye = sphericalEye(target, d, baseAz, baseEl);
-      break;
-    }
-    case "crane_up": {
-      const el = baseEl - 8 + 32 * u;
-      const az = baseAz + 14 * u;
-      eye = sphericalEye(target, baseDist * (0.95 + 0.2 * u), az, el);
-      break;
-    }
-    case "crane_down": {
-      const el = baseEl + 28 - 28 * u;
-      const az = baseAz - 10 * u;
-      eye = sphericalEye(target, baseDist * (1.15 - 0.2 * u), az, el);
-      break;
-    }
-    case "flythrough": {
-      const pts = shot.waypoints && shot.waypoints.length >= 2 ? shot.waypoints : null;
-      if (pts) {
-        const scaled = u * (pts.length - 1);
-        const idx = Math.min(pts.length - 2, Math.floor(scaled));
-        const frac = scaled - idx;
-        if (pts.length >= 3) {
-          const p0 = pts[Math.max(0, idx - 1)];
-          const p1 = pts[idx];
-          const p2 = pts[idx + 1];
-          const p3 = pts[Math.min(pts.length - 1, idx + 2)];
-          eye = catmullRom3(p0, p1, p2, p3, frac);
+  if (hasExplicitEye) {
+    eye = [nz(shot.eye[0]), nz(shot.eye[1]), nz(shot.eye[2])];
+  } else {
+    switch (shot.move) {
+      case "static":
+      case "track": {
+        eye = sphericalEye(eyeAnchor, baseDist, baseAz, baseEl);
+        break;
+      }
+      case "establishing": {
+        const span = shot.azimuthSpanDeg ?? [baseAz - 15, baseAz + 15];
+        const az = span[0] + (span[1] - span[0]) * u;
+        eye = sphericalEye(eyeAnchor, baseDist * (1.15 - 0.1 * u), az, baseEl + 8);
+        break;
+      }
+      case "orbit": {
+        const span = shot.azimuthSpanDeg ?? [baseAz - 45, baseAz + 45];
+        const az = span[0] + (span[1] - span[0]) * u;
+        eye = sphericalEye(eyeAnchor, baseDist, az, baseEl);
+        break;
+      }
+      case "dolly_in": {
+        const d = baseDist * (1.35 - 0.55 * u);
+        eye = sphericalEye(eyeAnchor, d, baseAz, baseEl);
+        break;
+      }
+      case "dolly_out": {
+        const d = baseDist * (0.85 + 0.65 * u);
+        eye = sphericalEye(eyeAnchor, d, baseAz, baseEl);
+        break;
+      }
+      case "crane_up": {
+        const el = baseEl - 8 + 32 * u;
+        const az = baseAz + 14 * u;
+        eye = sphericalEye(eyeAnchor, baseDist * (0.95 + 0.2 * u), az, el);
+        break;
+      }
+      case "crane_down": {
+        const el = baseEl + 28 - 28 * u;
+        const az = baseAz - 10 * u;
+        eye = sphericalEye(eyeAnchor, baseDist * (1.15 - 0.2 * u), az, el);
+        break;
+      }
+      case "flythrough": {
+        const pts = shot.waypoints && shot.waypoints.length >= 2 ? shot.waypoints : null;
+        if (pts) {
+          const scaled = u * (pts.length - 1);
+          const idx = Math.min(pts.length - 2, Math.floor(scaled));
+          const frac = scaled - idx;
+          if (pts.length >= 3) {
+            const p0 = pts[Math.max(0, idx - 1)];
+            const p1 = pts[idx];
+            const p2 = pts[idx + 1];
+            const p3 = pts[Math.min(pts.length - 1, idx + 2)];
+            eye = catmullRom3(p0, p1, p2, p3, frac);
+          } else {
+            eye = lerp3(pts[idx], pts[idx + 1], frac);
+          }
         } else {
-          eye = lerp3(pts[idx], pts[idx + 1], frac);
+          eye = sphericalEye(eyeAnchor, baseDist * (1.2 - 0.4 * u), baseAz + 30 * u, baseEl);
         }
-      } else {
-        eye = sphericalEye(target, baseDist * (1.2 - 0.4 * u), baseAz + 30 * u, baseEl);
+        break;
       }
-      break;
+      default:
+        eye = sphericalEye(eyeAnchor, baseDist, baseAz, baseEl);
     }
-    default:
-      eye = sphericalEye(target, baseDist, baseAz, baseEl);
   }
-  let finalTarget = target;
-  if (typeof shot.attachTo === "string" && shot.attachTo.trim()) {
-    const mountNode = hierarchy.byName.get(shot.attachTo.trim());
-    const mountPose = mountNode ? frame.actors.get(mountNode.path) : void 0;
-    if (mountPose) {
-      eye = matTransformPoint(mountPose.worldMatrix, eye);
-      if (shot.subject !== shot.attachTo.trim()) {
-      } else {
-        finalTarget = mountPose.worldCenterMm;
-      }
+  let finalTarget = liveTarget;
+  if (mountNode && mountPose && mountRestCenter) {
+    const mountLiveCenter = matTransformPoint(mountPose.worldMatrix, mountRestCenter);
+    const localOffset = [
+      eye[0] - mountRestCenter[0],
+      eye[1] - mountRestCenter[1],
+      eye[2] - mountRestCenter[2]
+    ];
+    const rotatedOffset = rigidRotateDir(mountPose.worldMatrix, localOffset);
+    eye = [
+      nz(mountLiveCenter[0] + rotatedOffset[0]),
+      nz(mountLiveCenter[1] + rotatedOffset[1]),
+      nz(mountLiveCenter[2] + rotatedOffset[2])
+    ];
+    if (!hasExplicitTarget && shot.subject === mountName) {
+      finalTarget = mountLiveCenter;
     }
   }
   const subjectRootPath = startSub.actorPath ? hierarchy.byName.get(startSub.actorPath)?.rootPath ?? startSub.actorPath : null;
@@ -3994,6 +4175,7 @@ function evaluateCameraAt(spec, hierarchy, frame, rawTS) {
 
 // src/core/store.ts
 var REEL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+var RESERVED_REEL_NAMES = /* @__PURE__ */ new Set(["active", "background"]);
 var tmpSeq = 0;
 async function atomicWriteFile(path, data) {
   const tmp = `${path}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
@@ -4010,6 +4192,11 @@ function assertValidReelName(name) {
   if (!REEL_NAME_RE.test(trimmed)) {
     throw new Error(
       `dsh-reel: invalid reel name ${JSON.stringify(name)} (allowed: [A-Za-z0-9._-], 1\u201364 chars, alphanumeric start)`
+    );
+  }
+  if (RESERVED_REEL_NAMES.has(trimmed.toLowerCase())) {
+    throw new Error(
+      `dsh-reel: reserved reel name ${JSON.stringify(trimmed)} is not allowed (conflicts with store metadata)`
     );
   }
   return trimmed;
@@ -4164,37 +4351,91 @@ var ReelStore = class {
     summaries.sort((a, b) => a.name.localeCompare(b.name));
     return summaries;
   }
-  async load(sceneDir, name) {
-    const reelName = assertValidReelName(name ?? await this.getActive(sceneDir));
+  parseReelJson(reelName, raw) {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`dsh-reel: reel ${JSON.stringify(reelName)} is not a JSON object`);
+    }
+    const spec = {
+      version: 1,
+      name: reelName,
+      durationS: typeof parsed.durationS === "number" && parsed.durationS > 0 ? parsed.durationS : DEFAULT_DURATION_S,
+      loop: typeof parsed.loop === "boolean" ? parsed.loop : true,
+      ...typeof parsed.stepFps === "number" && parsed.stepFps > 0 ? { stepFps: parsed.stepFps } : {},
+      ...typeof parsed.bpm === "number" && parsed.bpm > 0 ? { bpm: parsed.bpm } : {},
+      ...typeof parsed.beatsPerBar === "number" && parsed.beatsPerBar > 0 ? { beatsPerBar: parsed.beatsPerBar } : {},
+      ...typeof parsed.jitterMm === "number" && parsed.jitterMm > 0 ? { jitterMm: parsed.jitterMm } : {},
+      ...typeof parsed.jitterDeg === "number" && parsed.jitterDeg > 0 ? { jitterDeg: parsed.jitterDeg } : {},
+      ...normalizeBackgroundSpec(parsed.background) ? { background: normalizeBackgroundSpec(parsed.background) } : {},
+      cues: Array.isArray(parsed.cues) ? parsed.cues : [],
+      shots: Array.isArray(parsed.shots) ? parsed.shots : [],
+      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : (/* @__PURE__ */ new Date()).toISOString()
+    };
+    if (typeof parsed.rev === "number" && Number.isInteger(parsed.rev) && parsed.rev >= 0) {
+      spec.rev = parsed.rev;
+    }
+    return spec;
+  }
+  async readExisting(sceneDir, name) {
+    const reelName = assertValidReelName(name);
+    let raw;
     try {
-      const raw = await readFile(this.reelPath(sceneDir, reelName), "utf8");
-      const parsed = JSON.parse(raw);
-      return {
-        version: 1,
-        name: reelName,
-        durationS: typeof parsed.durationS === "number" && parsed.durationS > 0 ? parsed.durationS : DEFAULT_DURATION_S,
-        loop: typeof parsed.loop === "boolean" ? parsed.loop : true,
-        ...typeof parsed.stepFps === "number" && parsed.stepFps > 0 ? { stepFps: parsed.stepFps } : {},
-        ...typeof parsed.bpm === "number" && parsed.bpm > 0 ? { bpm: parsed.bpm } : {},
-        ...typeof parsed.beatsPerBar === "number" && parsed.beatsPerBar > 0 ? { beatsPerBar: parsed.beatsPerBar } : {},
-        ...typeof parsed.jitterMm === "number" && parsed.jitterMm > 0 ? { jitterMm: parsed.jitterMm } : {},
-        ...typeof parsed.jitterDeg === "number" && parsed.jitterDeg > 0 ? { jitterDeg: parsed.jitterDeg } : {},
-        ...normalizeBackgroundSpec(parsed.background) ? { background: normalizeBackgroundSpec(parsed.background) } : {},
-        cues: Array.isArray(parsed.cues) ? parsed.cues : [],
-        shots: Array.isArray(parsed.shots) ? parsed.shots : [],
-        updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : (/* @__PURE__ */ new Date()).toISOString()
-      };
-    } catch {
-      return createEmptyReel(reelName);
+      raw = await readFile(this.reelPath(sceneDir, reelName), "utf8");
+    } catch (err) {
+      const code = err?.code;
+      if (code === "ENOENT") {
+        throw new Error(`dsh-reel: reel ${JSON.stringify(reelName)} does not exist`);
+      }
+      throw new Error(`dsh-reel: failed to read reel ${JSON.stringify(reelName)}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    try {
+      return this.parseReelJson(reelName, raw);
+    } catch (err) {
+      throw new Error(`dsh-reel: malformed JSON in reel ${JSON.stringify(reelName)}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  async saveUnlocked(sceneDir, spec) {
+  async load(sceneDir, name) {
+    const reelName = assertValidReelName(name ?? await this.getActive(sceneDir));
+    let raw;
+    try {
+      raw = await readFile(this.reelPath(sceneDir, reelName), "utf8");
+    } catch (err) {
+      const code = err?.code;
+      if (code === "ENOENT") {
+        return createEmptyReel(reelName);
+      }
+      throw new Error(`dsh-reel: failed to read reel ${JSON.stringify(reelName)}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    try {
+      return this.parseReelJson(reelName, raw);
+    } catch (err) {
+      throw new Error(`dsh-reel: malformed JSON in reel ${JSON.stringify(reelName)}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  async saveUnlocked(sceneDir, spec, opts) {
     const validName = assertValidReelName(spec.name);
     const dir = this.reelsDir(sceneDir);
     await mkdir(dir, { recursive: true });
+    let prevRev = 0;
+    try {
+      const existingRaw = await readFile(this.reelPath(sceneDir, validName), "utf8");
+      const existing = this.parseReelJson(validName, existingRaw);
+      prevRev = typeof existing.rev === "number" ? existing.rev : 0;
+    } catch (err) {
+      const code = err?.code;
+      if (code !== "ENOENT") {
+        if (opts?.expectedRev !== void 0) throw err;
+      }
+    }
+    if (opts?.expectedRev !== void 0 && opts.expectedRev !== prevRev) {
+      throw new Error(
+        `dsh-reel: revision conflict saving reel ${JSON.stringify(validName)} (expected rev ${opts.expectedRev}, current rev ${prevRev})`
+      );
+    }
     const normalized = {
       version: 1,
       name: validName,
+      rev: prevRev + 1,
       durationS: Number.isFinite(spec.durationS) && spec.durationS > 0 ? spec.durationS : DEFAULT_DURATION_S,
       loop: typeof spec.loop === "boolean" ? spec.loop : true,
       ...typeof spec.stepFps === "number" && Number.isFinite(spec.stepFps) && spec.stepFps > 0 ? { stepFps: Math.max(1, Math.min(60, spec.stepFps)) } : {},
@@ -4210,8 +4451,15 @@ var ReelStore = class {
     await atomicWriteFile(this.reelPath(sceneDir, validName), JSON.stringify(normalized, null, 2));
     return normalized;
   }
-  async save(sceneDir, spec) {
-    return this.withSceneLock(sceneDir, () => this.saveUnlocked(sceneDir, spec));
+  async save(sceneDir, spec, opts) {
+    return this.withSceneLock(sceneDir, () => this.saveUnlocked(sceneDir, spec, opts));
+  }
+  async saveAndActivate(sceneDir, spec, opts) {
+    return this.withSceneLock(sceneDir, async () => {
+      const saved = await this.saveUnlocked(sceneDir, spec, opts);
+      await this.setActiveUnlocked(sceneDir, saved.name);
+      return saved;
+    });
   }
   async patchDirect(sceneDir, input) {
     return this.withSceneLock(sceneDir, async () => {
@@ -4219,7 +4467,7 @@ var ReelStore = class {
       let current = await this.load(sceneDir, reelName);
       if (input.cloneFrom && input.cloneFrom.trim()) {
         const srcName = assertValidReelName(input.cloneFrom);
-        const src = await this.load(sceneDir, srcName);
+        const src = await this.readExisting(sceneDir, srcName);
         current = {
           ...current,
           durationS: src.durationS,
@@ -4457,6 +4705,19 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10, opts) {
         });
       }
     } else if (cue.verb === "action") {
+      const actorName = cueTarget || cue.actor || "";
+      const actorNode = actorName ? hierarchy.byName.get(actorName) ?? null : null;
+      if (!actorNode) {
+        const hint = closestName(actorName, actorNames);
+        findings.push({
+          severity: "error",
+          kind: "missing_target",
+          id: cue.id,
+          tS: startT,
+          message: `action cue "${cue.id}" targets unknown actor "${actorName}"`,
+          fix: hint ? `replace target with "${hint}" or call reel_cast()` : "call reel_cast() to list valid actors"
+        });
+      }
       const clipSlug = typeof cue.clip === "string" ? cue.clip.trim() : "";
       if (!clipSlug) {
         findings.push({
@@ -4465,10 +4726,11 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10, opts) {
           id: cue.id,
           tS: startT,
           message: `action cue "${cue.id}" is missing required "clip" slug`,
-          fix: 'set clip: "<kitbox_action_slug>" (call kitbox_action_list() to see sealed clips)'
+          fix: 'set clip: "<kitbox_action_slug>" (call kitbox_query(kind="actions") to see sealed clips)'
         });
       } else {
-        const clip = opts?.actionClips?.[clipSlug];
+        const pinKey = clipSlug && typeof cue.clipSha256 === "string" && cue.clipSha256.trim() ? `${clipSlug}@${cue.clipSha256.trim()}` : "";
+        const clip = opts?.actionClips?.[`__cue__:${cue.id}`] ?? (pinKey ? opts?.actionClips?.[pinKey] : void 0) ?? opts?.actionClips?.[clipSlug];
         if (!clip) {
           findings.push({
             severity: "error",
@@ -4476,7 +4738,7 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10, opts) {
             id: cue.id,
             tS: startT,
             message: `action cue "${cue.id}" references sealed clip "${clipSlug}" which is not in Kitbox vault.db`,
-            fix: `import "${clipSlug}" via kitbox_action_import() or check kitbox_action_list()`
+            fix: `import "${clipSlug}" via kitbox_import_action() or check kitbox_query(kind="actions")`
           });
         } else {
           if (cue.clipSha256 && clip.clipSha256 !== cue.clipSha256.trim().toLowerCase()) {
@@ -4498,6 +4760,23 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10, opts) {
               message: `action cue "${cue.id}" clip "${clipSlug}" rigFingerprint (${clip.rigFingerprint.slice(0, 10)}\u2026) differs from scene rig (${opts.rigFingerprint.slice(0, 10)}\u2026)`,
               fix: "verify jointMap bindings or re-import clip against the current rig fingerprint"
             });
+          }
+          if (actorNode && clip.channels) {
+            for (const chName of Object.keys(clip.channels)) {
+              const mapped = cue.jointMap?.[chName] ?? chName;
+              const bound = resolveStrictScopedJoint(hierarchy, actorNode, mapped);
+              if (!bound.ok) {
+                const hint = closestName(mapped, actorNode.joints.length > 0 ? actorNode.joints : jointNames);
+                findings.push({
+                  severity: "error",
+                  kind: "action_rig",
+                  id: cue.id,
+                  tS: startT,
+                  message: bound.reason === "ambiguous" ? `action cue "${cue.id}" channel "${chName}" (mapped "${mapped}") is ambiguous on "${actorName}" (matches: ${(bound.matches ?? []).join(", ")})` : `action cue "${cue.id}" channel "${chName}" (mapped "${mapped}") does not bind to any joint on "${actorName}"`,
+                  fix: bound.reason === "ambiguous" ? `disambiguate "${chName}" in cue.jointMap using a full joint name on "${actorName}"` : hint ? `map "${chName}" -> "${hint}" in cue.jointMap or call reel_cast()` : `ensure "${actorName}" has matching joints or set cue.jointMap`
+                });
+              }
+            }
           }
         }
       }
@@ -4942,6 +5221,53 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10, opts) {
       }
     }
   }
+  const forwardAxisYaw = (axis) => {
+    switch (axis) {
+      case "+X":
+        return 0;
+      case "-X":
+        return 180;
+      case "-Y":
+        return -90;
+      case "+Y":
+      default:
+        return 90;
+    }
+  };
+  const normDeltaDeg = (deg) => {
+    let d = ((deg + 180) % 360 + 360) % 360 - 180;
+    if (d === -180) d = 180;
+    return d;
+  };
+  for (const cue of spec.cues) {
+    if (cue.muted || cue.verb !== "move" || cue.autoYaw) continue;
+    if (!Array.isArray(cue.waypoints) || cue.waypoints.length < 2) continue;
+    const sortedWp = [...cue.waypoints].sort((a, b) => a[0] - b[0]);
+    const restOffset = forwardAxisYaw(cue.forwardAxis ?? "+Y");
+    for (let i = 0; i < sortedWp.length - 1; i++) {
+      const w0 = sortedWp[i];
+      const w1 = sortedWp[i + 1];
+      const dx = w1[1] - w0[1];
+      const dy = w1[2] - w0[2];
+      if (Math.hypot(dx, dy) < 50) continue;
+      const explicitRz = w0.length >= 5 && typeof w0[4] === "number" && Number.isFinite(w0[4]) ? w0[4] : w1.length >= 5 && typeof w1[4] === "number" && Number.isFinite(w1[4]) ? w1[4] : null;
+      if (explicitRz === null) continue;
+      const headingDeg = Math.atan2(dy, dx) * 180 / Math.PI;
+      const expectedRz = normDeltaDeg(headingDeg - restOffset);
+      const diff = Math.abs(normDeltaDeg(explicitRz - expectedRz));
+      if (diff > 75) {
+        findings.push({
+          severity: "warn",
+          kind: "wrong_facing",
+          id: cue.id,
+          tS: round1(w0[0]),
+          message: `move cue "${cue.id}" explicit rz=${round1(explicitRz)}\xB0 diverges ${round1(diff)}\xB0 from waypoint velocity (expected ~${round1(expectedRz)}\xB0 for forwardAxis="${cue.forwardAxis ?? "+Y"}")`,
+          fix: `set autoYaw: true on "${cue.id}" or update waypoint rz to ~${round1(expectedRz)}\xB0`
+        });
+        break;
+      }
+    }
+  }
   const optics = [];
   const recordedOpticsShots = /* @__PURE__ */ new Set();
   const reportedThinDof = /* @__PURE__ */ new Set();
@@ -5147,6 +5473,32 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10, opts) {
       }
     }
   }
+  const shotTelemetry = [];
+  for (const shot of spec.shots) {
+    if (shot.muted) continue;
+    const [s0, s1] = resolveShotWindow(shot, spec);
+    const midT = Math.max(0, Math.min(durationS, (s0 + s1) / 2));
+    const midFrame = evaluateReelAt(spec, hierarchy, midT, { actionClips: opts?.actionClips });
+    const cam = evaluateCameraAt(spec, hierarchy, midFrame, midT);
+    const distMm = round1(
+      Math.hypot(
+        cam.eyeMm[0] - cam.targetMm[0],
+        cam.eyeMm[1] - cam.targetMm[1],
+        cam.eyeMm[2] - cam.targetMm[2]
+      )
+    );
+    const visibleHeight = 2 * Math.max(1, distMm) * Math.tan(cam.fovDeg * Math.PI / 360);
+    const fillPct = Math.round(2 * cam.subjectRadiusMm / Math.max(1, visibleHeight) * 100);
+    shotTelemetry.push({
+      id: shot.id,
+      move: shot.move,
+      eyeMm: [round1(cam.eyeMm[0]), round1(cam.eyeMm[1]), round1(cam.eyeMm[2])],
+      targetMm: [round1(cam.targetMm[0]), round1(cam.targetMm[1]), round1(cam.targetMm[2])],
+      distMm,
+      lensMm: round1(cam.lensMm),
+      fillPct
+    });
+  }
   const errorCount = findings.filter((f) => f.severity === "error").length;
   const warnCount = findings.filter((f) => f.severity === "warn").length;
   const elapsedMs = round1(performance.now() - tStart);
@@ -5161,7 +5513,8 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10, opts) {
     errorCount,
     warnCount,
     findings,
-    ...optics.length > 0 ? { optics } : {}
+    ...optics.length > 0 ? { optics } : {},
+    ...shotTelemetry.length > 0 ? { shotTelemetry } : {}
   };
 }
 
@@ -5199,107 +5552,117 @@ function resolvePreviewTimes(durationS, times, layout = "2x2") {
     (_, i) => round1(dur * (0.05 + 0.9 * i / Math.max(1, targetCount - 1)))
   );
 }
+var MAX_EXPORT_FRAMES = 3600;
+function planFrame(spec, hierarchy, tS, opts) {
+  const index = opts?.index ?? 0;
+  const cameraMode = opts?.camera ?? (spec.shots.some((s) => !s.muted) ? "director" : "auto");
+  const frame = evaluateReelAt(spec, hierarchy, tS, { actionClips: opts?.actionClips });
+  const transforms = {};
+  const hiddenSet = /* @__PURE__ */ new Set();
+  for (const [path, pose] of frame.actors) {
+    if (!pose.visible) {
+      hiddenSet.add(path);
+      const node2 = hierarchy.byName.get(path);
+      if (node2) hiddenSet.add(node2.nodeName);
+    }
+    if (!pose.moved) continue;
+    transforms[path] = pose.worldMatrix;
+    const node = hierarchy.byName.get(path);
+    if (node && !(node.nodeName in transforms)) {
+      transforms[node.nodeName] = pose.worldMatrix;
+    }
+  }
+  const lights = {};
+  for (const [name, lp] of frame.lights) {
+    lights[name] = { intensityScale: lp.intensityScale, colorHex: lp.colorHex };
+  }
+  let cam;
+  if (cameraMode === "director" && spec.shots.some((s) => !s.muted)) {
+    const cp = evaluateCameraAt(spec, hierarchy, frame, tS);
+    cam = {
+      eyeMm: cp.eyeMm,
+      targetMm: cp.targetMm,
+      lensMm: cp.lensMm,
+      fovDeg: cp.fovDeg,
+      shotId: cp.shotId,
+      ...cp.dof ? { dof: { fStop: cp.dof.fStop, focusDistanceMm: cp.dof.focusDistanceMm } } : {}
+    };
+  } else {
+    const ov = typeof cameraMode === "object" && cameraMode !== null ? cameraMode : {};
+    let box = null;
+    if (typeof ov.subject === "string" && ov.subject !== "__scene__") {
+      const sn = hierarchy.byName.get(ov.subject);
+      if (sn) {
+        box = frame.actors.get(sn.path)?.worldBboxMm ?? sn.bboxMm;
+      }
+    } else if (!Array.isArray(ov.subject)) {
+      for (const top of hierarchy.topActors) {
+        const p = frame.actors.get(top.path);
+        const b = p ? p.worldBboxMm : top.bboxMm;
+        if (p?.moved) {
+          box = box ? unionBbox3(box, b) : b;
+        }
+      }
+    }
+    if (!box) {
+      for (const top of hierarchy.topActors) {
+        const b = frame.actors.get(top.path)?.worldBboxMm ?? top.bboxMm;
+        box = box ? unionBbox3(box, b) : b;
+      }
+    }
+    const fallbackBox = box ?? hierarchy.totalBboxMm ?? { min: [-500, -500, 0], max: [500, 500, 1e3] };
+    const targetMm = Array.isArray(ov.subject) && ov.subject.length === 3 ? [nz(ov.subject[0]), nz(ov.subject[1]), nz(ov.subject[2])] : [
+      nz((fallbackBox.min[0] + fallbackBox.max[0]) / 2),
+      nz((fallbackBox.min[1] + fallbackBox.max[1]) / 2),
+      nz((fallbackBox.min[2] + fallbackBox.max[2]) / 2)
+    ];
+    const diag = Math.max(
+      100,
+      Math.hypot(
+        fallbackBox.max[0] - fallbackBox.min[0],
+        fallbackBox.max[1] - fallbackBox.min[1],
+        fallbackBox.max[2] - fallbackBox.min[2]
+      )
+    );
+    const lensMm = ov.lensMm ?? 38;
+    const fovDeg = lensMmToFovDeg(lensMm);
+    const halfFov = fovDeg * Math.PI / 360;
+    const framingFactor = ov.framingFactor ?? 0.92;
+    const dist = 0.5 * diag * framingFactor / Math.max(0.1, Math.sin(halfFov));
+    const az = ov.azimuthDeg ?? 40;
+    const el = ov.elevationDeg ?? 20;
+    cam = {
+      eyeMm: sphericalEye2(targetMm, dist, az, el),
+      targetMm,
+      lensMm,
+      fovDeg,
+      shotId: null
+    };
+  }
+  return {
+    index,
+    tS: frame.tS,
+    tickIndex: frame.tickIndex,
+    label: opts?.label ?? (frame.tickIndex !== null ? `f${frame.tickIndex} (t=${frame.tS.toFixed(2)}s)` : `t=${frame.tS.toFixed(1)}s`),
+    transforms,
+    hidden: [...hiddenSet],
+    lights,
+    camera: cam
+  };
+}
 function buildReelRenderPlan(scene, spec, hierarchy, opts) {
   const layout = opts?.layout === "3x3" || opts?.layout === "4x2" ? opts.layout : "2x2";
   const times = resolvePreviewTimes(spec.durationS, opts?.times, layout);
   const defaultTile = layout === "2x2" ? 512 : 320;
   const size = Math.max(256, Math.min(1024, Math.trunc(opts?.size ?? defaultTile)));
   const cameraMode = opts?.camera ?? (spec.shots.some((s) => !s.muted) ? "director" : "auto");
-  const frames = times.map((tS, index) => {
-    const frame = evaluateReelAt(spec, hierarchy, tS, { actionClips: opts?.actionClips });
-    const transforms = {};
-    const hiddenSet = /* @__PURE__ */ new Set();
-    for (const [path, pose] of frame.actors) {
-      if (!pose.visible) {
-        hiddenSet.add(path);
-        const node2 = hierarchy.byName.get(path);
-        if (node2) hiddenSet.add(node2.nodeName);
-      }
-      if (!pose.moved) continue;
-      transforms[path] = pose.worldMatrix;
-      const node = hierarchy.byName.get(path);
-      if (node && !(node.nodeName in transforms)) {
-        transforms[node.nodeName] = pose.worldMatrix;
-      }
-    }
-    const lights = {};
-    for (const [name, lp] of frame.lights) {
-      lights[name] = { intensityScale: lp.intensityScale, colorHex: lp.colorHex };
-    }
-    let cam;
-    if (cameraMode === "director" && spec.shots.some((s) => !s.muted)) {
-      const cp = evaluateCameraAt(spec, hierarchy, frame, tS);
-      cam = {
-        eyeMm: cp.eyeMm,
-        targetMm: cp.targetMm,
-        lensMm: cp.lensMm,
-        fovDeg: cp.fovDeg,
-        shotId: cp.shotId,
-        ...cp.dof ? { dof: { fStop: cp.dof.fStop, focusDistanceMm: cp.dof.focusDistanceMm } } : {}
-      };
-    } else {
-      const ov = typeof cameraMode === "object" && cameraMode !== null ? cameraMode : {};
-      let box = null;
-      if (typeof ov.subject === "string" && ov.subject !== "__scene__") {
-        const sn = hierarchy.byName.get(ov.subject);
-        if (sn) {
-          box = frame.actors.get(sn.path)?.worldBboxMm ?? sn.bboxMm;
-        }
-      } else if (!Array.isArray(ov.subject)) {
-        for (const top of hierarchy.topActors) {
-          const p = frame.actors.get(top.path);
-          const b = p ? p.worldBboxMm : top.bboxMm;
-          if (p?.moved) {
-            box = box ? unionBbox3(box, b) : b;
-          }
-        }
-      }
-      if (!box) {
-        for (const top of hierarchy.topActors) {
-          const b = frame.actors.get(top.path)?.worldBboxMm ?? top.bboxMm;
-          box = box ? unionBbox3(box, b) : b;
-        }
-      }
-      const fallbackBox = box ?? hierarchy.totalBboxMm ?? { min: [-500, -500, 0], max: [500, 500, 1e3] };
-      const targetMm = Array.isArray(ov.subject) && ov.subject.length === 3 ? [nz(ov.subject[0]), nz(ov.subject[1]), nz(ov.subject[2])] : [
-        nz((fallbackBox.min[0] + fallbackBox.max[0]) / 2),
-        nz((fallbackBox.min[1] + fallbackBox.max[1]) / 2),
-        nz((fallbackBox.min[2] + fallbackBox.max[2]) / 2)
-      ];
-      const diag = Math.max(
-        100,
-        Math.hypot(
-          fallbackBox.max[0] - fallbackBox.min[0],
-          fallbackBox.max[1] - fallbackBox.min[1],
-          fallbackBox.max[2] - fallbackBox.min[2]
-        )
-      );
-      const lensMm = ov.lensMm ?? 38;
-      const fovDeg = lensMmToFovDeg(lensMm);
-      const halfFov = fovDeg * Math.PI / 360;
-      const framingFactor = ov.framingFactor ?? 0.92;
-      const dist = 0.5 * diag * framingFactor / Math.max(0.1, Math.sin(halfFov));
-      const az = ov.azimuthDeg ?? 40;
-      const el = ov.elevationDeg ?? 20;
-      cam = {
-        eyeMm: sphericalEye2(targetMm, dist, az, el),
-        targetMm,
-        lensMm,
-        fovDeg,
-        shotId: null
-      };
-    }
-    return {
+  const frames = times.map(
+    (tS, index) => planFrame(spec, hierarchy, tS, {
       index,
-      tS: frame.tS,
-      tickIndex: frame.tickIndex,
-      label: frame.tickIndex !== null ? `f${frame.tickIndex} (t=${frame.tS.toFixed(2)}s)` : `t=${frame.tS.toFixed(1)}s`,
-      transforms,
-      hidden: [...hiddenSet],
-      lights,
-      camera: cam
-    };
-  });
+      camera: cameraMode,
+      actionClips: opts?.actionClips
+    })
+  );
   const background = resolveBackgroundSpec(spec.background, opts?.background);
   return {
     scene,
@@ -5333,81 +5696,28 @@ function buildReelExportPlan(scene, spec, hierarchy, opts) {
   const defaultFps = typeof spec.stepFps === "number" && Number.isFinite(spec.stepFps) && spec.stepFps > 0 ? spec.stepFps : qualSpec.defaultFps;
   const fps = Math.max(6, Math.min(60, Math.round(opts?.fps ?? defaultFps)));
   const durationS = Math.max(0.1, spec.durationS);
-  const totalFrames = Math.max(1, Math.min(3600, Math.round(durationS * fps)));
+  const requestedFrames = Math.ceil(durationS * fps);
+  if (requestedFrames > MAX_EXPORT_FRAMES) {
+    const maxFps = Math.max(1, Math.floor(MAX_EXPORT_FRAMES / durationS));
+    const maxDurationS = round1(MAX_EXPORT_FRAMES / fps);
+    throw new Error(
+      `Export exceeds ${MAX_EXPORT_FRAMES}-frame limit (${requestedFrames} frames for ${durationS}s @ ${fps}fps); lower fps to <= ${maxFps} or shorten durationS to <= ${maxDurationS}s`
+    );
+  }
+  const totalFrames = Math.max(1, Math.round(durationS * fps));
   const cameraMode = opts?.camera ?? (spec.shots.some((s) => !s.muted) ? "director" : "auto");
   const background = resolveBackgroundSpec(spec.background, opts?.background);
   const frames = [];
   for (let i = 0; i < totalFrames; i++) {
     const tS = Math.min(durationS, i / fps);
-    const frame = evaluateReelAt(spec, hierarchy, tS, { actionClips: opts?.actionClips });
-    const transforms = {};
-    const hiddenSet = /* @__PURE__ */ new Set();
-    for (const [path, pose] of frame.actors) {
-      if (!pose.visible) {
-        hiddenSet.add(path);
-        const node2 = hierarchy.byName.get(path);
-        if (node2) hiddenSet.add(node2.nodeName);
-      }
-      if (!pose.moved) continue;
-      transforms[path] = pose.worldMatrix;
-      const node = hierarchy.byName.get(path);
-      if (node && !(node.nodeName in transforms)) {
-        transforms[node.nodeName] = pose.worldMatrix;
-      }
-    }
-    const lights = {};
-    for (const [name, lp] of frame.lights) {
-      lights[name] = { intensityScale: lp.intensityScale, colorHex: lp.colorHex };
-    }
-    let cam;
-    if (cameraMode === "director" && spec.shots.some((s) => !s.muted)) {
-      const cp = evaluateCameraAt(spec, hierarchy, frame, tS);
-      cam = {
-        eyeMm: cp.eyeMm,
-        targetMm: cp.targetMm,
-        lensMm: cp.lensMm,
-        fovDeg: cp.fovDeg,
-        shotId: cp.shotId,
-        ...cp.dof ? { dof: { fStop: cp.dof.fStop, focusDistanceMm: cp.dof.focusDistanceMm } } : {}
-      };
-    } else {
-      const ov = typeof cameraMode === "object" && cameraMode !== null ? cameraMode : {};
-      const fallbackBox = hierarchy.totalBboxMm ?? { min: [-500, -500, 0], max: [500, 500, 1e3] };
-      const targetMm = Array.isArray(ov.subject) && ov.subject.length === 3 ? [nz(ov.subject[0]), nz(ov.subject[1]), nz(ov.subject[2])] : [
-        nz((fallbackBox.min[0] + fallbackBox.max[0]) / 2),
-        nz((fallbackBox.min[1] + fallbackBox.max[1]) / 2),
-        nz((fallbackBox.min[2] + fallbackBox.max[2]) / 2)
-      ];
-      const diag = Math.max(
-        100,
-        Math.hypot(
-          fallbackBox.max[0] - fallbackBox.min[0],
-          fallbackBox.max[1] - fallbackBox.min[1],
-          fallbackBox.max[2] - fallbackBox.min[2]
-        )
-      );
-      const lensMm = ov.lensMm ?? 38;
-      const fovDeg = lensMmToFovDeg(lensMm);
-      const halfFov = fovDeg * Math.PI / 360;
-      const dist = 0.5 * diag * (ov.framingFactor ?? 0.92) / Math.max(0.1, Math.sin(halfFov));
-      cam = {
-        eyeMm: sphericalEye2(targetMm, dist, ov.azimuthDeg ?? 40, ov.elevationDeg ?? 20),
-        targetMm,
-        lensMm,
-        fovDeg,
-        shotId: null
-      };
-    }
-    frames.push({
-      index: i,
-      tS: frame.tS,
-      tickIndex: frame.tickIndex,
-      label: `f${i}`,
-      transforms,
-      hidden: [...hiddenSet],
-      lights,
-      camera: cam
-    });
+    frames.push(
+      planFrame(spec, hierarchy, tS, {
+        index: i,
+        label: `f${i}`,
+        camera: cameraMode,
+        actionClips: opts?.actionClips
+      })
+    );
   }
   return {
     plan: {
@@ -5543,6 +5853,7 @@ export {
   DEFAULT_REEL_NAME,
   HAND_PRESETS,
   HAND_PRESET_NAMES,
+  MAX_EXPORT_FRAMES,
   PLUGIN_NAME,
   PLUGIN_VERSION,
   REEL_API_TOPICS,
@@ -5585,6 +5896,7 @@ export {
   normalizeBackgroundSpec,
   nz,
   parseGlbHierarchy,
+  planFrame,
   quantizeReelTime,
   requestReelPilotVerdict,
   resolveAxisSpecToVec,
@@ -5596,6 +5908,7 @@ export {
   resolvePreviewTimes,
   resolveScopedJoint,
   resolveShotWindow,
+  resolveStrictScopedJoint,
   resolveSwapVariant,
   round1,
   round3,

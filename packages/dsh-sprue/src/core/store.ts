@@ -69,18 +69,46 @@ export class ProgramStore {
   }
 
   private async readMeta(): Promise<StoreMeta> {
+    const metaPath = join(this.dir, 'meta.json')
+    let raw: string
     try {
-      const raw = await readFile(join(this.dir, 'meta.json'), 'utf8')
-      return JSON.parse(raw) as StoreMeta
-    } catch {
-      return {
-        id: this.id,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-        rev: 0,
-        history: [],
+      raw = await readFile(metaPath, 'utf8')
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        const existingRevs = await this.listRevs()
+        const maxRev = existingRevs.length > 0 ? existingRevs[existingRevs.length - 1]! : 0
+        const now = new Date().toISOString()
+        return {
+          id: this.id,
+          createdAt: now,
+          updatedAt: now,
+          rev: maxRev,
+          history: existingRevs.map((r) => ({ rev: r, at: now, note: 'reconstructed' })),
+        }
       }
+      throw err
     }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      throw new Error(
+        `ProgramStore(${this.id}): corrupt meta.json (invalid JSON) — refusing to overwrite; repair meta.json or reconstruct from revs/`,
+      )
+    }
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      typeof (parsed as StoreMeta).rev !== 'number' ||
+      !Number.isInteger((parsed as StoreMeta).rev) ||
+      (parsed as StoreMeta).rev < 0 ||
+      !Array.isArray((parsed as StoreMeta).history)
+    ) {
+      throw new Error(
+        `ProgramStore(${this.id}): corrupt meta.json (invalid schema) — refusing to overwrite; repair meta.json or reconstruct from revs/`,
+      )
+    }
+    return parsed as StoreMeta
   }
 
   private async writeMeta(meta: StoreMeta): Promise<void> {
@@ -91,8 +119,19 @@ export class ProgramStore {
     await mkdir(join(this.dir, 'revs'), { recursive: true })
     await mkdir(join(this.dir, 'build'), { recursive: true })
     await mkdir(join(this.dir, 'stills'), { recursive: true })
-    const meta = await this.readMeta()
-    await this.writeMeta(meta)
+    const metaPath = join(this.dir, 'meta.json')
+    try {
+      await stat(metaPath)
+      // Validate existing meta.json without rewriting it on read
+      await this.readMeta()
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        const meta = await this.readMeta()
+        await this.writeMeta(meta)
+      } else {
+        throw err
+      }
+    }
   }
 
   /**
@@ -117,9 +156,12 @@ export class ProgramStore {
   ): Promise<number> {
     await this.init()
     const meta = await this.readMeta()
-    const rev = meta.rev + 1
+    const existingRevs = await this.listRevs()
+    const maxExisting = existingRevs.length > 0 ? existingRevs[existingRevs.length - 1]! : 0
+    const rev = Math.max(meta.rev, maxExisting) + 1
+    // Write immutable rev file exclusively first so existing rev numbers can never be reused
+    await writeFile(this.revPath(rev), source, { encoding: 'utf8', flag: 'wx' })
     await atomicWriteFile(join(this.dir, 'program.py'), source)
-    await writeFile(this.revPath(rev), source, 'utf8')
     const at = new Date().toISOString()
     meta.rev = rev
     meta.head = rev
@@ -143,13 +185,15 @@ export class ProgramStore {
   }
 
   async loadProgram(): Promise<{ source: string; rev: number } | null> {
+    let source: string
     try {
-      const source = await readFile(join(this.dir, 'program.py'), 'utf8')
-      const meta = await this.readMeta()
-      return { source, rev: meta.rev }
-    } catch {
-      return null
+      source = await readFile(join(this.dir, 'program.py'), 'utf8')
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null
+      throw err
     }
+    const meta = await this.readMeta()
+    return { source, rev: meta.rev }
   }
 
   async listRevs(): Promise<number[]> {

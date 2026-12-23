@@ -718,15 +718,84 @@ export function resolveJointAxis(
   return { idx: best, sign: vec[best]! < 0 ? -1 : 1 }
 }
 
+export type StrictJointBindResult =
+  | { ok: true; node: ParsedActorNode; jointMeta: CastJoint }
+  | { ok: false; reason: 'missing' | 'ambiguous'; matches?: string[] }
+
+function isDescendantOrSelf(node: ParsedActorNode, ancestor: ParsedActorNode): boolean {
+  return node.path === ancestor.path || node.path.startsWith(`${ancestor.path}/`)
+}
+
+/**
+ * Strict actor-scoped joint resolver for `action` channels and explicit `pose.joint` lookups.
+ * Only binds to an unambiguous joint on `actorNode` or its descendants — NEVER falls back
+ * to a global joint on another actor or to the actor's root node with default Z.
+ */
+export function resolveStrictScopedJoint(
+  hierarchy: ParsedGlbHierarchy,
+  actorNode: ParsedActorNode,
+  key: string,
+): StrictJointBindResult {
+  const cleanKey = key.trim()
+  if (!cleanKey) return { ok: false, reason: 'missing' }
+
+  const candidates: Array<{ node: ParsedActorNode; jointMeta: CastJoint }> = []
+  const seenPaths = new Set<string>()
+  for (const j of hierarchy.joints) {
+    const jNode = (j.nodePath ? hierarchy.byName.get(j.nodePath) : null) ?? hierarchy.nodeByJointName.get(j.name)
+    if (!jNode || !isDescendantOrSelf(jNode, actorNode)) continue
+    const dedupKey = `${jNode.path}::${j.name}`
+    if (seenPaths.has(dedupKey)) continue
+    seenPaths.add(dedupKey)
+    candidates.push({ node: jNode, jointMeta: j })
+  }
+  if (candidates.length === 0) return { ok: false, reason: 'missing' }
+
+  const prefixed = `${actorNode.nodeName}_${cleanKey}`
+  const scopedPath = `${actorNode.path}/${cleanKey}`
+  const suffix = `_${cleanKey}`
+
+  const tiers: Array<(c: { node: ParsedActorNode; jointMeta: CastJoint }) => boolean> = [
+    (c) => c.jointMeta.name === cleanKey,
+    (c) => c.jointMeta.name === prefixed,
+    (c) =>
+      c.node.path === scopedPath ||
+      c.node.path === cleanKey ||
+      c.node.nodeName === cleanKey ||
+      c.jointMeta.node === cleanKey,
+    (c) => c.jointMeta.name.endsWith(suffix) || c.node.nodeName.endsWith(suffix),
+  ]
+
+  for (const match of tiers) {
+    const hits = candidates.filter(match)
+    if (hits.length === 1) {
+      return { ok: true, node: hits[0]!.node, jointMeta: hits[0]!.jointMeta }
+    }
+    if (hits.length > 1) {
+      return { ok: false, reason: 'ambiguous', matches: hits.map((h) => h.jointMeta.name) }
+    }
+  }
+  return { ok: false, reason: 'missing' }
+}
+
 export function resolvePoseTarget(
   hierarchy: ParsedGlbHierarchy,
   targetName: string,
   explicitJoint?: string,
 ): { node: ParsedActorNode; jointMeta: CastJoint | null } | null {
   if (explicitJoint) {
-    const jm = hierarchy.jointByName.get(explicitJoint) ?? hierarchy.joints.find((j) => j.name === explicitJoint) ?? null
-    const jNode = hierarchy.nodeByJointName.get(explicitJoint) ?? hierarchy.byName.get(targetName) ?? null
-    if (jNode) return { node: jNode, jointMeta: jm }
+    const actorNode = targetName ? hierarchy.byName.get(targetName) : undefined
+    if (actorNode) {
+      const strict = resolveStrictScopedJoint(hierarchy, actorNode, explicitJoint)
+      return strict.ok ? { node: strict.node, jointMeta: strict.jointMeta } : null
+    }
+    // No actor scope provided: allow unambiguous global joint lookup, NEVER fall back to an arbitrary actor root.
+    const byJoint = hierarchy.nodeByJointName.get(explicitJoint)
+    if (byJoint) {
+      const jm = hierarchy.jointByName.get(explicitJoint) ?? hierarchy.joints.find((j) => j.name === explicitJoint) ?? null
+      return { node: byJoint, jointMeta: jm }
+    }
+    return null
   }
   const byJoint = hierarchy.nodeByJointName.get(targetName)
   if (byJoint) {
@@ -936,6 +1005,20 @@ export function evaluateReelAt(
     return normalizeAngleDeltaDeg(targetYaw - restYaw)
   }
 
+  // Accumulate all joint angle contributions per physical joint/DOF first, then clamp ONCE to [minDeg, maxDeg]
+  const jointAccum = new Map<
+    string,
+    {
+      node: ParsedActorNode
+      jointMeta: CastJoint | null
+      axisVec: Vec3
+      deg: number
+      committedDeg: number
+      appliedOnce: boolean
+      axisRotIdx: number
+    }
+  >()
+
   const applyJointAngle = (
     node: ParsedActorNode,
     jointMeta: CastJoint | null,
@@ -944,10 +1027,6 @@ export function evaluateReelAt(
   ) => {
     const res = ensureActor(node.path)
     if (!res) return
-    let angle = rawAngleDeg
-    if (jointMeta?.range) {
-      angle = Math.max(jointMeta.range[0], Math.min(jointMeta.range[1], angle))
-    }
     const axisVec =
       resolveAxisSpecToVec(explicitAxis) ??
       resolveAxisSpecToVec(jointMeta?.axisVec) ??
@@ -955,15 +1034,55 @@ export function evaluateReelAt(
       [0, 0, 1]
     if (jointMeta) res.pose.pivotMm = [...jointMeta.positionMm]
     else res.pose.pivotMm = [...node.originMm]
-    const cardinal = cardinalFromUnitVec(axisVec)
-    if (cardinal) {
-      res.pose.rotationDeg[cardinal.idx] = nz(res.pose.rotationDeg[cardinal.idx]! + angle * cardinal.sign)
-    } else {
-      if (!res.pose.axisRotations) res.pose.axisRotations = []
-      res.pose.axisRotations.push({ axis: axisVec, deg: nz(angle) })
+    const dofKey = `${node.path}|${axisVec[0].toFixed(3)},${axisVec[1].toFixed(3)},${axisVec[2].toFixed(3)}`
+    let entry = jointAccum.get(dofKey)
+    if (!entry) {
+      entry = {
+        node,
+        jointMeta,
+        axisVec,
+        deg: 0,
+        committedDeg: 0,
+        appliedOnce: false,
+        axisRotIdx: -1,
+      }
+      jointAccum.set(dofKey, entry)
+    } else if (!entry.jointMeta && jointMeta) {
+      entry.jointMeta = jointMeta
     }
+    entry.deg = nz(entry.deg + rawAngleDeg)
     res.pose.moved = true
     res.pose.localMoved = true
+  }
+
+  const commitJointAccum = () => {
+    for (const entry of jointAccum.values()) {
+      const res = ensureActor(entry.node.path)
+      if (!res) continue
+      let clamped = entry.deg
+      if (entry.jointMeta?.range) {
+        clamped = Math.max(entry.jointMeta.range[0], Math.min(entry.jointMeta.range[1], clamped))
+      }
+      clamped = nz(clamped)
+      const delta = nz(clamped - entry.committedDeg)
+      if (entry.appliedOnce && Math.abs(delta) < 1e-9) continue
+      const cardinal = cardinalFromUnitVec(entry.axisVec)
+      if (cardinal) {
+        res.pose.rotationDeg[cardinal.idx] = nz(res.pose.rotationDeg[cardinal.idx]! + delta * cardinal.sign)
+      } else {
+        if (!res.pose.axisRotations) res.pose.axisRotations = []
+        if (entry.axisRotIdx >= 0 && entry.axisRotIdx < res.pose.axisRotations.length) {
+          res.pose.axisRotations[entry.axisRotIdx] = { axis: entry.axisVec, deg: clamped }
+        } else {
+          entry.axisRotIdx = res.pose.axisRotations.length
+          res.pose.axisRotations.push({ axis: entry.axisVec, deg: clamped })
+        }
+      }
+      entry.committedDeg = clamped
+      entry.appliedOnce = true
+      res.pose.moved = true
+      res.pose.localMoved = true
+    }
   }
 
   // Pass 1: primary motion verbs (spin, bob, orbit, move, pose, pose_frame, couple/couple_orbit, swap, light_cue)
@@ -1462,7 +1581,11 @@ export function evaluateReelAt(
     // ---- action (sealed wk.action.v1 motion clip replay)
     if (cue.verb === 'action') {
       const clipSlug = typeof cue.clip === 'string' ? cue.clip.trim() : ''
-      const clip = clipSlug ? opts?.actionClips?.[clipSlug] : undefined
+      const pinKey = clipSlug && typeof cue.clipSha256 === 'string' && cue.clipSha256.trim() ? `${clipSlug}@${cue.clipSha256.trim()}` : ''
+      const clip =
+        opts?.actionClips?.[`__cue__:${cue.id}`] ??
+        (pinKey ? opts?.actionClips?.[pinKey] : undefined) ??
+        (clipSlug ? opts?.actionClips?.[clipSlug] : undefined)
       if (!clip || !clip.channels) continue
       const hasWindow = Array.isArray(cue.t) || Array.isArray(cue.beats)
       if (hasWindow && tS < t0) continue
@@ -1483,13 +1606,15 @@ export function evaluateReelAt(
       if (Math.abs(mult) < 1e-6) continue
 
       const targetActor = cue.target ?? cue.actor ?? ''
+      const actorNode = targetActor ? (hierarchy.byName.get(targetActor) ?? null) : null
+      if (!actorNode) continue
       for (const [chName, keys] of Object.entries(clip.channels)) {
         if (!Array.isArray(keys) || keys.length === 0) continue
         const mapped = cue.jointMap?.[chName] ?? chName
-        const resolvedJoint = resolvePoseTarget(hierarchy, targetActor, mapped)
-        if (!resolvedJoint) continue
+        const bound = resolveStrictScopedJoint(hierarchy, actorNode, mapped)
+        if (!bound.ok) continue
         const angle = evalPoseKeys(keys, localT, 'linear', 'linear') * mult
-        applyJointAngle(resolvedJoint.node, resolvedJoint.jointMeta, angle)
+        applyJointAngle(bound.node, bound.jointMeta, angle)
       }
       continue
     }
@@ -1633,7 +1758,11 @@ export function evaluateReelAt(
         const refAnchor = resolveAnchor(node, cue.anchor ?? 'bottom')
         pose.pivotMm = [...refAnchor]
         pose.offsetMm = sub3(wp.pos, refAnchor)
-        if (wp.rzDeg !== null) {
+        if (cue.autoYaw && wp.tangentXY) {
+          const headingDeg = (Math.atan2(wp.tangentXY[1], wp.tangentXY[0]) * 180) / Math.PI
+          const restOffset = forwardAxisToYawDeg(cue.forwardAxis ?? '+Y')
+          pose.rotationDeg[2] = nz(normalizeAngleDeltaDeg(headingDeg - restOffset))
+        } else if (wp.rzDeg !== null) {
           pose.rotationDeg[2] = wp.rzDeg
         } else if (cue.faceMotion && wp.tangentXY) {
           const headingDeg = (Math.atan2(wp.tangentXY[1], wp.tangentXY[0]) * 180) / Math.PI
@@ -1675,7 +1804,11 @@ export function evaluateReelAt(
         pose.hasVerticalLift = true
       }
       pose.offsetMm = add3(pose.offsetMm, [delta[0] * eu, delta[1] * eu, delta[2] * eu + arcZ])
-      if (cue.faceMotion && (Math.abs(delta[0]) > 1e-3 || Math.abs(delta[1]) > 1e-3)) {
+      if (cue.autoYaw && (Math.abs(delta[0]) > 1e-3 || Math.abs(delta[1]) > 1e-3)) {
+        const headingDeg = (Math.atan2(delta[1], delta[0]) * 180) / Math.PI
+        const restOffset = forwardAxisToYawDeg(cue.forwardAxis ?? '+Y')
+        pose.rotationDeg[2] = nz(normalizeAngleDeltaDeg(headingDeg - restOffset))
+      } else if (cue.faceMotion && (Math.abs(delta[0]) > 1e-3 || Math.abs(delta[1]) > 1e-3)) {
         const headingDeg = (Math.atan2(delta[1], delta[0]) * 180) / Math.PI
         const restOffset = cue.forwardAxis ? forwardAxisToYawDeg(cue.forwardAxis) : 0
         pose.rotationDeg[2] = nz(restOffset ? normalizeAngleDeltaDeg(headingDeg - restOffset) : headingDeg)
@@ -1735,6 +1868,9 @@ export function evaluateReelAt(
       applyJointAngle(resolved.node, resolved.jointMeta, angle)
     }
   }
+
+  // Commit accumulated joint angles before rigid attach & kinematic assists (single clamp per physical DOF)
+  commitJointAccum()
 
   // Pass 2: rigid attach cues (inherit parent translation AND rotation around parent pivot)
   for (const cue of activeCues) {
@@ -1878,6 +2014,9 @@ export function evaluateReelAt(
     return best
   }
 
+  // Commit accumulated joint angle totals (single clamp per physical DOF) before kinematic assists
+  commitJointAccum()
+
   // Optional pelvisIsolate & flatFeet kinematic assists (stops "hanging on a hook" pendulum legs)
   for (const rootPath of pelvisIsolateActors) {
     const rootActor = hierarchy.byName.get(rootPath)
@@ -1931,6 +2070,9 @@ export function evaluateReelAt(
       }
     }
   }
+
+  // Re-commit after pelvisIsolate / flatFeet so combined totals are clamped once per joint
+  commitJointAccum()
 
   for (const top of hierarchy.topActors) {
     propagateSubtree(top, matIdentity(), false, true)
@@ -2150,7 +2292,36 @@ export function evaluateReelAt(
     }
   }
 
-  // Pass 4: look_at cues (orient toward evaluated FK worldCenterMm of aimAt)
+  // Pass 4: look_at cues — resolve aims against the frozen first pass, convert into the parent's
+  // orthonormalized frame, update local rotations, and re-run top-down FK + bottom-up bbox propagation.
+  const worldDirToParentLocal = (parentMat: Mat4, dir: Vec3): Vec3 => {
+    const s0 = Math.hypot(parentMat[0]!, parentMat[1]!, parentMat[2]!) || 1
+    const s1 = Math.hypot(parentMat[4]!, parentMat[5]!, parentMat[6]!) || 1
+    const s2 = Math.hypot(parentMat[8]!, parentMat[9]!, parentMat[10]!) || 1
+    const u0x = parentMat[0]! / s0
+    const u0y = parentMat[1]! / s0
+    const u0z = parentMat[2]! / s0
+    const u1x = parentMat[4]! / s1
+    const u1y = parentMat[5]! / s1
+    const u1z = parentMat[6]! / s1
+    const u2x = parentMat[8]! / s2
+    const u2y = parentMat[9]! / s2
+    const u2z = parentMat[10]! / s2
+    return [
+      nz(u0x * dir[0] + u0y * dir[1] + u0z * dir[2]),
+      nz(u1x * dir[0] + u1y * dir[1] + u1z * dir[2]),
+      nz(u2x * dir[0] + u2y * dir[1] + u2z * dir[2]),
+    ]
+  }
+
+  const pendingLookAts: Array<{
+    node: ParsedActorNode
+    pose: ActorPose
+    localDir: Vec3
+    pivot?: ReelCue['pivot']
+    forwardAxis?: ForwardAxis
+  }> = []
+
   for (const cue of activeCues) {
     if (cue.verb !== 'look_at' || cue.aimAt === undefined) continue
     const [t0, t1] = resolveCueWindow(cue, spec)
@@ -2168,13 +2339,40 @@ export function evaluateReelAt(
       }
     }
     if (!aimPoint) continue
-    const dir = sub3(aimPoint, res.pose.worldCenterMm)
-    const horiz = Math.hypot(dir[0], dir[1])
-    if (horiz > 1e-3 || Math.abs(dir[2]) > 1e-3) {
-      res.pose.rotationDeg[2] = nz((Math.atan2(dir[1], dir[0]) * 180) / Math.PI)
-      res.pose.rotationDeg[0] = nz((Math.atan2(dir[2], Math.max(1e-3, horiz)) * 180) / Math.PI)
-      res.pose.moved = true
-      res.pose.localMoved = true
+    const worldDir = sub3(aimPoint, res.pose.worldCenterMm)
+    const parentPose = res.node.parentPath ? actors.get(res.node.parentPath) : undefined
+    const localDir = parentPose ? worldDirToParentLocal(parentPose.worldMatrix, worldDir) : worldDir
+    pendingLookAts.push({
+      node: res.node,
+      pose: res.pose,
+      localDir,
+      pivot: cue.pivot,
+      forwardAxis: cue.forwardAxis,
+    })
+  }
+
+  if (pendingLookAts.length > 0) {
+    const affectedRoots = new Set<string>()
+    for (const la of pendingLookAts) {
+      const horiz = Math.hypot(la.localDir[0], la.localDir[1])
+      if (horiz > 1e-3 || Math.abs(la.localDir[2]) > 1e-3) {
+        if (la.pivot !== undefined) {
+          la.pose.pivotMm = resolvePivot(la.node, la.pivot)
+        }
+        const rawYawDeg = (Math.atan2(la.localDir[1], la.localDir[0]) * 180) / Math.PI
+        const yawOffset = la.forwardAxis ? forwardAxisToYawDeg(la.forwardAxis) : 0
+        la.pose.rotationDeg[2] = nz(yawOffset ? normalizeAngleDeltaDeg(rawYawDeg - yawOffset) : rawYawDeg)
+        la.pose.rotationDeg[0] = nz((Math.atan2(la.localDir[2], Math.max(1e-3, horiz)) * 180) / Math.PI)
+        la.pose.moved = true
+        la.pose.localMoved = true
+        affectedRoots.add(la.node.rootPath)
+      }
+    }
+    for (const rootPath of affectedRoots) {
+      const rootActor = hierarchy.byName.get(rootPath)
+      if (!rootActor) continue
+      ensureSubtree(rootActor)
+      propagateSubtree(rootActor, matIdentity(), false, true)
     }
   }
 

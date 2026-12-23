@@ -979,11 +979,12 @@ function mountStandalonePlayer(): void {
       const bgKey = JSON.stringify(effBg)
       stage.setBackground(effBg, { imageUrl: bgImgUrl })
       paintBgControls(effBg)
-      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ''}:${r.bpm ?? ''}:${r.jitterMm ?? ''}:${r.jitterDeg ?? ''}:${bgKey}`
+      const clipsKey = payload.actionClips ? Object.keys(payload.actionClips).sort().join(',') : ''
+      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ''}:${r.bpm ?? ''}:${r.jitterMm ?? ''}:${r.jitterDeg ?? ''}:${bgKey}:${clipsKey}`
       if (reelKey !== loadedReelKey) {
         durationS = r.durationS
         scrubEl.max = String(durationS)
-        stage.setReel(r, payload.sceneBackground, { backgroundImageUrl: bgImgUrl })
+        stage.setReel(r, payload.sceneBackground, { backgroundImageUrl: bgImgUrl, actionClips: payload.actionClips })
         if (viewKind === 'sprue') {
           stage.setPlaying(false)
           stage.seek(0)

@@ -71,12 +71,44 @@ function getOptionalCtxService(ctx: any, key: string): any {
   }
 }
 
+function attachSessionTurnTracker(ctx: any, sessionTurns: Map<string, number>): void {
+  if (typeof ctx?.on !== 'function') return
+  try {
+    const dispose = ctx.on(
+      'session/event',
+      (arg1: unknown, arg2?: unknown) => {
+        try {
+          const hasTwo = arg2 !== undefined && arg2 !== null && typeof arg2 === 'object'
+          const meta = (hasTwo ? arg1 : null) as { id?: string; sessionId?: string } | null
+          const ev = (hasTwo ? arg2 : arg1) as { type?: string; sessionId?: string; data?: { sessionId?: string } } | null
+          if (!ev || ev.type !== 'user/message') return
+          const sid = meta?.id ?? meta?.sessionId ?? ev.sessionId ?? ev.data?.sessionId ?? 'default'
+          sessionTurns.set(sid, (sessionTurns.get(sid) ?? 0) + 1)
+          if (sessionTurns.size > 128) {
+            const first = sessionTurns.keys().next().value
+            if (first) sessionTurns.delete(first)
+          }
+        } catch {
+          /* non-fatal observer */
+        }
+      },
+      { global: true },
+    )
+    if (typeof dispose === 'function' && typeof ctx?.effect === 'function') {
+      ctx.effect(() => dispose)
+    }
+  } catch {
+    /* ignore in mock contexts */
+  }
+}
+
 async function resolveNativeVisionGate(
   ctx: any,
   exec: any,
   allowedProviders: readonly string[],
   turnCounts: Map<string, number>,
   maxPerTurn: number,
+  sessionTurns?: Map<string, number>,
 ): Promise<VisionGateResult> {
   const attachments = getOptionalCtxService(ctx, 'attachments')
   if (!attachments || typeof attachments.saveImage !== 'function') {
@@ -106,7 +138,12 @@ async function resolveNativeVisionGate(
     }
   }
   const sessionId = exec?.agent?.session?.id ?? 'default'
-  const turnNum = exec?.agent?.session?.turn ?? exec?.turn ?? 0
+  const turnNum =
+    exec?.turnIndex ??
+    exec?.agent?.session?.turn ??
+    exec?.turn ??
+    sessionTurns?.get(sessionId) ??
+    0
   const turnKey = `${sessionId}:t${turnNum}`
   const used = turnCounts.get(turnKey) ?? 0
   if (used >= maxPerTurn) {
@@ -247,6 +284,8 @@ function buildToolDefs(
     }
   }
   const visualTurnCounts = new Map<string, number>()
+  const sessionTurns = new Map<string, number>()
+  attachSessionTurnTracker(ctx, sessionTurns)
 
   return [
     {
@@ -531,6 +570,23 @@ function buildToolDefs(
       },
       execute: (args: Json, exec?: any) =>
         wrap(async () => {
+          const wantPilot = args.pilot === true
+          const preGate = await resolveNativeVisionGate(
+            ctx,
+            exec,
+            visionProviders,
+            visualTurnCounts,
+            maxVisualPerTurn,
+            sessionTurns,
+          )
+          if (!wantPilot && (!preGate.allowed || !preGate.attachments)) {
+            return {
+              ok: true,
+              skipped: true,
+              visualAttached: false,
+              visionBlockedReason: preGate.reason ?? 'native vision unavailable',
+            }
+          }
           const report = await service.preview({
             scene: strOpt(args.scene),
             reel: strOpt(args.reel),
@@ -553,7 +609,7 @@ function buildToolDefs(
           if (!report.ok || report.skipped || !imageDataUrl) {
             return { ...clean, visualAttached: false }
           }
-          const gate = await resolveNativeVisionGate(ctx, exec, visionProviders, visualTurnCounts, maxVisualPerTurn)
+          const gate = preGate
           if (!gate.allowed || !gate.attachments) {
             return {
               ...clean,
@@ -1135,26 +1191,51 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
           },
         },
         {
+          path: '/api/reel/exports',
+          handler: async (req, res) => {
+            try {
+              const q = queryParams(req)
+              const out = await service.listExports(q.get('scene') ?? undefined)
+              sendJson(res, 200, out)
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
           path: '/api/reel/export/download',
           handler: async (req, res) => {
             try {
               const q = queryParams(req)
               const id = q.get('id')?.trim()
-              if (!id) return sendJson(res, 400, { ok: false, error: 'missing export job id' })
-              const file = await service.readExportFile(id)
+              const filenameParam = q.get('file')?.trim()
+              let file: { filename: string; bytes: Uint8Array } | null = null
+              if (id) {
+                file = await service.readExportFile(id)
+              } else if (filenameParam) {
+                file = await service.readExportFileByName(q.get('scene') ?? undefined, filenameParam)
+              } else {
+                return sendJson(res, 400, { ok: false, error: 'missing export job id or file parameter' })
+              }
               if (!file) return sendJson(res, 404, { ok: false, error: 'export MP4 not found or not finished yet' })
               const total = file.bytes.byteLength
               const inline = q.get('inline') === '1'
               const disp = inline ? 'inline' : `attachment; filename="${file.filename.replace(/"/g, '')}"`
               res.setHeader('cache-control', 'no-store')
-              res.setHeader('content-type', 'video/mp4')
+              res.setHeader('content-type', file.filename.endsWith('.webm') ? 'video/webm' : 'video/mp4')
               res.setHeader('accept-ranges', 'bytes')
               res.setHeader('content-disposition', disp)
               const rangeHdr = typeof req.headers?.range === 'string' ? req.headers.range : ''
               const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHdr.trim())
               if (m) {
-                const start = m[1] ? Math.min(total - 1, Math.max(0, Number(m[1]))) : Math.max(0, total - Number(m[2] || 0))
-                const end = m[2] && m[1] ? Math.min(total - 1, Math.max(start, Number(m[2]))) : total - 1
+                const start = m[1] ? Number(m[1]) : Math.max(0, total - Number(m[2] || 0))
+                const end = m[2] && m[1] ? Math.min(total - 1, Number(m[2])) : total - 1
+                if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || end < start) {
+                  res.statusCode = 416
+                  res.setHeader('content-range', `bytes */${total}`)
+                  res.end()
+                  return
+                }
                 const slice = file.bytes.subarray(start, end + 1)
                 res.statusCode = 206
                 res.setHeader('content-range', `bytes ${start}-${end}/${total}`)

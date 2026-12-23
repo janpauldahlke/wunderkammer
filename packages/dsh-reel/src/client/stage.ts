@@ -17,7 +17,7 @@ import { REEL_BACKGROUND_PRESETS, resolveBackgroundSpec } from '../core/backgrou
 import { parseGlbHierarchy, type ParsedGlbHierarchy } from '../core/cast.ts'
 import { evaluateCameraAt } from '../core/camera.ts'
 import { evaluateReelAt, quantizeReelTime, sand3dToGltfVec3 } from '../core/kinematics.ts'
-import type { CameraMode, ReelBackgroundSpec, ReelSpec } from '../shared/types.ts'
+import type { ActionClipData, CameraMode, ReelBackgroundSpec, ReelSpec } from '../shared/types.ts'
 
 const STAGE_BG = 0x14171c
 const GRID_MINOR = 0x262c38
@@ -782,12 +782,19 @@ export class ReelStage {
     this.ensureLoop()
   }
 
-  setReel(spec: ReelSpec, sceneBackground?: ReelBackgroundSpec | null, opts?: { backgroundImageUrl?: string }): void {
+  private actionClips: Record<string, ActionClipData> = {}
+
+  setReel(
+    spec: ReelSpec,
+    sceneBackground?: ReelBackgroundSpec | null,
+    opts?: { backgroundImageUrl?: string; actionClips?: Record<string, ActionClipData> },
+  ): void {
     const prev = this.spec
     if (!prev || prev.name !== spec.name || (prev.stepFps ?? null) !== (spec.stepFps ?? null)) {
       this.stepFpsOverride = undefined
     }
     this.spec = spec
+    this.actionClips = opts?.actionClips ?? {}
     this.loop = spec.loop
     if (spec.background !== undefined || sceneBackground !== undefined) {
       this.setBackground(resolveBackgroundSpec(spec.background, sceneBackground), {
@@ -853,7 +860,7 @@ export class ReelStage {
     }
     const sampleCount = times.length
 
-    const sampledFrames = times.map((t) => evaluateReelAt(spec, this.hierarchy!, t))
+    const sampledFrames = times.map((t) => evaluateReelAt(spec, this.hierarchy!, t, { actionClips: this.actionClips }))
     const animatedPaths = new Set<string>()
     const pivotByPathMm = new Map<string, [number, number, number]>()
     for (const frame of sampledFrames) {
@@ -955,7 +962,7 @@ export class ReelStage {
     const spec = this.effectiveSpec()
     if (!spec || !this.hierarchy) return
     const tS = quantizeReelTime(spec, rawTS).tS
-    const frame = evaluateReelAt(spec, this.hierarchy, tS)
+    const frame = evaluateReelAt(spec, this.hierarchy, tS, { actionClips: this.actionClips })
 
     // Apply `swap` replacement-animation visibility toggles
     for (const obj of this.hiddenNodes) {

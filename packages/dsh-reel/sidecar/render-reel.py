@@ -674,20 +674,18 @@ def main(argv):
         elif len(rendered_paths) == 1:
             sheet_path = rendered_paths[0]
 
-    print(
-        json.dumps(
-            {
-                "ok": True,
-                "frames": rendered_paths,
-                "contactSheet": sheet_path,
-                "size": tile_size,
-                "width": res_x,
-                "height": res_y,
-                "meshes": len(mesh_objs),
-                "renderer": renderer_name,
-            }
-        )
-    )
+    receipt = {
+        "ok": True,
+        "frames": rendered_paths if len(rendered_paths) <= 32 else [],
+        "frameCount": len(rendered_paths),
+        "contactSheet": sheet_path,
+        "size": tile_size,
+        "width": res_x,
+        "height": res_y,
+        "meshes": len(mesh_objs),
+        "renderer": renderer_name,
+    }
+    print(json.dumps(receipt), flush=True)
     return 0
 
 

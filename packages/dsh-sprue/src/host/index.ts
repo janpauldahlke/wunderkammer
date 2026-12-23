@@ -57,12 +57,44 @@ function getOptionalCtxService(ctx: any, key: string): any {
   }
 }
 
+function attachSessionTurnTracker(ctx: any, sessionTurns: Map<string, number>): void {
+  if (typeof ctx?.on !== 'function') return
+  try {
+    const dispose = ctx.on(
+      'session/event',
+      (arg1: unknown, arg2?: unknown) => {
+        try {
+          const hasTwo = arg2 !== undefined && arg2 !== null && typeof arg2 === 'object'
+          const meta = (hasTwo ? arg1 : null) as { id?: string; sessionId?: string } | null
+          const ev = (hasTwo ? arg2 : arg1) as { type?: string; sessionId?: string; data?: { sessionId?: string } } | null
+          if (!ev || ev.type !== 'user/message') return
+          const sid = meta?.id ?? meta?.sessionId ?? ev.sessionId ?? ev.data?.sessionId ?? 'default'
+          sessionTurns.set(sid, (sessionTurns.get(sid) ?? 0) + 1)
+          if (sessionTurns.size > 128) {
+            const first = sessionTurns.keys().next().value
+            if (first) sessionTurns.delete(first)
+          }
+        } catch {
+          /* non-fatal observer */
+        }
+      },
+      { global: true },
+    )
+    if (typeof dispose === 'function' && typeof ctx?.effect === 'function') {
+      ctx.effect(() => dispose)
+    }
+  } catch {
+    /* ignore in mock contexts */
+  }
+}
+
 async function resolveNativeVisionGate(
   ctx: any,
   exec: any,
   allowedProviders: readonly string[],
   turnCounts: Map<string, number>,
   maxPerTurn: number,
+  sessionTurns?: Map<string, number>,
 ): Promise<{ allowed: boolean; reason?: string; attachments?: any; turnKey?: string }> {
   const attachments = getOptionalCtxService(ctx, 'attachments')
   if (!attachments || typeof attachments.saveImage !== 'function') {
@@ -89,7 +121,12 @@ async function resolveNativeVisionGate(
     }
   }
   const sessionId = exec?.agent?.session?.id ?? 'default'
-  const turnNum = exec?.agent?.session?.turn ?? exec?.turn ?? 0
+  const turnNum =
+    exec?.turnIndex ??
+    exec?.agent?.session?.turn ??
+    exec?.turn ??
+    sessionTurns?.get(sessionId) ??
+    0
   const turnKey = `${sessionId}:t${turnNum}`
   const used = turnCounts.get(turnKey) ?? 0
   if (used >= maxPerTurn) {
@@ -228,6 +265,8 @@ function buildToolDefs(
     }
   }
   const visualTurnCounts = new Map<string, number>()
+  const sessionTurns = new Map<string, number>()
+  attachSessionTurnTracker(ctx, sessionTurns)
 
   return [
     // ── Catalog 1: [sprue · draft] — Draft & Edit (single-model program lifecycle) ──
@@ -610,6 +649,22 @@ function buildToolDefs(
       output: { schema: { type: 'object' }, render: renderPreviewOutput },
       execute: (args, exec) =>
         guard('sprue_preview', async () => {
+          const gate = await resolveNativeVisionGate(
+            ctx,
+            exec,
+            visionProviders,
+            visualTurnCounts,
+            maxVisualPerTurn,
+            sessionTurns,
+          )
+          if (!gate.allowed || !gate.attachments) {
+            return {
+              ok: true,
+              skipped: true,
+              visualAttached: false,
+              visionBlockedReason: gate.reason ?? 'native vision unavailable',
+            }
+          }
           const report = await service.preview({
             source:
               args.source === 'browser' || args.source === 'blender' || args.source === 'auto'
@@ -621,14 +676,6 @@ function buildToolDefs(
           const { imageDataUrl, ...clean } = report
           if (!report.ok || report.skipped || typeof imageDataUrl !== 'string' || !imageDataUrl) {
             return { ...clean, visualAttached: false }
-          }
-          const gate = await resolveNativeVisionGate(ctx, exec, visionProviders, visualTurnCounts, maxVisualPerTurn)
-          if (!gate.allowed || !gate.attachments) {
-            return {
-              ...clean,
-              visualAttached: false,
-              visionBlockedReason: gate.reason ?? 'native vision unavailable',
-            }
           }
           const parsed = parseDataUrl(imageDataUrl)
           if (!parsed) {

@@ -71,8 +71,25 @@ const STANDARD_IMPORTS = new Set([
   'import random',
 ])
 
+/**
+ * Injective slug -> Python identifier prefix mapping (A1).
+ * Pure `[A-Za-z0-9_]+` slugs keep `kb_<slug>` for backwards compatibility;
+ * any slug containing `-` or other characters uses the disjoint `kbx_` prefix
+ * with prefix-free escaping (`_` -> `_u`, `-` -> `_d`, other -> `_x<hex>_`)
+ * so distinct slugs such as `a-b`, `a_b`, and `a_db` can NEVER collide.
+ */
 function sanitizePrefix(slug: string): string {
-  return `kb_${slug.replace(/[^A-Za-z0-9_]/g, '_')}`
+  if (/^[A-Za-z0-9_]+$/.test(slug)) {
+    return `kb_${slug}`
+  }
+  let escaped = ''
+  for (const ch of slug) {
+    if (ch === '_') escaped += '_u'
+    else if (ch === '-') escaped += '_d'
+    else if (/[A-Za-z0-9]/.test(ch)) escaped += ch
+    else escaped += `_x${ch.codePointAt(0)!.toString(16)}_`
+  }
+  return `kbx_${escaped}`
 }
 
 /**
@@ -213,9 +230,17 @@ export function composeSceneProgram(input: ComposeSceneInput): {
   }
 
   const assetMap = new Map<string, { entryFn: string; body: string }>()
+  const seenPrefixes = new Map<string, string>()
   const extraImports: string[] = []
   for (const a of input.assets) {
     const ns = namespaceAssetSource(a.slug, a.source)
+    const prevSlug = seenPrefixes.get(ns.prefix)
+    if (prevSlug !== undefined && prevSlug !== a.slug) {
+      throw new Error(
+        `plinth: identifier prefix collision "${ns.prefix}" between distinct slugs "${prevSlug}" and "${a.slug}"`,
+      )
+    }
+    seenPrefixes.set(ns.prefix, a.slug)
     for (const imp of ns.imports) {
       if (!extraImports.includes(imp)) extraImports.push(imp)
     }

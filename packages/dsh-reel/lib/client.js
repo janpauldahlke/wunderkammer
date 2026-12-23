@@ -1573,11 +1573,56 @@ function cardinalFromUnitVec(v) {
   if (az >= 0.9995 && ax < 0.01 && ay < 0.01) return { idx: 2, sign: v[2] < 0 ? -1 : 1 };
   return null;
 }
+function isDescendantOrSelf(node, ancestor) {
+  return node.path === ancestor.path || node.path.startsWith(`${ancestor.path}/`);
+}
+function resolveStrictScopedJoint(hierarchy, actorNode, key) {
+  const cleanKey = key.trim();
+  if (!cleanKey) return { ok: false, reason: "missing" };
+  const candidates = [];
+  const seenPaths = /* @__PURE__ */ new Set();
+  for (const j of hierarchy.joints) {
+    const jNode = (j.nodePath ? hierarchy.byName.get(j.nodePath) : null) ?? hierarchy.nodeByJointName.get(j.name);
+    if (!jNode || !isDescendantOrSelf(jNode, actorNode)) continue;
+    const dedupKey = `${jNode.path}::${j.name}`;
+    if (seenPaths.has(dedupKey)) continue;
+    seenPaths.add(dedupKey);
+    candidates.push({ node: jNode, jointMeta: j });
+  }
+  if (candidates.length === 0) return { ok: false, reason: "missing" };
+  const prefixed = `${actorNode.nodeName}_${cleanKey}`;
+  const scopedPath = `${actorNode.path}/${cleanKey}`;
+  const suffix = `_${cleanKey}`;
+  const tiers = [
+    (c) => c.jointMeta.name === cleanKey,
+    (c) => c.jointMeta.name === prefixed,
+    (c) => c.node.path === scopedPath || c.node.path === cleanKey || c.node.nodeName === cleanKey || c.jointMeta.node === cleanKey,
+    (c) => c.jointMeta.name.endsWith(suffix) || c.node.nodeName.endsWith(suffix)
+  ];
+  for (const match of tiers) {
+    const hits = candidates.filter(match);
+    if (hits.length === 1) {
+      return { ok: true, node: hits[0].node, jointMeta: hits[0].jointMeta };
+    }
+    if (hits.length > 1) {
+      return { ok: false, reason: "ambiguous", matches: hits.map((h) => h.jointMeta.name) };
+    }
+  }
+  return { ok: false, reason: "missing" };
+}
 function resolvePoseTarget(hierarchy, targetName, explicitJoint) {
   if (explicitJoint) {
-    const jm2 = hierarchy.jointByName.get(explicitJoint) ?? hierarchy.joints.find((j) => j.name === explicitJoint) ?? null;
-    const jNode = hierarchy.nodeByJointName.get(explicitJoint) ?? hierarchy.byName.get(targetName) ?? null;
-    if (jNode) return { node: jNode, jointMeta: jm2 };
+    const actorNode = targetName ? hierarchy.byName.get(targetName) : void 0;
+    if (actorNode) {
+      const strict = resolveStrictScopedJoint(hierarchy, actorNode, explicitJoint);
+      return strict.ok ? { node: strict.node, jointMeta: strict.jointMeta } : null;
+    }
+    const byJoint2 = hierarchy.nodeByJointName.get(explicitJoint);
+    if (byJoint2) {
+      const jm2 = hierarchy.jointByName.get(explicitJoint) ?? hierarchy.joints.find((j) => j.name === explicitJoint) ?? null;
+      return { node: byJoint2, jointMeta: jm2 };
+    }
+    return null;
   }
   const byJoint = hierarchy.nodeByJointName.get(targetName);
   if (byJoint) {
@@ -1732,25 +1777,61 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
     const targetYaw = Math.atan2(dy, dx) * 180 / Math.PI;
     return normalizeAngleDeltaDeg(targetYaw - restYaw);
   };
+  const jointAccum = /* @__PURE__ */ new Map();
   const applyJointAngle = (node, jointMeta, rawAngleDeg, explicitAxis) => {
     const res = ensureActor(node.path);
     if (!res) return;
-    let angle = rawAngleDeg;
-    if (jointMeta?.range) {
-      angle = Math.max(jointMeta.range[0], Math.min(jointMeta.range[1], angle));
-    }
     const axisVec = resolveAxisSpecToVec(explicitAxis) ?? resolveAxisSpecToVec(jointMeta?.axisVec) ?? resolveAxisSpecToVec(jointMeta?.axis) ?? [0, 0, 1];
     if (jointMeta) res.pose.pivotMm = [...jointMeta.positionMm];
     else res.pose.pivotMm = [...node.originMm];
-    const cardinal = cardinalFromUnitVec(axisVec);
-    if (cardinal) {
-      res.pose.rotationDeg[cardinal.idx] = nz(res.pose.rotationDeg[cardinal.idx] + angle * cardinal.sign);
-    } else {
-      if (!res.pose.axisRotations) res.pose.axisRotations = [];
-      res.pose.axisRotations.push({ axis: axisVec, deg: nz(angle) });
+    const dofKey = `${node.path}|${axisVec[0].toFixed(3)},${axisVec[1].toFixed(3)},${axisVec[2].toFixed(3)}`;
+    let entry = jointAccum.get(dofKey);
+    if (!entry) {
+      entry = {
+        node,
+        jointMeta,
+        axisVec,
+        deg: 0,
+        committedDeg: 0,
+        appliedOnce: false,
+        axisRotIdx: -1
+      };
+      jointAccum.set(dofKey, entry);
+    } else if (!entry.jointMeta && jointMeta) {
+      entry.jointMeta = jointMeta;
     }
+    entry.deg = nz(entry.deg + rawAngleDeg);
     res.pose.moved = true;
     res.pose.localMoved = true;
+  };
+  const commitJointAccum = () => {
+    for (const entry of jointAccum.values()) {
+      const res = ensureActor(entry.node.path);
+      if (!res) continue;
+      let clamped = entry.deg;
+      if (entry.jointMeta?.range) {
+        clamped = Math.max(entry.jointMeta.range[0], Math.min(entry.jointMeta.range[1], clamped));
+      }
+      clamped = nz(clamped);
+      const delta = nz(clamped - entry.committedDeg);
+      if (entry.appliedOnce && Math.abs(delta) < 1e-9) continue;
+      const cardinal = cardinalFromUnitVec(entry.axisVec);
+      if (cardinal) {
+        res.pose.rotationDeg[cardinal.idx] = nz(res.pose.rotationDeg[cardinal.idx] + delta * cardinal.sign);
+      } else {
+        if (!res.pose.axisRotations) res.pose.axisRotations = [];
+        if (entry.axisRotIdx >= 0 && entry.axisRotIdx < res.pose.axisRotations.length) {
+          res.pose.axisRotations[entry.axisRotIdx] = { axis: entry.axisVec, deg: clamped };
+        } else {
+          entry.axisRotIdx = res.pose.axisRotations.length;
+          res.pose.axisRotations.push({ axis: entry.axisVec, deg: clamped });
+        }
+      }
+      entry.committedDeg = clamped;
+      entry.appliedOnce = true;
+      res.pose.moved = true;
+      res.pose.localMoved = true;
+    }
   };
   for (const cue of activeCues) {
     const [t0, t1] = resolveCueWindow(cue, spec);
@@ -2165,7 +2246,8 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
     }
     if (cue.verb === "action") {
       const clipSlug = typeof cue.clip === "string" ? cue.clip.trim() : "";
-      const clip = clipSlug ? opts?.actionClips?.[clipSlug] : void 0;
+      const pinKey = clipSlug && typeof cue.clipSha256 === "string" && cue.clipSha256.trim() ? `${clipSlug}@${cue.clipSha256.trim()}` : "";
+      const clip = opts?.actionClips?.[`__cue__:${cue.id}`] ?? (pinKey ? opts?.actionClips?.[pinKey] : void 0) ?? (clipSlug ? opts?.actionClips?.[clipSlug] : void 0);
       if (!clip || !clip.channels) continue;
       const hasWindow = Array.isArray(cue.t) || Array.isArray(cue.beats);
       if (hasWindow && tS < t0) continue;
@@ -2183,13 +2265,15 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
       const mult = gain * env;
       if (Math.abs(mult) < 1e-6) continue;
       const targetActor = cue.target ?? cue.actor ?? "";
+      const actorNode = targetActor ? hierarchy.byName.get(targetActor) ?? null : null;
+      if (!actorNode) continue;
       for (const [chName, keys] of Object.entries(clip.channels)) {
         if (!Array.isArray(keys) || keys.length === 0) continue;
         const mapped = cue.jointMap?.[chName] ?? chName;
-        const resolvedJoint = resolvePoseTarget(hierarchy, targetActor, mapped);
-        if (!resolvedJoint) continue;
+        const bound = resolveStrictScopedJoint(hierarchy, actorNode, mapped);
+        if (!bound.ok) continue;
         const angle = evalPoseKeys(keys, localT, "linear", "linear") * mult;
-        applyJointAngle(resolvedJoint.node, resolvedJoint.jointMeta, angle);
+        applyJointAngle(bound.node, bound.jointMeta, angle);
       }
       continue;
     }
@@ -2316,7 +2400,11 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
         const refAnchor = resolveAnchor(node, cue.anchor ?? "bottom");
         pose.pivotMm = [...refAnchor];
         pose.offsetMm = sub3(wp.pos, refAnchor);
-        if (wp.rzDeg !== null) {
+        if (cue.autoYaw && wp.tangentXY) {
+          const headingDeg = Math.atan2(wp.tangentXY[1], wp.tangentXY[0]) * 180 / Math.PI;
+          const restOffset = forwardAxisToYawDeg(cue.forwardAxis ?? "+Y");
+          pose.rotationDeg[2] = nz(normalizeAngleDeltaDeg(headingDeg - restOffset));
+        } else if (wp.rzDeg !== null) {
           pose.rotationDeg[2] = wp.rzDeg;
         } else if (cue.faceMotion && wp.tangentXY) {
           const headingDeg = Math.atan2(wp.tangentXY[1], wp.tangentXY[0]) * 180 / Math.PI;
@@ -2357,7 +2445,11 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
         pose.hasVerticalLift = true;
       }
       pose.offsetMm = add3(pose.offsetMm, [delta[0] * eu, delta[1] * eu, delta[2] * eu + arcZ]);
-      if (cue.faceMotion && (Math.abs(delta[0]) > 1e-3 || Math.abs(delta[1]) > 1e-3)) {
+      if (cue.autoYaw && (Math.abs(delta[0]) > 1e-3 || Math.abs(delta[1]) > 1e-3)) {
+        const headingDeg = Math.atan2(delta[1], delta[0]) * 180 / Math.PI;
+        const restOffset = forwardAxisToYawDeg(cue.forwardAxis ?? "+Y");
+        pose.rotationDeg[2] = nz(normalizeAngleDeltaDeg(headingDeg - restOffset));
+      } else if (cue.faceMotion && (Math.abs(delta[0]) > 1e-3 || Math.abs(delta[1]) > 1e-3)) {
         const headingDeg = Math.atan2(delta[1], delta[0]) * 180 / Math.PI;
         const restOffset = cue.forwardAxis ? forwardAxisToYawDeg(cue.forwardAxis) : 0;
         pose.rotationDeg[2] = nz(restOffset ? normalizeAngleDeltaDeg(headingDeg - restOffset) : headingDeg);
@@ -2413,6 +2505,7 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
       applyJointAngle(resolved.node, resolved.jointMeta, angle);
     }
   }
+  commitJointAccum();
   for (const cue of activeCues) {
     if (cue.verb !== "attach" || !cue.parent) continue;
     const [t0, t1] = resolveCueWindow(cue, spec);
@@ -2530,6 +2623,7 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
     walk(node);
     return best;
   };
+  commitJointAccum();
   for (const rootPath of pelvisIsolateActors) {
     const rootActor = hierarchy.byName.get(rootPath);
     if (!rootActor) continue;
@@ -2582,6 +2676,7 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
       }
     }
   }
+  commitJointAccum();
   for (const top of hierarchy.topActors) {
     propagateSubtree(top, matIdentity(), false, true);
     const rootPose = actors.get(top.path);
@@ -2762,6 +2857,26 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
       });
     }
   }
+  const worldDirToParentLocal = (parentMat, dir) => {
+    const s0 = Math.hypot(parentMat[0], parentMat[1], parentMat[2]) || 1;
+    const s1 = Math.hypot(parentMat[4], parentMat[5], parentMat[6]) || 1;
+    const s2 = Math.hypot(parentMat[8], parentMat[9], parentMat[10]) || 1;
+    const u0x = parentMat[0] / s0;
+    const u0y = parentMat[1] / s0;
+    const u0z = parentMat[2] / s0;
+    const u1x = parentMat[4] / s1;
+    const u1y = parentMat[5] / s1;
+    const u1z = parentMat[6] / s1;
+    const u2x = parentMat[8] / s2;
+    const u2y = parentMat[9] / s2;
+    const u2z = parentMat[10] / s2;
+    return [
+      nz(u0x * dir[0] + u0y * dir[1] + u0z * dir[2]),
+      nz(u1x * dir[0] + u1y * dir[1] + u1z * dir[2]),
+      nz(u2x * dir[0] + u2y * dir[1] + u2z * dir[2])
+    ];
+  };
+  const pendingLookAts = [];
   for (const cue of activeCues) {
     if (cue.verb !== "look_at" || cue.aimAt === void 0) continue;
     const [t0, t1] = resolveCueWindow(cue, spec);
@@ -2779,13 +2894,39 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
       }
     }
     if (!aimPoint) continue;
-    const dir = sub3(aimPoint, res.pose.worldCenterMm);
-    const horiz = Math.hypot(dir[0], dir[1]);
-    if (horiz > 1e-3 || Math.abs(dir[2]) > 1e-3) {
-      res.pose.rotationDeg[2] = nz(Math.atan2(dir[1], dir[0]) * 180 / Math.PI);
-      res.pose.rotationDeg[0] = nz(Math.atan2(dir[2], Math.max(1e-3, horiz)) * 180 / Math.PI);
-      res.pose.moved = true;
-      res.pose.localMoved = true;
+    const worldDir = sub3(aimPoint, res.pose.worldCenterMm);
+    const parentPose = res.node.parentPath ? actors.get(res.node.parentPath) : void 0;
+    const localDir = parentPose ? worldDirToParentLocal(parentPose.worldMatrix, worldDir) : worldDir;
+    pendingLookAts.push({
+      node: res.node,
+      pose: res.pose,
+      localDir,
+      pivot: cue.pivot,
+      forwardAxis: cue.forwardAxis
+    });
+  }
+  if (pendingLookAts.length > 0) {
+    const affectedRoots = /* @__PURE__ */ new Set();
+    for (const la of pendingLookAts) {
+      const horiz = Math.hypot(la.localDir[0], la.localDir[1]);
+      if (horiz > 1e-3 || Math.abs(la.localDir[2]) > 1e-3) {
+        if (la.pivot !== void 0) {
+          la.pose.pivotMm = resolvePivot(la.node, la.pivot);
+        }
+        const rawYawDeg = Math.atan2(la.localDir[1], la.localDir[0]) * 180 / Math.PI;
+        const yawOffset = la.forwardAxis ? forwardAxisToYawDeg(la.forwardAxis) : 0;
+        la.pose.rotationDeg[2] = nz(yawOffset ? normalizeAngleDeltaDeg(rawYawDeg - yawOffset) : rawYawDeg);
+        la.pose.rotationDeg[0] = nz(Math.atan2(la.localDir[2], Math.max(1e-3, horiz)) * 180 / Math.PI);
+        la.pose.moved = true;
+        la.pose.localMoved = true;
+        affectedRoots.add(la.node.rootPath);
+      }
+    }
+    for (const rootPath of affectedRoots) {
+      const rootActor = hierarchy.byName.get(rootPath);
+      if (!rootActor) continue;
+      ensureSubtree(rootActor);
+      propagateSubtree(rootActor, matIdentity(), false, true);
     }
   }
   return { tS, tickIndex, actors, lights, handLinks };
@@ -2890,9 +3031,32 @@ function findCoreAnchorPath(actorPath, hierarchy) {
   }
   return secondary;
 }
+function isFiniteVec3(v) {
+  return Array.isArray(v) && v.length === 3 && typeof v[0] === "number" && Number.isFinite(v[0]) && typeof v[1] === "number" && Number.isFinite(v[1]) && typeof v[2] === "number" && Number.isFinite(v[2]);
+}
+function rigidRotateDir(m, v) {
+  const s0 = Math.hypot(m[0], m[1], m[2]) || 1;
+  const s1 = Math.hypot(m[4], m[5], m[6]) || 1;
+  const s2 = Math.hypot(m[8], m[9], m[10]) || 1;
+  const r00 = m[0] / s0;
+  const r10 = m[1] / s0;
+  const r20 = m[2] / s0;
+  const r01 = m[4] / s1;
+  const r11 = m[5] / s1;
+  const r21 = m[6] / s1;
+  const r02 = m[8] / s2;
+  const r12 = m[9] / s2;
+  const r22 = m[10] / s2;
+  return [
+    nz(r00 * v[0] + r01 * v[1] + r02 * v[2]),
+    nz(r10 * v[0] + r11 * v[1] + r12 * v[2]),
+    nz(r20 * v[0] + r21 * v[1] + r22 * v[2])
+  ];
+}
 function resolveSubject(subject, hierarchy, frame, trackAnchor = "core") {
   if (Array.isArray(subject) && subject.length === 3) {
-    const fallbackR = hierarchy.totalBboxMm ? bboxRadius(hierarchy.totalBboxMm) * 0.25 : 500;
+    const sceneR = hierarchy.totalBboxMm ? bboxRadius(hierarchy.totalBboxMm) : 2e3;
+    const fallbackR = sceneR > 4800 ? 800 : Math.min(1200, sceneR * 0.25);
     return { center: [nz(subject[0]), nz(subject[1]), nz(subject[2])], radius: fallbackR, actorPath: null };
   }
   if (typeof subject === "string" && subject !== "__scene__") {
@@ -3089,90 +3253,107 @@ function evaluateCameraAt(spec, hierarchy, frame, rawTS) {
   const trackAnchor = shot.trackAnchor ?? "core";
   const startSub = resolveSubject(shot.subject, hierarchy, frame, trackAnchor);
   const endSub = shot.endSubject !== void 0 ? resolveSubject(shot.endSubject, hierarchy, frame, trackAnchor) : startSub;
-  const target = lerp3(startSub.center, endSub.center, u);
+  const hasExplicitTarget = isFiniteVec3(shot.target);
+  const hasExplicitEye = isFiniteVec3(shot.eye);
+  const liveTarget = hasExplicitTarget ? [nz(shot.target[0]), nz(shot.target[1]), nz(shot.target[2])] : lerp3(startSub.center, endSub.center, u);
   const autoRadius = startSub.radius + (endSub.radius - startSub.radius) * u;
   const radius = typeof shot.subjectRadiusMm === "number" && Number.isFinite(shot.subjectRadiusMm) && shot.subjectRadiusMm > 0 ? Math.max(10, shot.subjectRadiusMm) : autoRadius;
   const lensMm = Array.isArray(shot.lensMm) ? shot.lensMm[0] + (shot.lensMm[1] - shot.lensMm[0]) * u : shot.lensMm ?? 35;
   const fovDeg = lensMmToFovDeg(lensMm);
   const halfFovRad = fovDeg * Math.PI / 360;
   const framingFactor = FRAMING_FACTOR[shot.framing ?? "medium"] ?? 1.65;
-  const baseDist = radius * framingFactor / Math.max(0.1, Math.sin(halfFovRad));
+  const baseDist = typeof shot.distanceMm === "number" && Number.isFinite(shot.distanceMm) && shot.distanceMm > 0 ? Math.max(10, shot.distanceMm) : radius * framingFactor / Math.max(0.1, Math.sin(halfFovRad));
   const baseAz = shot.azimuthDeg ?? 35;
   const baseEl = shot.elevationDeg ?? ANGLE_ELEVATION_DEG[shot.angle ?? "eye_level"] ?? 12;
+  const mountName = typeof shot.attachTo === "string" && shot.attachTo.trim() ? shot.attachTo.trim() : null;
+  const mountNode = mountName ? hierarchy.byName.get(mountName) ?? null : null;
+  const mountPose = mountNode ? frame.actors.get(mountNode.path) ?? null : null;
+  const mountRestCenter = mountNode ? bboxCenter(mountNode.bboxMm) : null;
+  const eyeAnchor = mountRestCenter && mountPose ? mountRestCenter : liveTarget;
   let eye;
-  switch (shot.move) {
-    case "static":
-    case "track": {
-      eye = sphericalEye(target, baseDist, baseAz, baseEl);
-      break;
-    }
-    case "establishing": {
-      const span = shot.azimuthSpanDeg ?? [baseAz - 15, baseAz + 15];
-      const az = span[0] + (span[1] - span[0]) * u;
-      eye = sphericalEye(target, baseDist * (1.15 - 0.1 * u), az, baseEl + 8);
-      break;
-    }
-    case "orbit": {
-      const span = shot.azimuthSpanDeg ?? [baseAz - 45, baseAz + 45];
-      const az = span[0] + (span[1] - span[0]) * u;
-      eye = sphericalEye(target, baseDist, az, baseEl);
-      break;
-    }
-    case "dolly_in": {
-      const d = baseDist * (1.35 - 0.55 * u);
-      eye = sphericalEye(target, d, baseAz, baseEl);
-      break;
-    }
-    case "dolly_out": {
-      const d = baseDist * (0.85 + 0.65 * u);
-      eye = sphericalEye(target, d, baseAz, baseEl);
-      break;
-    }
-    case "crane_up": {
-      const el = baseEl - 8 + 32 * u;
-      const az = baseAz + 14 * u;
-      eye = sphericalEye(target, baseDist * (0.95 + 0.2 * u), az, el);
-      break;
-    }
-    case "crane_down": {
-      const el = baseEl + 28 - 28 * u;
-      const az = baseAz - 10 * u;
-      eye = sphericalEye(target, baseDist * (1.15 - 0.2 * u), az, el);
-      break;
-    }
-    case "flythrough": {
-      const pts = shot.waypoints && shot.waypoints.length >= 2 ? shot.waypoints : null;
-      if (pts) {
-        const scaled = u * (pts.length - 1);
-        const idx = Math.min(pts.length - 2, Math.floor(scaled));
-        const frac = scaled - idx;
-        if (pts.length >= 3) {
-          const p0 = pts[Math.max(0, idx - 1)];
-          const p1 = pts[idx];
-          const p2 = pts[idx + 1];
-          const p3 = pts[Math.min(pts.length - 1, idx + 2)];
-          eye = catmullRom3(p0, p1, p2, p3, frac);
+  if (hasExplicitEye) {
+    eye = [nz(shot.eye[0]), nz(shot.eye[1]), nz(shot.eye[2])];
+  } else {
+    switch (shot.move) {
+      case "static":
+      case "track": {
+        eye = sphericalEye(eyeAnchor, baseDist, baseAz, baseEl);
+        break;
+      }
+      case "establishing": {
+        const span = shot.azimuthSpanDeg ?? [baseAz - 15, baseAz + 15];
+        const az = span[0] + (span[1] - span[0]) * u;
+        eye = sphericalEye(eyeAnchor, baseDist * (1.15 - 0.1 * u), az, baseEl + 8);
+        break;
+      }
+      case "orbit": {
+        const span = shot.azimuthSpanDeg ?? [baseAz - 45, baseAz + 45];
+        const az = span[0] + (span[1] - span[0]) * u;
+        eye = sphericalEye(eyeAnchor, baseDist, az, baseEl);
+        break;
+      }
+      case "dolly_in": {
+        const d = baseDist * (1.35 - 0.55 * u);
+        eye = sphericalEye(eyeAnchor, d, baseAz, baseEl);
+        break;
+      }
+      case "dolly_out": {
+        const d = baseDist * (0.85 + 0.65 * u);
+        eye = sphericalEye(eyeAnchor, d, baseAz, baseEl);
+        break;
+      }
+      case "crane_up": {
+        const el = baseEl - 8 + 32 * u;
+        const az = baseAz + 14 * u;
+        eye = sphericalEye(eyeAnchor, baseDist * (0.95 + 0.2 * u), az, el);
+        break;
+      }
+      case "crane_down": {
+        const el = baseEl + 28 - 28 * u;
+        const az = baseAz - 10 * u;
+        eye = sphericalEye(eyeAnchor, baseDist * (1.15 - 0.2 * u), az, el);
+        break;
+      }
+      case "flythrough": {
+        const pts = shot.waypoints && shot.waypoints.length >= 2 ? shot.waypoints : null;
+        if (pts) {
+          const scaled = u * (pts.length - 1);
+          const idx = Math.min(pts.length - 2, Math.floor(scaled));
+          const frac = scaled - idx;
+          if (pts.length >= 3) {
+            const p0 = pts[Math.max(0, idx - 1)];
+            const p1 = pts[idx];
+            const p2 = pts[idx + 1];
+            const p3 = pts[Math.min(pts.length - 1, idx + 2)];
+            eye = catmullRom3(p0, p1, p2, p3, frac);
+          } else {
+            eye = lerp3(pts[idx], pts[idx + 1], frac);
+          }
         } else {
-          eye = lerp3(pts[idx], pts[idx + 1], frac);
+          eye = sphericalEye(eyeAnchor, baseDist * (1.2 - 0.4 * u), baseAz + 30 * u, baseEl);
         }
-      } else {
-        eye = sphericalEye(target, baseDist * (1.2 - 0.4 * u), baseAz + 30 * u, baseEl);
+        break;
       }
-      break;
+      default:
+        eye = sphericalEye(eyeAnchor, baseDist, baseAz, baseEl);
     }
-    default:
-      eye = sphericalEye(target, baseDist, baseAz, baseEl);
   }
-  let finalTarget = target;
-  if (typeof shot.attachTo === "string" && shot.attachTo.trim()) {
-    const mountNode = hierarchy.byName.get(shot.attachTo.trim());
-    const mountPose = mountNode ? frame.actors.get(mountNode.path) : void 0;
-    if (mountPose) {
-      eye = matTransformPoint(mountPose.worldMatrix, eye);
-      if (shot.subject !== shot.attachTo.trim()) {
-      } else {
-        finalTarget = mountPose.worldCenterMm;
-      }
+  let finalTarget = liveTarget;
+  if (mountNode && mountPose && mountRestCenter) {
+    const mountLiveCenter = matTransformPoint(mountPose.worldMatrix, mountRestCenter);
+    const localOffset = [
+      eye[0] - mountRestCenter[0],
+      eye[1] - mountRestCenter[1],
+      eye[2] - mountRestCenter[2]
+    ];
+    const rotatedOffset = rigidRotateDir(mountPose.worldMatrix, localOffset);
+    eye = [
+      nz(mountLiveCenter[0] + rotatedOffset[0]),
+      nz(mountLiveCenter[1] + rotatedOffset[1]),
+      nz(mountLiveCenter[2] + rotatedOffset[2])
+    ];
+    if (!hasExplicitTarget && shot.subject === mountName) {
+      finalTarget = mountLiveCenter;
     }
   }
   const subjectRootPath = startSub.actorPath ? hierarchy.byName.get(startSub.actorPath)?.rootPath ?? startSub.actorPath : null;
@@ -40671,12 +40852,14 @@ var ReelStage = class {
     rebuildRoomEnv(Math.max(0.25, Math.min(0.9, 0.5 * strength)));
     this.ensureLoop();
   }
+  actionClips = {};
   setReel(spec, sceneBackground, opts) {
     const prev = this.spec;
     if (!prev || prev.name !== spec.name || (prev.stepFps ?? null) !== (spec.stepFps ?? null)) {
       this.stepFpsOverride = void 0;
     }
     this.spec = spec;
+    this.actionClips = opts?.actionClips ?? {};
     this.loop = spec.loop;
     if (spec.background !== void 0 || sceneBackground !== void 0) {
       this.setBackground(resolveBackgroundSpec(spec.background, sceneBackground), {
@@ -40732,7 +40915,7 @@ var ReelStage = class {
       }
     }
     const sampleCount = times.length;
-    const sampledFrames = times.map((t) => evaluateReelAt(spec, this.hierarchy, t));
+    const sampledFrames = times.map((t) => evaluateReelAt(spec, this.hierarchy, t, { actionClips: this.actionClips }));
     const animatedPaths = /* @__PURE__ */ new Set();
     const pivotByPathMm = /* @__PURE__ */ new Map();
     for (const frame of sampledFrames) {
@@ -40822,7 +41005,7 @@ var ReelStage = class {
     const spec = this.effectiveSpec();
     if (!spec || !this.hierarchy) return;
     const tS = quantizeReelTime(spec, rawTS).tS;
-    const frame = evaluateReelAt(spec, this.hierarchy, tS);
+    const frame = evaluateReelAt(spec, this.hierarchy, tS, { actionClips: this.actionClips });
     for (const obj of this.hiddenNodes) {
       obj.visible = true;
     }
@@ -41481,6 +41664,7 @@ function ReelPane() {
     return EXPORT_PROFILES.some((p) => p.id === saved) ? saved : "480p-draft";
   });
   const [liveRecPct, setLiveRecPct] = React.useState(null);
+  const [savedExports, setSavedExports] = React.useState([]);
   const bgUploadInputRef = React.useRef(null);
   const [statusMsg, setStatusMsg] = React.useState("");
   React.useEffect(() => {
@@ -41534,9 +41718,10 @@ function ReelPane() {
       const bgImgUrl = effBg.mode === "hdri" && effBg.hdriPath ? `/api/reel/background/image?scene=${encodeURIComponent(payload.scene)}&reel=${encodeURIComponent(r.name)}&v=${encodeURIComponent(effBg.hdriPath)}` : void 0;
       const bgKey = JSON.stringify(effBg);
       stage.setBackground(effBg, { imageUrl: bgImgUrl });
-      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ""}:${r.bpm ?? ""}:${r.jitterMm ?? ""}:${r.jitterDeg ?? ""}:${bgKey}`;
+      const clipsKey = payload.actionClips ? Object.keys(payload.actionClips).sort().join(",") : "";
+      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ""}:${r.bpm ?? ""}:${r.jitterMm ?? ""}:${r.jitterDeg ?? ""}:${bgKey}:${clipsKey}`;
       if (reelKey !== loadedReelKeyRef.current) {
-        stage.setReel(r, payload.sceneBackground, { backgroundImageUrl: bgImgUrl });
+        stage.setReel(r, payload.sceneBackground, { backgroundImageUrl: bgImgUrl, actionClips: payload.actionClips });
         setLoop(r.loop);
         const stepKey = `${r.name}:${r.stepFps ?? ""}`;
         if (stepKey !== loadedStepKeyRef.current) {
@@ -41552,6 +41737,19 @@ function ReelPane() {
     }
   }, []);
   React.useEffect(() => {
+    const sc = state?.scene;
+    if (!sc) return;
+    let cancelled = false;
+    void fetch(`/api/reel/exports?scene=${encodeURIComponent(sc)}`, { cache: "no-store" }).then((r) => r.ok ? r.json() : null).then((d) => {
+      if (!cancelled && d?.ok && Array.isArray(d.exports)) {
+        setSavedExports(d.exports);
+      }
+    }).catch(() => void 0);
+    return () => {
+      cancelled = true;
+    };
+  }, [state?.scene, exportJob?.status]);
+  React.useEffect(() => {
     void fetchState();
     const timer = window.setInterval(() => void fetchState(), 2e3);
     const snapTimer = window.setInterval(async () => {
@@ -41562,6 +41760,9 @@ function ReelPane() {
         if (!res.ok) return;
         const data = await res.json();
         if (!data.pending || !loadedStampRef.current.startsWith(`${data.pending.scene}:`)) return;
+        if (data.pending.reel && !loadedReelKeyRef.current.startsWith(`${data.pending.scene}:${data.pending.reel}:`)) {
+          return;
+        }
         const images = stage.renderSnapshotPlan(data.pending.plan);
         if (images.length > 0) {
           await fetch("/api/reel/snapshot/submit", {
@@ -42064,6 +42265,40 @@ function ReelPane() {
             children: "\u2B07 MP4"
           }
         ),
+        savedExports.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+          "select",
+          {
+            style: s.select,
+            value: "",
+            title: "Download any saved MP4 export for this scene from ~/.dsh-wunderkammer/sprue/<scene>/reels/exports/",
+            onChange: (e) => {
+              const url = e.target.value;
+              if (!url) return;
+              const hit = savedExports.find((x) => x.downloadUrl === url);
+              const a = document.createElement("a");
+              a.href = url;
+              a.download = hit?.filename ?? "export.mp4";
+              document.body.appendChild(a);
+              a.click();
+              a.remove();
+              setStatusMsg(`Downloading ${hit?.filename ?? "export.mp4"}`);
+            },
+            children: [
+              /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("option", { value: "", children: [
+                "\u{1F39E} Exports (",
+                savedExports.length,
+                ")"
+              ] }),
+              savedExports.map((ex) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("option", { value: ex.downloadUrl, children: [
+                "\u2B07 ",
+                ex.filename,
+                " (",
+                (ex.bytes / (1024 * 1024)).toFixed(1),
+                " MB)"
+              ] }, ex.filename))
+            ]
+          }
+        ),
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
           "button",
           {
@@ -42086,13 +42321,13 @@ function ReelPane() {
           {
             type: "button",
             style: s.btn,
-            title: "Insert current Free-Orbit camera angle into chat composer",
+            title: "Grab current Free-Orbit camera pose as an exact tripod shot (move:static eye/target/lensMm) into chat",
             onClick: () => {
               const h = stageRef.current?.getCameraHint();
               if (!h) return;
-              const ref = `@camera(az:${h.azimuthDeg}deg el:${h.elevationDeg}deg lens:${h.lensMm}mm eye:[${h.eyeMm.join(",")}] target:[${h.targetMm.join(",")}]) `;
+              const ref = `@camera(move:"static" eye:[${h.eyeMm.join(",")}] target:[${h.targetMm.join(",")}] lensMm:${h.lensMm} az:${h.azimuthDeg}deg el:${h.elevationDeg}deg) `;
               insertReelNoteIntoComposer(ref);
-              setStatusMsg(`Captured angle az=${h.azimuthDeg}\xB0 el=${h.elevationDeg}\xB0`);
+              setStatusMsg(`Grabbed tripod eye=[${h.eyeMm.join(",")}] target=[${h.targetMm.join(",")}]`);
             },
             children: "\u{1F4F7} Angle"
           }

@@ -201,6 +201,8 @@ export interface ReelCue {
   flatFeet?: boolean
   /** Canonical rest facing direction of the doll in Sand3D XY plane (default '+Y'). */
   forwardAxis?: ForwardAxis
+  /** Automatically compute right-handed Z-up yaw along the waypoint velocity vector (respects forwardAxis, default '+Y'). */
+  autoYaw?: boolean
   /** In-place `turn` target: cardinal ('+Y'|'-Y'|'+X'|'-X'), another actor name, or world [x,y,z] mm. */
   face?: ForwardAxis | string | Vec3
   /** Explicit yaw delta/target in degrees for in-place `turn` around the actor's bottom bbox center. */
@@ -393,6 +395,12 @@ export interface ReelShot {
   trackAnchor?: 'core' | 'bbox'
   /** Explicit subject framing radius in mm (overrides auto bbox/point fallback so closeups on [x,y,z] points are predictable). */
   subjectRadiusMm?: number
+  /** Explicit tripod camera eye position [x, y, z] in Sand3D world mm (bypasses spherical distance math). */
+  eye?: Vec3
+  /** Explicit camera look-at target [x, y, z] in Sand3D world mm (overrides subject center). */
+  target?: Vec3
+  /** Explicit camera-to-target distance in mm (overrides framing/radius distance math). */
+  distanceMm?: number
   /** Auto sightline-pullback mode: 'smooth' (default) or 'off' (disables pullback & occlusion warning for this shot). */
   sightlineClearance?: 'smooth' | 'off'
   muted?: boolean
@@ -581,10 +589,21 @@ export interface LintFinding {
     | 'action_seal'
     | 'action_rig'
     | 'optics'
+    | 'wrong_facing'
   id: string
   tS: number
   message: string
   fix: string
+}
+
+export interface ReelShotTelemetry {
+  id: string
+  move: ShotMoveKind
+  eyeMm: Vec3
+  targetMm: Vec3
+  distMm: number
+  lensMm: number
+  fillPct: number
 }
 
 export interface ReelCheckReport {
@@ -600,6 +619,8 @@ export interface ReelCheckReport {
   findings: LintFinding[]
   /** Deterministic thin-lens Depth-of-Field (Tiefenschärfe) metrics for shots declaring `dof`. */
   optics?: Array<{ shotId: string; tS: number } & ReelDofMetrics>
+  /** Per-shot midpoint camera telemetry (eye, target, distance, lens, subject fill %) for text-only models. */
+  shotTelemetry?: ReelShotTelemetry[]
 }
 
 export interface ReelPilotVerdict {

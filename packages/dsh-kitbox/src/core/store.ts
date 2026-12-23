@@ -254,7 +254,10 @@ export class KitboxStore {
         )
       }
       await mkdir(join(this.rootDir, 'assets'), { recursive: true })
-      await atomicWrite(this.assetPath(slug), source)
+      const dst = this.assetPath(slug)
+      const tmp = `${dst}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`
+      const prevMeta = this.vault.getAsset(slug)
+      await writeFile(tmp, source, 'utf8')
       const meta: KitboxAssetMeta = {
         slug,
         entryDef: resolveEntryDef(source) ?? defs[0]!,
@@ -265,7 +268,20 @@ export class KitboxStore {
         chars: source.length,
         updatedAt: new Date().toISOString(),
       }
-      this.vault.upsertAsset(meta)
+      try {
+        this.vault.upsertAsset(meta)
+      } catch (err) {
+        await rm(tmp, { force: true }).catch(() => undefined)
+        throw err
+      }
+      try {
+        await rename(tmp, dst)
+      } catch (err) {
+        await rm(tmp, { force: true }).catch(() => undefined)
+        if (prevMeta) this.vault.upsertAsset(prevMeta)
+        else this.vault.deleteAsset(slug)
+        throw err
+      }
       return meta
     })
   }
@@ -332,7 +348,10 @@ export class KitboxStore {
         throw new Error(`kitbox: forked asset "${toSlug}" contains no top-level def blocks`)
       }
       await mkdir(join(this.rootDir, 'assets'), { recursive: true })
-      await atomicWrite(this.assetPath(toSlug), source)
+      const dst = this.assetPath(toSlug)
+      const tmp = `${dst}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`
+      const prevMeta = this.vault.getAsset(toSlug)
+      await writeFile(tmp, source, 'utf8')
       const nextTags =
         input.tags !== undefined
           ? input.tags.map((t) => t.trim().toLowerCase()).filter(Boolean)
@@ -349,7 +368,20 @@ export class KitboxStore {
         chars: source.length,
         updatedAt: new Date().toISOString(),
       }
-      this.vault.upsertAsset(meta)
+      try {
+        this.vault.upsertAsset(meta)
+      } catch (err) {
+        await rm(tmp, { force: true }).catch(() => undefined)
+        throw err
+      }
+      try {
+        await rename(tmp, dst)
+      } catch (err) {
+        await rm(tmp, { force: true }).catch(() => undefined)
+        if (prevMeta) this.vault.upsertAsset(prevMeta)
+        else this.vault.deleteAsset(toSlug)
+        throw err
+      }
       return { meta, source, replacementsApplied }
     })
   }
@@ -357,9 +389,16 @@ export class KitboxStore {
   async remove(slugRaw: string): Promise<boolean> {
     return this.withLock(async () => {
       const slug = normalizeSlug(slugRaw)
+      const prevMeta = this.vault.getAsset(slug)
+      if (!prevMeta) return false
       const removed = this.vault.deleteAsset(slug)
       if (!removed) return false
-      await rm(this.assetPath(slug), { force: true })
+      try {
+        await rm(this.assetPath(slug), { force: true })
+      } catch (err) {
+        this.vault.upsertAsset(prevMeta)
+        throw err
+      }
       return true
     })
   }

@@ -262,3 +262,53 @@ test('dsh-wright host registers wright_horizon, host receipts, KV-safe pre-step 
   assert.equal(resApprove.json().horizon.awaitingHuman, null)
   assert.equal(resApprove.json().horizon.done[0].note, 'Great brass patina!')
 })
+
+test('S7: HorizonStore rejects mismatched linkedScene resume, cleans old scene pointer only if owned, and guards non-empty target', async () => {
+  const { writeFileSync } = await import('node:fs')
+  const dir = mkdtempSync(join(tmpdir(), 'wright-s7-'))
+  dirs.push(dir)
+  const hs = new HorizonStore(dir)
+
+  // Session 1 plans alpha on scene A, then moves to scene B and plans beta
+  await hs.plan('sess-1', { phase: 'p1', next: ['alpha'], sceneId: 'sceneA' })
+  const ptrA1 = await hs.readSceneResume('sceneA', 'sess-2')
+  assert.ok(ptrA1 && ptrA1.lastSessionId === 'sess-1')
+  assert.equal(typeof ptrA1.sourceRev, 'number')
+
+  await hs.plan('sess-1', { phase: 'p2', next: ['beta'], sceneId: 'sceneB' })
+  // Moving sess-1 from sceneA to sceneB clears sceneA's stale pointer
+  assert.equal(await hs.readSceneResume('sceneA', 'sess-2'), null)
+
+  // Even if a stale pointer file for sceneA still points at sess-1 (now on sceneB), resumeFromScene MUST reject it
+  writeFileSync(
+    join(dir, 'scenes', 'sceneA.json'),
+    JSON.stringify({
+      sceneId: 'sceneA',
+      lastSessionId: 'sess-1',
+      sourceRev: 1,
+      phase: 'p1',
+      inFlightSummary: null,
+      nextCount: 1,
+      pendingCount: 1,
+      awaitingHuman: false,
+      updatedAt: new Date().toISOString(),
+    }),
+  )
+  assert.equal(await hs.readSceneResume('sceneA', 'sess-2'), null)
+  await assert.rejects(() => hs.resumeFromScene('sess-2', 'sceneA'), /refusing mismatched resume/)
+
+  // Pointer ownership: sess-3 takes over sceneB; sess-1 moving to sceneC must NOT delete sess-3's pointer on sceneB
+  await hs.plan('sess-3', { phase: 'p3', next: ['gamma'], sceneId: 'sceneB' })
+  await hs.plan('sess-1', { phase: 'p4', next: ['delta'], sceneId: 'sceneC' })
+  const ptrB = await hs.readSceneResume('sceneB', 'sess-2')
+  assert.ok(ptrB && ptrB.lastSessionId === 'sess-3', 'sess-1 must not delete pointer owned by sess-3')
+
+  // Reject overwriting a non-empty target horizon unless force: true
+  await hs.plan('sess-2', { phase: 'mine', next: ['keep my own beat'], sceneId: 'sceneD' })
+  await assert.rejects(() => hs.resumeFromScene('sess-2', 'sceneB'), /already has an active horizon/)
+  const forced = await hs.resumeFromScene('sess-2', 'sceneB', { force: true })
+  assert.ok(forced)
+  assert.equal(forced.resumedFromSessionId, 'sess-3')
+  assert.equal(forced.horizon.linkedScene, 'sceneB')
+  assert.equal(forced.horizon.next[0].summary, 'gamma')
+})

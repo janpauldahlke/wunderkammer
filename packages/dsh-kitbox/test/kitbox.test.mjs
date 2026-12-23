@@ -431,3 +431,57 @@ test('Wave 8: node:sqlite vault.db + sealed wk.action.v1 importer (idle trim, sp
 
   store.close()
 })
+
+test('S6: legacy index.json migrates once via vault_meta (no 1 -> 0 -> 1 resurrection) and save rolls back staged file on DB failure', async () => {
+  const { mkdirSync, readFileSync, writeFileSync } = await import('node:fs')
+  const dir = mkdtempSync(join(tmpdir(), 'kitbox-s6-'))
+  dirs.push(dir)
+
+  // Seed legacy index.json + asset file
+  mkdirSync(join(dir, 'assets'), { recursive: true })
+  const srcV1 = 'import sand3d as s3d\n\ndef lamp():\n    return s3d.box("v1", 10, 10, 10)\n'
+  writeFileSync(join(dir, 'assets', 'legacy_lamp.py'), srcV1, 'utf8')
+  writeFileSync(
+    join(dir, 'index.json'),
+    JSON.stringify({
+      version: 1,
+      assets: {
+        legacy_lamp: {
+          slug: 'legacy_lamp',
+          entryDef: 'lamp',
+          defs: ['lamp'],
+          tags: ['legacy'],
+          chars: srcV1.length,
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+      },
+    }),
+    'utf8',
+  )
+
+  // Open -> 1 asset migrated -> remove last asset -> 0 assets -> close -> reopen -> MUST stay 0!
+  const store1 = new KitboxStore(dir)
+  assert.equal((await store1.list()).length, 1)
+  assert.equal(await store1.remove('legacy_lamp'), true)
+  assert.equal((await store1.list()).length, 0)
+  store1.close()
+
+  const store2 = new KitboxStore(dir)
+  assert.equal((await store2.list()).length, 0, 'deleted last asset must not resurrect from legacy index.json')
+
+  // Save consistency: failed DB upsert must NOT overwrite existing assets/<slug>.py
+  await store2.save({ slug: 'keep_me', source: srcV1 })
+  const origUpsert = store2.vault.upsertAsset.bind(store2.vault)
+  store2.vault.upsertAsset = () => {
+    throw new Error('simulated sqlite failure')
+  }
+  const srcV2 = 'import sand3d as s3d\n\ndef lamp():\n    return s3d.box("v2", 99, 99, 99)\n'
+  await assert.rejects(() => store2.save({ slug: 'keep_me', source: srcV2 }), /simulated sqlite failure/)
+  store2.vault.upsertAsset = origUpsert
+  assert.equal(
+    readFileSync(join(dir, 'assets', 'keep_me.py'), 'utf8'),
+    srcV1,
+    'existing source file must remain untouched when DB upsert fails',
+  )
+  store2.close()
+})

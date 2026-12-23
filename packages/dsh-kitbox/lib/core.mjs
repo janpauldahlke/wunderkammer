@@ -65,29 +65,46 @@ function canonicalizeChannels(channels) {
   }
   return out;
 }
+function computeCanonicalDurationS(channels) {
+  let maxT = 0;
+  for (const keys of Object.values(channels)) {
+    if (keys.length > 0) {
+      const lastT = keys[keys.length - 1][0];
+      if (lastT > maxT) maxT = lastT;
+    }
+  }
+  return roundMs(Math.max(0.1, maxT));
+}
 function computeClipSeal(payload) {
   const sortedRoles = payload.roles ? Object.fromEntries(
     Object.entries(payload.roles).filter(([k, v]) => k.trim() && typeof v === "string" && v.trim()).sort(([a], [b]) => a.localeCompare(b))
   ) : void 0;
+  const canonicalChannels = canonicalizeChannels(payload.channels);
+  const durationS = typeof payload.durationS === "number" && Number.isFinite(payload.durationS) ? roundMs(payload.durationS) : computeCanonicalDurationS(canonicalChannels);
   const body = {
     schema: payload.schema,
     rigFamily: payload.rigFamily.trim() || "generic",
     rigFingerprint: payload.rigFingerprint ? payload.rigFingerprint.trim().toLowerCase() : null,
-    channels: canonicalizeChannels(payload.channels),
+    durationS,
+    channels: canonicalChannels,
     ...sortedRoles && Object.keys(sortedRoles).length > 0 ? { roles: sortedRoles } : {}
   };
   return sha256Hex(JSON.stringify(body));
 }
 function verifyClipSeal(clip) {
+  const canonicalChannels = canonicalizeChannels(clip.channels);
+  const canonicalDurationS = computeCanonicalDurationS(canonicalChannels);
   const expected = computeClipSeal({
     schema: clip.schema,
     rigFamily: clip.rigFamily,
     rigFingerprint: clip.rigFingerprint,
-    channels: clip.channels,
+    durationS: canonicalDurationS,
+    channels: canonicalChannels,
     roles: clip.roles
   });
   const actual = typeof clip.clipSha256 === "string" ? clip.clipSha256.trim().toLowerCase() : "";
-  return { ok: expected === actual, expected, actual };
+  const durationOk = typeof clip.durationS === "number" && Number.isFinite(clip.durationS) && Math.abs(roundMs(clip.durationS) - canonicalDurationS) <= 1e-3;
+  return { ok: durationOk && expected === actual, expected, actual };
 }
 function summarizeActionClip(clip) {
   const channelNames = Object.keys(clip.channels).sort();
@@ -192,10 +209,15 @@ function parseCsvTrack(raw, fallbackFps) {
   }
   const isFrameCol = /^frame(_idx)?$/i.test(cols[timeIdx]);
   const jointCols = [];
+  const seenCols = /* @__PURE__ */ new Set();
   for (let i = 0; i < cols.length; i++) {
     if (i === timeIdx) continue;
     const name = cols[i];
     if (!name || /^(confidence|conf|score|visibility|vis|label|segment|notes?)$/i.test(name)) continue;
+    if (seenCols.has(name)) {
+      return { ok: false, error: `CSV header contains duplicate joint column "${name}"` };
+    }
+    seenCols.add(name);
     jointCols.push({ idx: i, name });
   }
   if (jointCols.length === 0) {
@@ -218,13 +240,18 @@ function parseCsvTrack(raw, fallbackFps) {
       return { ok: false, error: `CSV exceeds max ${MAX_IMPORT_ROWS} rows \u2014 downsample or split the clip first` };
     }
     const cells = trimmed.split(sep);
-    const rawT = Number((cells[timeIdx] ?? "").trim());
+    const rawTStr = (cells[timeIdx] ?? "").trim();
+    if (!rawTStr) {
+      return { ok: false, error: `CSV row ${i + 1} has blank timestamp` };
+    }
+    const rawT = Number(rawTStr);
     if (!Number.isFinite(rawT)) {
-      badCells++;
-      continue;
+      return { ok: false, error: `CSV row ${i + 1} has non-finite timestamp ${JSON.stringify(rawTStr)}` };
     }
     const tS = isFrameCol ? rawT / Math.max(1, fallbackFps) : rawT;
-    if (tS < 0) continue;
+    if (tS < 0) {
+      return { ok: false, error: `CSV row ${i + 1} has negative timestamp ${rawTStr}` };
+    }
     times.push(tS);
     for (const jc of jointCols) {
       const rawV = (cells[jc.idx] ?? "").trim();
@@ -417,6 +444,14 @@ function importMotionTrack(input) {
         droppedChannels.push(srcName);
         continue;
       }
+      if (dstName in boundChannels) {
+        return {
+          ok: false,
+          stage: "rig_bind",
+          warnings,
+          errors: [`duplicate destination joint "${dstName}" (mapped from "${srcName}")`]
+        };
+      }
       boundChannels[dstName] = keys;
     }
     if (Object.keys(boundChannels).length === 0) {
@@ -433,6 +468,14 @@ function importMotionTrack(input) {
       warnings.push(`Dropped ${droppedChannels.length} unmapped channel(s): ${droppedChannels.slice(0, 8).join(", ")}`);
     }
     const normalized = canonicalizeChannels(boundChannels);
+    if (Object.keys(normalized).length === 0 || Object.values(normalized).some((ks) => ks.length === 0)) {
+      return {
+        ok: false,
+        stage: "parse",
+        warnings,
+        errors: ["no valid numeric keyframes survived normalization"]
+      };
+    }
     let rawMinT = Infinity;
     let rawMaxT = 0;
     let rawKeys = 0;
@@ -461,37 +504,74 @@ function importMotionTrack(input) {
     let activeStartT = rawMinT;
     let activeEndT = rawMaxT;
     if (trimIdle && rawMaxT > rawMinT) {
-      let firstActive = Infinity;
-      let lastActive = -Infinity;
+      let firstBracketT = Infinity;
+      let lastBracketT = -Infinity;
       for (const keys of Object.values(despiked)) {
-        if (keys.length === 0) continue;
-        const base = keys[0][1];
-        for (const [t, v] of keys) {
-          if (Math.abs(v) > idleEpsDeg && Math.abs(v - base) > idleEpsDeg) {
-            if (t < firstActive) firstActive = t;
-            if (t > lastActive) lastActive = t;
-          } else if (Math.abs(v) > idleEpsDeg && Math.abs(base) > idleEpsDeg) {
-            if (t < firstActive) firstActive = t;
-            if (t > lastActive) lastActive = t;
+        if (keys.length < 2) continue;
+        const startBase = keys[0][1];
+        const endBase = keys[keys.length - 1][1];
+        let firstActiveIdx = -1;
+        for (let i = 1; i < keys.length; i++) {
+          if (Math.abs(keys[i][1] - startBase) > idleEpsDeg) {
+            firstActiveIdx = i;
+            break;
           }
         }
+        let lastActiveIdx = -1;
+        for (let i = keys.length - 2; i >= 0; i--) {
+          if (Math.abs(keys[i][1] - endBase) > idleEpsDeg) {
+            lastActiveIdx = i;
+            break;
+          }
+        }
+        if (firstActiveIdx >= 0) {
+          const bracketStartIdx = Math.max(0, firstActiveIdx - 1);
+          const tStart = keys[bracketStartIdx][0];
+          if (tStart < firstBracketT) firstBracketT = tStart;
+        }
+        if (lastActiveIdx >= 0) {
+          const bracketEndIdx = Math.min(keys.length - 1, lastActiveIdx + 1);
+          const tEnd = keys[bracketEndIdx][0];
+          if (tEnd > lastBracketT) lastBracketT = tEnd;
+        }
       }
-      if (Number.isFinite(firstActive) && lastActive > firstActive) {
-        activeStartT = firstActive;
-        activeEndT = lastActive;
+      if (Number.isFinite(firstBracketT) && Number.isFinite(lastBracketT) && lastBracketT > firstBracketT) {
+        activeStartT = firstBracketT;
+        activeEndT = lastBracketT;
       }
     }
     const trimmedLeadingS = roundMs(Math.max(0, activeStartT - rawMinT));
     const trimmedTrailingS = roundMs(Math.max(0, rawMaxT - activeEndT));
+    const sampleChannelLinear = (keys, tQuery) => {
+      if (keys.length === 0) return 0;
+      if (tQuery <= keys[0][0]) return keys[0][1];
+      if (tQuery >= keys[keys.length - 1][0]) return keys[keys.length - 1][1];
+      for (let i = 0; i < keys.length - 1; i++) {
+        const k0 = keys[i];
+        const k1 = keys[i + 1];
+        if (tQuery >= k0[0] && tQuery <= k1[0]) {
+          const dt = Math.max(1e-9, k1[0] - k0[0]);
+          const u = (tQuery - k0[0]) / dt;
+          return roundDeg(k0[1] + (k1[1] - k0[1]) * u);
+        }
+      }
+      return keys[keys.length - 1][1];
+    };
     const epsilonDeg = input.epsilonDeg === void 0 ? 1 : Math.max(0, input.epsilonDeg);
     const finalChannels = {};
     let keptKeys = 0;
-    let durationS = 0;
     for (const [jName, keys] of Object.entries(despiked)) {
       const sliced = [];
       for (const [t, v] of keys) {
         if (t < activeStartT - 1e-6 || t > activeEndT + 1e-6) continue;
         sliced.push([roundMs(Math.max(0, t - activeStartT)), roundDeg(v)]);
+      }
+      if (keys.length > 0 && (sliced.length === 0 || sliced[0][0] > 1e-4) && keys[0][0] < activeStartT - 1e-6) {
+        sliced.unshift([0, sampleChannelLinear(keys, activeStartT)]);
+      }
+      const trimmedSpan = roundMs(Math.max(0, activeEndT - activeStartT));
+      if (keys.length > 0 && trimmedSpan > 1e-4 && (sliced.length === 0 || sliced[sliced.length - 1][0] < trimmedSpan - 1e-4) && keys[keys.length - 1][0] > activeEndT + 1e-6) {
+        sliced.push([trimmedSpan, sampleChannelLinear(keys, activeEndT)]);
       }
       if (sliced.length === 0 && keys.length > 0) {
         sliced.push([0, keys[0][1]]);
@@ -500,22 +580,36 @@ function importMotionTrack(input) {
       if (decimated.length > 0) {
         finalChannels[jName] = decimated;
         keptKeys += decimated.length;
-        const lastT = decimated[decimated.length - 1][0];
-        if (lastT > durationS) durationS = lastT;
       }
     }
-    durationS = roundMs(Math.max(0.1, durationS));
     const canonicalFinal = canonicalizeChannels(finalChannels);
+    if (Object.keys(canonicalFinal).length === 0 || Object.values(canonicalFinal).some((ks) => ks.length === 0)) {
+      return {
+        ok: false,
+        stage: "filter",
+        warnings,
+        errors: ["no valid numeric keyframes survived filtering"]
+      };
+    }
+    const durationS = computeCanonicalDurationS(canonicalFinal);
     const rigFamily = (input.rigFamily ?? track.rigFamily ?? "generic").trim() || "generic";
     const rigFingerprint = input.rigFingerprint !== void 0 ? input.rigFingerprint ? input.rigFingerprint.trim().toLowerCase() : null : track.rigFingerprint ?? null;
     const roles = input.roles ?? track.roles;
-    const segments = (input.segments ?? track.segments)?.filter(
+    const rawSegments = (input.segments ?? track.segments)?.filter(
       (s) => s && typeof s.label === "string" && s.label.trim() && Number.isFinite(s.startS) && Number.isFinite(s.endS)
     );
+    const segments = rawSegments?.map((s) => {
+      const shiftedStart = roundMs(s.startS - activeStartT);
+      const shiftedEnd = roundMs(s.endS - activeStartT);
+      const startS = Math.max(0, Math.min(durationS, shiftedStart));
+      const endS = Math.max(0, Math.min(durationS, shiftedEnd));
+      return { label: s.label.trim(), startS, endS, isMarker: s.startS === s.endS && shiftedStart >= 0 && shiftedStart <= durationS };
+    }).filter((s) => s.endS > s.startS || s.isMarker).map(({ label, startS, endS }) => ({ label, startS, endS }));
     const clipSha256 = computeClipSeal({
       schema: ACTION_SCHEMA_VERSION,
       rigFamily,
       rigFingerprint,
+      durationS,
       channels: canonicalFinal,
       roles
     });
@@ -743,10 +837,15 @@ var KitboxVaultDb = class {
     if (this.db) return this.db;
     mkdirSync(this.rootDir, { recursive: true });
     const db = new DatabaseSync(this.dbPath);
+    db.exec("PRAGMA busy_timeout = 5000;");
     db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
-      PRAGMA busy_timeout = 5000;
+
+      CREATE TABLE IF NOT EXISTS vault_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
 
       CREATE TABLE IF NOT EXISTS assets (
         slug TEXT PRIMARY KEY,
@@ -797,38 +896,47 @@ var KitboxVaultDb = class {
     return db;
   }
   migrateLegacyIndexIfNeeded(db) {
-    const countRow = db.prepare("SELECT COUNT(*) AS n FROM assets").get();
-    if ((countRow?.n ?? 0) > 0) return;
+    const fast = db.prepare("SELECT value FROM vault_meta WHERE key = 'legacy_migrated'").get();
+    if (fast?.value === "1") return;
     const legacyPath = join(this.rootDir, "index.json");
-    if (!existsSync(legacyPath)) return;
+    db.exec("BEGIN IMMEDIATE");
     try {
-      const raw = readFileSync(legacyPath, "utf8");
-      const parsed = JSON.parse(raw);
-      if (!parsed || !parsed.assets || typeof parsed.assets !== "object") return;
-      const stmt = db.prepare(`
-        INSERT OR REPLACE INTO assets (slug, entry_def, defs_json, tags_json, notes, bbox_json, chars, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `);
-      db.exec("BEGIN");
-      try {
-        for (const a of Object.values(parsed.assets)) {
-          if (!a || typeof a.slug !== "string") continue;
-          stmt.run(
-            a.slug,
-            a.entryDef ?? "scene",
-            JSON.stringify(a.defs ?? []),
-            JSON.stringify(a.tags ?? []),
-            a.notes ?? null,
-            a.bboxMm ? JSON.stringify(a.bboxMm) : null,
-            Number(a.chars ?? 0),
-            a.updatedAt ?? (/* @__PURE__ */ new Date()).toISOString()
-          );
-        }
+      const inTx = db.prepare("SELECT value FROM vault_meta WHERE key = 'legacy_migrated'").get();
+      if (inTx?.value === "1") {
         db.exec("COMMIT");
-      } catch {
-        db.exec("ROLLBACK");
+        return;
       }
-    } catch {
+      if (existsSync(legacyPath)) {
+        try {
+          const raw = readFileSync(legacyPath, "utf8");
+          const parsed = JSON.parse(raw);
+          if (parsed && parsed.assets && typeof parsed.assets === "object") {
+            const stmt = db.prepare(`
+              INSERT OR IGNORE INTO assets (slug, entry_def, defs_json, tags_json, notes, bbox_json, chars, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            `);
+            for (const a of Object.values(parsed.assets)) {
+              if (!a || typeof a.slug !== "string") continue;
+              stmt.run(
+                a.slug,
+                a.entryDef ?? "scene",
+                JSON.stringify(a.defs ?? []),
+                JSON.stringify(a.tags ?? []),
+                a.notes ?? null,
+                a.bboxMm ? JSON.stringify(a.bboxMm) : null,
+                Number(a.chars ?? 0),
+                a.updatedAt ?? (/* @__PURE__ */ new Date()).toISOString()
+              );
+            }
+          }
+        } catch {
+        }
+      }
+      db.prepare("INSERT OR REPLACE INTO vault_meta (key, value) VALUES ('legacy_migrated', '1')").run();
+      db.exec("COMMIT");
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
     }
   }
   close() {
@@ -1064,16 +1172,6 @@ function validateKitboxSource(slug, source) {
   }
 }
 var tmpSeq = 0;
-async function atomicWrite(path, content) {
-  const tmp = `${path}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
-  try {
-    await writeFile(tmp, content, "utf8");
-    await rename(tmp, path);
-  } catch (err) {
-    await rm(tmp, { force: true }).catch(() => void 0);
-    throw err;
-  }
-}
 function normalizeSlug(raw) {
   const s = raw.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "_").replace(/^_+/, "");
   if (!SLUG_RE2.test(s)) {
@@ -1215,7 +1313,10 @@ var KitboxStore = class {
         );
       }
       await mkdir(join2(this.rootDir, "assets"), { recursive: true });
-      await atomicWrite(this.assetPath(slug), source);
+      const dst = this.assetPath(slug);
+      const tmp = `${dst}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
+      const prevMeta = this.vault.getAsset(slug);
+      await writeFile(tmp, source, "utf8");
       const meta = {
         slug,
         entryDef: resolveEntryDef(source) ?? defs[0],
@@ -1226,7 +1327,20 @@ var KitboxStore = class {
         chars: source.length,
         updatedAt: (/* @__PURE__ */ new Date()).toISOString()
       };
-      this.vault.upsertAsset(meta);
+      try {
+        this.vault.upsertAsset(meta);
+      } catch (err) {
+        await rm(tmp, { force: true }).catch(() => void 0);
+        throw err;
+      }
+      try {
+        await rename(tmp, dst);
+      } catch (err) {
+        await rm(tmp, { force: true }).catch(() => void 0);
+        if (prevMeta) this.vault.upsertAsset(prevMeta);
+        else this.vault.deleteAsset(slug);
+        throw err;
+      }
       return meta;
     });
   }
@@ -1279,7 +1393,10 @@ var KitboxStore = class {
         throw new Error(`kitbox: forked asset "${toSlug}" contains no top-level def blocks`);
       }
       await mkdir(join2(this.rootDir, "assets"), { recursive: true });
-      await atomicWrite(this.assetPath(toSlug), source);
+      const dst = this.assetPath(toSlug);
+      const tmp = `${dst}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
+      const prevMeta = this.vault.getAsset(toSlug);
+      await writeFile(tmp, source, "utf8");
       const nextTags = input.tags !== void 0 ? input.tags.map((t) => t.trim().toLowerCase()).filter(Boolean) : [...baseMeta.tags];
       const nextNotes = input.notes !== void 0 ? input.notes.trim() : baseMeta.notes;
       const nextBbox = input.bboxMm !== void 0 ? input.bboxMm : baseMeta.bboxMm;
@@ -1293,16 +1410,36 @@ var KitboxStore = class {
         chars: source.length,
         updatedAt: (/* @__PURE__ */ new Date()).toISOString()
       };
-      this.vault.upsertAsset(meta);
+      try {
+        this.vault.upsertAsset(meta);
+      } catch (err) {
+        await rm(tmp, { force: true }).catch(() => void 0);
+        throw err;
+      }
+      try {
+        await rename(tmp, dst);
+      } catch (err) {
+        await rm(tmp, { force: true }).catch(() => void 0);
+        if (prevMeta) this.vault.upsertAsset(prevMeta);
+        else this.vault.deleteAsset(toSlug);
+        throw err;
+      }
       return { meta, source, replacementsApplied };
     });
   }
   async remove(slugRaw) {
     return this.withLock(async () => {
       const slug = normalizeSlug(slugRaw);
+      const prevMeta = this.vault.getAsset(slug);
+      if (!prevMeta) return false;
       const removed = this.vault.deleteAsset(slug);
       if (!removed) return false;
-      await rm(this.assetPath(slug), { force: true });
+      try {
+        await rm(this.assetPath(slug), { force: true });
+      } catch (err) {
+        this.vault.upsertAsset(prevMeta);
+        throw err;
+      }
       return true;
     });
   }

@@ -181,6 +181,43 @@ function findCoreAnchorPath(
   return secondary
 }
 
+function isFiniteVec3(v: unknown): v is Vec3 {
+  return (
+    Array.isArray(v) &&
+    v.length === 3 &&
+    typeof v[0] === 'number' &&
+    Number.isFinite(v[0]) &&
+    typeof v[1] === 'number' &&
+    Number.isFinite(v[1]) &&
+    typeof v[2] === 'number' &&
+    Number.isFinite(v[2])
+  )
+}
+
+/**
+ * Rotate a direction vector by the orthonormalized (scale-stripped) 3x3 upper-left of `m`.
+ * Prevents actor scaling from skewing or blowing up rigidly mounted cameras.
+ */
+function rigidRotateDir(m: number[], v: Vec3): Vec3 {
+  const s0 = Math.hypot(m[0]!, m[1]!, m[2]!) || 1
+  const s1 = Math.hypot(m[4]!, m[5]!, m[6]!) || 1
+  const s2 = Math.hypot(m[8]!, m[9]!, m[10]!) || 1
+  const r00 = m[0]! / s0
+  const r10 = m[1]! / s0
+  const r20 = m[2]! / s0
+  const r01 = m[4]! / s1
+  const r11 = m[5]! / s1
+  const r21 = m[6]! / s1
+  const r02 = m[8]! / s2
+  const r12 = m[9]! / s2
+  const r22 = m[10]! / s2
+  return [
+    nz(r00 * v[0] + r01 * v[1] + r02 * v[2]),
+    nz(r10 * v[0] + r11 * v[1] + r12 * v[2]),
+    nz(r20 * v[0] + r21 * v[1] + r22 * v[2]),
+  ]
+}
+
 function resolveSubject(
   subject: string | Vec3 | undefined,
   hierarchy: ParsedGlbHierarchy,
@@ -188,7 +225,8 @@ function resolveSubject(
   trackAnchor: 'core' | 'bbox' = 'core',
 ): { center: Vec3; radius: number; actorPath: string | null } {
   if (Array.isArray(subject) && subject.length === 3) {
-    const fallbackR = hierarchy.totalBboxMm ? bboxRadius(hierarchy.totalBboxMm) * 0.25 : 500
+    const sceneR = hierarchy.totalBboxMm ? bboxRadius(hierarchy.totalBboxMm) : 2000
+    const fallbackR = sceneR > 4800 ? 800 : Math.min(1200, sceneR * 0.25)
     return { center: [nz(subject[0]), nz(subject[1]), nz(subject[2])], radius: fallbackR, actorPath: null }
   }
   if (typeof subject === 'string' && subject !== '__scene__') {
@@ -440,7 +478,12 @@ export function evaluateCameraAt(
   const startSub = resolveSubject(shot.subject, hierarchy, frame, trackAnchor)
   const endSub = shot.endSubject !== undefined ? resolveSubject(shot.endSubject, hierarchy, frame, trackAnchor) : startSub
 
-  const target = lerp3(startSub.center, endSub.center, u)
+  const hasExplicitTarget = isFiniteVec3(shot.target)
+  const hasExplicitEye = isFiniteVec3(shot.eye)
+  const liveTarget: Vec3 = hasExplicitTarget
+    ? [nz(shot.target![0]), nz(shot.target![1]), nz(shot.target![2])]
+    : lerp3(startSub.center, endSub.center, u)
+
   const autoRadius = startSub.radius + (endSub.radius - startSub.radius) * u
   const radius =
     typeof shot.subjectRadiusMm === 'number' && Number.isFinite(shot.subjectRadiusMm) && shot.subjectRadiusMm > 0
@@ -453,87 +496,109 @@ export function evaluateCameraAt(
   const fovDeg = lensMmToFovDeg(lensMm)
   const halfFovRad = (fovDeg * Math.PI) / 360
   const framingFactor = FRAMING_FACTOR[shot.framing ?? 'medium'] ?? 1.65
-  const baseDist = (radius * framingFactor) / Math.max(0.1, Math.sin(halfFovRad))
+  const baseDist =
+    typeof shot.distanceMm === 'number' && Number.isFinite(shot.distanceMm) && shot.distanceMm > 0
+      ? Math.max(10, shot.distanceMm)
+      : (radius * framingFactor) / Math.max(0.1, Math.sin(halfFovRad))
 
   const baseAz = shot.azimuthDeg ?? 35
   const baseEl = shot.elevationDeg ?? ANGLE_ELEVATION_DEG[shot.angle ?? 'eye_level'] ?? 12
 
+  const mountName = typeof shot.attachTo === 'string' && shot.attachTo.trim() ? shot.attachTo.trim() : null
+  const mountNode = mountName ? (hierarchy.byName.get(mountName) ?? null) : null
+  const mountPose = mountNode ? (frame.actors.get(mountNode.path) ?? null) : null
+  const mountRestCenter = mountNode ? bboxCenter(mountNode.bboxMm) : null
+
+  // When mounted via attachTo, build the rest-space eye around the mount's rest center (NOT a live-moved target)
+  // so the mount transform is applied exactly once and never double-rides translation.
+  const eyeAnchor: Vec3 = mountRestCenter && mountPose ? mountRestCenter : liveTarget
+
   let eye: Vec3
-  switch (shot.move) {
-    case 'static':
-    case 'track': {
-      eye = sphericalEye(target, baseDist, baseAz, baseEl)
-      break
-    }
-    case 'establishing': {
-      const span = shot.azimuthSpanDeg ?? [baseAz - 15, baseAz + 15]
-      const az = span[0] + (span[1] - span[0]) * u
-      eye = sphericalEye(target, baseDist * (1.15 - 0.1 * u), az, baseEl + 8)
-      break
-    }
-    case 'orbit': {
-      const span = shot.azimuthSpanDeg ?? [baseAz - 45, baseAz + 45]
-      const az = span[0] + (span[1] - span[0]) * u
-      eye = sphericalEye(target, baseDist, az, baseEl)
-      break
-    }
-    case 'dolly_in': {
-      const d = baseDist * (1.35 - 0.55 * u)
-      eye = sphericalEye(target, d, baseAz, baseEl)
-      break
-    }
-    case 'dolly_out': {
-      const d = baseDist * (0.85 + 0.65 * u)
-      eye = sphericalEye(target, d, baseAz, baseEl)
-      break
-    }
-    case 'crane_up': {
-      const el = baseEl - 8 + 32 * u
-      const az = baseAz + 14 * u
-      eye = sphericalEye(target, baseDist * (0.95 + 0.2 * u), az, el)
-      break
-    }
-    case 'crane_down': {
-      const el = baseEl + 28 - 28 * u
-      const az = baseAz - 10 * u
-      eye = sphericalEye(target, baseDist * (1.15 - 0.2 * u), az, el)
-      break
-    }
-    case 'flythrough': {
-      const pts = shot.waypoints && shot.waypoints.length >= 2 ? shot.waypoints : null
-      if (pts) {
-        const scaled = u * (pts.length - 1)
-        const idx = Math.min(pts.length - 2, Math.floor(scaled))
-        const frac = scaled - idx
-        if (pts.length >= 3) {
-          const p0 = pts[Math.max(0, idx - 1)]!
-          const p1 = pts[idx]!
-          const p2 = pts[idx + 1]!
-          const p3 = pts[Math.min(pts.length - 1, idx + 2)]!
-          eye = catmullRom3(p0, p1, p2, p3, frac)
-        } else {
-          eye = lerp3(pts[idx]!, pts[idx + 1]!, frac)
-        }
-      } else {
-        eye = sphericalEye(target, baseDist * (1.2 - 0.4 * u), baseAz + 30 * u, baseEl)
+  if (hasExplicitEye) {
+    eye = [nz(shot.eye![0]), nz(shot.eye![1]), nz(shot.eye![2])]
+  } else {
+    switch (shot.move) {
+      case 'static':
+      case 'track': {
+        eye = sphericalEye(eyeAnchor, baseDist, baseAz, baseEl)
+        break
       }
-      break
+      case 'establishing': {
+        const span = shot.azimuthSpanDeg ?? [baseAz - 15, baseAz + 15]
+        const az = span[0] + (span[1] - span[0]) * u
+        eye = sphericalEye(eyeAnchor, baseDist * (1.15 - 0.1 * u), az, baseEl + 8)
+        break
+      }
+      case 'orbit': {
+        const span = shot.azimuthSpanDeg ?? [baseAz - 45, baseAz + 45]
+        const az = span[0] + (span[1] - span[0]) * u
+        eye = sphericalEye(eyeAnchor, baseDist, az, baseEl)
+        break
+      }
+      case 'dolly_in': {
+        const d = baseDist * (1.35 - 0.55 * u)
+        eye = sphericalEye(eyeAnchor, d, baseAz, baseEl)
+        break
+      }
+      case 'dolly_out': {
+        const d = baseDist * (0.85 + 0.65 * u)
+        eye = sphericalEye(eyeAnchor, d, baseAz, baseEl)
+        break
+      }
+      case 'crane_up': {
+        const el = baseEl - 8 + 32 * u
+        const az = baseAz + 14 * u
+        eye = sphericalEye(eyeAnchor, baseDist * (0.95 + 0.2 * u), az, el)
+        break
+      }
+      case 'crane_down': {
+        const el = baseEl + 28 - 28 * u
+        const az = baseAz - 10 * u
+        eye = sphericalEye(eyeAnchor, baseDist * (1.15 - 0.2 * u), az, el)
+        break
+      }
+      case 'flythrough': {
+        const pts = shot.waypoints && shot.waypoints.length >= 2 ? shot.waypoints : null
+        if (pts) {
+          const scaled = u * (pts.length - 1)
+          const idx = Math.min(pts.length - 2, Math.floor(scaled))
+          const frac = scaled - idx
+          if (pts.length >= 3) {
+            const p0 = pts[Math.max(0, idx - 1)]!
+            const p1 = pts[idx]!
+            const p2 = pts[idx + 1]!
+            const p3 = pts[Math.min(pts.length - 1, idx + 2)]!
+            eye = catmullRom3(p0, p1, p2, p3, frac)
+          } else {
+            eye = lerp3(pts[idx]!, pts[idx + 1]!, frac)
+          }
+        } else {
+          eye = sphericalEye(eyeAnchor, baseDist * (1.2 - 0.4 * u), baseAz + 30 * u, baseEl)
+        }
+        break
+      }
+      default:
+        eye = sphericalEye(eyeAnchor, baseDist, baseAz, baseEl)
     }
-    default:
-      eye = sphericalEye(target, baseDist, baseAz, baseEl)
   }
 
-  let finalTarget = target
-  if (typeof shot.attachTo === 'string' && shot.attachTo.trim()) {
-    const mountNode = hierarchy.byName.get(shot.attachTo.trim())
-    const mountPose = mountNode ? frame.actors.get(mountNode.path) : undefined
-    if (mountPose) {
-      eye = matTransformPoint(mountPose.worldMatrix, eye)
-      if (shot.subject !== shot.attachTo.trim()) {
-        // Keep looking at live world target; only ride eye rigidly with mount
-      } else {
-        finalTarget = mountPose.worldCenterMm
-      }
+  let finalTarget = liveTarget
+  if (mountNode && mountPose && mountRestCenter) {
+    // Rigid mount transform: strip scale from orientation and apply translation + rotation ONCE.
+    const mountLiveCenter = matTransformPoint(mountPose.worldMatrix, mountRestCenter)
+    const localOffset: Vec3 = [
+      eye[0] - mountRestCenter[0],
+      eye[1] - mountRestCenter[1],
+      eye[2] - mountRestCenter[2],
+    ]
+    const rotatedOffset = rigidRotateDir(mountPose.worldMatrix, localOffset)
+    eye = [
+      nz(mountLiveCenter[0] + rotatedOffset[0]),
+      nz(mountLiveCenter[1] + rotatedOffset[1]),
+      nz(mountLiveCenter[2] + rotatedOffset[2]),
+    ]
+    if (!hasExplicitTarget && shot.subject === mountName) {
+      finalTarget = mountLiveCenter
     }
   }
 

@@ -196,3 +196,30 @@ test('dsh-plinth host wires kitbox -> compose -> sprue.patch', async () => {
   assert.deepEqual(res.assetSummary, [{ slug: 'street_lamp', placements: 1, partCount: 80 }])
   assert.ok(patchedSource.includes('kb_street_lamp__lamp()'))
 })
+
+test('A1: injective slug escaping prevents a-b, a_b, and a_db collisions in composeSceneProgram', () => {
+  const mk = (slug, size) => ({
+    slug,
+    entryDef: 'scene',
+    source: `import sand3d as s3d\n\ndef scene():\n    return s3d.box("${slug}", ${size}, ${size}, ${size})\n`,
+  })
+  const composed = composeSceneProgram({
+    assets: [mk('a-b', 100), mk('a_b', 200), mk('a_db', 300), mk('a-b_c', 400), mk('a_b-c', 500)],
+    placements: [
+      { asset: 'a-b', x: 0, y: 0 },
+      { asset: 'a_b', x: 500, y: 0 },
+      { asset: 'a_db', x: 1000, y: 0 },
+      { asset: 'a-b_c', x: 1500, y: 0 },
+      { asset: 'a_b-c', x: 2000, y: 0 },
+    ],
+  })
+  const prefixes = ['a-b', 'a_b', 'a_db', 'a-b_c', 'a_b-c'].map(
+    (s) => namespaceAssetSource(s, mk(s, 10).source).prefix,
+  )
+  assert.equal(new Set(prefixes).size, 5, `expected 5 distinct prefixes, got: ${prefixes.join(', ')}`)
+  for (const p of prefixes) {
+    assert.match(p, /^[A-Za-z_][A-Za-z0-9_]*$/, `prefix ${p} must be a valid Python identifier`)
+    assert.ok(composed.source.includes(`def ${p}__scene():`), `expected def ${p}__scene()`)
+    assert.ok(composed.source.includes(`${p}__scene()`), `expected call ${p}__scene()`)
+  }
+})

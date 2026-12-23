@@ -6,7 +6,7 @@
 import { spawn as nodeSpawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -70,10 +70,19 @@ export interface KitboxPeerLike {
 export interface ReelRenderReceipt {
   ok: boolean
   frames?: string[]
+  frameCount?: number
   contactSheet?: string | null
   renderer?: string | null
   error?: string
   stage?: string
+}
+
+export interface SavedReelExport {
+  scene: string
+  filename: string
+  bytes: number
+  updatedAt: string
+  downloadUrl: string
 }
 
 /**
@@ -276,7 +285,7 @@ async function runBlenderRenderScript(args: {
 
     child.stdout.on('data', (chunk: Buffer) => {
       stdout += chunk.toString('utf8')
-      if (stdout.length > 65536) stdout = stdout.slice(-65536)
+      if (stdout.length > 524288) stdout = stdout.slice(-524288)
     })
     child.stderr.on('data', (chunk: Buffer) => {
       const text = chunk.toString('utf8')
@@ -304,7 +313,7 @@ async function runBlenderRenderScript(args: {
     child.on('error', (err) => {
       finish({ ok: false, stage: 'spawn', error: err.message })
     })
-    child.on('exit', (code) => {
+    child.on('close', (code) => {
       if (cancelled) {
         finish({ ok: false, stage: 'cancelled', error: 'render cancelled' })
         return
@@ -425,21 +434,49 @@ export class ReelService {
     this.kitboxPeer = peer
   }
 
-  private async resolveActionClips(spec: ReelSpec): Promise<Record<string, ActionClipData>> {
-    const out: Record<string, ActionClipData> = {}
-    if (!this.kitboxPeer?.getAction) return out
+  private async resolveActionClipsDetailed(spec: ReelSpec): Promise<{
+    clips: Record<string, ActionClipData>
+    missing: string[]
+  }> {
+    const clips: Record<string, ActionClipData> = {}
+    const missing: string[] = []
+    const seenPins = new Map<string, ActionClipData | null>()
     for (const cue of spec.cues) {
       if (cue.muted || cue.verb !== 'action' || typeof cue.clip !== 'string' || !cue.clip.trim()) continue
       const slug = cue.clip.trim()
-      if (slug in out) continue
-      try {
-        const clip = await this.kitboxPeer.getAction(slug, cue.clipSha256)
-        if (clip && clip.schema === 'wk.action.v1') out[slug] = clip
-      } catch {
-        // linter reports missing clip cleanly
+      const pin = typeof cue.clipSha256 === 'string' && cue.clipSha256.trim() ? cue.clipSha256.trim() : ''
+      const cacheKey = `${slug}@${pin}`
+      let clip: ActionClipData | null = null
+      if (seenPins.has(cacheKey)) {
+        clip = seenPins.get(cacheKey) ?? null
+      } else if (this.kitboxPeer?.getAction) {
+        try {
+          const fetched = await this.kitboxPeer.getAction(slug, pin || undefined)
+          if (fetched && fetched.schema === 'wk.action.v1') {
+            if (!pin || fetched.clipSha256 === pin) {
+              clip = fetched
+            }
+          }
+        } catch {
+          clip = null
+        }
+        seenPins.set(cacheKey, clip)
+      }
+      if (clip) {
+        // Key by cue.id and pinned key so two cues on the same slug with different pins never shadow each other
+        clips[`__cue__:${cue.id}`] = clip
+        if (pin) clips[`${slug}@${pin}`] = clip
+        if (!(slug in clips)) clips[slug] = clip
+      } else {
+        missing.push(pin ? `${cue.id} (${slug}@${pin.slice(0, 12)})` : `${cue.id} (${slug})`)
       }
     }
-    return out
+    return { clips, missing }
+  }
+
+  private async resolveActionClips(spec: ReelSpec): Promise<Record<string, ActionClipData>> {
+    const { clips } = await this.resolveActionClipsDetailed(spec)
+    return clips
   }
 
   private effectiveStoreDir(): string {
@@ -484,8 +521,12 @@ export class ReelService {
   }
 
   async resolveSceneName(explicit?: string): Promise<string> {
-    if (explicit && SCENE_ID_RE.test(explicit.trim())) {
-      return explicit.trim()
+    if (explicit !== undefined && explicit !== null && explicit.trim().length > 0) {
+      const trimmed = explicit.trim()
+      if (!SCENE_ID_RE.test(trimmed)) {
+        throw new Error(`dsh-reel: invalid scene name ${JSON.stringify(explicit)}`)
+      }
+      return trimmed
     }
     if (typeof this.spruePeer?.modelId === 'string' && SCENE_ID_RE.test(this.spruePeer.modelId)) {
       return this.spruePeer.modelId
@@ -918,11 +959,14 @@ export class ReelService {
     return { scene, activeReel }
   }
 
-  async saveReel(spec: ReelSpec, explicitScene?: string): Promise<{ scene: string; spec: ReelSpec }> {
+  async saveReel(
+    spec: ReelSpec,
+    explicitScene?: string,
+    opts?: { expectedRev?: number },
+  ): Promise<{ scene: string; spec: ReelSpec }> {
     const scene = await this.resolveSceneName(explicitScene)
     const dir = this.sceneDir(scene)
-    const saved = await this.reels.save(dir, spec)
-    await this.reels.setActive(dir, saved.name)
+    const saved = await this.reels.saveAndActivate(dir, spec, opts)
     return { scene, spec: saved }
   }
 
@@ -1049,6 +1093,7 @@ export class ReelService {
       this.reels.load(dir, activeReel),
       this.reels.getSceneBackground(dir),
     ])
+    const actionClips = await this.resolveActionClips(reel)
     const effectiveBackground = resolveBackgroundSpec(reel.background, sceneBackground)
     const cast = loaded ? buildCastSheet(scene, loaded.hierarchy) : null
     return {
@@ -1061,6 +1106,7 @@ export class ReelService {
       reel,
       sceneBackground,
       effectiveBackground,
+      ...(Object.keys(actionClips).length > 0 ? { actionClips } : {}),
       cast,
       lastActivity: this.lastActivity,
     }
@@ -1072,6 +1118,12 @@ export class ReelService {
 
   async startExport(input: ExportReelInput = {}): Promise<{ ok: boolean; job?: ReelExportJob; error?: string }> {
     if (this.activeExportId) {
+      if (this.activeExportId === '__reserving__') {
+        return {
+          ok: false,
+          error: 'another export job is currently starting — retry in a moment',
+        }
+      }
       const active = this.exportJobs.get(this.activeExportId)
       if (active && (active.job.status === 'queued' || active.job.status === 'rendering' || active.job.status === 'encoding')) {
         return {
@@ -1083,205 +1135,229 @@ export class ReelService {
       this.activeExportId = null
     }
 
-    const loaded = await this.loadHierarchy(input.scene)
-    const scene = loaded?.scene ?? (await this.resolveSceneName(input.scene))
-    if (!loaded) {
-      return { ok: false, error: `scene "${scene}" has no compiled asset.glb yet` }
-    }
+    // Reserve synchronously BEFORE the first await so concurrent Promise.all starts cannot both proceed (Astra E1)
+    this.activeExportId = '__reserving__'
+    let reservedJobId: string | null = null
+    try {
+      const loaded = await this.loadHierarchy(input.scene)
+      const scene = loaded?.scene ?? (await this.resolveSceneName(input.scene))
+      if (!loaded) {
+        return { ok: false, error: `scene "${scene}" has no compiled asset.glb yet` }
+      }
 
-    const health = await this.encoder.probe()
-    if (!health.available) {
-      return {
-        ok: false,
-        error: `ffmpeg not available (${health.error ?? 'missing binary'}) — install ffmpeg or set FFMPEG_BIN`,
+      const health = await this.encoder.probe()
+      if (!health.available) {
+        return {
+          ok: false,
+          error: `ffmpeg not available (${health.error ?? 'missing binary'}) — install ffmpeg or set FFMPEG_BIN`,
+        }
+      }
+
+      const dir = this.sceneDir(scene)
+      const [spec, sceneBg] = await Promise.all([
+        this.reels.load(dir, input.reel),
+        this.reels.getSceneBackground(dir),
+      ])
+
+      const { clips: actionClips, missing: missingClips } = await this.resolveActionClipsDetailed(spec)
+      if (missingClips.length > 0) {
+        return {
+          ok: false,
+          error: `cannot export: missing or unverified action clip(s): ${missingClips.join(', ')}`,
+        }
+      }
+
+      const built = buildReelExportPlan(scene, spec, loaded.hierarchy, {
+        preset: input.preset,
+        quality: input.quality,
+        width: input.width,
+        height: input.height,
+        fps: input.fps,
+        camera: input.camera,
+        background: sceneBg,
+        actionClips,
+      })
+
+      const id = `exp-${randomUUID().slice(0, 8)}`
+      const nowIso = new Date().toISOString()
+      const startedAtMs = Date.now()
+      const stamp = nowIso.replace(/[:.]/g, '-').slice(0, 19)
+      const filename = `${scene}-${spec.name}-${built.preset}-${stamp}-${id.slice(-4)}.mp4`
+      const exportsDir = join(dir, 'reels', 'exports')
+      const outPath = join(exportsDir, filename)
+      const tmpOutPath = join(exportsDir, `.tmp-${id}.mp4`)
+      const tmpFramesDir = join(exportsDir, `.tmp-${id}`)
+
+      const renderDevice: ReelRenderDevice =
+        input.renderDevice === 'gpu' || input.renderDevice === 'cpu' || input.renderDevice === 'auto'
+          ? input.renderDevice
+          : (this.cfg.renderDevice ?? 'cpu')
+      const job: ReelExportJob = {
+        id,
+        scene,
+        reel: spec.name,
+        status: 'queued',
+        preset: built.preset,
+        quality: built.quality,
+        width: built.width,
+        height: built.height,
+        fps: built.fps,
+        durationS: spec.durationS,
+        totalFrames: built.plan.frames.length,
+        framesRendered: 0,
+        framesEncoded: 0,
+        progressPct: 0,
+        renderFps: 0,
+        etaMs: null,
+        renderDevice,
+        renderer: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        elapsedMs: 0,
+        filename,
+        outPath,
+        downloadUrl: `/api/reel/export/download?id=${encodeURIComponent(id)}`,
+      }
+
+      const abort = new AbortController()
+      this.exportJobs.set(id, { job, abort, startedAtMs })
+      this.activeExportId = id
+      this.latestExportId = id
+      reservedJobId = id
+
+      // Cap stored job history to 16 entries
+      if (this.exportJobs.size > 16) {
+        const oldest = this.exportJobs.keys().next().value
+        if (oldest && oldest !== this.activeExportId) this.exportJobs.delete(oldest)
+      }
+
+      this.recordActivity(
+        'export',
+        scene,
+        spec.name,
+        `exporting ${built.preset}/${built.quality} @ ${built.fps}fps (${renderDevice.toUpperCase()}, ${job.totalFrames}f)`,
+      )
+
+      // Run Blender frame render + FFmpeg H.264 mux asynchronously in the background
+      void (async () => {
+        try {
+          await mkdir(exportsDir, { recursive: true })
+          job.status = 'rendering'
+          job.updatedAt = new Date().toISOString()
+
+          const renderFn = this.cfg.renderFramesFn ?? runBlenderRenderScript
+          const timeoutMs = Math.max(600_000, built.plan.frames.length * 10_000)
+          const renderRes = await renderFn({
+            glbPath: this.glbPath(scene),
+            plan: built.plan,
+            outDir: tmpFramesDir,
+            pythonBin: this.effectivePythonBin(),
+            scriptPath: this.cfg.renderScriptPath ?? defaultRenderScriptPath(),
+            timeoutMs,
+            renderDevice,
+            signal: abort.signal,
+            onProgress: (done, total, renderer) => {
+              const elapsed = Math.max(1, Date.now() - startedAtMs)
+              job.framesRendered = done
+              if (renderer && !job.renderer) job.renderer = renderer
+              // Frame rendering = 0..85%, FFmpeg encode = 85..100%
+              job.progressPct = Math.min(85, Math.round((done / Math.max(1, total)) * 85))
+              job.elapsedMs = elapsed
+              if (done > 0) {
+                const fpsMeasured = done / (elapsed / 1000)
+                job.renderFps = round1(fpsMeasured)
+                const remaining = Math.max(0, total - done)
+                job.etaMs = fpsMeasured > 0 ? Math.round((remaining / fpsMeasured) * 1000) : null
+              }
+              job.updatedAt = new Date().toISOString()
+            },
+          })
+
+          if (renderRes.renderer && !job.renderer) {
+            job.renderer = renderRes.renderer
+          }
+
+          if (abort.signal.aborted || renderRes.stage === 'cancelled') {
+            job.status = 'cancelled'
+            job.error = 'export cancelled'
+            return
+          }
+          if (!renderRes.ok) {
+            job.status = 'error'
+            job.error = renderRes.error ?? 'Blender frame render failed'
+            return
+          }
+
+          job.framesRendered = job.totalFrames
+          job.progressPct = 85
+          job.status = 'encoding'
+          job.updatedAt = new Date().toISOString()
+
+          const encRes = await this.encoder.encodeFrames({
+            framesDir: tmpFramesDir,
+            framePattern: 'frame-%05d.png',
+            fps: built.fps,
+            outPath: tmpOutPath,
+            crf: input.crf,
+            totalFrames: job.totalFrames,
+            signal: abort.signal,
+            onProgress: ({ frame, totalFrames }) => {
+              job.framesEncoded = frame
+              const encRatio = totalFrames ? Math.min(1, frame / totalFrames) : 0.5
+              job.progressPct = Math.min(99, 85 + Math.round(encRatio * 14))
+              job.elapsedMs = Date.now() - startedAtMs
+              job.updatedAt = new Date().toISOString()
+            },
+          })
+
+          if (abort.signal.aborted || encRes.cancelled) {
+            await rm(tmpOutPath, { force: true }).catch(() => undefined)
+            job.status = 'cancelled'
+            job.error = 'export cancelled'
+            return
+          }
+          if (!encRes.ok) {
+            await rm(tmpOutPath, { force: true }).catch(() => undefined)
+            job.status = 'error'
+            job.error = encRes.error ?? 'ffmpeg encode failed'
+            return
+          }
+
+          await rename(tmpOutPath, outPath)
+          await rm(tmpFramesDir, { recursive: true, force: true }).catch(() => undefined)
+          job.status = 'done'
+          job.framesEncoded = job.totalFrames
+          job.progressPct = 100
+          job.etaMs = 0
+          job.bytes = encRes.bytes
+          job.elapsedMs = Date.now() - startedAtMs
+          job.updatedAt = new Date().toISOString()
+          this.recordActivity(
+            'export',
+            scene,
+            spec.name,
+            `exported ${filename} (${Math.round((encRes.bytes ?? 0) / 1024)} KB)`,
+          )
+        } catch (err) {
+          await rm(tmpOutPath, { force: true }).catch(() => undefined)
+          job.status = abort.signal.aborted ? 'cancelled' : 'error'
+          job.error = err instanceof Error ? err.message : String(err)
+        } finally {
+          job.elapsedMs = Date.now() - startedAtMs
+          job.updatedAt = new Date().toISOString()
+          if (this.activeExportId === id) this.activeExportId = null
+          await rm(tmpFramesDir, { recursive: true, force: true }).catch(() => undefined)
+        }
+      })()
+
+      return { ok: true, job: { ...job } }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    } finally {
+      if (!reservedJobId && this.activeExportId === '__reserving__') {
+        this.activeExportId = null
       }
     }
-
-    const dir = this.sceneDir(scene)
-    const [spec, sceneBg] = await Promise.all([
-      this.reels.load(dir, input.reel),
-      this.reels.getSceneBackground(dir),
-    ])
-
-    const actionClips = await this.resolveActionClips(spec)
-    const built = buildReelExportPlan(scene, spec, loaded.hierarchy, {
-      preset: input.preset,
-      quality: input.quality,
-      width: input.width,
-      height: input.height,
-      fps: input.fps,
-      camera: input.camera,
-      background: sceneBg,
-      actionClips,
-    })
-
-    const id = `exp-${randomUUID().slice(0, 8)}`
-    const nowIso = new Date().toISOString()
-    const startedAtMs = Date.now()
-    const stamp = nowIso.replace(/[:.]/g, '-').slice(0, 19)
-    const filename = `${scene}-${spec.name}-${built.preset}-${stamp}.mp4`
-    const exportsDir = join(dir, 'reels', 'exports')
-    const outPath = join(exportsDir, filename)
-    const tmpFramesDir = join(exportsDir, `.tmp-${id}`)
-
-    const renderDevice: ReelRenderDevice =
-      input.renderDevice === 'gpu' || input.renderDevice === 'cpu' || input.renderDevice === 'auto'
-        ? input.renderDevice
-        : (this.cfg.renderDevice ?? 'cpu')
-    const job: ReelExportJob = {
-      id,
-      scene,
-      reel: spec.name,
-      status: 'queued',
-      preset: built.preset,
-      quality: built.quality,
-      width: built.width,
-      height: built.height,
-      fps: built.fps,
-      durationS: spec.durationS,
-      totalFrames: built.plan.frames.length,
-      framesRendered: 0,
-      framesEncoded: 0,
-      progressPct: 0,
-      renderFps: 0,
-      etaMs: null,
-      renderDevice,
-      renderer: null,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-      elapsedMs: 0,
-      filename,
-      outPath,
-      downloadUrl: `/api/reel/export/download?id=${encodeURIComponent(id)}`,
-    }
-
-    const abort = new AbortController()
-    this.exportJobs.set(id, { job, abort, startedAtMs })
-    this.activeExportId = id
-    this.latestExportId = id
-
-    // Cap stored job history to 16 entries
-    if (this.exportJobs.size > 16) {
-      const oldest = this.exportJobs.keys().next().value
-      if (oldest && oldest !== this.activeExportId) this.exportJobs.delete(oldest)
-    }
-
-    this.recordActivity(
-      'export',
-      scene,
-      spec.name,
-      `exporting ${built.preset}/${built.quality} @ ${built.fps}fps (${renderDevice.toUpperCase()}, ${job.totalFrames}f)`,
-    )
-
-    // Run Blender frame render + FFmpeg H.264 mux asynchronously in the background
-    void (async () => {
-      try {
-        await mkdir(exportsDir, { recursive: true })
-        job.status = 'rendering'
-        job.updatedAt = new Date().toISOString()
-
-        const renderFn = this.cfg.renderFramesFn ?? runBlenderRenderScript
-        const timeoutMs = Math.max(600_000, built.plan.frames.length * 10_000)
-        const renderRes = await renderFn({
-          glbPath: this.glbPath(scene),
-          plan: built.plan,
-          outDir: tmpFramesDir,
-          pythonBin: this.effectivePythonBin(),
-          scriptPath: this.cfg.renderScriptPath ?? defaultRenderScriptPath(),
-          timeoutMs,
-          renderDevice,
-          signal: abort.signal,
-          onProgress: (done, total, renderer) => {
-            const elapsed = Math.max(1, Date.now() - startedAtMs)
-            job.framesRendered = done
-            if (renderer && !job.renderer) job.renderer = renderer
-            // Frame rendering = 0..85%, FFmpeg encode = 85..100%
-            job.progressPct = Math.min(85, Math.round((done / Math.max(1, total)) * 85))
-            job.elapsedMs = elapsed
-            if (done > 0) {
-              const fpsMeasured = done / (elapsed / 1000)
-              job.renderFps = round1(fpsMeasured)
-              const remaining = Math.max(0, total - done)
-              job.etaMs = fpsMeasured > 0 ? Math.round((remaining / fpsMeasured) * 1000) : null
-            }
-            job.updatedAt = new Date().toISOString()
-          },
-        })
-
-        if (renderRes.renderer && !job.renderer) {
-          job.renderer = renderRes.renderer
-        }
-
-        if (abort.signal.aborted || renderRes.stage === 'cancelled') {
-          job.status = 'cancelled'
-          job.error = 'export cancelled'
-          return
-        }
-        if (!renderRes.ok) {
-          job.status = 'error'
-          job.error = renderRes.error ?? 'Blender frame render failed'
-          return
-        }
-
-        job.framesRendered = job.totalFrames
-        job.progressPct = 85
-        job.status = 'encoding'
-        job.updatedAt = new Date().toISOString()
-
-        const encRes = await this.encoder.encodeFrames({
-          framesDir: tmpFramesDir,
-          framePattern: 'frame-%05d.png',
-          fps: built.fps,
-          outPath,
-          crf: input.crf,
-          totalFrames: job.totalFrames,
-          signal: abort.signal,
-          onProgress: ({ frame, totalFrames }) => {
-            job.framesEncoded = frame
-            const encRatio = totalFrames ? Math.min(1, frame / totalFrames) : 0.5
-            job.progressPct = Math.min(99, 85 + Math.round(encRatio * 14))
-            job.elapsedMs = Date.now() - startedAtMs
-            job.updatedAt = new Date().toISOString()
-          },
-        })
-
-        if (abort.signal.aborted || encRes.cancelled) {
-          job.status = 'cancelled'
-          job.error = 'export cancelled'
-          return
-        }
-        if (!encRes.ok) {
-          job.status = 'error'
-          job.error = encRes.error ?? 'ffmpeg encode failed'
-          return
-        }
-
-        await rm(tmpFramesDir, { recursive: true, force: true }).catch(() => undefined)
-        job.status = 'done'
-        job.framesEncoded = job.totalFrames
-        job.progressPct = 100
-        job.etaMs = 0
-        job.bytes = encRes.bytes
-        job.elapsedMs = Date.now() - startedAtMs
-        job.updatedAt = new Date().toISOString()
-        this.recordActivity(
-          'export',
-          scene,
-          spec.name,
-          `exported ${filename} (${Math.round((encRes.bytes ?? 0) / 1024)} KB)`,
-        )
-      } catch (err) {
-        job.status = abort.signal.aborted ? 'cancelled' : 'error'
-        job.error = err instanceof Error ? err.message : String(err)
-      } finally {
-        job.elapsedMs = Date.now() - startedAtMs
-        job.updatedAt = new Date().toISOString()
-        if (this.activeExportId === id) this.activeExportId = null
-        await rm(tmpFramesDir, { recursive: true, force: true }).catch(() => undefined)
-      }
-    })()
-
-    return { ok: true, job: { ...job } }
   }
 
   async getExportStatus(jobId?: string): Promise<{
@@ -1307,7 +1383,7 @@ export class ReelService {
   }
 
   cancelExport(jobId?: string): { ok: boolean; job?: ReelExportJob; error?: string } {
-    const targetId = jobId?.trim() || this.activeExportId
+    const targetId = jobId?.trim() || (this.activeExportId !== '__reserving__' ? this.activeExportId : null)
     if (!targetId) return { ok: false, error: 'no active export job to cancel' }
     const entry = this.exportJobs.get(targetId)
     if (!entry) return { ok: false, error: `export job "${targetId}" not found` }
@@ -1318,7 +1394,7 @@ export class ReelService {
     entry.job.status = 'cancelled'
     entry.job.error = 'export cancelled'
     entry.job.updatedAt = new Date().toISOString()
-    if (this.activeExportId === targetId) this.activeExportId = null
+    // Note: keep activeExportId reserved until the background worker finishes in finally() (Astra E1)
     return { ok: true, job: { ...entry.job } }
   }
 
@@ -1330,6 +1406,54 @@ export class ReelService {
     try {
       const bytes = await readFile(entry.job.outPath)
       return { filename: entry.job.filename, bytes }
+    } catch {
+      return null
+    }
+  }
+
+  async listExports(explicitScene?: string): Promise<{ ok: true; scene: string; exports: SavedReelExport[] }> {
+    const scene = await this.resolveSceneName(explicitScene)
+    const exportsDir = join(this.sceneDir(scene), 'reels', 'exports')
+    let entries: string[]
+    try {
+      entries = await readdir(exportsDir)
+    } catch {
+      return { ok: true, scene, exports: [] }
+    }
+    const items: SavedReelExport[] = []
+    for (const filename of entries) {
+      if (!filename.endsWith('.mp4') && !filename.endsWith('.webm')) continue
+      if (filename.startsWith('.')) continue
+      try {
+        const st = await stat(join(exportsDir, filename))
+        if (!st.isFile() || st.size <= 0) continue
+        items.push({
+          scene,
+          filename,
+          bytes: st.size,
+          updatedAt: st.mtime.toISOString(),
+          downloadUrl: `/api/reel/export/download?scene=${encodeURIComponent(scene)}&file=${encodeURIComponent(filename)}`,
+        })
+      } catch {
+        /* skip unreadable */
+      }
+    }
+    items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    return { ok: true, scene, exports: items }
+  }
+
+  async readExportFileByName(
+    explicitScene: string | undefined,
+    filename: string,
+  ): Promise<{ filename: string; bytes: Uint8Array } | null> {
+    const clean = filename.trim()
+    if (!clean || clean.includes('/') || clean.includes('\\') || clean.startsWith('.')) return null
+    if (!clean.endsWith('.mp4') && !clean.endsWith('.webm')) return null
+    const scene = await this.resolveSceneName(explicitScene)
+    const fullPath = join(this.sceneDir(scene), 'reels', 'exports', clean)
+    try {
+      const bytes = await readFile(fullPath)
+      return { filename: clean, bytes }
     } catch {
       return null
     }

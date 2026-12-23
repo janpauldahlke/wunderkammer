@@ -279,6 +279,9 @@ export function ReelPane(): React.JSX.Element {
     return EXPORT_PROFILES.some((p) => p.id === saved) ? saved! : '480p-draft'
   })
   const [liveRecPct, setLiveRecPct] = React.useState<number | null>(null)
+  const [savedExports, setSavedExports] = React.useState<
+    Array<{ filename: string; bytes: number; updatedAt: string; downloadUrl: string }>
+  >([])
   const bgUploadInputRef = React.useRef<HTMLInputElement | null>(null)
   const [statusMsg, setStatusMsg] = React.useState<string>('')
 
@@ -345,9 +348,10 @@ export function ReelPane(): React.JSX.Element {
           : undefined
       const bgKey = JSON.stringify(effBg)
       stage.setBackground(effBg, { imageUrl: bgImgUrl })
-      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ''}:${r.bpm ?? ''}:${r.jitterMm ?? ''}:${r.jitterDeg ?? ''}:${bgKey}`
+      const clipsKey = payload.actionClips ? Object.keys(payload.actionClips).sort().join(',') : ''
+      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ''}:${r.bpm ?? ''}:${r.jitterMm ?? ''}:${r.jitterDeg ?? ''}:${bgKey}:${clipsKey}`
       if (reelKey !== loadedReelKeyRef.current) {
-        stage.setReel(r, payload.sceneBackground, { backgroundImageUrl: bgImgUrl })
+        stage.setReel(r, payload.sceneBackground, { backgroundImageUrl: bgImgUrl, actionClips: payload.actionClips })
         setLoop(r.loop)
         const stepKey = `${r.name}:${r.stepFps ?? ''}`
         if (stepKey !== loadedStepKeyRef.current) {
@@ -365,6 +369,23 @@ export function ReelPane(): React.JSX.Element {
   }, [])
 
   React.useEffect(() => {
+    const sc = state?.scene
+    if (!sc) return
+    let cancelled = false
+    void fetch(`/api/reel/exports?scene=${encodeURIComponent(sc)}`, { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { ok?: boolean; exports?: Array<{ filename: string; bytes: number; updatedAt: string; downloadUrl: string }> } | null) => {
+        if (!cancelled && d?.ok && Array.isArray(d.exports)) {
+          setSavedExports(d.exports)
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [state?.scene, exportJob?.status])
+
+  React.useEffect(() => {
     void fetchState()
     const timer = window.setInterval(() => void fetchState(), 2000)
     const snapTimer = window.setInterval(async () => {
@@ -373,8 +394,11 @@ export function ReelPane(): React.JSX.Element {
       try {
         const res = await fetch('/api/reel/snapshot/pending', { cache: 'no-store' })
         if (!res.ok) return
-        const data = (await res.json()) as { pending?: { id: string; scene: string; plan: any } | null }
+        const data = (await res.json()) as { pending?: { id: string; scene: string; reel?: string; plan: any } | null }
         if (!data.pending || !loadedStampRef.current.startsWith(`${data.pending.scene}:`)) return
+        if (data.pending.reel && !loadedReelKeyRef.current.startsWith(`${data.pending.scene}:${data.pending.reel}:`)) {
+          return
+        }
         const images = stage.renderSnapshotPlan(data.pending.plan)
         if (images.length > 0) {
           await fetch('/api/reel/snapshot/submit', {
@@ -885,6 +909,32 @@ export function ReelPane(): React.JSX.Element {
               ⬇ MP4
             </a>
           )}
+          {savedExports.length > 0 && (
+            <select
+              style={s.select}
+              value=""
+              title="Download any saved MP4 export for this scene from ~/.dsh-wunderkammer/sprue/<scene>/reels/exports/"
+              onChange={(e) => {
+                const url = e.target.value
+                if (!url) return
+                const hit = savedExports.find((x) => x.downloadUrl === url)
+                const a = document.createElement('a')
+                a.href = url
+                a.download = hit?.filename ?? 'export.mp4'
+                document.body.appendChild(a)
+                a.click()
+                a.remove()
+                setStatusMsg(`Downloading ${hit?.filename ?? 'export.mp4'}`)
+              }}
+            >
+              <option value="">🎞 Exports ({savedExports.length})</option>
+              {savedExports.map((ex) => (
+                <option key={ex.filename} value={ex.downloadUrl}>
+                  ⬇ {ex.filename} ({(ex.bytes / (1024 * 1024)).toFixed(1)} MB)
+                </option>
+              ))}
+            </select>
+          )}
           <button
             type="button"
             style={s.btn}
@@ -903,13 +953,13 @@ export function ReelPane(): React.JSX.Element {
           <button
             type="button"
             style={s.btn}
-            title="Insert current Free-Orbit camera angle into chat composer"
+            title="Grab current Free-Orbit camera pose as an exact tripod shot (move:static eye/target/lensMm) into chat"
             onClick={() => {
               const h = stageRef.current?.getCameraHint()
               if (!h) return
-              const ref = `@camera(az:${h.azimuthDeg}deg el:${h.elevationDeg}deg lens:${h.lensMm}mm eye:[${h.eyeMm.join(',')}] target:[${h.targetMm.join(',')}]) `
+              const ref = `@camera(move:"static" eye:[${h.eyeMm.join(',')}] target:[${h.targetMm.join(',')}] lensMm:${h.lensMm} az:${h.azimuthDeg}deg el:${h.elevationDeg}deg) `
               insertReelNoteIntoComposer(ref)
-              setStatusMsg(`Captured angle az=${h.azimuthDeg}° el=${h.elevationDeg}°`)
+              setStatusMsg(`Grabbed tripod eye=[${h.eyeMm.join(',')}] target=[${h.targetMm.join(',')}]`)
             }}
           >
             📷 Angle

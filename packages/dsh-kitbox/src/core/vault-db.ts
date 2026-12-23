@@ -51,10 +51,16 @@ export class KitboxVaultDb {
     if (this.db) return this.db
     mkdirSync(this.rootDir, { recursive: true })
     const db = new DatabaseSync(this.dbPath)
+    // Set busy_timeout BEFORE WAL/schema/migration so contended startup waits cleanly
+    db.exec('PRAGMA busy_timeout = 5000;')
     db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
-      PRAGMA busy_timeout = 5000;
+
+      CREATE TABLE IF NOT EXISTS vault_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
 
       CREATE TABLE IF NOT EXISTS assets (
         slug TEXT PRIMARY KEY,
@@ -106,39 +112,53 @@ export class KitboxVaultDb {
   }
 
   private migrateLegacyIndexIfNeeded(db: DatabaseSync): void {
-    const countRow = db.prepare('SELECT COUNT(*) AS n FROM assets').get() as { n: number } | undefined
-    if ((countRow?.n ?? 0) > 0) return
+    const fast = db
+      .prepare("SELECT value FROM vault_meta WHERE key = 'legacy_migrated'")
+      .get() as { value: string } | undefined
+    if (fast?.value === '1') return
+
     const legacyPath = join(this.rootDir, 'index.json')
-    if (!existsSync(legacyPath)) return
+    db.exec('BEGIN IMMEDIATE')
     try {
-      const raw = readFileSync(legacyPath, 'utf8')
-      const parsed = JSON.parse(raw) as { version?: number; assets?: Record<string, KitboxAssetMeta> }
-      if (!parsed || !parsed.assets || typeof parsed.assets !== 'object') return
-      const stmt = db.prepare(`
-        INSERT OR REPLACE INTO assets (slug, entry_def, defs_json, tags_json, notes, bbox_json, chars, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `)
-      db.exec('BEGIN')
-      try {
-        for (const a of Object.values(parsed.assets)) {
-          if (!a || typeof a.slug !== 'string') continue
-          stmt.run(
-            a.slug,
-            a.entryDef ?? 'scene',
-            JSON.stringify(a.defs ?? []),
-            JSON.stringify(a.tags ?? []),
-            a.notes ?? null,
-            a.bboxMm ? JSON.stringify(a.bboxMm) : null,
-            Number(a.chars ?? 0),
-            a.updatedAt ?? new Date().toISOString(),
-          )
-        }
+      const inTx = db
+        .prepare("SELECT value FROM vault_meta WHERE key = 'legacy_migrated'")
+        .get() as { value: string } | undefined
+      if (inTx?.value === '1') {
         db.exec('COMMIT')
-      } catch {
-        db.exec('ROLLBACK')
+        return
       }
-    } catch {
-      /* ignore corrupt legacy index on startup */
+      if (existsSync(legacyPath)) {
+        try {
+          const raw = readFileSync(legacyPath, 'utf8')
+          const parsed = JSON.parse(raw) as { version?: number; assets?: Record<string, KitboxAssetMeta> }
+          if (parsed && parsed.assets && typeof parsed.assets === 'object') {
+            const stmt = db.prepare(`
+              INSERT OR IGNORE INTO assets (slug, entry_def, defs_json, tags_json, notes, bbox_json, chars, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            `)
+            for (const a of Object.values(parsed.assets)) {
+              if (!a || typeof a.slug !== 'string') continue
+              stmt.run(
+                a.slug,
+                a.entryDef ?? 'scene',
+                JSON.stringify(a.defs ?? []),
+                JSON.stringify(a.tags ?? []),
+                a.notes ?? null,
+                a.bboxMm ? JSON.stringify(a.bboxMm) : null,
+                Number(a.chars ?? 0),
+                a.updatedAt ?? new Date().toISOString(),
+              )
+            }
+          }
+        } catch {
+          /* ignore corrupt legacy index on startup, still mark migrated so it never loops */
+        }
+      }
+      db.prepare("INSERT OR REPLACE INTO vault_meta (key, value) VALUES ('legacy_migrated', '1')").run()
+      db.exec('COMMIT')
+    } catch (err) {
+      db.exec('ROLLBACK')
+      throw err
     }
   }
 

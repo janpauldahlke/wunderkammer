@@ -13,7 +13,7 @@
  * - Storage: only under cfg.storeDir (sprue's own namespace).
  */
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { copyFile, link, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -201,11 +201,52 @@ function msg(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
+export type BuildOrigin =
+  | { origin: 'generated'; programSha256: string; builtAt: string }
+  | { origin: 'imported'; importedAt: string; filename: string }
+
+let serviceTmpSeq = 0
+
+async function atomicWriteUtf8(path: string, content: string): Promise<void> {
+  const tmp = `${path}.${process.pid}.${Date.now()}.${++serviceTmpSeq}.tmp`
+  try {
+    await writeFile(tmp, content, 'utf8')
+    await rename(tmp, path)
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => undefined)
+    throw err
+  }
+}
+
+async function writeBuildOrigin(store: ProgramStore, origin: BuildOrigin): Promise<void> {
+  await store.writeBuildFile('origin.json', Buffer.from(JSON.stringify(origin, null, 2), 'utf8'))
+}
+
+function rewriteSkydomePaths(value: unknown, fromPrefix: string, toPrefix: string): unknown {
+  if (typeof value === 'string') {
+    if (value === fromPrefix || value.startsWith(`${fromPrefix}/`) || value.startsWith(`${fromPrefix}\\`)) {
+      return toPrefix + value.slice(fromPrefix.length)
+    }
+    return value
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => rewriteSkydomePaths(item, fromPrefix, toPrefix))
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = rewriteSkydomePaths(v, fromPrefix, toPrefix)
+    }
+    return out
+  }
+  return value
+}
+
 export class SprueService {
   readonly cfg: SprueConfig
   modelId: string
   private readonly deps: SprueServiceDeps
-  private activeLoaded = false
+  private activeLoadPromise: Promise<void> | null = null
   private store: ProgramStore | null = null
   /** Content-addressed build cache: sha256(source) → compiled result (in-memory LRU). */
   private readonly buildCache = new BuildCache()
@@ -286,7 +327,7 @@ export class SprueService {
     this.cfg = cfg
     this.deps = deps
     this.modelId = deps.modelId ?? 'current'
-    if (deps.modelId) this.activeLoaded = true
+    if (deps.modelId) this.activeLoadPromise = Promise.resolve()
     this.compiler =
       deps.compiler ??
       (cfg.compiler
@@ -312,7 +353,7 @@ export class SprueService {
 
   private async persistActiveScene(sceneId: string): Promise<void> {
     await mkdir(this.cfg.storeDir, { recursive: true })
-    await writeFile(this.activeSceneFile(), JSON.stringify({ activeScene: sceneId }, null, 2), 'utf8')
+    await atomicWriteUtf8(this.activeSceneFile(), JSON.stringify({ activeScene: sceneId }, null, 2))
   }
 
   private resetActiveCaches(): void {
@@ -323,20 +364,22 @@ export class SprueService {
   }
 
   private async ensure(): Promise<ProgramStore> {
-    if (!this.activeLoaded) {
-      this.activeLoaded = true
-      try {
-        const raw = await readFile(this.activeSceneFile(), 'utf8')
-        const parsed = JSON.parse(raw) as { activeScene?: unknown }
-        if (typeof parsed?.activeScene === 'string' && parsed.activeScene.trim().length > 0) {
-          // Validate via ProgramStore constructor before adopting
-          new ProgramStore(this.cfg.storeDir, parsed.activeScene.trim())
-          this.modelId = parsed.activeScene.trim()
+    if (!this.activeLoadPromise) {
+      this.activeLoadPromise = (async () => {
+        try {
+          const raw = await readFile(this.activeSceneFile(), 'utf8')
+          const parsed = JSON.parse(raw) as { activeScene?: unknown }
+          if (typeof parsed?.activeScene === 'string' && parsed.activeScene.trim().length > 0) {
+            // Validate via ProgramStore constructor before adopting
+            new ProgramStore(this.cfg.storeDir, parsed.activeScene.trim())
+            this.modelId = parsed.activeScene.trim()
+          }
+        } catch {
+          /* default to current */
         }
-      } catch {
-        /* default to current */
-      }
+      })()
     }
+    await this.activeLoadPromise
     if (!this.store) {
       const store = new ProgramStore(this.cfg.storeDir, this.modelId)
       await store.init()
@@ -975,6 +1018,11 @@ export class SprueService {
       }
       const rev = await store.saveProgram(program, note)
       await store.writeBuildFile('asset.glb', glb)
+      await writeBuildOrigin(store, {
+        origin: 'generated',
+        programSha256: key,
+        builtAt: new Date().toISOString(),
+      })
       await store.removeBuildFile('asset.stl')
       await store.removeBuildFile('aliases.json')
       return { ok: true, rev, parts, totalBboxMm, buildMs }
@@ -1042,13 +1090,19 @@ export class SprueService {
     }
 
     const best = winners[0]!
+    const bestKey = programKey(best.program)
     const rev = await store.saveProgram(best.program, note)
-    this.buildCache.set(programKey(best.program), {
+    this.buildCache.set(bestKey, {
       glb: best.result.glb!,
       parts: best.result.parts,
       totalBboxMm: best.result.totalBboxMm,
     })
     await store.writeBuildFile('asset.glb', best.result.glb!)
+    await writeBuildOrigin(store, {
+      origin: 'generated',
+      programSha256: bestKey,
+      builtAt: new Date().toISOString(),
+    })
     await store.removeBuildFile('asset.stl')
     await store.removeBuildFile('aliases.json')
     return {
@@ -1168,6 +1222,11 @@ export class SprueService {
       this.buildCache.set(key, { glb, parts, totalBboxMm })
     }
     await store.writeBuildFile('asset.glb', glb)
+    await writeBuildOrigin(store, {
+      origin: 'generated',
+      programSha256: key,
+      builtAt: new Date().toISOString(),
+    })
     await store.removeBuildFile('asset.stl') // a glb build supersedes an imported stl
     await store.removeBuildFile('aliases.json')
     const warnings = lintRussianDollStructure(current.source, parts)
@@ -1511,7 +1570,29 @@ export class SprueService {
       const restored = await store.undo()
       if (restored === null) return { ok: false, error: 'nothing to undo (at revision 1)' }
       const result = await this.runBuild(store, restored)
-      return { ok: true, activeScene: this.modelId, rev: restored, result }
+      return {
+        ok: result.ok,
+        activeScene: this.modelId,
+        rev: restored,
+        ...(result.ok ? {} : { stage: result.stage, error: result.error }),
+        result,
+      }
+    })
+  }
+
+  async redo(): Promise<Record<string, unknown>> {
+    return this.withWriteLock(async () => {
+      const store = await this.ensure()
+      const restored = await store.redo()
+      if (restored === null) return { ok: false, error: 'nothing to redo' }
+      const result = await this.runBuild(store, restored)
+      return {
+        ok: result.ok,
+        activeScene: this.modelId,
+        rev: restored,
+        ...(result.ok ? {} : { stage: result.stage, error: result.error }),
+        result,
+      }
     })
   }
 
@@ -1686,7 +1767,7 @@ export class SprueService {
       }
       await target.init()
       this.modelId = id
-      this.activeLoaded = true
+      this.activeLoadPromise = Promise.resolve()
       this.resetActiveCaches()
       this.store = target
       await this.persistActiveScene(id)
@@ -1726,7 +1807,7 @@ export class SprueService {
       }
       await target.init()
       this.modelId = id
-      this.activeLoaded = true
+      this.activeLoadPromise = Promise.resolve()
       this.resetActiveCaches()
       this.store = target
       await this.persistActiveScene(id)
@@ -1736,14 +1817,15 @@ export class SprueService {
 
   /**
    * Snapshot the current scene under a target scene name.
+   * Rejects an existing destination scene by default unless `overwrite: true`.
+   * Stages into a sibling temp dir and atomically renames into place.
    * Defaults to snapshot-and-stay (`switchTo: false`) so subsequent patches
-   * never silently overwrite the snapshot. Pass `{ switchTo: true }` to adopt
-   * the snapshot as the active scene.
+   * never silently overwrite the snapshot.
    */
   async saveSceneAs(
     sceneId: string,
     note?: string,
-    opts?: { switchTo?: boolean; expectedScene?: string },
+    opts?: { switchTo?: boolean; expectedScene?: string; overwrite?: boolean },
   ): Promise<Record<string, unknown>> {
     return this.withWriteLock(async () => {
       const curStore = await this.ensure()
@@ -1751,42 +1833,161 @@ export class SprueService {
       if (mismatch) return mismatch as unknown as Record<string, unknown>
       const fromScene = this.modelId
       const id = sceneId.trim()
-      const current = await curStore.loadProgram()
-      if (!current) {
-        return { ok: false, activeScene: this.modelId, stage: 'store', error: 'no active program to save — craft or load a scene first' }
-      }
       let target: ProgramStore
       try {
         target = new ProgramStore(this.cfg.storeDir, id)
       } catch (err) {
         return { ok: false, activeScene: this.modelId, stage: 'store', error: msg(err) }
       }
-      const rev = await target.saveProgram(current.source, note ?? `saved from ${fromScene}`)
-      const hasGlb = await target.linkBuildFileFrom(curStore, 'asset.glb')
-      const hasStl = !hasGlb ? await target.linkBuildFileFrom(curStore, 'asset.stl') : false
-      // Copy named reel timelines (`reels/*.json` + `active.json`) so scene snapshots never drop choreography.
-      let reelsCopied = 0
-      const srcReelsDir = join(curStore.dir, 'reels')
-      if (existsSync(srcReelsDir)) {
-        try {
-          const entries = await readdir(srcReelsDir, { withFileTypes: true })
-          const jsonFiles = entries.filter((e) => e.isFile() && e.name.endsWith('.json'))
-          if (jsonFiles.length > 0) {
-            const dstReelsDir = join(target.dir, 'reels')
-            await mkdir(dstReelsDir, { recursive: true })
-            for (const f of jsonFiles) {
-              await copyFile(join(srcReelsDir, f.name), join(dstReelsDir, f.name))
-              if (f.name !== 'active.json') reelsCopied++
-            }
-          }
-        } catch {
-          /* non-fatal: CAD snapshot still succeeded */
+      if (id === fromScene) {
+        return {
+          ok: false,
+          activeScene: this.modelId,
+          stage: 'store',
+          error: `cannot save_as onto the active scene "${id}" itself — choose a different target name`,
         }
       }
+      const dstExists = existsSync(target.dir)
+      if (dstExists && opts?.overwrite !== true) {
+        return {
+          ok: false,
+          activeScene: this.modelId,
+          stage: 'store',
+          error: `destination scene "${id}" already exists — choose a different name or pass overwrite: true to replace it`,
+        }
+      }
+      const current = await curStore.loadProgram()
+      const srcHasGlb = await curStore.hasBuildFile('asset.glb')
+      const srcHasStl = !srcHasGlb && (await curStore.hasBuildFile('asset.stl'))
+      if (!current && !srcHasGlb && !srcHasStl) {
+        return { ok: false, activeScene: this.modelId, stage: 'store', error: 'no active program to save — craft or load a scene first' }
+      }
+
+      const rand = Math.random().toString(36).slice(2, 10)
+      const stageDir = join(this.cfg.storeDir, `.tmp-saveas-${id}-${Date.now()}-${rand}`)
+      let hasGlb = false
+      let hasStl = false
+      let reelsCopied = 0
+      let skydomesCopied = 0
+      const rev = current ? 1 : 0
+
+      try {
+        await mkdir(join(stageDir, 'revs'), { recursive: true })
+        await mkdir(join(stageDir, 'build'), { recursive: true })
+        await mkdir(join(stageDir, 'stills'), { recursive: true })
+
+        const now = new Date().toISOString()
+        const srcMeta = await curStore.meta().catch(() => null)
+        if (current) {
+          await writeFile(join(stageDir, 'program.py'), current.source, 'utf8')
+          await writeFile(join(stageDir, 'revs', 'rev-001.py'), current.source, 'utf8')
+          const snapMeta = {
+            id,
+            createdAt: now,
+            updatedAt: now,
+            rev: 1,
+            head: 1,
+            undoStack: [],
+            redoStack: [],
+            history: [{ rev: 1, at: now, note: note ?? `saved from ${fromScene}` }],
+            ...(srcMeta?.compressMuted !== undefined ? { compressMuted: srcMeta.compressMuted } : {}),
+            ...(srcMeta?.lastCompression !== undefined ? { lastCompression: srcMeta.lastCompression } : {}),
+          }
+          await writeFile(join(stageDir, 'meta.json'), JSON.stringify(snapMeta, null, 2), 'utf8')
+        } else {
+          const snapMeta = {
+            id,
+            createdAt: now,
+            updatedAt: now,
+            rev: 0,
+            history: [],
+          }
+          await writeFile(join(stageDir, 'meta.json'), JSON.stringify(snapMeta, null, 2), 'utf8')
+        }
+
+        const linkOrCopyBuild = async (name: string): Promise<boolean> => {
+          const src = join(curStore.buildDir, name)
+          if (!existsSync(src)) return false
+          const dst = join(stageDir, 'build', name)
+          try {
+            await link(src, dst)
+            return true
+          } catch {
+            await copyFile(src, dst)
+            return true
+          }
+        }
+        hasGlb = await linkOrCopyBuild('asset.glb')
+        hasStl = !hasGlb ? await linkOrCopyBuild('asset.stl') : false
+        for (const metaBuildFile of ['origin.json', 'aliases.json']) {
+          const src = join(curStore.buildDir, metaBuildFile)
+          if (existsSync(src)) {
+            await copyFile(src, join(stageDir, 'build', metaBuildFile))
+          }
+        }
+
+        // Copy reels/*.json (preserving active.json & background.json, rewriting
+        // scene-local skydomes/ paths) + reels/skydomes/. Never copy reels/exports/.
+        const srcReelsDir = join(curStore.dir, 'reels')
+        if (existsSync(srcReelsDir)) {
+          const dstReelsDir = join(stageDir, 'reels')
+          await mkdir(dstReelsDir, { recursive: true })
+          const srcSkyPrefix = join(curStore.dir, 'reels', 'skydomes')
+          const dstSkyPrefix = join(target.dir, 'reels', 'skydomes')
+
+          if (existsSync(srcSkyPrefix)) {
+            const skyEntries = await readdir(srcSkyPrefix, { withFileTypes: true })
+            const skyFiles = skyEntries.filter((e) => e.isFile())
+            if (skyFiles.length > 0) {
+              const stageSkyDir = join(dstReelsDir, 'skydomes')
+              await mkdir(stageSkyDir, { recursive: true })
+              for (const sf of skyFiles) {
+                await copyFile(join(srcSkyPrefix, sf.name), join(stageSkyDir, sf.name))
+                skydomesCopied++
+              }
+            }
+          }
+
+          const entries = await readdir(srcReelsDir, { withFileTypes: true })
+          for (const f of entries) {
+            if (!f.isFile() || !f.name.endsWith('.json')) continue
+            const raw = await readFile(join(srcReelsDir, f.name), 'utf8')
+            let outText = raw
+            try {
+              const parsed = JSON.parse(raw) as unknown
+              const rewritten = rewriteSkydomePaths(parsed, srcSkyPrefix, dstSkyPrefix)
+              outText = JSON.stringify(rewritten, null, 2)
+            } catch {
+              outText = raw.split(srcSkyPrefix).join(dstSkyPrefix)
+            }
+            await writeFile(join(dstReelsDir, f.name), outText, 'utf8')
+            if (f.name !== 'active.json' && f.name !== 'background.json') reelsCopied++
+          }
+        }
+
+        // Atomic publish into target.dir
+        if (dstExists) {
+          const oldBackup = join(this.cfg.storeDir, `.tmp-saveas-old-${id}-${Date.now()}-${rand}`)
+          await rename(target.dir, oldBackup)
+          try {
+            await rename(stageDir, target.dir)
+          } catch (err) {
+            await rename(oldBackup, target.dir).catch(() => undefined)
+            throw err
+          }
+          await rm(oldBackup, { recursive: true, force: true }).catch(() => undefined)
+        } else {
+          await rename(stageDir, target.dir)
+        }
+      } catch (err) {
+        await rm(stageDir, { recursive: true, force: true }).catch(() => undefined)
+        return { ok: false, activeScene: this.modelId, stage: 'store', error: msg(err) }
+      }
+
       const switched = opts?.switchTo === true
       if (switched) {
         this.modelId = id
-        this.activeLoaded = true
+        this.activeLoadPromise = Promise.resolve()
         this.resetActiveCaches()
         this.store = target
         await this.persistActiveScene(id)
@@ -1800,6 +2001,7 @@ export class SprueService {
         rev,
         hasBuild: Boolean(hasGlb || hasStl),
         reelsCopied,
+        skydomesCopied,
       }
     })
   }
@@ -1880,10 +2082,11 @@ export class SprueService {
   }
 
   /**
-   * Lossless `.dsh` leaf cache hygiene: removes regenerable `build/*.glb`,
-   * `build/*.stl`, and `stills/*.png` from INACTIVE scenes older than
-   * `olderThanDays` (default 3; pass 0 for all inactive scenes) while
-   * preserving 100% of `program.py`, `revs/`, and `meta.json`.
+   * Proven-generated `.dsh` leaf cache hygiene (S1): removes regenerable
+   * `build/*` and `stills/*` ONLY from INACTIVE scenes older than
+   * `olderThanDays` (default 3) where `build/origin.json` proves
+   * `origin === 'generated'` AND `program.py` exists. Imported or unverified
+   * builds are NEVER deleted and are counted in `skippedImported`.
    */
   async sweepBuildCache(opts?: {
     olderThanDays?: number
@@ -1901,11 +2104,20 @@ export class SprueService {
       try {
         entries = await readdir(this.cfg.storeDir, { withFileTypes: true })
       } catch {
-        return { ok: true, activeScene: this.modelId, sweptScenes: 0, freedBytes: 0, dryRun }
+        return {
+          ok: true,
+          activeScene: this.modelId,
+          sweptScenes: 0,
+          skippedImported: 0,
+          freedBytes: 0,
+          dryRun,
+        }
       }
       let sweptScenes = 0
+      let skippedImported = 0
       let freedBytes = 0
       const sweptIds: string[] = []
+      const skippedIds: string[] = []
       for (const ent of entries) {
         if (!ent.isDirectory() || ent.name.startsWith('.') || ent.name === this.modelId) continue
         const dir = join(this.cfg.storeDir, ent.name)
@@ -1922,6 +2134,37 @@ export class SprueService {
           }
         }
         if (olderThanDays > 0 && updatedMs > cutoffMs) continue
+
+        // S1 guard: require BOTH build/origin.json proving origin === 'generated' AND existing program.py
+        let isProvenGenerated = false
+        try {
+          const progStat = await stat(join(dir, 'program.py'))
+          if (progStat.isFile() && progStat.size > 0) {
+            const originRaw = await readFile(join(dir, 'build', 'origin.json'), 'utf8')
+            const originParsed = JSON.parse(originRaw) as { origin?: unknown }
+            if (originParsed?.origin === 'generated') {
+              isProvenGenerated = true
+            }
+          }
+        } catch {
+          isProvenGenerated = false
+        }
+
+        if (!isProvenGenerated) {
+          let hasBuildFiles = false
+          try {
+            const bFiles = await readdir(join(dir, 'build'), { withFileTypes: true })
+            hasBuildFiles = bFiles.some((f) => f.isFile())
+          } catch {
+            hasBuildFiles = false
+          }
+          if (hasBuildFiles) {
+            skippedImported++
+            skippedIds.push(ent.name)
+          }
+          continue
+        }
+
         let sceneFreed = 0
         for (const sub of ['build', 'stills']) {
           const subDir = join(dir, sub)
@@ -1955,25 +2198,44 @@ export class SprueService {
         olderThanDays,
         dryRun,
         sweptScenes,
+        skippedImported,
         freedBytes,
         freedMb: +(freedBytes / (1024 * 1024)).toFixed(2),
         sweptIds: sweptIds.slice(0, 20),
+        skippedIds: skippedIds.slice(0, 20),
       }
     })
   }
 
-  /** Clear the active scene stage (removes program/build/stills and resets rev to 0 while keeping scene active). */
+  /**
+   * Clear the active scene stage by moving the existing scene directory into
+   * recoverable `<storeDir>/.trash/<scene>-<timestamp>` (S1) and creating a
+   * fresh empty scene directory while keeping the scene active.
+   */
   async clearScene(opts?: { expectedScene?: string }): Promise<Record<string, unknown>> {
     return this.withWriteLock(async () => {
       const store = await this.ensure()
       const mismatch = this.checkExpectedScene(opts?.expectedScene)
       if (mismatch) return mismatch as unknown as Record<string, unknown>
-      await rm(store.dir, { recursive: true, force: true })
+      let trashedTo: string | null = null
+      if (existsSync(store.dir)) {
+        const trashRoot = join(this.cfg.storeDir, '.trash')
+        await mkdir(trashRoot, { recursive: true })
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+        trashedTo = join(trashRoot, `${this.modelId}-${stamp}-${++serviceTmpSeq}`)
+        await rename(store.dir, trashedTo)
+      }
       this.resetActiveCaches()
       const fresh = new ProgramStore(this.cfg.storeDir, this.modelId)
       await fresh.init()
       this.store = fresh
-      return { ok: true, activeScene: this.modelId, rev: 0, hasBuild: false }
+      return {
+        ok: true,
+        activeScene: this.modelId,
+        rev: 0,
+        hasBuild: false,
+        ...(trashedTo ? { trashedTo } : {}),
+      }
     })
   }
 
@@ -1998,6 +2260,11 @@ export class SprueService {
       }
     }
     await store.writeBuildFile(`asset.${ext}`, input.data)
+    await writeBuildOrigin(store, {
+      origin: 'imported',
+      importedAt: new Date().toISOString(),
+      filename: input.name,
+    })
     await store.removeBuildFile(ext === 'glb' ? 'asset.stl' : 'asset.glb')
 
     // Render the four canonical Dust views as reference stills (best effort —

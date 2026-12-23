@@ -206,12 +206,25 @@ export function canonicalizeChannels(
   return out
 }
 
-/** Compute the immutable `clipSha256` seal over the canonical clip payload. */
+/** Compute canonical duration (s) directly from canonicalized channel keyframes. */
+export function computeCanonicalDurationS(channels: Record<string, ActionChannelKey[]>): number {
+  let maxT = 0
+  for (const keys of Object.values(channels)) {
+    if (keys.length > 0) {
+      const lastT = keys[keys.length - 1]![0]
+      if (lastT > maxT) maxT = lastT
+    }
+  }
+  return roundMs(Math.max(0.1, maxT))
+}
+
+/** Compute the immutable `clipSha256` seal over the canonical clip payload (including `durationS`). */
 export function computeClipSeal(payload: {
   schema: typeof ACTION_SCHEMA_VERSION
   rigFamily: string
   rigFingerprint: string | null
   channels: Record<string, ActionChannelKey[]>
+  durationS?: number
   roles?: Record<string, string>
 }): string {
   const sortedRoles = payload.roles
@@ -221,27 +234,40 @@ export function computeClipSeal(payload: {
           .sort(([a], [b]) => a.localeCompare(b)),
       )
     : undefined
+  const canonicalChannels = canonicalizeChannels(payload.channels)
+  const durationS =
+    typeof payload.durationS === 'number' && Number.isFinite(payload.durationS)
+      ? roundMs(payload.durationS)
+      : computeCanonicalDurationS(canonicalChannels)
   const body = {
     schema: payload.schema,
     rigFamily: payload.rigFamily.trim() || 'generic',
     rigFingerprint: payload.rigFingerprint ? payload.rigFingerprint.trim().toLowerCase() : null,
-    channels: canonicalizeChannels(payload.channels),
+    durationS,
+    channels: canonicalChannels,
     ...(sortedRoles && Object.keys(sortedRoles).length > 0 ? { roles: sortedRoles } : {}),
   }
   return sha256Hex(JSON.stringify(body))
 }
 
-/** Verify a sealed clip envelope's integrity in <1 ms. */
+/** Verify a sealed clip envelope's integrity and canonical duration consistency in <1 ms. */
 export function verifyClipSeal(clip: ActionClipEnvelope): { ok: boolean; expected: string; actual: string } {
+  const canonicalChannels = canonicalizeChannels(clip.channels)
+  const canonicalDurationS = computeCanonicalDurationS(canonicalChannels)
   const expected = computeClipSeal({
     schema: clip.schema,
     rigFamily: clip.rigFamily,
     rigFingerprint: clip.rigFingerprint,
-    channels: clip.channels,
+    durationS: canonicalDurationS,
+    channels: canonicalChannels,
     roles: clip.roles,
   })
   const actual = typeof clip.clipSha256 === 'string' ? clip.clipSha256.trim().toLowerCase() : ''
-  return { ok: expected === actual, expected, actual }
+  const durationOk =
+    typeof clip.durationS === 'number' &&
+    Number.isFinite(clip.durationS) &&
+    Math.abs(roundMs(clip.durationS) - canonicalDurationS) <= 1e-3
+  return { ok: durationOk && expected === actual, expected, actual }
 }
 
 export function summarizeActionClip(clip: ActionClipEnvelope): ActionClipSummary {
@@ -372,10 +398,15 @@ function parseCsvTrack(raw: string, fallbackFps: number): { ok: true; track: Par
   }
   const isFrameCol = /^frame(_idx)?$/i.test(cols[timeIdx]!)
   const jointCols: Array<{ idx: number; name: string }> = []
+  const seenCols = new Set<string>()
   for (let i = 0; i < cols.length; i++) {
     if (i === timeIdx) continue
     const name = cols[i]!
     if (!name || /^(confidence|conf|score|visibility|vis|label|segment|notes?)$/i.test(name)) continue
+    if (seenCols.has(name)) {
+      return { ok: false, error: `CSV header contains duplicate joint column "${name}"` }
+    }
+    seenCols.add(name)
     jointCols.push({ idx: i, name })
   }
   if (jointCols.length === 0) {
@@ -401,13 +432,18 @@ function parseCsvTrack(raw: string, fallbackFps: number): { ok: true; track: Par
       return { ok: false, error: `CSV exceeds max ${MAX_IMPORT_ROWS} rows — downsample or split the clip first` }
     }
     const cells = trimmed.split(sep)
-    const rawT = Number((cells[timeIdx] ?? '').trim())
+    const rawTStr = (cells[timeIdx] ?? '').trim()
+    if (!rawTStr) {
+      return { ok: false, error: `CSV row ${i + 1} has blank timestamp` }
+    }
+    const rawT = Number(rawTStr)
     if (!Number.isFinite(rawT)) {
-      badCells++
-      continue
+      return { ok: false, error: `CSV row ${i + 1} has non-finite timestamp ${JSON.stringify(rawTStr)}` }
     }
     const tS = isFrameCol ? rawT / Math.max(1, fallbackFps) : rawT
-    if (tS < 0) continue
+    if (tS < 0) {
+      return { ok: false, error: `CSV row ${i + 1} has negative timestamp ${rawTStr}` }
+    }
     times.push(tS)
     for (const jc of jointCols) {
       const rawV = (cells[jc.idx] ?? '').trim()
@@ -635,6 +671,14 @@ export function importMotionTrack(input: ImportMotionTrackInput): ImportActionRe
         droppedChannels.push(srcName)
         continue
       }
+      if (dstName in boundChannels) {
+        return {
+          ok: false,
+          stage: 'rig_bind',
+          warnings,
+          errors: [`duplicate destination joint "${dstName}" (mapped from "${srcName}")`],
+        }
+      }
       boundChannels[dstName] = keys
     }
 
@@ -656,6 +700,14 @@ export function importMotionTrack(input: ImportMotionTrackInput): ImportActionRe
 
     // Normalize ordering & deduplicate timestamps per channel
     const normalized = canonicalizeChannels(boundChannels)
+    if (Object.keys(normalized).length === 0 || Object.values(normalized).some((ks) => ks.length === 0)) {
+      return {
+        ok: false,
+        stage: 'parse',
+        warnings,
+        errors: ['no valid numeric keyframes survived normalization'],
+      }
+    }
     let rawMinT = Infinity
     let rawMaxT = 0
     let rawKeys = 0
@@ -682,47 +734,90 @@ export function importMotionTrack(input: ImportMotionTrackInput): ImportActionRe
       warnings.push(`Smoothed ${spikesClamped} isolated single-frame spike(s) (>${maxSpikeDeg}°)`)
     }
 
-    // 3. Leading / trailing dead-idle trim (e.g. 0..9s intro talking where all joints stay near rest)
+    // 3. Leading / trailing dead-idle trim (change against start/end baseline, retaining one bracketing rest key at each end)
     const trimIdle = input.trimIdle !== false
     const idleEpsDeg = Math.max(0, input.idleEpsDeg ?? 0.5)
     let activeStartT = rawMinT
     let activeEndT = rawMaxT
     if (trimIdle && rawMaxT > rawMinT) {
-      let firstActive = Infinity
-      let lastActive = -Infinity
+      let firstBracketT = Infinity
+      let lastBracketT = -Infinity
       for (const keys of Object.values(despiked)) {
-        if (keys.length === 0) continue
-        const base = keys[0]![1]
-        for (const [t, v] of keys) {
-          if (Math.abs(v) > idleEpsDeg && Math.abs(v - base) > idleEpsDeg) {
-            if (t < firstActive) firstActive = t
-            if (t > lastActive) lastActive = t
-          } else if (Math.abs(v) > idleEpsDeg && Math.abs(base) > idleEpsDeg) {
-            if (t < firstActive) firstActive = t
-            if (t > lastActive) lastActive = t
+        if (keys.length < 2) continue
+        const startBase = keys[0]![1]
+        const endBase = keys[keys.length - 1]![1]
+        let firstActiveIdx = -1
+        for (let i = 1; i < keys.length; i++) {
+          if (Math.abs(keys[i]![1] - startBase) > idleEpsDeg) {
+            firstActiveIdx = i
+            break
           }
         }
+        let lastActiveIdx = -1
+        for (let i = keys.length - 2; i >= 0; i--) {
+          if (Math.abs(keys[i]![1] - endBase) > idleEpsDeg) {
+            lastActiveIdx = i
+            break
+          }
+        }
+        if (firstActiveIdx >= 0) {
+          const bracketStartIdx = Math.max(0, firstActiveIdx - 1)
+          const tStart = keys[bracketStartIdx]![0]
+          if (tStart < firstBracketT) firstBracketT = tStart
+        }
+        if (lastActiveIdx >= 0) {
+          const bracketEndIdx = Math.min(keys.length - 1, lastActiveIdx + 1)
+          const tEnd = keys[bracketEndIdx]![0]
+          if (tEnd > lastBracketT) lastBracketT = tEnd
+        }
       }
-      if (Number.isFinite(firstActive) && lastActive > firstActive) {
-        // Keep 1 small anchor lead-in margin before first active key
-        activeStartT = firstActive
-        activeEndT = lastActive
+      if (Number.isFinite(firstBracketT) && Number.isFinite(lastBracketT) && lastBracketT > firstBracketT) {
+        activeStartT = firstBracketT
+        activeEndT = lastBracketT
       }
     }
     const trimmedLeadingS = roundMs(Math.max(0, activeStartT - rawMinT))
     const trimmedTrailingS = roundMs(Math.max(0, rawMaxT - activeEndT))
 
+    const sampleChannelLinear = (keys: ActionChannelKey[], tQuery: number): number => {
+      if (keys.length === 0) return 0
+      if (tQuery <= keys[0]![0]) return keys[0]![1]
+      if (tQuery >= keys[keys.length - 1]![0]) return keys[keys.length - 1]![1]
+      for (let i = 0; i < keys.length - 1; i++) {
+        const k0 = keys[i]!
+        const k1 = keys[i + 1]!
+        if (tQuery >= k0[0] && tQuery <= k1[0]) {
+          const dt = Math.max(1e-9, k1[0] - k0[0])
+          const u = (tQuery - k0[0]) / dt
+          return roundDeg(k0[1] + (k1[1] - k0[1]) * u)
+        }
+      }
+      return keys[keys.length - 1]![1]
+    }
+
     // Shift timestamps so activeStartT -> 0.0s & apply RDP keyframe decimation
     const epsilonDeg = input.epsilonDeg === undefined ? 1.0 : Math.max(0, input.epsilonDeg)
     const finalChannels: Record<string, ActionChannelKey[]> = {}
     let keptKeys = 0
-    let durationS = 0
 
     for (const [jName, keys] of Object.entries(despiked)) {
       const sliced: ActionChannelKey[] = []
       for (const [t, v] of keys) {
         if (t < activeStartT - 1e-6 || t > activeEndT + 1e-6) continue
         sliced.push([roundMs(Math.max(0, t - activeStartT)), roundDeg(v)])
+      }
+      // Interpolate sparse channels at trim boundaries when keys straddle the cut
+      if (keys.length > 0 && (sliced.length === 0 || sliced[0]![0] > 1e-4) && keys[0]![0] < activeStartT - 1e-6) {
+        sliced.unshift([0, sampleChannelLinear(keys, activeStartT)])
+      }
+      const trimmedSpan = roundMs(Math.max(0, activeEndT - activeStartT))
+      if (
+        keys.length > 0 &&
+        trimmedSpan > 1e-4 &&
+        (sliced.length === 0 || sliced[sliced.length - 1]![0] < trimmedSpan - 1e-4) &&
+        keys[keys.length - 1]![0] > activeEndT + 1e-6
+      ) {
+        sliced.push([trimmedSpan, sampleChannelLinear(keys, activeEndT)])
       }
       if (sliced.length === 0 && keys.length > 0) {
         sliced.push([0, keys[0]![1]])
@@ -731,13 +826,19 @@ export function importMotionTrack(input: ImportMotionTrackInput): ImportActionRe
       if (decimated.length > 0) {
         finalChannels[jName] = decimated
         keptKeys += decimated.length
-        const lastT = decimated[decimated.length - 1]![0]
-        if (lastT > durationS) durationS = lastT
       }
     }
 
-    durationS = roundMs(Math.max(0.1, durationS))
     const canonicalFinal = canonicalizeChannels(finalChannels)
+    if (Object.keys(canonicalFinal).length === 0 || Object.values(canonicalFinal).some((ks) => ks.length === 0)) {
+      return {
+        ok: false,
+        stage: 'filter',
+        warnings,
+        errors: ['no valid numeric keyframes survived filtering'],
+      }
+    }
+    const durationS = computeCanonicalDurationS(canonicalFinal)
     const rigFamily = (input.rigFamily ?? track.rigFamily ?? 'generic').trim() || 'generic'
     const rigFingerprint =
       input.rigFingerprint !== undefined
@@ -746,15 +847,26 @@ export function importMotionTrack(input: ImportMotionTrackInput): ImportActionRe
           : null
         : track.rigFingerprint ?? null
     const roles = input.roles ?? track.roles
-    const segments = (input.segments ?? track.segments)?.filter(
+    const rawSegments = (input.segments ?? track.segments)?.filter(
       (s) => s && typeof s.label === 'string' && s.label.trim() && Number.isFinite(s.startS) && Number.isFinite(s.endS),
     )
+    const segments = rawSegments
+      ?.map((s) => {
+        const shiftedStart = roundMs(s.startS - activeStartT)
+        const shiftedEnd = roundMs(s.endS - activeStartT)
+        const startS = Math.max(0, Math.min(durationS, shiftedStart))
+        const endS = Math.max(0, Math.min(durationS, shiftedEnd))
+        return { label: s.label.trim(), startS, endS, isMarker: s.startS === s.endS && shiftedStart >= 0 && shiftedStart <= durationS }
+      })
+      .filter((s) => s.endS > s.startS || s.isMarker)
+      .map(({ label, startS, endS }) => ({ label, startS, endS }))
 
     // 4. Seal
     const clipSha256 = computeClipSeal({
       schema: ACTION_SCHEMA_VERSION,
       rigFamily,
       rigFingerprint,
+      durationS,
       channels: canonicalFinal,
       roles,
     })

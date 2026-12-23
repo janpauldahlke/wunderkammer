@@ -17,6 +17,7 @@ import { normalizeBackgroundSpec } from './background.ts'
 import { resolveShotWindow } from './camera.ts'
 
 const REEL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+const RESERVED_REEL_NAMES = new Set(['active', 'background'])
 let tmpSeq = 0
 
 async function atomicWriteFile(path: string, data: string): Promise<void> {
@@ -35,6 +36,11 @@ export function assertValidReelName(name: string): string {
   if (!REEL_NAME_RE.test(trimmed)) {
     throw new Error(
       `dsh-reel: invalid reel name ${JSON.stringify(name)} (allowed: [A-Za-z0-9._-], 1–64 chars, alphanumeric start)`,
+    )
+  }
+  if (RESERVED_REEL_NAMES.has(trimmed.toLowerCase())) {
+    throw new Error(
+      `dsh-reel: reserved reel name ${JSON.stringify(trimmed)} is not allowed (conflicts with store metadata)`,
     )
   }
   return trimmed
@@ -275,38 +281,99 @@ export class ReelStore {
     return summaries
   }
 
-  async load(sceneDir: string, name?: string): Promise<ReelSpec> {
-    const reelName = assertValidReelName(name ?? (await this.getActive(sceneDir)))
+  private parseReelJson(reelName: string, raw: string): ReelSpec {
+    const parsed = JSON.parse(raw) as Partial<ReelSpec> & { rev?: number }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`dsh-reel: reel ${JSON.stringify(reelName)} is not a JSON object`)
+    }
+    const spec: ReelSpec & { rev?: number } = {
+      version: 1,
+      name: reelName,
+      durationS: typeof parsed.durationS === 'number' && parsed.durationS > 0 ? parsed.durationS : DEFAULT_DURATION_S,
+      loop: typeof parsed.loop === 'boolean' ? parsed.loop : true,
+      ...(typeof parsed.stepFps === 'number' && parsed.stepFps > 0 ? { stepFps: parsed.stepFps } : {}),
+      ...(typeof parsed.bpm === 'number' && parsed.bpm > 0 ? { bpm: parsed.bpm } : {}),
+      ...(typeof parsed.beatsPerBar === 'number' && parsed.beatsPerBar > 0 ? { beatsPerBar: parsed.beatsPerBar } : {}),
+      ...(typeof parsed.jitterMm === 'number' && parsed.jitterMm > 0 ? { jitterMm: parsed.jitterMm } : {}),
+      ...(typeof parsed.jitterDeg === 'number' && parsed.jitterDeg > 0 ? { jitterDeg: parsed.jitterDeg } : {}),
+      ...(normalizeBackgroundSpec(parsed.background) ? { background: normalizeBackgroundSpec(parsed.background)! } : {}),
+      cues: Array.isArray(parsed.cues) ? parsed.cues : [],
+      shots: Array.isArray(parsed.shots) ? parsed.shots : [],
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+    }
+    if (typeof parsed.rev === 'number' && Number.isInteger(parsed.rev) && parsed.rev >= 0) {
+      spec.rev = parsed.rev
+    }
+    return spec
+  }
+
+  async readExisting(sceneDir: string, name: string): Promise<ReelSpec> {
+    const reelName = assertValidReelName(name)
+    let raw: string
     try {
-      const raw = await readFile(this.reelPath(sceneDir, reelName), 'utf8')
-      const parsed = JSON.parse(raw) as Partial<ReelSpec>
-      return {
-        version: 1,
-        name: reelName,
-        durationS: typeof parsed.durationS === 'number' && parsed.durationS > 0 ? parsed.durationS : DEFAULT_DURATION_S,
-        loop: typeof parsed.loop === 'boolean' ? parsed.loop : true,
-        ...(typeof parsed.stepFps === 'number' && parsed.stepFps > 0 ? { stepFps: parsed.stepFps } : {}),
-        ...(typeof parsed.bpm === 'number' && parsed.bpm > 0 ? { bpm: parsed.bpm } : {}),
-        ...(typeof parsed.beatsPerBar === 'number' && parsed.beatsPerBar > 0 ? { beatsPerBar: parsed.beatsPerBar } : {}),
-        ...(typeof parsed.jitterMm === 'number' && parsed.jitterMm > 0 ? { jitterMm: parsed.jitterMm } : {}),
-        ...(typeof parsed.jitterDeg === 'number' && parsed.jitterDeg > 0 ? { jitterDeg: parsed.jitterDeg } : {}),
-        ...(normalizeBackgroundSpec(parsed.background) ? { background: normalizeBackgroundSpec(parsed.background)! } : {}),
-        cues: Array.isArray(parsed.cues) ? parsed.cues : [],
-        shots: Array.isArray(parsed.shots) ? parsed.shots : [],
-        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+      raw = await readFile(this.reelPath(sceneDir, reelName), 'utf8')
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      if (code === 'ENOENT') {
+        throw new Error(`dsh-reel: reel ${JSON.stringify(reelName)} does not exist`)
       }
-    } catch {
-      return createEmptyReel(reelName)
+      throw new Error(`dsh-reel: failed to read reel ${JSON.stringify(reelName)}: ${err instanceof Error ? err.message : String(err)}`)
+    }
+    try {
+      return this.parseReelJson(reelName, raw)
+    } catch (err) {
+      throw new Error(`dsh-reel: malformed JSON in reel ${JSON.stringify(reelName)}: ${err instanceof Error ? err.message : String(err)}`)
     }
   }
 
-  private async saveUnlocked(sceneDir: string, spec: ReelSpec): Promise<ReelSpec> {
+  async load(sceneDir: string, name?: string): Promise<ReelSpec> {
+    const reelName = assertValidReelName(name ?? (await this.getActive(sceneDir)))
+    let raw: string
+    try {
+      raw = await readFile(this.reelPath(sceneDir, reelName), 'utf8')
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      if (code === 'ENOENT') {
+        return createEmptyReel(reelName)
+      }
+      throw new Error(`dsh-reel: failed to read reel ${JSON.stringify(reelName)}: ${err instanceof Error ? err.message : String(err)}`)
+    }
+    try {
+      return this.parseReelJson(reelName, raw)
+    } catch (err) {
+      throw new Error(`dsh-reel: malformed JSON in reel ${JSON.stringify(reelName)}: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  private async saveUnlocked(
+    sceneDir: string,
+    spec: ReelSpec & { rev?: number },
+    opts?: { expectedRev?: number },
+  ): Promise<ReelSpec> {
     const validName = assertValidReelName(spec.name)
     const dir = this.reelsDir(sceneDir)
     await mkdir(dir, { recursive: true })
-    const normalized: ReelSpec = {
+    let prevRev = 0
+    try {
+      const existingRaw = await readFile(this.reelPath(sceneDir, validName), 'utf8')
+      const existing = this.parseReelJson(validName, existingRaw) as ReelSpec & { rev?: number }
+      prevRev = typeof existing.rev === 'number' ? existing.rev : 0
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      if (code !== 'ENOENT') {
+        // If existing file is malformed and expectedRev was supplied, refuse blind overwrite
+        if (opts?.expectedRev !== undefined) throw err
+      }
+    }
+    if (opts?.expectedRev !== undefined && opts.expectedRev !== prevRev) {
+      throw new Error(
+        `dsh-reel: revision conflict saving reel ${JSON.stringify(validName)} (expected rev ${opts.expectedRev}, current rev ${prevRev})`,
+      )
+    }
+    const normalized: ReelSpec & { rev?: number } = {
       version: 1,
       name: validName,
+      rev: prevRev + 1,
       durationS: Number.isFinite(spec.durationS) && spec.durationS > 0 ? spec.durationS : DEFAULT_DURATION_S,
       loop: typeof spec.loop === 'boolean' ? spec.loop : true,
       ...(typeof spec.stepFps === 'number' && Number.isFinite(spec.stepFps) && spec.stepFps > 0
@@ -333,8 +400,16 @@ export class ReelStore {
     return normalized
   }
 
-  async save(sceneDir: string, spec: ReelSpec): Promise<ReelSpec> {
-    return this.withSceneLock(sceneDir, () => this.saveUnlocked(sceneDir, spec))
+  async save(sceneDir: string, spec: ReelSpec, opts?: { expectedRev?: number }): Promise<ReelSpec> {
+    return this.withSceneLock(sceneDir, () => this.saveUnlocked(sceneDir, spec, opts))
+  }
+
+  async saveAndActivate(sceneDir: string, spec: ReelSpec, opts?: { expectedRev?: number }): Promise<ReelSpec> {
+    return this.withSceneLock(sceneDir, async () => {
+      const saved = await this.saveUnlocked(sceneDir, spec, opts)
+      await this.setActiveUnlocked(sceneDir, saved.name)
+      return saved
+    })
   }
 
   async patchDirect(sceneDir: string, input: DirectPatchInput): Promise<ReelSpec> {
@@ -343,7 +418,7 @@ export class ReelStore {
       let current = await this.load(sceneDir, reelName)
       if (input.cloneFrom && input.cloneFrom.trim()) {
         const srcName = assertValidReelName(input.cloneFrom)
-        const src = await this.load(sceneDir, srcName)
+        const src = await this.readExisting(sceneDir, srcName)
         current = {
           ...current,
           durationS: src.durationS,
