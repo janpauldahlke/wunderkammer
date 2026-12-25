@@ -51,6 +51,10 @@ Clone shortcut: pass cloneFrom: "trailer" on reel_direct (or call reel_clone) to
 - foot_lock (2-Bone Leg-IK + flat-foot ground plant): { target: actor, t|beats, stance?: "both"|"left"|"right" (default "both"), footTargetL?: [x,y,z], footTargetR?: [x,y,z], groundZ?, flatFeet? (default true), blendS? }. Keeps feet planted during dips, kneels, and hip grooves!
 - couple_orbit (alias: couple): Shared moving/spinning virtual pivot for 2 coupled partners (waltz, twirl, dip, lift; optional active handLink). See topic "couple".
 - swap (stop-motion replacement animation): { target, variants: ["v1","v2",...], mode?: "exclusive"|"cumulative", fps?, stepS?, stepBeats?, loop?, swapKeys?: [[tS, variantOrIdx], ...] }. See topic "stopmotion".
+- hide (visibility toggle — works in Three.js, Blender export, occlusion & collision lint): { target?, targets?: ["a","b"], verb: "hide", t?: [t0,t1] | tStartS, visible?: boolean, visKeys?: [[tS, true|false], ...] }.
+  - Default (no visible/visKeys): hides target(s) during [t0, t1] (whole reel if t omitted; scalar t hides from t onward).
+  - visible: true with t: [t0, t1] shows target(s) ONLY during [t0, t1] (appear on cue).
+  - visKeys: [[0, false], [10, true], [25, false]] for stepped visibility timelines.
 - look_at: { aimAt: actor|[x,y,z] } — continuously aims target toward aimAt's live evaluated world center.
 - light_cue: { target: lightName, intensity?: number|[start,end], color?: '#rrggbb'|['#a','#b'], flicker?: { amp, periodS }, ease? }
 - attach: { target: childActor, parent: parentActor, t?: [t0, t1] } — full rigid parent-child lock (inherits parent translation AND rotation around parent pivot).`,
@@ -216,7 +220,13 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
   - azimuthDeg: horizontal angle in Sand3D XY plane (0° = +X, 90° = +Y, 180° = -X, -90° = -Y). Default 35°.
   - azimuthSpanDeg: [startAzDeg, endAzDeg] for 'orbit' and 'establishing'.
   - elevationDeg: vertical angle above XY plane in degrees (overrides angle preset).
-  - lensMm: 35mm full-frame focal length (default 35; 24 wide, 50 portrait, 85 tight).
+  - lensMm: 35mm full-frame focal length (default 35; 24 wide, 50 portrait, 85 tight), OR [startMm, endMm] focal-length ramp (Vertigo / dolly-zoom).
+  - attachTo: actor name whose live 4x4 FK worldMatrix carries the camera rigidly (e.g. mounted on a ship bow or carriage).
+  - dof: { fStop: 0.7..32, focus?: "subject" | actorName | [x,y,z] | distMm, observerScale?: 1.0, sensorHeightMm?: 24 } — deterministic thin-lens Tiefenschärfe (Blender EEVEE DoF + reel_check optics telemetry).
+  - flythrough: pass waypoints: [[x,y,z], ...] (≥3 waypoints interpolate smoothly via Catmull-Rom spline!).
+- Additional verbs:
+  - verb: "scale" — uniform actor scaling (scale: target | [s0, s1], from + toScale, or keys: [[t, s], ...], propagated through 4x4 FK worldMatrix; avoid overlapping active IK).
+  - verb: "action" — replay a sealed wk.action.v1 motion clip from Kitbox vault.db ({ verb: "action", target, clip: "<slug>", clipSha256?, trim?: [t0, t1], speed?, loopClip?, gain?, jointMap? }). reel_check verifies clipSha256 & rigFingerprint!
 - Auto-clearance: nudges camera out of solid obstacles, keeps eye above groundZ + 25 mm, AND pulls eye inward along the sightline whenever a roof, wall, or frame bar slices between camera and subject.
 - Filmmaker Craft Rules (learned from live dogfood):
   1. Prefer crisp 2–4 s closeups & mediums from multiple angles over long wandering camera drives — let the SUBJECT move while the camera holds steady or dollies gently.
@@ -245,8 +255,9 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
    - Mechanically capped at 1 visual shot per unchanged reel state (and blocked on external paid routes like OpenRouter).
 2. reel_clone({ from, to, includeCues?, includeShots?, loop?, overwrite? }):
    - Clones choreography (cues, durationS, optionally shots) from one named reel to another in 1 tool call (e.g. from: "trailer", to: "idle", includeShots: false, loop: true).
-3. reel_export({ action?: "start"|"status"|"cancel", reel?, preset?: "720p"|"1080p"|"square", quality?: "draft"|"standard"|"cinema", fps?, camera?: "director"|"auto", crf?, jobId? }):
-   - Exports a full Director Cut MP4 via headless Blender EEVEE (including World Skydome) + FFmpeg H.264 asynchronously, returning jobId, progressPct, outPath, and downloadUrl. Use quality="draft" (8 samples, 15fps default) for fast turnarounds or "standard" (16 samples, raytracing off, default).`,
+3. reel_export({ action?: "start"|"status"|"cancel", reel?, preset?: "360p"|"480p"|"720p"|"1080p"|"square", quality?: "draft"|"standard"|"cinema", renderDevice?: "cpu"|"gpu"|"auto", fps?, camera?: "director"|"auto", crf?, jobId? }):
+   - Exports a full Director Cut MP4 via headless Blender EEVEE (including World Skydome) + FFmpeg H.264 asynchronously, returning jobId, progressPct, renderDevice, renderer, outPath, and downloadUrl.
+   - Default renderDevice="cpu" protects local LLM GPUs; pass renderDevice="gpu" for 20-50x faster hardware GPU rendering (recommended for 720p/1080p/cinema when no local LLM is occupying VRAM, e.g. with remote models).`,
 
   gotchas: `## High-Frequency Gotchas (Read Once, Save 10 Minutes!)
 1. Coordinate space: ALL units and joint axes in dsh-sprue and dsh-reel are Sand3D z-up millimetres (X right, Y depth, Z up), angles in degrees, times in seconds.

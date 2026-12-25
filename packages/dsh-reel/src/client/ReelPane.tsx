@@ -16,6 +16,8 @@ import {
   type ReelBackgroundSpec,
   type ReelCheckReport,
   type ReelExportJob,
+  type ReelExportPreset,
+  type ReelExportQuality,
   type ReelSpec,
   type ReelStatePayload,
 } from '../shared/types.ts'
@@ -62,7 +64,7 @@ const s: Record<string, React.CSSProperties> = {
     height: '100%',
     width: '100%',
     background: 'var(--dsw-alias-bg-base, #17181c)',
-    color: 'var(--dsw-alias-text-primary, #e8e2d5)',
+    color: 'var(--dsw-alias-label-primary, inherit)',
     fontSize: 12,
     overflow: 'hidden',
   },
@@ -71,16 +73,16 @@ const s: Record<string, React.CSSProperties> = {
     alignItems: 'center',
     gap: 6,
     padding: '6px 8px',
-    borderBottom: '1px solid var(--dsw-alias-border-subtle, #2a2d36)',
-    background: 'var(--dsw-alias-bg-surface, #202229)',
+    borderBottom: '1px solid var(--dsw-alias-border-l3, rgba(128,128,128,0.35))',
+    background: 'var(--dsw-alias-bg-layer-1, rgba(128,128,128,0.08))',
     flexWrap: 'wrap',
   },
   badge: {
     fontSize: 11,
     padding: '2px 6px',
     borderRadius: 4,
-    background: 'rgba(212, 161, 76, 0.16)',
-    color: 'var(--dsw-accent, #d4a14c)',
+    background: 'rgba(212, 161, 76, 0.18)',
+    color: 'var(--dsw-accent, #b07d24)',
     fontWeight: 600,
     maxWidth: 120,
     overflow: 'hidden',
@@ -91,26 +93,26 @@ const s: Record<string, React.CSSProperties> = {
     fontSize: 11,
     padding: '2px 6px',
     borderRadius: 4,
-    border: '1px solid var(--dsw-alias-border-subtle, #343844)',
-    background: 'var(--dsw-alias-bg-base, #17181c)',
-    color: 'inherit',
+    border: '1px solid var(--dsw-alias-border-l3, rgba(128,128,128,0.4))',
+    background: 'var(--dsw-alias-bg-base, transparent)',
+    color: 'var(--dsw-alias-label-primary, inherit)',
   },
   btn: {
     fontSize: 11,
     padding: '3px 7px',
     borderRadius: 4,
-    border: '1px solid var(--dsw-alias-border-subtle, #343844)',
-    background: 'transparent',
-    color: 'inherit',
+    border: '1px solid var(--dsw-alias-border-l3, rgba(128,128,128,0.4))',
+    background: 'var(--dsw-alias-bg-layer-1, transparent)',
+    color: 'var(--dsw-alias-label-primary, inherit)',
     cursor: 'pointer',
   },
   btnActive: {
     fontSize: 11,
     padding: '3px 7px',
     borderRadius: 4,
-    border: '1px solid var(--dsw-accent, #d4a14c)',
-    background: 'rgba(212, 161, 76, 0.2)',
-    color: 'var(--dsw-accent, #d4a14c)',
+    border: '1px solid var(--dsw-accent, #b07d24)',
+    background: 'rgba(212, 161, 76, 0.22)',
+    color: 'var(--dsw-alias-label-primary, inherit)',
     cursor: 'pointer',
     fontWeight: 600,
   },
@@ -151,8 +153,9 @@ const s: Record<string, React.CSSProperties> = {
     flexDirection: 'column',
     gap: 5,
     padding: '6px 8px',
-    borderTop: '1px solid var(--dsw-alias-border-subtle, #2a2d36)',
-    background: 'var(--dsw-alias-bg-surface, #202229)',
+    borderTop: '1px solid var(--dsw-alias-border-l3, rgba(128,128,128,0.35))',
+    background: 'var(--dsw-alias-bg-layer-1, rgba(128,128,128,0.08))',
+    color: 'var(--dsw-alias-label-primary, inherit)',
   },
   transportRow: {
     display: 'flex',
@@ -179,29 +182,47 @@ const s: Record<string, React.CSSProperties> = {
     paddingBottom: 2,
   },
   drawer: {
-    maxHeight: 190,
+    maxHeight: 200,
     overflowY: 'auto',
-    borderTop: '1px solid var(--dsw-alias-border-subtle, #2a2d36)',
+    borderTop: '1px solid var(--dsw-alias-border-l3, rgba(128,128,128,0.35))',
     padding: '6px 8px',
-    background: 'var(--dsw-alias-bg-base, #17181c)',
+    background: 'var(--dsw-alias-bg-layer-1, #17181c)',
+    color: 'var(--dsw-alias-label-primary, inherit)',
   },
   rowItem: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 6,
-    padding: '3px 4px',
-    borderBottom: '1px solid rgba(255,255,255,0.05)',
+    padding: '4px 6px',
+    borderBottom: '1px solid var(--dsw-alias-border-l3, rgba(128,128,128,0.22))',
     fontSize: 11,
+    color: 'var(--dsw-alias-label-primary, inherit)',
   },
 }
 
 const REEL_UI_PREFS_KEY = 'wunderkammer.reel.ui.v1'
 
+type ExportProfileId = '480p-draft' | '720p-standard' | '1080p-standard' | '1080p-cinema'
+
+const EXPORT_PROFILES: ReadonlyArray<{
+  id: ExportProfileId
+  label: string
+  preset: ReelExportPreset
+  quality: ReelExportQuality
+}> = [
+  { id: '480p-draft', label: '480p Draft', preset: '480p', quality: 'draft' },
+  { id: '720p-standard', label: '720p Std', preset: '720p', quality: 'standard' },
+  { id: '1080p-standard', label: '1080p Std', preset: '1080p', quality: 'standard' },
+  { id: '1080p-cinema', label: '1080p Cinema', preset: '1080p', quality: 'cinema' },
+]
+
 interface ReelUiPrefs {
   cameraMode?: CameraMode
   drawerOpen?: boolean
   speedIdx?: number
+  exportDevice?: 'cpu' | 'gpu'
+  exportProfile?: ExportProfileId
 }
 
 function loadReelUiPrefs(): ReelUiPrefs {
@@ -250,13 +271,23 @@ export function ReelPane(): React.JSX.Element {
   const [drawerOpen, setDrawerOpen] = React.useState(Boolean(initialPrefsRef.current.drawerOpen))
   const [checkReport, setCheckReport] = React.useState<ReelCheckReport | null>(null)
   const [exportJob, setExportJob] = React.useState<ReelExportJob | null>(null)
+  const [exportDevice, setExportDevice] = React.useState<'cpu' | 'gpu'>(
+    initialPrefsRef.current.exportDevice === 'gpu' ? 'gpu' : 'cpu',
+  )
+  const [exportProfile, setExportProfile] = React.useState<ExportProfileId>(() => {
+    const saved = initialPrefsRef.current?.exportProfile
+    return EXPORT_PROFILES.some((p) => p.id === saved) ? saved! : '480p-draft'
+  })
   const [liveRecPct, setLiveRecPct] = React.useState<number | null>(null)
+  const [savedExports, setSavedExports] = React.useState<
+    Array<{ filename: string; bytes: number; updatedAt: string; downloadUrl: string }>
+  >([])
   const bgUploadInputRef = React.useRef<HTMLInputElement | null>(null)
   const [statusMsg, setStatusMsg] = React.useState<string>('')
 
   React.useEffect(() => {
-    saveReelUiPrefs({ cameraMode, drawerOpen, speedIdx })
-  }, [cameraMode, drawerOpen, speedIdx])
+    saveReelUiPrefs({ cameraMode, drawerOpen, speedIdx, exportDevice, exportProfile })
+  }, [cameraMode, drawerOpen, speedIdx, exportDevice, exportProfile])
 
   // Mount Three.js ReelStage once
   React.useEffect(() => {
@@ -317,9 +348,10 @@ export function ReelPane(): React.JSX.Element {
           : undefined
       const bgKey = JSON.stringify(effBg)
       stage.setBackground(effBg, { imageUrl: bgImgUrl })
-      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ''}:${r.bpm ?? ''}:${r.jitterMm ?? ''}:${r.jitterDeg ?? ''}:${bgKey}`
+      const clipsKey = payload.actionClips ? Object.keys(payload.actionClips).sort().join(',') : ''
+      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ''}:${r.bpm ?? ''}:${r.jitterMm ?? ''}:${r.jitterDeg ?? ''}:${bgKey}:${clipsKey}`
       if (reelKey !== loadedReelKeyRef.current) {
-        stage.setReel(r, payload.sceneBackground, { backgroundImageUrl: bgImgUrl })
+        stage.setReel(r, payload.sceneBackground, { backgroundImageUrl: bgImgUrl, actionClips: payload.actionClips })
         setLoop(r.loop)
         const stepKey = `${r.name}:${r.stepFps ?? ''}`
         if (stepKey !== loadedStepKeyRef.current) {
@@ -337,6 +369,23 @@ export function ReelPane(): React.JSX.Element {
   }, [])
 
   React.useEffect(() => {
+    const sc = state?.scene
+    if (!sc) return
+    let cancelled = false
+    void fetch(`/api/reel/exports?scene=${encodeURIComponent(sc)}`, { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { ok?: boolean; exports?: Array<{ filename: string; bytes: number; updatedAt: string; downloadUrl: string }> } | null) => {
+        if (!cancelled && d?.ok && Array.isArray(d.exports)) {
+          setSavedExports(d.exports)
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [state?.scene, exportJob?.status])
+
+  React.useEffect(() => {
     void fetchState()
     const timer = window.setInterval(() => void fetchState(), 2000)
     const snapTimer = window.setInterval(async () => {
@@ -345,8 +394,11 @@ export function ReelPane(): React.JSX.Element {
       try {
         const res = await fetch('/api/reel/snapshot/pending', { cache: 'no-store' })
         if (!res.ok) return
-        const data = (await res.json()) as { pending?: { id: string; scene: string; plan: any } | null }
+        const data = (await res.json()) as { pending?: { id: string; scene: string; reel?: string; plan: any } | null }
         if (!data.pending || !loadedStampRef.current.startsWith(`${data.pending.scene}:`)) return
+        if (data.pending.reel && !loadedReelKeyRef.current.startsWith(`${data.pending.scene}:${data.pending.reel}:`)) {
+          return
+        }
         const images = stage.renderSnapshotPlan(data.pending.plan)
         if (images.length > 0) {
           await fetch('/api/reel/snapshot/submit', {
@@ -429,7 +481,9 @@ export function ReelPane(): React.JSX.Element {
 
   const startDirectorExport = async () => {
     if (!state) return
-    setStatusMsg('Starting Director Cut MP4 export…')
+    const prof = EXPORT_PROFILES.find((p) => p.id === exportProfile) ?? EXPORT_PROFILES[0]!
+    const devLabel = exportDevice === 'gpu' ? 'GPU' : 'CPU'
+    setStatusMsg(`Starting ${devLabel} MP4 export (${prof.label})…`)
     try {
       const res = await fetch('/api/reel/export', {
         method: 'POST',
@@ -437,8 +491,9 @@ export function ReelPane(): React.JSX.Element {
         body: JSON.stringify({
           scene: state.scene,
           reel: state.activeReel,
-          preset: '720p',
-          quality: 'standard',
+          preset: prof.preset,
+          quality: prof.quality,
+          renderDevice: exportDevice,
           camera: 'director',
         }),
       })
@@ -447,7 +502,7 @@ export function ReelPane(): React.JSX.Element {
       if (!data.ok) {
         setStatusMsg(data.error ?? 'Export failed to start')
       } else {
-        setStatusMsg(`Exporting ${data.job?.totalFrames ?? 0} frames (720p)…`)
+        setStatusMsg(`Exporting ${data.job?.totalFrames ?? 0} frames (${prof.label} · ${devLabel})…`)
       }
     } catch {
       setStatusMsg('Export request failed')
@@ -793,21 +848,53 @@ export function ReelPane(): React.JSX.Element {
           >
             {liveRecPct !== null ? `⏺ ${liveRecPct}% ✕` : '⚡ Rec'}
           </button>
+          <button
+            type="button"
+            style={exportDevice === 'gpu' ? s.btnActive : s.btn}
+            onClick={() => {
+              const next: 'cpu' | 'gpu' = exportDevice === 'gpu' ? 'cpu' : 'gpu'
+              setExportDevice(next)
+              if (next === 'gpu' && exportProfile === '480p-draft') {
+                setExportProfile('1080p-cinema')
+              } else if (next === 'cpu' && exportProfile === '1080p-cinema') {
+                setExportProfile('480p-draft')
+              }
+            }}
+            title={
+              exportDevice === 'gpu'
+                ? 'GPU hardware render ON (20–50× faster; disable if a local LLM needs VRAM)'
+                : 'CPU GPU-safe mode ON (click to enable fast hardware GPU rendering when VRAM is free)'
+            }
+          >
+            {exportDevice === 'gpu' ? '⚡ GPU' : 'CPU'}
+          </button>
+          <select
+            style={s.select}
+            value={exportProfile}
+            onChange={(e) => setExportProfile(e.target.value as ExportProfileId)}
+            title="MP4 export resolution & Blender EEVEE quality"
+          >
+            {EXPORT_PROFILES.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.label}
+              </option>
+            ))}
+          </select>
           {exportJob && (exportJob.status === 'queued' || exportJob.status === 'rendering' || exportJob.status === 'encoding') ? (
             <button
               type="button"
               style={s.btnActive}
               onClick={() => void cancelDirectorExport()}
-              title="Click to cancel running Director Cut MP4 export"
+              title={`Click to cancel (${exportJob.framesRendered}/${exportJob.totalFrames}f · ${(exportJob.renderDevice ?? 'cpu').toUpperCase()}${exportJob.renderer ? ` · ${exportJob.renderer}` : ''}${exportJob.renderFps ? ` · ${exportJob.renderFps} fps` : ''}${exportJob.etaMs ? ` · ETA ${Math.ceil(exportJob.etaMs / 1000)}s` : ''})`}
             >
-              ⏳ {exportJob.progressPct}% ✕
+              ⏳ {exportJob.progressPct}%{exportJob.etaMs ? ` · ${Math.ceil(exportJob.etaMs / 1000)}s` : ''} ✕
             </button>
           ) : (
             <button
               type="button"
               style={s.btn}
               onClick={() => void startDirectorExport()}
-              title="Export Director Cut MP4 (720p fast Blender EEVEE + Skydome + FFmpeg)"
+              title={`Export Director Cut MP4 (${EXPORT_PROFILES.find((p) => p.id === exportProfile)?.label ?? '480p Draft'} · ${exportDevice.toUpperCase()})`}
             >
               🎬 MP4
             </button>
@@ -821,6 +908,32 @@ export function ReelPane(): React.JSX.Element {
             >
               ⬇ MP4
             </a>
+          )}
+          {savedExports.length > 0 && (
+            <select
+              style={s.select}
+              value=""
+              title="Download any saved MP4 export for this scene from ~/.dsh-wunderkammer/sprue/<scene>/reels/exports/"
+              onChange={(e) => {
+                const url = e.target.value
+                if (!url) return
+                const hit = savedExports.find((x) => x.downloadUrl === url)
+                const a = document.createElement('a')
+                a.href = url
+                a.download = hit?.filename ?? 'export.mp4'
+                document.body.appendChild(a)
+                a.click()
+                a.remove()
+                setStatusMsg(`Downloading ${hit?.filename ?? 'export.mp4'}`)
+              }}
+            >
+              <option value="">🎞 Exports ({savedExports.length})</option>
+              {savedExports.map((ex) => (
+                <option key={ex.filename} value={ex.downloadUrl}>
+                  ⬇ {ex.filename} ({(ex.bytes / (1024 * 1024)).toFixed(1)} MB)
+                </option>
+              ))}
+            </select>
           )}
           <button
             type="button"
@@ -840,13 +953,13 @@ export function ReelPane(): React.JSX.Element {
           <button
             type="button"
             style={s.btn}
-            title="Insert current Free-Orbit camera angle into chat composer"
+            title="Grab current Free-Orbit camera pose as an exact tripod shot (move:static eye/target/lensMm) into chat"
             onClick={() => {
               const h = stageRef.current?.getCameraHint()
               if (!h) return
-              const ref = `@camera(az:${h.azimuthDeg}deg el:${h.elevationDeg}deg lens:${h.lensMm}mm eye:[${h.eyeMm.join(',')}] target:[${h.targetMm.join(',')}]) `
+              const ref = `@camera(move:"static" eye:[${h.eyeMm.join(',')}] target:[${h.targetMm.join(',')}] lensMm:${h.lensMm} az:${h.azimuthDeg}deg el:${h.elevationDeg}deg) `
               insertReelNoteIntoComposer(ref)
-              setStatusMsg(`Captured angle az=${h.azimuthDeg}° el=${h.elevationDeg}°`)
+              setStatusMsg(`Grabbed tripod eye=[${h.eyeMm.join(',')}] target=[${h.targetMm.join(',')}]`)
             }}
           >
             📷 Angle

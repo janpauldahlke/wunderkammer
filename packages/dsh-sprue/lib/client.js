@@ -35064,6 +35064,7 @@ var SprueViewer = class _SprueViewer {
   onKeyDown;
   onKeyUp;
   onWindowBlur;
+  onVisibilityChange;
   pressedKeys = /* @__PURE__ */ new Set();
   lastLoopTime = 0;
   downPos = null;
@@ -35176,9 +35177,19 @@ var SprueViewer = class _SprueViewer {
     this.onKeyDown = (ev) => this.handleKeyDown(ev);
     this.onKeyUp = (ev) => this.handleKeyUp(ev);
     this.onWindowBlur = () => this.pressedKeys.clear();
+    this.onVisibilityChange = () => {
+      if (typeof document !== "undefined" && document.hidden) {
+        cancelAnimationFrame(this.rafId);
+        this.loopActive = false;
+        this.pressedKeys.clear();
+      } else {
+        this.ensureLoop();
+      }
+    };
     globalThis.addEventListener?.("keydown", this.onKeyDown);
     globalThis.addEventListener?.("keyup", this.onKeyUp);
     globalThis.addEventListener?.("blur", this.onWindowBlur);
+    globalThis.document?.addEventListener?.("visibilitychange", this.onVisibilityChange);
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(container);
     this.resize();
@@ -35186,6 +35197,7 @@ var SprueViewer = class _SprueViewer {
   /** Start the rAF chain if it is not already running (idempotent). */
   ensureLoop() {
     if (this.disposed || this.loopActive) return;
+    if (typeof document !== "undefined" && document.hidden) return;
     this.loopActive = true;
     this.idleFrames = 0;
     this.lastLoopTime = performance.now();
@@ -35996,6 +36008,7 @@ var SprueViewer = class _SprueViewer {
     globalThis.removeEventListener?.("keydown", this.onKeyDown);
     globalThis.removeEventListener?.("keyup", this.onKeyUp);
     globalThis.removeEventListener?.("blur", this.onWindowBlur);
+    globalThis.document?.removeEventListener?.("visibilitychange", this.onVisibilityChange);
     this.controls.removeEventListener("start", this.onControlsStart);
     this.controls.removeEventListener("end", this.onControlsEnd);
     this.controls.removeEventListener("change", this.onControlsChange);
@@ -36568,7 +36581,10 @@ function SpruePane() {
         },
         (r) => {
           const label = r.activeScene ?? scene ?? state?.activeScene ?? "current";
-          if (action === "clear") return `cleared scene "${label}"`;
+          if (action === "clear") {
+            const trashedTo = r.trashedTo;
+            return trashedTo ? `cleared scene "${label}" (archived to ${trashedTo})` : `cleared scene "${label}"`;
+          }
           if (action === "new") return `new scene "${label}"`;
           if (action === "save_as") return `saved as "${label}"`;
           return `switched to "${label}"`;
@@ -36686,11 +36702,13 @@ function SpruePane() {
                   style: btnStyle,
                   disabled: busy !== null,
                   onClick: () => {
-                    if (globalThis.confirm?.(`Clear scene "${state?.activeScene ?? "current"}"? This empties the stage.`)) {
+                    if (globalThis.confirm?.(
+                      `Clear scene "${state?.activeScene ?? "current"}"? The existing scene (including history, reels, skies, and builds) will be moved to recoverable .trash/ and replaced with a fresh empty stage.`
+                    )) {
                       void doSceneAction("clear");
                     }
                   },
-                  title: "Clear the active scene stage",
+                  title: "Move active scene (history, reels, skies, builds) to recoverable .trash/ and start a fresh empty stage",
                   children: "Clear"
                 }
               ),
@@ -36706,14 +36724,19 @@ function SpruePane() {
                         const res = await fetch("/api/sprue/scene", {
                           method: "POST",
                           headers: { "content-type": "application/json" },
-                          body: JSON.stringify({ action: "sweep_cache", olderThanDays: 0 })
+                          body: JSON.stringify({ action: "sweep_cache" })
                         });
                         return await res.json();
                       },
-                      (r) => `cache swept: ${r.sweptScenes ?? 0} inactive scenes \xB7 ${r.freedMb ?? 0} MB freed (program.py & revs preserved)`
+                      (r) => {
+                        const swept = r.sweptScenes ?? 0;
+                        const skipped = r.skippedImported ?? 0;
+                        const freedMb = r.freedMb ?? 0;
+                        return `cache swept: ${swept} proven-generated inactive scenes \xB7 ${freedMb} MB freed${skipped > 0 ? ` \xB7 ${skipped} imported/unverified skipped` : ""}`;
+                      }
                     );
                   },
-                  title: "Lossless .dsh cache cleanup: remove regenerable GLB/stills from inactive scenes (preserves all program.py & revs/)",
+                  title: "Sweep proven-generated build caches from inactive scenes older than 3 days (preserves program.py, revs/, and all imported or unverified meshes)",
                   children: "Clean Cache"
                 }
               ),

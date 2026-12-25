@@ -147,7 +147,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 var DEFAULT_VISION_PROVIDERS = ["llama-local", "akqui-litellm"];
-var DEFAULT_MAX_VISUAL_PER_TURN = 2;
+var DEFAULT_MAX_VISUAL_PER_TURN = 4;
 var KNOWN_KEYS = /* @__PURE__ */ new Set([
   "draftProvider",
   "draft_provider",
@@ -170,7 +170,8 @@ var KNOWN_KEYS = /* @__PURE__ */ new Set([
   "maxUploadBytes",
   "studioMode",
   "visionProviders",
-  "maxVisualPerTurn"
+  "maxVisualPerTurn",
+  "renderDevice"
 ]);
 var PROVIDER_KEYS = /* @__PURE__ */ new Set(["baseUrl", "model", "apiKey", "systemMessage"]);
 var PILOT_KEYS = /* @__PURE__ */ new Set(["baseUrl", "model", "apiKey", "maxTokens", "maxShots"]);
@@ -322,13 +323,20 @@ function resolveSprueConfig(raw, env = process.env) {
       1,
       10,
       "maxVisualPerTurn"
-    )
+    ),
+    renderDevice: (() => {
+      const rawDev = str(src.renderDevice) ?? str(env.SPRUE_RENDER_DEVICE) ?? "cpu";
+      if (rawDev !== "cpu" && rawDev !== "gpu" && rawDev !== "auto") {
+        throw new Error(`sprue config: renderDevice must be "cpu", "gpu", or "auto", got "${rawDev}"`);
+      }
+      return rawDev;
+    })()
   };
 }
 
 // src/host/service.ts
 import { existsSync as existsSync3, mkdirSync, writeFileSync } from "node:fs";
-import { copyFile, mkdir as mkdir3, mkdtemp as mkdtemp2, readFile as readFile4, readdir as readdir2, rm as rm3, stat as stat2, writeFile as writeFile4 } from "node:fs/promises";
+import { copyFile, link as link2, mkdir as mkdir3, mkdtemp as mkdtemp2, readFile as readFile4, readdir as readdir2, rename as rename2, rm as rm3, stat as stat2, writeFile as writeFile4 } from "node:fs/promises";
 import { tmpdir as tmpdir2 } from "node:os";
 import { join as join5 } from "node:path";
 
@@ -735,6 +743,13 @@ import { spawn as nodeSpawn } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join as join2 } from "node:path";
+var BLENDER_CPU_SAFE_ENV = Object.freeze({
+  CUDA_VISIBLE_DEVICES: "",
+  HIP_VISIBLE_DEVICES: "",
+  LIBGL_ALWAYS_SOFTWARE: "1",
+  GALLIUM_DRIVER: "llvmpipe",
+  __GLX_VENDOR_LIBRARY_NAME: "mesa"
+});
 function wrapNodeSpawn(command, args, options) {
   const child = nodeSpawn(command, args, {
     cwd: options.cwd,
@@ -917,10 +932,12 @@ async function compileProgram(source, cfg, workDir) {
 }
 async function renderGlbViews(inputPath, outDir, cfg) {
   const renderPath = cfg.renderPath ?? join2(cfg.runnerPath, "..", "render-views.py");
+  const renderDevice = cfg.renderDevice ?? "cpu";
+  const mergedEnv = renderDevice === "cpu" ? { ...BLENDER_CPU_SAFE_ENV, ...cfg.env } : cfg.env;
   const receipt = await runPythonScript(
     renderPath,
     [inputPath, "--out-dir", outDir, "--size", String(cfg.size ?? 512)],
-    { ...cfg, timeoutMs: cfg.timeoutMs ?? 6e4 }
+    { ...cfg, env: mergedEnv, timeoutMs: cfg.timeoutMs ?? 6e4 }
   );
   return receipt;
 }
@@ -934,6 +951,7 @@ function createLocalPythonBackend(cfg) {
     pythonBin: cfg.pythonBin,
     runnerPath: cfg.runnerPath,
     timeoutMs: timeoutMs ?? cfg.timeoutMs,
+    renderDevice: cfg.renderDevice ?? "cpu",
     ...cfg.spawnFn ? { spawnFn: cfg.spawnFn } : {}
   });
   return {
@@ -1225,18 +1243,39 @@ var ProgramStore = class {
     return join4(this.dir, "revs", `rev-${String(rev).padStart(3, "0")}.py`);
   }
   async readMeta() {
+    const metaPath = join4(this.dir, "meta.json");
+    let raw;
     try {
-      const raw = await readFile3(join4(this.dir, "meta.json"), "utf8");
-      return JSON.parse(raw);
-    } catch {
-      return {
-        id: this.id,
-        createdAt: (/* @__PURE__ */ new Date()).toISOString(),
-        updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
-        rev: 0,
-        history: []
-      };
+      raw = await readFile3(metaPath, "utf8");
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        const existingRevs = await this.listRevs();
+        const maxRev = existingRevs.length > 0 ? existingRevs[existingRevs.length - 1] : 0;
+        const now = (/* @__PURE__ */ new Date()).toISOString();
+        return {
+          id: this.id,
+          createdAt: now,
+          updatedAt: now,
+          rev: maxRev,
+          history: existingRevs.map((r) => ({ rev: r, at: now, note: "reconstructed" }))
+        };
+      }
+      throw err;
     }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new Error(
+        `ProgramStore(${this.id}): corrupt meta.json (invalid JSON) \u2014 refusing to overwrite; repair meta.json or reconstruct from revs/`
+      );
+    }
+    if (!parsed || typeof parsed !== "object" || typeof parsed.rev !== "number" || !Number.isInteger(parsed.rev) || parsed.rev < 0 || !Array.isArray(parsed.history)) {
+      throw new Error(
+        `ProgramStore(${this.id}): corrupt meta.json (invalid schema) \u2014 refusing to overwrite; repair meta.json or reconstruct from revs/`
+      );
+    }
+    return parsed;
   }
   async writeMeta(meta) {
     await atomicWriteFile(join4(this.dir, "meta.json"), JSON.stringify(meta, null, 2));
@@ -1245,8 +1284,18 @@ var ProgramStore = class {
     await mkdir2(join4(this.dir, "revs"), { recursive: true });
     await mkdir2(join4(this.dir, "build"), { recursive: true });
     await mkdir2(join4(this.dir, "stills"), { recursive: true });
-    const meta = await this.readMeta();
-    await this.writeMeta(meta);
+    const metaPath = join4(this.dir, "meta.json");
+    try {
+      await stat(metaPath);
+      await this.readMeta();
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        const meta = await this.readMeta();
+        await this.writeMeta(meta);
+      } else {
+        throw err;
+      }
+    }
   }
   /**
    * Logical undo/redo position. Legacy metas (no stacks) migrate to a linear
@@ -1265,9 +1314,11 @@ var ProgramStore = class {
   async appendRev(source, note, stacks) {
     await this.init();
     const meta = await this.readMeta();
-    const rev = meta.rev + 1;
+    const existingRevs = await this.listRevs();
+    const maxExisting = existingRevs.length > 0 ? existingRevs[existingRevs.length - 1] : 0;
+    const rev = Math.max(meta.rev, maxExisting) + 1;
+    await writeFile3(this.revPath(rev), source, { encoding: "utf8", flag: "wx" });
     await atomicWriteFile(join4(this.dir, "program.py"), source);
-    await writeFile3(this.revPath(rev), source, "utf8");
     const at = (/* @__PURE__ */ new Date()).toISOString();
     meta.rev = rev;
     meta.head = rev;
@@ -1289,13 +1340,15 @@ var ProgramStore = class {
     return this.appendRev(source, note, { undoStack, redoStack: [] });
   }
   async loadProgram() {
+    let source;
     try {
-      const source = await readFile3(join4(this.dir, "program.py"), "utf8");
-      const meta = await this.readMeta();
-      return { source, rev: meta.rev };
-    } catch {
-      return null;
+      source = await readFile3(join4(this.dir, "program.py"), "utf8");
+    } catch (err) {
+      if (err?.code === "ENOENT") return null;
+      throw err;
     }
+    const meta = await this.readMeta();
+    return { source, rev: meta.rev };
   }
   async listRevs() {
     try {
@@ -2930,11 +2983,44 @@ var SPRUE_WORKFLOW_HINT = `Use studio tools only (never read workspace source or
 function msg(err) {
   return err instanceof Error ? err.message : String(err);
 }
+var serviceTmpSeq = 0;
+async function atomicWriteUtf8(path, content) {
+  const tmp = `${path}.${process.pid}.${Date.now()}.${++serviceTmpSeq}.tmp`;
+  try {
+    await writeFile4(tmp, content, "utf8");
+    await rename2(tmp, path);
+  } catch (err) {
+    await rm3(tmp, { force: true }).catch(() => void 0);
+    throw err;
+  }
+}
+async function writeBuildOrigin(store, origin) {
+  await store.writeBuildFile("origin.json", Buffer.from(JSON.stringify(origin, null, 2), "utf8"));
+}
+function rewriteSkydomePaths(value, fromPrefix, toPrefix) {
+  if (typeof value === "string") {
+    if (value === fromPrefix || value.startsWith(`${fromPrefix}/`) || value.startsWith(`${fromPrefix}\\`)) {
+      return toPrefix + value.slice(fromPrefix.length);
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => rewriteSkydomePaths(item, fromPrefix, toPrefix));
+  }
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = rewriteSkydomePaths(v, fromPrefix, toPrefix);
+    }
+    return out;
+  }
+  return value;
+}
 var SprueService = class {
   cfg;
   modelId;
   deps;
-  activeLoaded = false;
+  activeLoadPromise = null;
   store = null;
   /** Content-addressed build cache: sha256(source) → compiled result (in-memory LRU). */
   buildCache = new BuildCache();
@@ -3002,7 +3088,7 @@ var SprueService = class {
     this.cfg = cfg;
     this.deps = deps;
     this.modelId = deps.modelId ?? "current";
-    if (deps.modelId) this.activeLoaded = true;
+    if (deps.modelId) this.activeLoadPromise = Promise.resolve();
     this.compiler = deps.compiler ?? (cfg.compiler ? createHttpCompilerBackend({
       baseUrl: cfg.compiler.baseUrl,
       ...cfg.compiler.apiKey !== void 0 ? { apiKey: cfg.compiler.apiKey } : {},
@@ -3013,6 +3099,7 @@ var SprueService = class {
       runnerPath: cfg.runnerPath,
       exportMeshPath: cfg.exportMeshPath,
       timeoutMs: cfg.sidecarTimeoutMs,
+      renderDevice: cfg.renderDevice,
       ...deps.spawnFn ? { spawnFn: deps.spawnFn } : {}
     }));
   }
@@ -3021,7 +3108,7 @@ var SprueService = class {
   }
   async persistActiveScene(sceneId) {
     await mkdir3(this.cfg.storeDir, { recursive: true });
-    await writeFile4(this.activeSceneFile(), JSON.stringify({ activeScene: sceneId }, null, 2), "utf8");
+    await atomicWriteUtf8(this.activeSceneFile(), JSON.stringify({ activeScene: sceneId }, null, 2));
   }
   resetActiveCaches() {
     this.store = null;
@@ -3030,18 +3117,20 @@ var SprueService = class {
     this.pilotShots = { rev: -1, count: 0 };
   }
   async ensure() {
-    if (!this.activeLoaded) {
-      this.activeLoaded = true;
-      try {
-        const raw = await readFile4(this.activeSceneFile(), "utf8");
-        const parsed = JSON.parse(raw);
-        if (typeof parsed?.activeScene === "string" && parsed.activeScene.trim().length > 0) {
-          new ProgramStore(this.cfg.storeDir, parsed.activeScene.trim());
-          this.modelId = parsed.activeScene.trim();
+    if (!this.activeLoadPromise) {
+      this.activeLoadPromise = (async () => {
+        try {
+          const raw = await readFile4(this.activeSceneFile(), "utf8");
+          const parsed = JSON.parse(raw);
+          if (typeof parsed?.activeScene === "string" && parsed.activeScene.trim().length > 0) {
+            new ProgramStore(this.cfg.storeDir, parsed.activeScene.trim());
+            this.modelId = parsed.activeScene.trim();
+          }
+        } catch {
         }
-      } catch {
-      }
+      })();
     }
+    await this.activeLoadPromise;
     if (!this.store) {
       const store = new ProgramStore(this.cfg.storeDir, this.modelId);
       await store.init();
@@ -3205,12 +3294,13 @@ var SprueService = class {
       } : null
     };
   }
-  /** Targeted inspection filter for `sprue_inspect(part=...)` — cuts context noise ~90%. */
+  /** Targeted inspection filter for `sprue_inspect(part=...)` — cuts context noise ~90% and preserves pre-compression def/@part aliases. */
   async inspect(partFilter) {
     const st = await this.state();
     const needle = partFilter?.trim();
     if (!needle) return st;
-    const low = needle.toLowerCase();
+    const cleanNeedle = needle.replace(/^@part:/i, "").trim();
+    const low = cleanNeedle.toLowerCase();
     const allParts = st.parts ?? [];
     const allJoints = st.joints ?? [];
     const allHints = st.partHints ?? {};
@@ -3226,19 +3316,35 @@ var SprueService = class {
         ([k, v]) => k.toLowerCase().includes(low) || typeof v?.def === "string" && v.def.toLowerCase().includes(low)
       )
     );
+    let aliasMatches = [];
+    try {
+      const store = await this.ensure();
+      const raw = await readFile4(join5(store.buildDir, "aliases.json"), "utf8");
+      const table = JSON.parse(raw);
+      for (const [partName, entry] of Object.entries(table)) {
+        const pn = partName.toLowerCase();
+        const dn = (entry?.def ?? "").toLowerCase();
+        if (pn === low || pn.includes(low) || dn === low || dn.includes(low)) {
+          aliasMatches.push({ part: partName, ...entry });
+        }
+      }
+      if (aliasMatches.length > 40) aliasMatches = aliasMatches.slice(0, 40);
+    } catch {
+    }
     return {
       activeScene: st.activeScene,
       rev: st.rev,
       hasBuild: st.hasBuild,
       buildKind: st.buildKind,
-      partFilter: needle,
+      partFilter: cleanNeedle,
       partCount: st.partCount,
       matchedPartCount: matchedParts.length,
       parts: matchedParts,
       joints: matchedJoints,
       totalBboxMm: st.totalBboxMm,
       partsDefined: st.partsDefined,
-      partHints: matchedHints
+      partHints: matchedHints,
+      ...aliasMatches.length > 0 ? { preCompressionAliases: aliasMatches } : {}
     };
   }
   // --------------------------------------------------------------- preview
@@ -3581,7 +3687,13 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
       }
       const rev2 = await store.saveProgram(program, note);
       await store.writeBuildFile("asset.glb", glb);
+      await writeBuildOrigin(store, {
+        origin: "generated",
+        programSha256: key,
+        builtAt: (/* @__PURE__ */ new Date()).toISOString()
+      });
       await store.removeBuildFile("asset.stl");
+      await store.removeBuildFile("aliases.json");
       return { ok: true, rev: rev2, parts, totalBboxMm, buildMs };
     }
     const baseTemp = Math.max(this.cfg.temperature, 0.5);
@@ -3637,14 +3749,21 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
       };
     }
     const best = winners[0];
+    const bestKey = programKey(best.program);
     const rev = await store.saveProgram(best.program, note);
-    this.buildCache.set(programKey(best.program), {
+    this.buildCache.set(bestKey, {
       glb: best.result.glb,
       parts: best.result.parts,
       totalBboxMm: best.result.totalBboxMm
     });
     await store.writeBuildFile("asset.glb", best.result.glb);
+    await writeBuildOrigin(store, {
+      origin: "generated",
+      programSha256: bestKey,
+      builtAt: (/* @__PURE__ */ new Date()).toISOString()
+    });
     await store.removeBuildFile("asset.stl");
+    await store.removeBuildFile("aliases.json");
     return {
       ok: true,
       rev,
@@ -3746,7 +3865,13 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
       this.buildCache.set(key, { glb, parts, totalBboxMm });
     }
     await store.writeBuildFile("asset.glb", glb);
+    await writeBuildOrigin(store, {
+      origin: "generated",
+      programSha256: key,
+      builtAt: (/* @__PURE__ */ new Date()).toISOString()
+    });
     await store.removeBuildFile("asset.stl");
+    await store.removeBuildFile("aliases.json");
     const warnings = lintRussianDollStructure(current.source, parts);
     const updatedMeta = await store.updateCompressionMeta({
       incrementBuildCounter: true,
@@ -3857,9 +3982,35 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
           advisory
         };
       }
+      let preAliases = null;
+      try {
+        const preSummary = (this.deps.parseGlbSummary ?? parseGlbSummary)(glb);
+        const prog = await store.loadProgram();
+        const preHints = prog ? buildPartLocationHints(
+          prog.source,
+          preSummary.parts.map((p) => p.name)
+        ) : {};
+        const map = {};
+        for (const p of preSummary.parts) {
+          if (p.name.startsWith("__static_merged_")) continue;
+          const hint = preHints[p.name];
+          map[p.name] = {
+            ...hint?.defName ? { def: hint.defName } : {},
+            ...typeof hint?.lineStart === "number" ? { lineStart: hint.lineStart } : {},
+            ...typeof hint?.lineEnd === "number" ? { lineEnd: hint.lineEnd } : {},
+            bboxMm: p.bboxMm
+          };
+        }
+        if (Object.keys(map).length > 0) preAliases = map;
+      } catch {
+        preAliases = null;
+      }
       const res = compressGlbStaticMeshes(glb, { protectedNames });
       if (res.changed) {
         await store.writeBuildFile("asset.glb", res.glb);
+        if (preAliases) {
+          await writeFile4(join5(store.buildDir, "aliases.json"), JSON.stringify(preAliases), "utf8").catch(() => void 0);
+        }
         this.glbSummaryCache = null;
         await store.updateCompressionMeta({
           lastCompression: {
@@ -4026,7 +4177,28 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
       const restored = await store.undo();
       if (restored === null) return { ok: false, error: "nothing to undo (at revision 1)" };
       const result = await this.runBuild(store, restored);
-      return { ok: true, activeScene: this.modelId, rev: restored, result };
+      return {
+        ok: result.ok,
+        activeScene: this.modelId,
+        rev: restored,
+        ...result.ok ? {} : { stage: result.stage, error: result.error },
+        result
+      };
+    });
+  }
+  async redo() {
+    return this.withWriteLock(async () => {
+      const store = await this.ensure();
+      const restored = await store.redo();
+      if (restored === null) return { ok: false, error: "nothing to redo" };
+      const result = await this.runBuild(store, restored);
+      return {
+        ok: result.ok,
+        activeScene: this.modelId,
+        rev: restored,
+        ...result.ok ? {} : { stage: result.stage, error: result.error },
+        result
+      };
     });
   }
   /** List revision history with per-rev defined defs and added/removed def diffs (F8 / 5c). */
@@ -4183,7 +4355,7 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
       }
       await target.init();
       this.modelId = id;
-      this.activeLoaded = true;
+      this.activeLoadPromise = Promise.resolve();
       this.resetActiveCaches();
       this.store = target;
       await this.persistActiveScene(id);
@@ -4219,7 +4391,7 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
       }
       await target.init();
       this.modelId = id;
-      this.activeLoaded = true;
+      this.activeLoadPromise = Promise.resolve();
       this.resetActiveCaches();
       this.store = target;
       await this.persistActiveScene(id);
@@ -4228,9 +4400,10 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
   }
   /**
    * Snapshot the current scene under a target scene name.
+   * Rejects an existing destination scene by default unless `overwrite: true`.
+   * Stages into a sibling temp dir and atomically renames into place.
    * Defaults to snapshot-and-stay (`switchTo: false`) so subsequent patches
-   * never silently overwrite the snapshot. Pass `{ switchTo: true }` to adopt
-   * the snapshot as the active scene.
+   * never silently overwrite the snapshot.
    */
   async saveSceneAs(sceneId, note, opts) {
     return this.withWriteLock(async () => {
@@ -4239,40 +4412,149 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
       if (mismatch) return mismatch;
       const fromScene = this.modelId;
       const id = sceneId.trim();
-      const current = await curStore.loadProgram();
-      if (!current) {
-        return { ok: false, activeScene: this.modelId, stage: "store", error: "no active program to save \u2014 craft or load a scene first" };
-      }
       let target;
       try {
         target = new ProgramStore(this.cfg.storeDir, id);
       } catch (err) {
         return { ok: false, activeScene: this.modelId, stage: "store", error: msg(err) };
       }
-      const rev = await target.saveProgram(current.source, note ?? `saved from ${fromScene}`);
-      const hasGlb = await target.linkBuildFileFrom(curStore, "asset.glb");
-      const hasStl = !hasGlb ? await target.linkBuildFileFrom(curStore, "asset.stl") : false;
+      if (id === fromScene) {
+        return {
+          ok: false,
+          activeScene: this.modelId,
+          stage: "store",
+          error: `cannot save_as onto the active scene "${id}" itself \u2014 choose a different target name`
+        };
+      }
+      const dstExists = existsSync3(target.dir);
+      if (dstExists && opts?.overwrite !== true) {
+        return {
+          ok: false,
+          activeScene: this.modelId,
+          stage: "store",
+          error: `destination scene "${id}" already exists \u2014 choose a different name or pass overwrite: true to replace it`
+        };
+      }
+      const current = await curStore.loadProgram();
+      const srcHasGlb = await curStore.hasBuildFile("asset.glb");
+      const srcHasStl = !srcHasGlb && await curStore.hasBuildFile("asset.stl");
+      if (!current && !srcHasGlb && !srcHasStl) {
+        return { ok: false, activeScene: this.modelId, stage: "store", error: "no active program to save \u2014 craft or load a scene first" };
+      }
+      const rand = Math.random().toString(36).slice(2, 10);
+      const stageDir = join5(this.cfg.storeDir, `.tmp-saveas-${id}-${Date.now()}-${rand}`);
+      let hasGlb = false;
+      let hasStl = false;
       let reelsCopied = 0;
-      const srcReelsDir = join5(curStore.dir, "reels");
-      if (existsSync3(srcReelsDir)) {
-        try {
-          const entries = await readdir2(srcReelsDir, { withFileTypes: true });
-          const jsonFiles = entries.filter((e) => e.isFile() && e.name.endsWith(".json"));
-          if (jsonFiles.length > 0) {
-            const dstReelsDir = join5(target.dir, "reels");
-            await mkdir3(dstReelsDir, { recursive: true });
-            for (const f of jsonFiles) {
-              await copyFile(join5(srcReelsDir, f.name), join5(dstReelsDir, f.name));
-              if (f.name !== "active.json") reelsCopied++;
+      let skydomesCopied = 0;
+      const rev = current ? 1 : 0;
+      try {
+        await mkdir3(join5(stageDir, "revs"), { recursive: true });
+        await mkdir3(join5(stageDir, "build"), { recursive: true });
+        await mkdir3(join5(stageDir, "stills"), { recursive: true });
+        const now = (/* @__PURE__ */ new Date()).toISOString();
+        const srcMeta = await curStore.meta().catch(() => null);
+        if (current) {
+          await writeFile4(join5(stageDir, "program.py"), current.source, "utf8");
+          await writeFile4(join5(stageDir, "revs", "rev-001.py"), current.source, "utf8");
+          const snapMeta = {
+            id,
+            createdAt: now,
+            updatedAt: now,
+            rev: 1,
+            head: 1,
+            undoStack: [],
+            redoStack: [],
+            history: [{ rev: 1, at: now, note: note ?? `saved from ${fromScene}` }],
+            ...srcMeta?.compressMuted !== void 0 ? { compressMuted: srcMeta.compressMuted } : {},
+            ...srcMeta?.lastCompression !== void 0 ? { lastCompression: srcMeta.lastCompression } : {}
+          };
+          await writeFile4(join5(stageDir, "meta.json"), JSON.stringify(snapMeta, null, 2), "utf8");
+        } else {
+          const snapMeta = {
+            id,
+            createdAt: now,
+            updatedAt: now,
+            rev: 0,
+            history: []
+          };
+          await writeFile4(join5(stageDir, "meta.json"), JSON.stringify(snapMeta, null, 2), "utf8");
+        }
+        const linkOrCopyBuild = async (name2) => {
+          const src = join5(curStore.buildDir, name2);
+          if (!existsSync3(src)) return false;
+          const dst = join5(stageDir, "build", name2);
+          try {
+            await link2(src, dst);
+            return true;
+          } catch {
+            await copyFile(src, dst);
+            return true;
+          }
+        };
+        hasGlb = await linkOrCopyBuild("asset.glb");
+        hasStl = !hasGlb ? await linkOrCopyBuild("asset.stl") : false;
+        for (const metaBuildFile of ["origin.json", "aliases.json"]) {
+          const src = join5(curStore.buildDir, metaBuildFile);
+          if (existsSync3(src)) {
+            await copyFile(src, join5(stageDir, "build", metaBuildFile));
+          }
+        }
+        const srcReelsDir = join5(curStore.dir, "reels");
+        if (existsSync3(srcReelsDir)) {
+          const dstReelsDir = join5(stageDir, "reels");
+          await mkdir3(dstReelsDir, { recursive: true });
+          const srcSkyPrefix = join5(curStore.dir, "reels", "skydomes");
+          const dstSkyPrefix = join5(target.dir, "reels", "skydomes");
+          if (existsSync3(srcSkyPrefix)) {
+            const skyEntries = await readdir2(srcSkyPrefix, { withFileTypes: true });
+            const skyFiles = skyEntries.filter((e) => e.isFile());
+            if (skyFiles.length > 0) {
+              const stageSkyDir = join5(dstReelsDir, "skydomes");
+              await mkdir3(stageSkyDir, { recursive: true });
+              for (const sf of skyFiles) {
+                await copyFile(join5(srcSkyPrefix, sf.name), join5(stageSkyDir, sf.name));
+                skydomesCopied++;
+              }
             }
           }
-        } catch {
+          const entries = await readdir2(srcReelsDir, { withFileTypes: true });
+          for (const f of entries) {
+            if (!f.isFile() || !f.name.endsWith(".json")) continue;
+            const raw = await readFile4(join5(srcReelsDir, f.name), "utf8");
+            let outText = raw;
+            try {
+              const parsed = JSON.parse(raw);
+              const rewritten = rewriteSkydomePaths(parsed, srcSkyPrefix, dstSkyPrefix);
+              outText = JSON.stringify(rewritten, null, 2);
+            } catch {
+              outText = raw.split(srcSkyPrefix).join(dstSkyPrefix);
+            }
+            await writeFile4(join5(dstReelsDir, f.name), outText, "utf8");
+            if (f.name !== "active.json" && f.name !== "background.json") reelsCopied++;
+          }
         }
+        if (dstExists) {
+          const oldBackup = join5(this.cfg.storeDir, `.tmp-saveas-old-${id}-${Date.now()}-${rand}`);
+          await rename2(target.dir, oldBackup);
+          try {
+            await rename2(stageDir, target.dir);
+          } catch (err) {
+            await rename2(oldBackup, target.dir).catch(() => void 0);
+            throw err;
+          }
+          await rm3(oldBackup, { recursive: true, force: true }).catch(() => void 0);
+        } else {
+          await rename2(stageDir, target.dir);
+        }
+      } catch (err) {
+        await rm3(stageDir, { recursive: true, force: true }).catch(() => void 0);
+        return { ok: false, activeScene: this.modelId, stage: "store", error: msg(err) };
       }
       const switched = opts?.switchTo === true;
       if (switched) {
         this.modelId = id;
-        this.activeLoaded = true;
+        this.activeLoadPromise = Promise.resolve();
         this.resetActiveCaches();
         this.store = target;
         await this.persistActiveScene(id);
@@ -4285,7 +4567,8 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
         switched,
         rev,
         hasBuild: Boolean(hasGlb || hasStl),
-        reelsCopied
+        reelsCopied,
+        skydomesCopied
       };
     });
   }
@@ -4354,10 +4637,11 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
     };
   }
   /**
-   * Lossless `.dsh` leaf cache hygiene: removes regenerable `build/*.glb`,
-   * `build/*.stl`, and `stills/*.png` from INACTIVE scenes older than
-   * `olderThanDays` (default 3; pass 0 for all inactive scenes) while
-   * preserving 100% of `program.py`, `revs/`, and `meta.json`.
+   * Proven-generated `.dsh` leaf cache hygiene (S1): removes regenerable
+   * `build/*` and `stills/*` ONLY from INACTIVE scenes older than
+   * `olderThanDays` (default 3) where `build/origin.json` proves
+   * `origin === 'generated'` AND `program.py` exists. Imported or unverified
+   * builds are NEVER deleted and are counted in `skippedImported`.
    */
   async sweepBuildCache(opts) {
     return this.withWriteLock(async () => {
@@ -4369,11 +4653,20 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
       try {
         entries = await readdir2(this.cfg.storeDir, { withFileTypes: true });
       } catch {
-        return { ok: true, activeScene: this.modelId, sweptScenes: 0, freedBytes: 0, dryRun };
+        return {
+          ok: true,
+          activeScene: this.modelId,
+          sweptScenes: 0,
+          skippedImported: 0,
+          freedBytes: 0,
+          dryRun
+        };
       }
       let sweptScenes = 0;
+      let skippedImported = 0;
       let freedBytes = 0;
       const sweptIds = [];
+      const skippedIds = [];
       for (const ent of entries) {
         if (!ent.isDirectory() || ent.name.startsWith(".") || ent.name === this.modelId) continue;
         const dir = join5(this.cfg.storeDir, ent.name);
@@ -4390,6 +4683,33 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
           }
         }
         if (olderThanDays > 0 && updatedMs > cutoffMs) continue;
+        let isProvenGenerated = false;
+        try {
+          const progStat = await stat2(join5(dir, "program.py"));
+          if (progStat.isFile() && progStat.size > 0) {
+            const originRaw = await readFile4(join5(dir, "build", "origin.json"), "utf8");
+            const originParsed = JSON.parse(originRaw);
+            if (originParsed?.origin === "generated") {
+              isProvenGenerated = true;
+            }
+          }
+        } catch {
+          isProvenGenerated = false;
+        }
+        if (!isProvenGenerated) {
+          let hasBuildFiles = false;
+          try {
+            const bFiles = await readdir2(join5(dir, "build"), { withFileTypes: true });
+            hasBuildFiles = bFiles.some((f) => f.isFile());
+          } catch {
+            hasBuildFiles = false;
+          }
+          if (hasBuildFiles) {
+            skippedImported++;
+            skippedIds.push(ent.name);
+          }
+          continue;
+        }
         let sceneFreed = 0;
         for (const sub of ["build", "stills"]) {
           const subDir = join5(dir, sub);
@@ -4422,24 +4742,43 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
         olderThanDays,
         dryRun,
         sweptScenes,
+        skippedImported,
         freedBytes,
         freedMb: +(freedBytes / (1024 * 1024)).toFixed(2),
-        sweptIds: sweptIds.slice(0, 20)
+        sweptIds: sweptIds.slice(0, 20),
+        skippedIds: skippedIds.slice(0, 20)
       };
     });
   }
-  /** Clear the active scene stage (removes program/build/stills and resets rev to 0 while keeping scene active). */
+  /**
+   * Clear the active scene stage by moving the existing scene directory into
+   * recoverable `<storeDir>/.trash/<scene>-<timestamp>` (S1) and creating a
+   * fresh empty scene directory while keeping the scene active.
+   */
   async clearScene(opts) {
     return this.withWriteLock(async () => {
       const store = await this.ensure();
       const mismatch = this.checkExpectedScene(opts?.expectedScene);
       if (mismatch) return mismatch;
-      await rm3(store.dir, { recursive: true, force: true });
+      let trashedTo = null;
+      if (existsSync3(store.dir)) {
+        const trashRoot = join5(this.cfg.storeDir, ".trash");
+        await mkdir3(trashRoot, { recursive: true });
+        const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-");
+        trashedTo = join5(trashRoot, `${this.modelId}-${stamp}-${++serviceTmpSeq}`);
+        await rename2(store.dir, trashedTo);
+      }
       this.resetActiveCaches();
       const fresh = new ProgramStore(this.cfg.storeDir, this.modelId);
       await fresh.init();
       this.store = fresh;
-      return { ok: true, activeScene: this.modelId, rev: 0, hasBuild: false };
+      return {
+        ok: true,
+        activeScene: this.modelId,
+        rev: 0,
+        hasBuild: false,
+        ...trashedTo ? { trashedTo } : {}
+      };
     });
   }
   // ------------------------------------------------------ import / export
@@ -4461,6 +4800,11 @@ Instruction: ${input.editInstruction.trim()}` : input.editInstruction.trim();
       }
     }
     await store.writeBuildFile(`asset.${ext}`, input.data);
+    await writeBuildOrigin(store, {
+      origin: "imported",
+      importedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      filename: input.name
+    });
     await store.removeBuildFile(ext === "glb" ? "asset.stl" : "asset.glb");
     let stills = [];
     let renderError;
@@ -4618,7 +4962,35 @@ function getOptionalCtxService(ctx, key) {
     return void 0;
   }
 }
-async function resolveNativeVisionGate(ctx, exec, allowedProviders, turnCounts, maxPerTurn) {
+function attachSessionTurnTracker(ctx, sessionTurns) {
+  if (typeof ctx?.on !== "function") return;
+  try {
+    const dispose = ctx.on(
+      "session/event",
+      (arg1, arg2) => {
+        try {
+          const hasTwo = arg2 !== void 0 && arg2 !== null && typeof arg2 === "object";
+          const meta = hasTwo ? arg1 : null;
+          const ev = hasTwo ? arg2 : arg1;
+          if (!ev || ev.type !== "user/message") return;
+          const sid = meta?.id ?? meta?.sessionId ?? ev.sessionId ?? ev.data?.sessionId ?? "default";
+          sessionTurns.set(sid, (sessionTurns.get(sid) ?? 0) + 1);
+          if (sessionTurns.size > 128) {
+            const first = sessionTurns.keys().next().value;
+            if (first) sessionTurns.delete(first);
+          }
+        } catch {
+        }
+      },
+      { global: true }
+    );
+    if (typeof dispose === "function" && typeof ctx?.effect === "function") {
+      ctx.effect(() => dispose);
+    }
+  } catch {
+  }
+}
+async function resolveNativeVisionGate(ctx, exec, allowedProviders, turnCounts, maxPerTurn, sessionTurns) {
   const attachments = getOptionalCtxService(ctx, "attachments");
   if (!attachments || typeof attachments.saveImage !== "function") {
     return { allowed: false, reason: "attachment service not mounted" };
@@ -4644,7 +5016,7 @@ async function resolveNativeVisionGate(ctx, exec, allowedProviders, turnCounts, 
     }
   }
   const sessionId = exec?.agent?.session?.id ?? "default";
-  const turnNum = exec?.agent?.session?.turn ?? exec?.turn ?? 0;
+  const turnNum = exec?.turnIndex ?? exec?.agent?.session?.turn ?? exec?.turn ?? sessionTurns?.get(sessionId) ?? 0;
   const turnKey = `${sessionId}:t${turnNum}`;
   const used = turnCounts.get(turnKey) ?? 0;
   if (used >= maxPerTurn) {
@@ -4731,6 +5103,8 @@ function buildToolDefs(service, observer, ctx, visionProviders = DEFAULT_VISION_
     }
   };
   const visualTurnCounts = /* @__PURE__ */ new Map();
+  const sessionTurns = /* @__PURE__ */ new Map();
+  attachSessionTurnTracker(ctx, sessionTurns);
   return [
     // ── Catalog 1: [sprue · draft] — Draft & Edit (single-model program lifecycle) ──
     {
@@ -5091,6 +5465,22 @@ function buildToolDefs(service, observer, ctx, visionProviders = DEFAULT_VISION_
       },
       output: { schema: { type: "object" }, render: renderPreviewOutput },
       execute: (args, exec) => guard("sprue_preview", async () => {
+        const gate = await resolveNativeVisionGate(
+          ctx,
+          exec,
+          visionProviders,
+          visualTurnCounts,
+          maxVisualPerTurn,
+          sessionTurns
+        );
+        if (!gate.allowed || !gate.attachments) {
+          return {
+            ok: true,
+            skipped: true,
+            visualAttached: false,
+            visionBlockedReason: gate.reason ?? "native vision unavailable"
+          };
+        }
         const report = await service.preview({
           source: args.source === "browser" || args.source === "blender" || args.source === "auto" ? args.source : void 0,
           size: intOpt(args.size),
@@ -5099,14 +5489,6 @@ function buildToolDefs(service, observer, ctx, visionProviders = DEFAULT_VISION_
         const { imageDataUrl, ...clean } = report;
         if (!report.ok || report.skipped || typeof imageDataUrl !== "string" || !imageDataUrl) {
           return { ...clean, visualAttached: false };
-        }
-        const gate = await resolveNativeVisionGate(ctx, exec, visionProviders, visualTurnCounts, maxVisualPerTurn);
-        if (!gate.allowed || !gate.attachments) {
-          return {
-            ...clean,
-            visualAttached: false,
-            visionBlockedReason: gate.reason ?? "native vision unavailable"
-          };
         }
         const parsed = parseDataUrl(imageDataUrl);
         if (!parsed) {

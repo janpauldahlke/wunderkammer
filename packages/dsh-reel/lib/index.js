@@ -1,6 +1,6 @@
 // src/host/index.ts
 import { readFile as readFile3 } from "node:fs/promises";
-import { dirname as dirname2, join as join4, resolve as resolve2 } from "node:path";
+import { dirname as dirname2, join as join4, resolve as resolve3 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/shared/types.ts
@@ -52,6 +52,10 @@ Clone shortcut: pass cloneFrom: "trailer" on reel_direct (or call reel_clone) to
 - foot_lock (2-Bone Leg-IK + flat-foot ground plant): { target: actor, t|beats, stance?: "both"|"left"|"right" (default "both"), footTargetL?: [x,y,z], footTargetR?: [x,y,z], groundZ?, flatFeet? (default true), blendS? }. Keeps feet planted during dips, kneels, and hip grooves!
 - couple_orbit (alias: couple): Shared moving/spinning virtual pivot for 2 coupled partners (waltz, twirl, dip, lift; optional active handLink). See topic "couple".
 - swap (stop-motion replacement animation): { target, variants: ["v1","v2",...], mode?: "exclusive"|"cumulative", fps?, stepS?, stepBeats?, loop?, swapKeys?: [[tS, variantOrIdx], ...] }. See topic "stopmotion".
+- hide (visibility toggle \u2014 works in Three.js, Blender export, occlusion & collision lint): { target?, targets?: ["a","b"], verb: "hide", t?: [t0,t1] | tStartS, visible?: boolean, visKeys?: [[tS, true|false], ...] }.
+  - Default (no visible/visKeys): hides target(s) during [t0, t1] (whole reel if t omitted; scalar t hides from t onward).
+  - visible: true with t: [t0, t1] shows target(s) ONLY during [t0, t1] (appear on cue).
+  - visKeys: [[0, false], [10, true], [25, false]] for stepped visibility timelines.
 - look_at: { aimAt: actor|[x,y,z] } \u2014 continuously aims target toward aimAt's live evaluated world center.
 - light_cue: { target: lightName, intensity?: number|[start,end], color?: '#rrggbb'|['#a','#b'], flicker?: { amp, periodS }, ease? }
 - attach: { target: childActor, parent: parentActor, t?: [t0, t1] } \u2014 full rigid parent-child lock (inherits parent translation AND rotation around parent pivot).`,
@@ -212,7 +216,13 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
   - azimuthDeg: horizontal angle in Sand3D XY plane (0\xB0 = +X, 90\xB0 = +Y, 180\xB0 = -X, -90\xB0 = -Y). Default 35\xB0.
   - azimuthSpanDeg: [startAzDeg, endAzDeg] for 'orbit' and 'establishing'.
   - elevationDeg: vertical angle above XY plane in degrees (overrides angle preset).
-  - lensMm: 35mm full-frame focal length (default 35; 24 wide, 50 portrait, 85 tight).
+  - lensMm: 35mm full-frame focal length (default 35; 24 wide, 50 portrait, 85 tight), OR [startMm, endMm] focal-length ramp (Vertigo / dolly-zoom).
+  - attachTo: actor name whose live 4x4 FK worldMatrix carries the camera rigidly (e.g. mounted on a ship bow or carriage).
+  - dof: { fStop: 0.7..32, focus?: "subject" | actorName | [x,y,z] | distMm, observerScale?: 1.0, sensorHeightMm?: 24 } \u2014 deterministic thin-lens Tiefensch\xE4rfe (Blender EEVEE DoF + reel_check optics telemetry).
+  - flythrough: pass waypoints: [[x,y,z], ...] (\u22653 waypoints interpolate smoothly via Catmull-Rom spline!).
+- Additional verbs:
+  - verb: "scale" \u2014 uniform actor scaling (scale: target | [s0, s1], from + toScale, or keys: [[t, s], ...], propagated through 4x4 FK worldMatrix; avoid overlapping active IK).
+  - verb: "action" \u2014 replay a sealed wk.action.v1 motion clip from Kitbox vault.db ({ verb: "action", target, clip: "<slug>", clipSha256?, trim?: [t0, t1], speed?, loopClip?, gain?, jointMap? }). reel_check verifies clipSha256 & rigFingerprint!
 - Auto-clearance: nudges camera out of solid obstacles, keeps eye above groundZ + 25 mm, AND pulls eye inward along the sightline whenever a roof, wall, or frame bar slices between camera and subject.
 - Filmmaker Craft Rules (learned from live dogfood):
   1. Prefer crisp 2\u20134 s closeups & mediums from multiple angles over long wandering camera drives \u2014 let the SUBJECT move while the camera holds steady or dollies gently.
@@ -239,8 +249,9 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
    - Mechanically capped at 1 visual shot per unchanged reel state (and blocked on external paid routes like OpenRouter).
 2. reel_clone({ from, to, includeCues?, includeShots?, loop?, overwrite? }):
    - Clones choreography (cues, durationS, optionally shots) from one named reel to another in 1 tool call (e.g. from: "trailer", to: "idle", includeShots: false, loop: true).
-3. reel_export({ action?: "start"|"status"|"cancel", reel?, preset?: "720p"|"1080p"|"square", quality?: "draft"|"standard"|"cinema", fps?, camera?: "director"|"auto", crf?, jobId? }):
-   - Exports a full Director Cut MP4 via headless Blender EEVEE (including World Skydome) + FFmpeg H.264 asynchronously, returning jobId, progressPct, outPath, and downloadUrl. Use quality="draft" (8 samples, 15fps default) for fast turnarounds or "standard" (16 samples, raytracing off, default).`,
+3. reel_export({ action?: "start"|"status"|"cancel", reel?, preset?: "360p"|"480p"|"720p"|"1080p"|"square", quality?: "draft"|"standard"|"cinema", renderDevice?: "cpu"|"gpu"|"auto", fps?, camera?: "director"|"auto", crf?, jobId? }):
+   - Exports a full Director Cut MP4 via headless Blender EEVEE (including World Skydome) + FFmpeg H.264 asynchronously, returning jobId, progressPct, renderDevice, renderer, outPath, and downloadUrl.
+   - Default renderDevice="cpu" protects local LLM GPUs; pass renderDevice="gpu" for 20-50x faster hardware GPU rendering (recommended for 720p/1080p/cinema when no local LLM is occupying VRAM, e.g. with remote models).`,
   gotchas: `## High-Frequency Gotchas (Read Once, Save 10 Minutes!)
 1. Coordinate space: ALL units and joint axes in dsh-sprue and dsh-reel are Sand3D z-up millimetres (X right, Y depth, Z up), angles in degrees, times in seconds.
 2. Additive vs. Absolute move:
@@ -503,7 +514,6 @@ function inferAnchorRoleFromName(nodeName) {
   if (mSole) return `foot_${mSole[1].toLowerCase()}.sole`;
   return null;
 }
-var MAX_CAST_ACTORS = 40;
 function identity() {
   return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 }
@@ -917,6 +927,10 @@ function parseGlbHierarchy(input) {
     joints
   };
 }
+
+// src/core/cast-sheet.ts
+import { createHash } from "node:crypto";
+var MAX_CAST_ACTORS = 40;
 function toCastActor(node) {
   return {
     name: node.path,
@@ -929,6 +943,26 @@ function toCastActor(node) {
     originMm: node.originMm,
     joints: node.joints
   };
+}
+function computeJointsRigFingerprint(joints) {
+  if (!joints || joints.length === 0) return null;
+  const quantAxis = (v) => {
+    if (!v || v.length !== 3) return null;
+    const len = Math.hypot(v[0], v[1], v[2]);
+    if (!Number.isFinite(len) || len < 1e-6) return null;
+    return [
+      Math.round(v[0] / len * 100) / 100,
+      Math.round(v[1] / len * 100) / 100,
+      Math.round(v[2] / len * 100) / 100
+    ];
+  };
+  const canonical = [...joints].filter((j) => typeof j.name === "string" && j.name.trim().length > 0).map((j) => ({
+    name: j.name.trim(),
+    parent: j.parentPath ? j.parentPath.trim() : null,
+    axis: quantAxis(j.axisVec),
+    range: j.range && j.range.length === 2 && Number.isFinite(j.range[0]) && Number.isFinite(j.range[1]) ? [round1(j.range[0]), round1(j.range[1])] : null
+  })).sort((a, b) => a.name.localeCompare(b.name));
+  return createHash("sha256").update(JSON.stringify(canonical), "utf8").digest("hex");
 }
 function buildCastSheet(scene, hierarchy, expand) {
   let list;
@@ -955,6 +989,7 @@ function buildCastSheet(scene, hierarchy, expand) {
     const rangeStr = j.range ? ` range=[${j.range[0]}\xB0, ${j.range[1]}\xB0]` : ` ${j.kind ?? "continuous"}`;
     return `${j.name} (parent: ${parent}) @ ${pos}mm \xB7 axis=${axStr}${vecStr}${tiltStr} \xB7${rangeStr}`;
   });
+  const rigFingerprint = computeJointsRigFingerprint(hierarchy.joints);
   return {
     scene,
     totalBboxMm: hierarchy.totalBboxMm,
@@ -964,13 +999,14 @@ function buildCastSheet(scene, hierarchy, expand) {
     lights: hierarchy.lights,
     joints: hierarchy.joints,
     ...jointTree.length > 0 ? { jointTree } : {},
+    ...rigFingerprint ? { rigFingerprint } : {},
     ...hierarchy.anchors.length > 0 ? { anchors: hierarchy.anchors } : {}
   };
 }
 
 // src/core/store.ts
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 // src/core/ik.ts
 var HAND_PRESETS = {
@@ -2003,22 +2039,29 @@ function matRotateAxisAngleDeg(axis, deg) {
     1
   ];
 }
-function makeLocalTransformMatrix(pivot, rotDeg, offset, axisRotations) {
+function matScale(s) {
+  return [s, 0, 0, 0, 0, s, 0, 0, 0, 0, s, 0, 0, 0, 0, 1];
+}
+function makeLocalTransformMatrix(pivot, rotDeg, offset, axisRotations, scale = 1) {
   const hasEuler = rotDeg[0] !== 0 || rotDeg[1] !== 0 || rotDeg[2] !== 0;
-  const hasAxis = Boolean(axisRotations && axisRotations.some((r2) => r2.deg !== 0));
+  const hasAxis = Boolean(axisRotations && axisRotations.some((r) => r.deg !== 0));
   const hasRot = hasEuler || hasAxis;
+  const hasScale = Math.abs(scale - 1) > 1e-6;
   const hasOff = offset[0] !== 0 || offset[1] !== 0 || offset[2] !== 0;
-  if (!hasRot && !hasOff) return matIdentity();
-  if (!hasRot) return matTranslate(offset[0], offset[1], offset[2]);
-  let r = hasEuler ? matRotateEulerDeg(rotDeg) : matIdentity();
+  if (!hasRot && !hasOff && !hasScale) return matIdentity();
+  if (!hasRot && !hasScale) return matTranslate(offset[0], offset[1], offset[2]);
+  let rs = hasEuler ? matRotateEulerDeg(rotDeg) : matIdentity();
   if (hasAxis && axisRotations) {
     for (const ar of axisRotations) {
-      if (ar.deg !== 0) r = matMul(r, matRotateAxisAngleDeg(ar.axis, ar.deg));
+      if (ar.deg !== 0) rs = matMul(rs, matRotateAxisAngleDeg(ar.axis, ar.deg));
     }
+  }
+  if (hasScale) {
+    rs = matMul(rs, matScale(scale));
   }
   const tp = matTranslate(offset[0] + pivot[0], offset[1] + pivot[1], offset[2] + pivot[2]);
   const tm = matTranslate(-pivot[0], -pivot[1], -pivot[2]);
-  return matMul(matMul(tp, r), tm);
+  return matMul(matMul(tp, rs), tm);
 }
 function matTransformPoint(m, p) {
   const [x, y, z] = p;
@@ -2320,11 +2363,56 @@ function cardinalFromUnitVec(v) {
   if (az >= 0.9995 && ax < 0.01 && ay < 0.01) return { idx: 2, sign: v[2] < 0 ? -1 : 1 };
   return null;
 }
+function isDescendantOrSelf(node, ancestor) {
+  return node.path === ancestor.path || node.path.startsWith(`${ancestor.path}/`);
+}
+function resolveStrictScopedJoint(hierarchy, actorNode, key) {
+  const cleanKey = key.trim();
+  if (!cleanKey) return { ok: false, reason: "missing" };
+  const candidates = [];
+  const seenPaths = /* @__PURE__ */ new Set();
+  for (const j of hierarchy.joints) {
+    const jNode = (j.nodePath ? hierarchy.byName.get(j.nodePath) : null) ?? hierarchy.nodeByJointName.get(j.name);
+    if (!jNode || !isDescendantOrSelf(jNode, actorNode)) continue;
+    const dedupKey = `${jNode.path}::${j.name}`;
+    if (seenPaths.has(dedupKey)) continue;
+    seenPaths.add(dedupKey);
+    candidates.push({ node: jNode, jointMeta: j });
+  }
+  if (candidates.length === 0) return { ok: false, reason: "missing" };
+  const prefixed = `${actorNode.nodeName}_${cleanKey}`;
+  const scopedPath = `${actorNode.path}/${cleanKey}`;
+  const suffix = `_${cleanKey}`;
+  const tiers = [
+    (c) => c.jointMeta.name === cleanKey,
+    (c) => c.jointMeta.name === prefixed,
+    (c) => c.node.path === scopedPath || c.node.path === cleanKey || c.node.nodeName === cleanKey || c.jointMeta.node === cleanKey,
+    (c) => c.jointMeta.name.endsWith(suffix) || c.node.nodeName.endsWith(suffix)
+  ];
+  for (const match of tiers) {
+    const hits = candidates.filter(match);
+    if (hits.length === 1) {
+      return { ok: true, node: hits[0].node, jointMeta: hits[0].jointMeta };
+    }
+    if (hits.length > 1) {
+      return { ok: false, reason: "ambiguous", matches: hits.map((h) => h.jointMeta.name) };
+    }
+  }
+  return { ok: false, reason: "missing" };
+}
 function resolvePoseTarget(hierarchy, targetName, explicitJoint) {
   if (explicitJoint) {
-    const jm2 = hierarchy.jointByName.get(explicitJoint) ?? hierarchy.joints.find((j) => j.name === explicitJoint) ?? null;
-    const jNode = hierarchy.nodeByJointName.get(explicitJoint) ?? hierarchy.byName.get(targetName) ?? null;
-    if (jNode) return { node: jNode, jointMeta: jm2 };
+    const actorNode = targetName ? hierarchy.byName.get(targetName) : void 0;
+    if (actorNode) {
+      const strict = resolveStrictScopedJoint(hierarchy, actorNode, explicitJoint);
+      return strict.ok ? { node: strict.node, jointMeta: strict.jointMeta } : null;
+    }
+    const byJoint2 = hierarchy.nodeByJointName.get(explicitJoint);
+    if (byJoint2) {
+      const jm2 = hierarchy.jointByName.get(explicitJoint) ?? hierarchy.joints.find((j) => j.name === explicitJoint) ?? null;
+      return { node: byJoint2, jointMeta: jm2 };
+    }
+    return null;
   }
   const byJoint = hierarchy.nodeByJointName.get(targetName);
   if (byJoint) {
@@ -2387,7 +2475,7 @@ function resolveScopedJoint(hierarchy, actorNode, key) {
   }
   return null;
 }
-function evaluateReelAt(spec, hierarchy, rawTS) {
+function evaluateReelAt(spec, hierarchy, rawTS, opts) {
   const durationS = Math.max(0.1, spec.durationS);
   const { tS, tickIndex } = quantizeReelTime(spec, rawTS);
   const groundZ = hierarchy.totalBboxMm?.min[2] ?? 0;
@@ -2404,6 +2492,7 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
         rootPath: node.rootPath,
         offsetMm: [0, 0, 0],
         rotationDeg: [0, 0, 0],
+        scale: 1,
         pivotMm: [...node.centerMm],
         worldMatrix: matIdentity(),
         worldOriginMm: [...node.originMm],
@@ -2478,25 +2567,61 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
     const targetYaw = Math.atan2(dy, dx) * 180 / Math.PI;
     return normalizeAngleDeltaDeg(targetYaw - restYaw);
   };
+  const jointAccum = /* @__PURE__ */ new Map();
   const applyJointAngle = (node, jointMeta, rawAngleDeg, explicitAxis) => {
     const res = ensureActor(node.path);
     if (!res) return;
-    let angle = rawAngleDeg;
-    if (jointMeta?.range) {
-      angle = Math.max(jointMeta.range[0], Math.min(jointMeta.range[1], angle));
-    }
     const axisVec = resolveAxisSpecToVec(explicitAxis) ?? resolveAxisSpecToVec(jointMeta?.axisVec) ?? resolveAxisSpecToVec(jointMeta?.axis) ?? [0, 0, 1];
     if (jointMeta) res.pose.pivotMm = [...jointMeta.positionMm];
     else res.pose.pivotMm = [...node.originMm];
-    const cardinal = cardinalFromUnitVec(axisVec);
-    if (cardinal) {
-      res.pose.rotationDeg[cardinal.idx] = nz(res.pose.rotationDeg[cardinal.idx] + angle * cardinal.sign);
-    } else {
-      if (!res.pose.axisRotations) res.pose.axisRotations = [];
-      res.pose.axisRotations.push({ axis: axisVec, deg: nz(angle) });
+    const dofKey = `${node.path}|${axisVec[0].toFixed(3)},${axisVec[1].toFixed(3)},${axisVec[2].toFixed(3)}`;
+    let entry = jointAccum.get(dofKey);
+    if (!entry) {
+      entry = {
+        node,
+        jointMeta,
+        axisVec,
+        deg: 0,
+        committedDeg: 0,
+        appliedOnce: false,
+        axisRotIdx: -1
+      };
+      jointAccum.set(dofKey, entry);
+    } else if (!entry.jointMeta && jointMeta) {
+      entry.jointMeta = jointMeta;
     }
+    entry.deg = nz(entry.deg + rawAngleDeg);
     res.pose.moved = true;
     res.pose.localMoved = true;
+  };
+  const commitJointAccum = () => {
+    for (const entry of jointAccum.values()) {
+      const res = ensureActor(entry.node.path);
+      if (!res) continue;
+      let clamped = entry.deg;
+      if (entry.jointMeta?.range) {
+        clamped = Math.max(entry.jointMeta.range[0], Math.min(entry.jointMeta.range[1], clamped));
+      }
+      clamped = nz(clamped);
+      const delta = nz(clamped - entry.committedDeg);
+      if (entry.appliedOnce && Math.abs(delta) < 1e-9) continue;
+      const cardinal = cardinalFromUnitVec(entry.axisVec);
+      if (cardinal) {
+        res.pose.rotationDeg[cardinal.idx] = nz(res.pose.rotationDeg[cardinal.idx] + delta * cardinal.sign);
+      } else {
+        if (!res.pose.axisRotations) res.pose.axisRotations = [];
+        if (entry.axisRotIdx >= 0 && entry.axisRotIdx < res.pose.axisRotations.length) {
+          res.pose.axisRotations[entry.axisRotIdx] = { axis: entry.axisVec, deg: clamped };
+        } else {
+          entry.axisRotIdx = res.pose.axisRotations.length;
+          res.pose.axisRotations.push({ axis: entry.axisVec, deg: clamped });
+        }
+      }
+      entry.committedDeg = clamped;
+      entry.appliedOnce = true;
+      res.pose.moved = true;
+      res.pose.localMoved = true;
+    }
   };
   for (const cue of activeCues) {
     const [t0, t1] = resolveCueWindow(cue, spec);
@@ -2609,6 +2734,47 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
           res.pose.visible = inWindow || tS > t1 ? i === activeIdx : i === 0;
         }
         res.pose.moved = true;
+      }
+      continue;
+    }
+    if (cue.verb === "hide") {
+      const targetNames = [];
+      if (typeof cue.target === "string" && cue.target.trim()) targetNames.push(cue.target.trim());
+      if (Array.isArray(cue.targets)) {
+        for (const tn of cue.targets) {
+          if (typeof tn === "string" && tn.trim() && !targetNames.includes(tn.trim())) {
+            targetNames.push(tn.trim());
+          }
+        }
+      }
+      if (targetNames.length === 0) continue;
+      const durationS2 = Math.max(0.1, spec.durationS || 12);
+      const hasExplicitWindow = cue.t !== void 0 || cue.beats !== void 0;
+      const hideT0 = typeof cue.t === "number" && Number.isFinite(cue.t) ? Math.max(0, cue.t) : t0;
+      const hideT1 = typeof cue.t === "number" && Number.isFinite(cue.t) ? durationS2 : t1;
+      const inWindow = tS + 1e-6 >= hideT0 && tS <= hideT1 + 1e-6;
+      let nextVisible = null;
+      if (Array.isArray(cue.visKeys) && cue.visKeys.length > 0) {
+        const sortedKeys = [...cue.visKeys].filter((k) => Array.isArray(k) && k.length >= 2 && Number.isFinite(k[0])).sort((a, b) => a[0] - b[0]);
+        if (sortedKeys.length > 0) {
+          let chosen = sortedKeys[0][1];
+          for (const [kt, val] of sortedKeys) {
+            if (tS + 1e-6 >= kt) chosen = val;
+            else break;
+          }
+          nextVisible = Boolean(chosen);
+        }
+      } else if (cue.visible === true) {
+        nextVisible = hasExplicitWindow ? inWindow : true;
+      } else {
+        if (inWindow) nextVisible = false;
+      }
+      if (nextVisible !== null) {
+        for (const tn of targetNames) {
+          const res = ensureActor(tn);
+          if (!res) continue;
+          res.pose.visible = nextVisible;
+        }
       }
       continue;
     }
@@ -2909,10 +3075,66 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
       applyJointAngle(node2, jointMeta, angle, cue.axis);
       continue;
     }
+    if (cue.verb === "action") {
+      const clipSlug = typeof cue.clip === "string" ? cue.clip.trim() : "";
+      const pinKey = clipSlug && typeof cue.clipSha256 === "string" && cue.clipSha256.trim() ? `${clipSlug}@${cue.clipSha256.trim()}` : "";
+      const clip = opts?.actionClips?.[`__cue__:${cue.id}`] ?? (pinKey ? opts?.actionClips?.[pinKey] : void 0) ?? (clipSlug ? opts?.actionClips?.[clipSlug] : void 0);
+      if (!clip || !clip.channels) continue;
+      const hasWindow = Array.isArray(cue.t) || Array.isArray(cue.beats);
+      if (hasWindow && tS < t0) continue;
+      const clampedT = Math.min(tS, t1);
+      const trimStart = Math.max(0, cue.trim?.[0] ?? 0);
+      const trimEnd = Math.max(trimStart + 1e-3, cue.trim?.[1] ?? Math.max(1e-3, clip.durationS));
+      const clipSpan = Math.max(1e-3, trimEnd - trimStart);
+      const speed = Math.max(0.05, Math.min(20, cue.speed ?? 1));
+      const rawElapsed = Math.max(0, (clampedT - t0) * speed);
+      const localT = cue.loopClip ? trimStart + (rawElapsed % clipSpan + clipSpan) % clipSpan : trimStart + Math.min(clipSpan, rawElapsed);
+      const gain = typeof cue.gain === "number" && Number.isFinite(cue.gain) ? cue.gain : 1;
+      let env = 1;
+      if (cue.fadeInS && cue.fadeInS > 0) env *= Math.min(1, Math.max(0, (clampedT - t0) / cue.fadeInS));
+      if (cue.fadeOutS && cue.fadeOutS > 0 && hasWindow) env *= Math.min(1, Math.max(0, (t1 - clampedT) / cue.fadeOutS));
+      const mult = gain * env;
+      if (Math.abs(mult) < 1e-6) continue;
+      const targetActor = cue.target ?? cue.actor ?? "";
+      const actorNode = targetActor ? hierarchy.byName.get(targetActor) ?? null : null;
+      if (!actorNode) continue;
+      for (const [chName, keys] of Object.entries(clip.channels)) {
+        if (!Array.isArray(keys) || keys.length === 0) continue;
+        const mapped = cue.jointMap?.[chName] ?? chName;
+        const bound = resolveStrictScopedJoint(hierarchy, actorNode, mapped);
+        if (!bound.ok) continue;
+        const angle = evalPoseKeys(keys, localT, "linear", "linear") * mult;
+        applyJointAngle(bound.node, bound.jointMeta, angle);
+      }
+      continue;
+    }
     const cueTarget = cue.target ?? "";
     const resolved = ensureActor(cueTarget);
     if (!resolved) continue;
     const { node, pose } = resolved;
+    if (cue.verb === "scale") {
+      const hasWindow = Array.isArray(cue.t) || Array.isArray(cue.beats);
+      if (hasWindow && tS < t0) continue;
+      const clampedT = Math.min(tS, t1);
+      let s = 1;
+      if (Array.isArray(cue.keys) && cue.keys.length > 0) {
+        s = evalPoseKeys(cue.keys, clampedT, cue.ease, cue.interp);
+      } else if (Array.isArray(cue.scale) && cue.scale.length >= 2) {
+        const u = applyEase(Math.max(0, Math.min(1, (clampedT - t0) / span)), cue.ease ?? "in_out");
+        s = cue.scale[0] + (cue.scale[1] - cue.scale[0]) * u;
+      } else {
+        const s0 = typeof cue.from === "number" ? cue.from : 1;
+        const s1 = typeof cue.toScale === "number" ? cue.toScale : typeof cue.scale === "number" ? cue.scale : 1;
+        const u = applyEase(Math.max(0, Math.min(1, (clampedT - t0) / span)), cue.ease ?? "in_out");
+        s = s0 + (s1 - s0) * u;
+      }
+      const clampedScale = Math.max(5e-3, Math.min(100, Number.isFinite(s) ? s : 1));
+      pose.scale = nz(pose.scale * clampedScale);
+      pose.pivotMm = cue.pivot === "origin" ? [...node.originMm] : cue.pivot === "bottom" ? [node.centerMm[0], node.centerMm[1], node.bboxMm.min[2]] : Array.isArray(cue.pivot) ? [...cue.pivot] : [...node.centerMm];
+      pose.moved = true;
+      pose.localMoved = true;
+      continue;
+    }
     if (cue.verb === "spin") {
       if (tS < t0) continue;
       const elapsed = Math.min(tS, t1) - t0;
@@ -3009,7 +3231,11 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
         const refAnchor = resolveAnchor(node, cue.anchor ?? "bottom");
         pose.pivotMm = [...refAnchor];
         pose.offsetMm = sub3(wp.pos, refAnchor);
-        if (wp.rzDeg !== null) {
+        if (cue.autoYaw && wp.tangentXY) {
+          const headingDeg = Math.atan2(wp.tangentXY[1], wp.tangentXY[0]) * 180 / Math.PI;
+          const restOffset = forwardAxisToYawDeg(cue.forwardAxis ?? "+Y");
+          pose.rotationDeg[2] = nz(normalizeAngleDeltaDeg(headingDeg - restOffset));
+        } else if (wp.rzDeg !== null) {
           pose.rotationDeg[2] = wp.rzDeg;
         } else if (cue.faceMotion && wp.tangentXY) {
           const headingDeg = Math.atan2(wp.tangentXY[1], wp.tangentXY[0]) * 180 / Math.PI;
@@ -3050,7 +3276,11 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
         pose.hasVerticalLift = true;
       }
       pose.offsetMm = add3(pose.offsetMm, [delta[0] * eu, delta[1] * eu, delta[2] * eu + arcZ]);
-      if (cue.faceMotion && (Math.abs(delta[0]) > 1e-3 || Math.abs(delta[1]) > 1e-3)) {
+      if (cue.autoYaw && (Math.abs(delta[0]) > 1e-3 || Math.abs(delta[1]) > 1e-3)) {
+        const headingDeg = Math.atan2(delta[1], delta[0]) * 180 / Math.PI;
+        const restOffset = forwardAxisToYawDeg(cue.forwardAxis ?? "+Y");
+        pose.rotationDeg[2] = nz(normalizeAngleDeltaDeg(headingDeg - restOffset));
+      } else if (cue.faceMotion && (Math.abs(delta[0]) > 1e-3 || Math.abs(delta[1]) > 1e-3)) {
         const headingDeg = Math.atan2(delta[1], delta[0]) * 180 / Math.PI;
         const restOffset = cue.forwardAxis ? forwardAxisToYawDeg(cue.forwardAxis) : 0;
         pose.rotationDeg[2] = nz(restOffset ? normalizeAngleDeltaDeg(headingDeg - restOffset) : headingDeg);
@@ -3106,6 +3336,7 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
       applyJointAngle(resolved.node, resolved.jointMeta, angle);
     }
   }
+  commitJointAccum();
   for (const cue of activeCues) {
     if (cue.verb !== "attach" || !cue.parent) continue;
     const [t0, t1] = resolveCueWindow(cue, spec);
@@ -3151,14 +3382,14 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
   }
   for (const top of hierarchy.topActors) {
     const topPose = actors.get(top.path);
-    const hasMovedDescendant = topPose?.moved || [...actors.values()].some((p) => p.rootPath === top.path && p.moved);
+    const hasMovedDescendant = topPose?.moved || topPose?.visible === false || [...actors.values()].some((p) => p.rootPath === top.path && (p.moved || !p.visible));
     if (hasMovedDescendant) {
       ensureSubtree(top);
     }
   }
   const propagateSubtree = (node, parentMatrix, parentMoved, parentVisible) => {
     const pose = actors.get(node.path);
-    const localMat = makeLocalTransformMatrix(pose.pivotMm, pose.rotationDeg, pose.offsetMm, pose.axisRotations);
+    const localMat = makeLocalTransformMatrix(pose.pivotMm, pose.rotationDeg, pose.offsetMm, pose.axisRotations, pose.scale);
     const worldMat = matMul(parentMatrix, localMat);
     const moved = pose.moved || parentMoved;
     const visible = pose.visible && parentVisible;
@@ -3223,6 +3454,7 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
     walk(node);
     return best;
   };
+  commitJointAccum();
   for (const rootPath of pelvisIsolateActors) {
     const rootActor = hierarchy.byName.get(rootPath);
     if (!rootActor) continue;
@@ -3275,6 +3507,7 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
       }
     }
   }
+  commitJointAccum();
   for (const top of hierarchy.topActors) {
     propagateSubtree(top, matIdentity(), false, true);
     const rootPose = actors.get(top.path);
@@ -3455,6 +3688,26 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
       });
     }
   }
+  const worldDirToParentLocal = (parentMat, dir) => {
+    const s0 = Math.hypot(parentMat[0], parentMat[1], parentMat[2]) || 1;
+    const s1 = Math.hypot(parentMat[4], parentMat[5], parentMat[6]) || 1;
+    const s2 = Math.hypot(parentMat[8], parentMat[9], parentMat[10]) || 1;
+    const u0x = parentMat[0] / s0;
+    const u0y = parentMat[1] / s0;
+    const u0z = parentMat[2] / s0;
+    const u1x = parentMat[4] / s1;
+    const u1y = parentMat[5] / s1;
+    const u1z = parentMat[6] / s1;
+    const u2x = parentMat[8] / s2;
+    const u2y = parentMat[9] / s2;
+    const u2z = parentMat[10] / s2;
+    return [
+      nz(u0x * dir[0] + u0y * dir[1] + u0z * dir[2]),
+      nz(u1x * dir[0] + u1y * dir[1] + u1z * dir[2]),
+      nz(u2x * dir[0] + u2y * dir[1] + u2z * dir[2])
+    ];
+  };
+  const pendingLookAts = [];
   for (const cue of activeCues) {
     if (cue.verb !== "look_at" || cue.aimAt === void 0) continue;
     const [t0, t1] = resolveCueWindow(cue, spec);
@@ -3472,13 +3725,39 @@ function evaluateReelAt(spec, hierarchy, rawTS) {
       }
     }
     if (!aimPoint) continue;
-    const dir = sub3(aimPoint, res.pose.worldCenterMm);
-    const horiz = Math.hypot(dir[0], dir[1]);
-    if (horiz > 1e-3 || Math.abs(dir[2]) > 1e-3) {
-      res.pose.rotationDeg[2] = nz(Math.atan2(dir[1], dir[0]) * 180 / Math.PI);
-      res.pose.rotationDeg[0] = nz(Math.atan2(dir[2], Math.max(1e-3, horiz)) * 180 / Math.PI);
-      res.pose.moved = true;
-      res.pose.localMoved = true;
+    const worldDir = sub3(aimPoint, res.pose.worldCenterMm);
+    const parentPose = res.node.parentPath ? actors.get(res.node.parentPath) : void 0;
+    const localDir = parentPose ? worldDirToParentLocal(parentPose.worldMatrix, worldDir) : worldDir;
+    pendingLookAts.push({
+      node: res.node,
+      pose: res.pose,
+      localDir,
+      pivot: cue.pivot,
+      forwardAxis: cue.forwardAxis
+    });
+  }
+  if (pendingLookAts.length > 0) {
+    const affectedRoots = /* @__PURE__ */ new Set();
+    for (const la of pendingLookAts) {
+      const horiz = Math.hypot(la.localDir[0], la.localDir[1]);
+      if (horiz > 1e-3 || Math.abs(la.localDir[2]) > 1e-3) {
+        if (la.pivot !== void 0) {
+          la.pose.pivotMm = resolvePivot(la.node, la.pivot);
+        }
+        const rawYawDeg = Math.atan2(la.localDir[1], la.localDir[0]) * 180 / Math.PI;
+        const yawOffset = la.forwardAxis ? forwardAxisToYawDeg(la.forwardAxis) : 0;
+        la.pose.rotationDeg[2] = nz(yawOffset ? normalizeAngleDeltaDeg(rawYawDeg - yawOffset) : rawYawDeg);
+        la.pose.rotationDeg[0] = nz(Math.atan2(la.localDir[2], Math.max(1e-3, horiz)) * 180 / Math.PI);
+        la.pose.moved = true;
+        la.pose.localMoved = true;
+        affectedRoots.add(la.node.rootPath);
+      }
+    }
+    for (const rootPath of affectedRoots) {
+      const rootActor = hierarchy.byName.get(rootPath);
+      if (!rootActor) continue;
+      ensureSubtree(rootActor);
+      propagateSubtree(rootActor, matIdentity(), false, true);
     }
   }
   return { tS, tickIndex, actors, lights, handLinks };
@@ -3502,6 +3781,56 @@ var ANGLE_ELEVATION_DEG = {
 function lensMmToFovDeg(lensMm = 35) {
   const f = Math.max(12, Math.min(200, lensMm));
   return 2 * Math.atan(24 / (2 * f)) * 180 / Math.PI;
+}
+function dist3(a, b) {
+  return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+}
+function catmullRom3(p0, p1, p2, p3, t) {
+  const t2 = t * t;
+  const t3 = t2 * t;
+  const eval1 = (v0, v1, v2, v3) => 0.5 * (2 * v1 + (-v0 + v2) * t + (2 * v0 - 5 * v1 + 4 * v2 - v3) * t2 + (-v0 + 3 * v1 - 3 * v2 + v3) * t3);
+  return [
+    nz(eval1(p0[0], p1[0], p2[0], p3[0])),
+    nz(eval1(p0[1], p1[1], p2[1], p3[1])),
+    nz(eval1(p0[2], p1[2], p2[2], p3[2]))
+  ];
+}
+function computeDofMetrics(dof, lensMm, eyeMm, targetMm, hierarchy, frame) {
+  const fStop = Math.max(0.7, Math.min(32, Number.isFinite(dof.fStop) ? dof.fStop : 4));
+  const f = Math.max(12, Math.min(200, lensMm));
+  const observerScale = Math.max(1e-3, Math.min(1e3, dof.observerScale ?? 1));
+  const sensorHeightMm = Math.max(4, Math.min(70, dof.sensorHeightMm ?? 24));
+  let focusDistanceMm = Math.max(10, dist3(eyeMm, targetMm));
+  if (typeof dof.focus === "number" && Number.isFinite(dof.focus)) {
+    focusDistanceMm = Math.max(10, dof.focus);
+  } else if (Array.isArray(dof.focus) && dof.focus.length === 3) {
+    focusDistanceMm = Math.max(10, dist3(eyeMm, dof.focus));
+  } else if (typeof dof.focus === "string" && dof.focus !== "subject") {
+    const sub = resolveSubject(dof.focus, hierarchy, frame, "core");
+    focusDistanceMm = Math.max(10, dist3(eyeMm, sub.center));
+  }
+  const effDist = focusDistanceMm * observerScale;
+  const cocMm = sensorHeightMm / 800;
+  const hyperfocalEff = f * f / (fStop * cocMm) + f;
+  const nearEff = effDist * Math.max(1, hyperfocalEff - f) / Math.max(1e-3, hyperfocalEff + effDist - 2 * f);
+  const farEff = effDist < hyperfocalEff ? effDist * Math.max(1, hyperfocalEff - f) / Math.max(1e-3, hyperfocalEff - effDist) : null;
+  const dofNearMm = round1(nearEff / observerScale);
+  const dofFarMm = farEff !== null ? round1(farEff / observerScale) : null;
+  const dofSpanMm = dofFarMm !== null ? round1(Math.max(0, dofFarMm - dofNearMm)) : null;
+  const hyperfocalMm = round1(hyperfocalEff / observerScale);
+  const regime = effDist < 600 ? "macro_miniature" : effDist < 2500 ? "tabletop" : effDist < 15e3 ? "human" : "monumental";
+  return {
+    fStop: round1(fStop),
+    lensMm: round1(f),
+    focusDistanceMm: round1(focusDistanceMm),
+    dofNearMm,
+    dofFarMm,
+    dofSpanMm,
+    hyperfocalMm,
+    circleOfConfusionMm: Math.round(cocMm * 1e3) / 1e3,
+    observerScale,
+    regime
+  };
 }
 function bboxRadius(b) {
   const dx = b.max[0] - b.min[0];
@@ -3533,9 +3862,32 @@ function findCoreAnchorPath(actorPath, hierarchy) {
   }
   return secondary;
 }
+function isFiniteVec3(v) {
+  return Array.isArray(v) && v.length === 3 && typeof v[0] === "number" && Number.isFinite(v[0]) && typeof v[1] === "number" && Number.isFinite(v[1]) && typeof v[2] === "number" && Number.isFinite(v[2]);
+}
+function rigidRotateDir(m, v) {
+  const s0 = Math.hypot(m[0], m[1], m[2]) || 1;
+  const s1 = Math.hypot(m[4], m[5], m[6]) || 1;
+  const s2 = Math.hypot(m[8], m[9], m[10]) || 1;
+  const r00 = m[0] / s0;
+  const r10 = m[1] / s0;
+  const r20 = m[2] / s0;
+  const r01 = m[4] / s1;
+  const r11 = m[5] / s1;
+  const r21 = m[6] / s1;
+  const r02 = m[8] / s2;
+  const r12 = m[9] / s2;
+  const r22 = m[10] / s2;
+  return [
+    nz(r00 * v[0] + r01 * v[1] + r02 * v[2]),
+    nz(r10 * v[0] + r11 * v[1] + r12 * v[2]),
+    nz(r20 * v[0] + r21 * v[1] + r22 * v[2])
+  ];
+}
 function resolveSubject(subject, hierarchy, frame, trackAnchor = "core") {
   if (Array.isArray(subject) && subject.length === 3) {
-    const fallbackR = hierarchy.totalBboxMm ? bboxRadius(hierarchy.totalBboxMm) * 0.25 : 500;
+    const sceneR = hierarchy.totalBboxMm ? bboxRadius(hierarchy.totalBboxMm) : 2e3;
+    const fallbackR = sceneR > 4800 ? 800 : Math.min(1200, sceneR * 0.25);
     return { center: [nz(subject[0]), nz(subject[1]), nz(subject[2])], radius: fallbackR, actorPath: null };
   }
   if (typeof subject === "string" && subject !== "__scene__") {
@@ -3732,86 +4084,127 @@ function evaluateCameraAt(spec, hierarchy, frame, rawTS) {
   const trackAnchor = shot.trackAnchor ?? "core";
   const startSub = resolveSubject(shot.subject, hierarchy, frame, trackAnchor);
   const endSub = shot.endSubject !== void 0 ? resolveSubject(shot.endSubject, hierarchy, frame, trackAnchor) : startSub;
-  const target = lerp3(startSub.center, endSub.center, u);
-  const radius = startSub.radius + (endSub.radius - startSub.radius) * u;
-  const lensMm = shot.lensMm ?? 35;
+  const hasExplicitTarget = isFiniteVec3(shot.target);
+  const hasExplicitEye = isFiniteVec3(shot.eye);
+  const liveTarget = hasExplicitTarget ? [nz(shot.target[0]), nz(shot.target[1]), nz(shot.target[2])] : lerp3(startSub.center, endSub.center, u);
+  const autoRadius = startSub.radius + (endSub.radius - startSub.radius) * u;
+  const radius = typeof shot.subjectRadiusMm === "number" && Number.isFinite(shot.subjectRadiusMm) && shot.subjectRadiusMm > 0 ? Math.max(10, shot.subjectRadiusMm) : autoRadius;
+  const lensMm = Array.isArray(shot.lensMm) ? shot.lensMm[0] + (shot.lensMm[1] - shot.lensMm[0]) * u : shot.lensMm ?? 35;
   const fovDeg = lensMmToFovDeg(lensMm);
   const halfFovRad = fovDeg * Math.PI / 360;
   const framingFactor = FRAMING_FACTOR[shot.framing ?? "medium"] ?? 1.65;
-  const baseDist = radius * framingFactor / Math.max(0.1, Math.sin(halfFovRad));
+  const baseDist = typeof shot.distanceMm === "number" && Number.isFinite(shot.distanceMm) && shot.distanceMm > 0 ? Math.max(10, shot.distanceMm) : radius * framingFactor / Math.max(0.1, Math.sin(halfFovRad));
   const baseAz = shot.azimuthDeg ?? 35;
   const baseEl = shot.elevationDeg ?? ANGLE_ELEVATION_DEG[shot.angle ?? "eye_level"] ?? 12;
+  const mountName = typeof shot.attachTo === "string" && shot.attachTo.trim() ? shot.attachTo.trim() : null;
+  const mountNode = mountName ? hierarchy.byName.get(mountName) ?? null : null;
+  const mountPose = mountNode ? frame.actors.get(mountNode.path) ?? null : null;
+  const mountRestCenter = mountNode ? bboxCenter2(mountNode.bboxMm) : null;
+  const eyeAnchor = mountRestCenter && mountPose ? mountRestCenter : liveTarget;
   let eye;
-  switch (shot.move) {
-    case "static":
-    case "track": {
-      eye = sphericalEye(target, baseDist, baseAz, baseEl);
-      break;
-    }
-    case "establishing": {
-      const span = shot.azimuthSpanDeg ?? [baseAz - 15, baseAz + 15];
-      const az = span[0] + (span[1] - span[0]) * u;
-      eye = sphericalEye(target, baseDist * (1.15 - 0.1 * u), az, baseEl + 8);
-      break;
-    }
-    case "orbit": {
-      const span = shot.azimuthSpanDeg ?? [baseAz - 45, baseAz + 45];
-      const az = span[0] + (span[1] - span[0]) * u;
-      eye = sphericalEye(target, baseDist, az, baseEl);
-      break;
-    }
-    case "dolly_in": {
-      const d = baseDist * (1.35 - 0.55 * u);
-      eye = sphericalEye(target, d, baseAz, baseEl);
-      break;
-    }
-    case "dolly_out": {
-      const d = baseDist * (0.85 + 0.65 * u);
-      eye = sphericalEye(target, d, baseAz, baseEl);
-      break;
-    }
-    case "crane_up": {
-      const el = baseEl - 8 + 32 * u;
-      const az = baseAz + 14 * u;
-      eye = sphericalEye(target, baseDist * (0.95 + 0.2 * u), az, el);
-      break;
-    }
-    case "crane_down": {
-      const el = baseEl + 28 - 28 * u;
-      const az = baseAz - 10 * u;
-      eye = sphericalEye(target, baseDist * (1.15 - 0.2 * u), az, el);
-      break;
-    }
-    case "flythrough": {
-      const pts = shot.waypoints && shot.waypoints.length >= 2 ? shot.waypoints : null;
-      if (pts) {
-        const scaled = u * (pts.length - 1);
-        const idx = Math.min(pts.length - 2, Math.floor(scaled));
-        const frac = scaled - idx;
-        eye = lerp3(pts[idx], pts[idx + 1], frac);
-      } else {
-        eye = sphericalEye(target, baseDist * (1.2 - 0.4 * u), baseAz + 30 * u, baseEl);
+  if (hasExplicitEye) {
+    eye = [nz(shot.eye[0]), nz(shot.eye[1]), nz(shot.eye[2])];
+  } else {
+    switch (shot.move) {
+      case "static":
+      case "track": {
+        eye = sphericalEye(eyeAnchor, baseDist, baseAz, baseEl);
+        break;
       }
-      break;
+      case "establishing": {
+        const span = shot.azimuthSpanDeg ?? [baseAz - 15, baseAz + 15];
+        const az = span[0] + (span[1] - span[0]) * u;
+        eye = sphericalEye(eyeAnchor, baseDist * (1.15 - 0.1 * u), az, baseEl + 8);
+        break;
+      }
+      case "orbit": {
+        const span = shot.azimuthSpanDeg ?? [baseAz - 45, baseAz + 45];
+        const az = span[0] + (span[1] - span[0]) * u;
+        eye = sphericalEye(eyeAnchor, baseDist, az, baseEl);
+        break;
+      }
+      case "dolly_in": {
+        const d = baseDist * (1.35 - 0.55 * u);
+        eye = sphericalEye(eyeAnchor, d, baseAz, baseEl);
+        break;
+      }
+      case "dolly_out": {
+        const d = baseDist * (0.85 + 0.65 * u);
+        eye = sphericalEye(eyeAnchor, d, baseAz, baseEl);
+        break;
+      }
+      case "crane_up": {
+        const el = baseEl - 8 + 32 * u;
+        const az = baseAz + 14 * u;
+        eye = sphericalEye(eyeAnchor, baseDist * (0.95 + 0.2 * u), az, el);
+        break;
+      }
+      case "crane_down": {
+        const el = baseEl + 28 - 28 * u;
+        const az = baseAz - 10 * u;
+        eye = sphericalEye(eyeAnchor, baseDist * (1.15 - 0.2 * u), az, el);
+        break;
+      }
+      case "flythrough": {
+        const pts = shot.waypoints && shot.waypoints.length >= 2 ? shot.waypoints : null;
+        if (pts) {
+          const scaled = u * (pts.length - 1);
+          const idx = Math.min(pts.length - 2, Math.floor(scaled));
+          const frac = scaled - idx;
+          if (pts.length >= 3) {
+            const p0 = pts[Math.max(0, idx - 1)];
+            const p1 = pts[idx];
+            const p2 = pts[idx + 1];
+            const p3 = pts[Math.min(pts.length - 1, idx + 2)];
+            eye = catmullRom3(p0, p1, p2, p3, frac);
+          } else {
+            eye = lerp3(pts[idx], pts[idx + 1], frac);
+          }
+        } else {
+          eye = sphericalEye(eyeAnchor, baseDist * (1.2 - 0.4 * u), baseAz + 30 * u, baseEl);
+        }
+        break;
+      }
+      default:
+        eye = sphericalEye(eyeAnchor, baseDist, baseAz, baseEl);
     }
-    default:
-      eye = sphericalEye(target, baseDist, baseAz, baseEl);
+  }
+  let finalTarget = liveTarget;
+  if (mountNode && mountPose && mountRestCenter) {
+    const mountLiveCenter = matTransformPoint(mountPose.worldMatrix, mountRestCenter);
+    const localOffset = [
+      eye[0] - mountRestCenter[0],
+      eye[1] - mountRestCenter[1],
+      eye[2] - mountRestCenter[2]
+    ];
+    const rotatedOffset = rigidRotateDir(mountPose.worldMatrix, localOffset);
+    eye = [
+      nz(mountLiveCenter[0] + rotatedOffset[0]),
+      nz(mountLiveCenter[1] + rotatedOffset[1]),
+      nz(mountLiveCenter[2] + rotatedOffset[2])
+    ];
+    if (!hasExplicitTarget && shot.subject === mountName) {
+      finalTarget = mountLiveCenter;
+    }
   }
   const subjectRootPath = startSub.actorPath ? hierarchy.byName.get(startSub.actorPath)?.rootPath ?? startSub.actorPath : null;
-  const cleared = applyAutoClearance(eye, target, frame, groundZ, subjectRootPath);
+  const cleared = shot.sightlineClearance === "off" ? { eye, nudged: false } : applyAutoClearance(eye, finalTarget, frame, groundZ, subjectRootPath);
+  const dof = shot.dof ? computeDofMetrics(shot.dof, lensMm, cleared.eye, finalTarget, hierarchy, frame) : void 0;
   return {
     shotId: shot.id,
     eyeMm: cleared.eye,
-    targetMm: target,
+    targetMm: finalTarget,
     fovDeg,
     lensMm,
     subjectRadiusMm: radius,
-    nudged: cleared.nudged
+    nudged: cleared.nudged,
+    ...dof ? { dof } : {}
   };
 }
 
 // src/core/store.ts
 var REEL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+var RESERVED_REEL_NAMES = /* @__PURE__ */ new Set(["active", "background"]);
 var tmpSeq = 0;
 async function atomicWriteFile(path, data) {
   const tmp = `${path}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`;
@@ -3828,6 +4221,11 @@ function assertValidReelName(name2) {
   if (!REEL_NAME_RE.test(trimmed)) {
     throw new Error(
       `dsh-reel: invalid reel name ${JSON.stringify(name2)} (allowed: [A-Za-z0-9._-], 1\u201364 chars, alphanumeric start)`
+    );
+  }
+  if (RESERVED_REEL_NAMES.has(trimmed.toLowerCase())) {
+    throw new Error(
+      `dsh-reel: reserved reel name ${JSON.stringify(trimmed)} is not allowed (conflicts with store metadata)`
     );
   }
   return trimmed;
@@ -3847,20 +4245,21 @@ var ReelStore = class {
   /** Per-scene FIFO mutex preventing read-modify-write races during parallel tool bursts. */
   sceneLocks = /* @__PURE__ */ new Map();
   async withSceneLock(sceneDir, fn) {
-    const prev = this.sceneLocks.get(sceneDir) ?? Promise.resolve();
+    const key = resolve(sceneDir);
+    const prev = this.sceneLocks.get(key) ?? Promise.resolve();
     let release;
-    const gate = new Promise((resolve3) => {
-      release = resolve3;
+    const gate = new Promise((resolveGate) => {
+      release = resolveGate;
     });
     const tail = prev.then(() => gate, () => gate);
-    this.sceneLocks.set(sceneDir, tail);
+    this.sceneLocks.set(key, tail);
     await prev.catch(() => void 0);
     try {
       return await fn();
     } finally {
       release();
-      if (this.sceneLocks.get(sceneDir) === tail) {
-        this.sceneLocks.delete(sceneDir);
+      if (this.sceneLocks.get(key) === tail) {
+        this.sceneLocks.delete(key);
       }
     }
   }
@@ -3981,37 +4380,91 @@ var ReelStore = class {
     summaries.sort((a, b) => a.name.localeCompare(b.name));
     return summaries;
   }
-  async load(sceneDir, name2) {
-    const reelName = assertValidReelName(name2 ?? await this.getActive(sceneDir));
+  parseReelJson(reelName, raw) {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`dsh-reel: reel ${JSON.stringify(reelName)} is not a JSON object`);
+    }
+    const spec = {
+      version: 1,
+      name: reelName,
+      durationS: typeof parsed.durationS === "number" && parsed.durationS > 0 ? parsed.durationS : DEFAULT_DURATION_S,
+      loop: typeof parsed.loop === "boolean" ? parsed.loop : true,
+      ...typeof parsed.stepFps === "number" && parsed.stepFps > 0 ? { stepFps: parsed.stepFps } : {},
+      ...typeof parsed.bpm === "number" && parsed.bpm > 0 ? { bpm: parsed.bpm } : {},
+      ...typeof parsed.beatsPerBar === "number" && parsed.beatsPerBar > 0 ? { beatsPerBar: parsed.beatsPerBar } : {},
+      ...typeof parsed.jitterMm === "number" && parsed.jitterMm > 0 ? { jitterMm: parsed.jitterMm } : {},
+      ...typeof parsed.jitterDeg === "number" && parsed.jitterDeg > 0 ? { jitterDeg: parsed.jitterDeg } : {},
+      ...normalizeBackgroundSpec(parsed.background) ? { background: normalizeBackgroundSpec(parsed.background) } : {},
+      cues: Array.isArray(parsed.cues) ? parsed.cues : [],
+      shots: Array.isArray(parsed.shots) ? parsed.shots : [],
+      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : (/* @__PURE__ */ new Date()).toISOString()
+    };
+    if (typeof parsed.rev === "number" && Number.isInteger(parsed.rev) && parsed.rev >= 0) {
+      spec.rev = parsed.rev;
+    }
+    return spec;
+  }
+  async readExisting(sceneDir, name2) {
+    const reelName = assertValidReelName(name2);
+    let raw;
     try {
-      const raw = await readFile(this.reelPath(sceneDir, reelName), "utf8");
-      const parsed = JSON.parse(raw);
-      return {
-        version: 1,
-        name: reelName,
-        durationS: typeof parsed.durationS === "number" && parsed.durationS > 0 ? parsed.durationS : DEFAULT_DURATION_S,
-        loop: typeof parsed.loop === "boolean" ? parsed.loop : true,
-        ...typeof parsed.stepFps === "number" && parsed.stepFps > 0 ? { stepFps: parsed.stepFps } : {},
-        ...typeof parsed.bpm === "number" && parsed.bpm > 0 ? { bpm: parsed.bpm } : {},
-        ...typeof parsed.beatsPerBar === "number" && parsed.beatsPerBar > 0 ? { beatsPerBar: parsed.beatsPerBar } : {},
-        ...typeof parsed.jitterMm === "number" && parsed.jitterMm > 0 ? { jitterMm: parsed.jitterMm } : {},
-        ...typeof parsed.jitterDeg === "number" && parsed.jitterDeg > 0 ? { jitterDeg: parsed.jitterDeg } : {},
-        ...normalizeBackgroundSpec(parsed.background) ? { background: normalizeBackgroundSpec(parsed.background) } : {},
-        cues: Array.isArray(parsed.cues) ? parsed.cues : [],
-        shots: Array.isArray(parsed.shots) ? parsed.shots : [],
-        updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : (/* @__PURE__ */ new Date()).toISOString()
-      };
-    } catch {
-      return createEmptyReel(reelName);
+      raw = await readFile(this.reelPath(sceneDir, reelName), "utf8");
+    } catch (err) {
+      const code = err?.code;
+      if (code === "ENOENT") {
+        throw new Error(`dsh-reel: reel ${JSON.stringify(reelName)} does not exist`);
+      }
+      throw new Error(`dsh-reel: failed to read reel ${JSON.stringify(reelName)}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    try {
+      return this.parseReelJson(reelName, raw);
+    } catch (err) {
+      throw new Error(`dsh-reel: malformed JSON in reel ${JSON.stringify(reelName)}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  async saveUnlocked(sceneDir, spec) {
+  async load(sceneDir, name2) {
+    const reelName = assertValidReelName(name2 ?? await this.getActive(sceneDir));
+    let raw;
+    try {
+      raw = await readFile(this.reelPath(sceneDir, reelName), "utf8");
+    } catch (err) {
+      const code = err?.code;
+      if (code === "ENOENT") {
+        return createEmptyReel(reelName);
+      }
+      throw new Error(`dsh-reel: failed to read reel ${JSON.stringify(reelName)}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    try {
+      return this.parseReelJson(reelName, raw);
+    } catch (err) {
+      throw new Error(`dsh-reel: malformed JSON in reel ${JSON.stringify(reelName)}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  async saveUnlocked(sceneDir, spec, opts) {
     const validName = assertValidReelName(spec.name);
     const dir = this.reelsDir(sceneDir);
     await mkdir(dir, { recursive: true });
+    let prevRev = 0;
+    try {
+      const existingRaw = await readFile(this.reelPath(sceneDir, validName), "utf8");
+      const existing = this.parseReelJson(validName, existingRaw);
+      prevRev = typeof existing.rev === "number" ? existing.rev : 0;
+    } catch (err) {
+      const code = err?.code;
+      if (code !== "ENOENT") {
+        if (opts?.expectedRev !== void 0) throw err;
+      }
+    }
+    if (opts?.expectedRev !== void 0 && opts.expectedRev !== prevRev) {
+      throw new Error(
+        `dsh-reel: revision conflict saving reel ${JSON.stringify(validName)} (expected rev ${opts.expectedRev}, current rev ${prevRev})`
+      );
+    }
     const normalized = {
       version: 1,
       name: validName,
+      rev: prevRev + 1,
       durationS: Number.isFinite(spec.durationS) && spec.durationS > 0 ? spec.durationS : DEFAULT_DURATION_S,
       loop: typeof spec.loop === "boolean" ? spec.loop : true,
       ...typeof spec.stepFps === "number" && Number.isFinite(spec.stepFps) && spec.stepFps > 0 ? { stepFps: Math.max(1, Math.min(60, spec.stepFps)) } : {},
@@ -4027,8 +4480,15 @@ var ReelStore = class {
     await atomicWriteFile(this.reelPath(sceneDir, validName), JSON.stringify(normalized, null, 2));
     return normalized;
   }
-  async save(sceneDir, spec) {
-    return this.withSceneLock(sceneDir, () => this.saveUnlocked(sceneDir, spec));
+  async save(sceneDir, spec, opts) {
+    return this.withSceneLock(sceneDir, () => this.saveUnlocked(sceneDir, spec, opts));
+  }
+  async saveAndActivate(sceneDir, spec, opts) {
+    return this.withSceneLock(sceneDir, async () => {
+      const saved = await this.saveUnlocked(sceneDir, spec, opts);
+      await this.setActiveUnlocked(sceneDir, saved.name);
+      return saved;
+    });
   }
   async patchDirect(sceneDir, input) {
     return this.withSceneLock(sceneDir, async () => {
@@ -4036,7 +4496,7 @@ var ReelStore = class {
       let current = await this.load(sceneDir, reelName);
       if (input.cloneFrom && input.cloneFrom.trim()) {
         const srcName = assertValidReelName(input.cloneFrom);
-        const src = await this.load(sceneDir, srcName);
+        const src = await this.readExisting(sceneDir, srcName);
         current = {
           ...current,
           durationS: src.durationS,
@@ -4245,7 +4705,7 @@ function closestName(needle, candidates) {
   const sub = candidates.find((c) => c.toLowerCase().includes(low) || low.includes(c.toLowerCase()));
   return sub ?? candidates[0];
 }
-function lintReel(scene, spec, hierarchy, sampleHz = 10) {
+function lintReel(scene, spec, hierarchy, sampleHz = 10, opts) {
   const tStart = performance.now();
   const hz = Math.max(2, Math.min(20, Math.round(sampleHz)));
   const durationS = Math.max(0.1, spec.durationS);
@@ -4272,6 +4732,82 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10) {
           message: `light_cue "${cue.id}" targets unknown light "${cueTarget}"`,
           fix: hint ? `replace target with "${hint}" or call reel_cast() to list lights` : "call reel_cast() \u2014 scene has no punctual lights"
         });
+      }
+    } else if (cue.verb === "action") {
+      const actorName = cueTarget || cue.actor || "";
+      const actorNode = actorName ? hierarchy.byName.get(actorName) ?? null : null;
+      if (!actorNode) {
+        const hint = closestName(actorName, actorNames);
+        findings.push({
+          severity: "error",
+          kind: "missing_target",
+          id: cue.id,
+          tS: startT,
+          message: `action cue "${cue.id}" targets unknown actor "${actorName}"`,
+          fix: hint ? `replace target with "${hint}" or call reel_cast()` : "call reel_cast() to list valid actors"
+        });
+      }
+      const clipSlug = typeof cue.clip === "string" ? cue.clip.trim() : "";
+      if (!clipSlug) {
+        findings.push({
+          severity: "error",
+          kind: "action_seal",
+          id: cue.id,
+          tS: startT,
+          message: `action cue "${cue.id}" is missing required "clip" slug`,
+          fix: 'set clip: "<kitbox_action_slug>" (call kitbox_query(kind="actions") to see sealed clips)'
+        });
+      } else {
+        const pinKey = clipSlug && typeof cue.clipSha256 === "string" && cue.clipSha256.trim() ? `${clipSlug}@${cue.clipSha256.trim()}` : "";
+        const clip = opts?.actionClips?.[`__cue__:${cue.id}`] ?? (pinKey ? opts?.actionClips?.[pinKey] : void 0) ?? opts?.actionClips?.[clipSlug];
+        if (!clip) {
+          findings.push({
+            severity: "error",
+            kind: "action_seal",
+            id: cue.id,
+            tS: startT,
+            message: `action cue "${cue.id}" references sealed clip "${clipSlug}" which is not in Kitbox vault.db`,
+            fix: `import "${clipSlug}" via kitbox_import_action() or check kitbox_query(kind="actions")`
+          });
+        } else {
+          if (cue.clipSha256 && clip.clipSha256 !== cue.clipSha256.trim().toLowerCase()) {
+            findings.push({
+              severity: "error",
+              kind: "action_seal",
+              id: cue.id,
+              tS: startT,
+              message: `action cue "${cue.id}" pinned clipSha256 ${cue.clipSha256.slice(0, 12)}\u2026 does not match vault clip "${clipSlug}" (${clip.clipSha256.slice(0, 12)}\u2026)`,
+              fix: `update clipSha256 to "${clip.clipSha256}" or import the expected immutable clip version`
+            });
+          }
+          if (clip.rigFingerprint && opts?.rigFingerprint && clip.rigFingerprint !== opts.rigFingerprint) {
+            findings.push({
+              severity: "warn",
+              kind: "action_rig",
+              id: cue.id,
+              tS: startT,
+              message: `action cue "${cue.id}" clip "${clipSlug}" rigFingerprint (${clip.rigFingerprint.slice(0, 10)}\u2026) differs from scene rig (${opts.rigFingerprint.slice(0, 10)}\u2026)`,
+              fix: "verify jointMap bindings or re-import clip against the current rig fingerprint"
+            });
+          }
+          if (actorNode && clip.channels) {
+            for (const chName of Object.keys(clip.channels)) {
+              const mapped = cue.jointMap?.[chName] ?? chName;
+              const bound = resolveStrictScopedJoint(hierarchy, actorNode, mapped);
+              if (!bound.ok) {
+                const hint = closestName(mapped, actorNode.joints.length > 0 ? actorNode.joints : jointNames);
+                findings.push({
+                  severity: "error",
+                  kind: "action_rig",
+                  id: cue.id,
+                  tS: startT,
+                  message: bound.reason === "ambiguous" ? `action cue "${cue.id}" channel "${chName}" (mapped "${mapped}") is ambiguous on "${actorName}" (matches: ${(bound.matches ?? []).join(", ")})` : `action cue "${cue.id}" channel "${chName}" (mapped "${mapped}") does not bind to any joint on "${actorName}"`,
+                  fix: bound.reason === "ambiguous" ? `disambiguate "${chName}" in cue.jointMap using a full joint name on "${actorName}"` : hint ? `map "${chName}" -> "${hint}" in cue.jointMap or call reel_cast()` : `ensure "${actorName}" has matching joints or set cue.jointMap`
+                });
+              }
+            }
+          }
+        }
       }
     } else if (cue.verb === "pose") {
       if (!resolvePoseTarget(hierarchy, cueTarget, cue.joint)) {
@@ -4520,6 +5056,40 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10) {
           });
         }
       }
+    } else if (cue.verb === "hide") {
+      const hideTargets = [];
+      if (cueTarget) hideTargets.push(cueTarget);
+      if (Array.isArray(cue.targets)) {
+        for (const tn of cue.targets) {
+          if (typeof tn === "string" && tn.trim() && !hideTargets.includes(tn.trim())) {
+            hideTargets.push(tn.trim());
+          }
+        }
+      }
+      if (hideTargets.length === 0) {
+        findings.push({
+          severity: "error",
+          kind: "missing_target",
+          id: cue.id,
+          tS: startT,
+          message: `hide "${cue.id}" has no target or targets[]`,
+          fix: 'set target: "<actor>" or targets: ["<actor1>", "<actor2>"]'
+        });
+      } else {
+        for (const ht of hideTargets) {
+          if (!hierarchy.byName.has(ht) && !hierarchy.nodeByJointName.has(ht)) {
+            const hint = closestName(ht, actorNames);
+            findings.push({
+              severity: "error",
+              kind: "missing_target",
+              id: cue.id,
+              tS: startT,
+              message: `hide "${cue.id}" targets unknown actor/part "${ht}"`,
+              fix: hint ? `replace "${ht}" with "${hint}" or call reel_cast()` : "call reel_cast() to list valid actor/part names"
+            });
+          }
+        }
+      }
     } else if (!hierarchy.byName.has(cueTarget) && !hierarchy.nodeByJointName.has(cueTarget)) {
       const hint = closestName(cueTarget, actorNames);
       findings.push({
@@ -4692,9 +5262,81 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10) {
       groundedArticulatedRoots.add(top.path);
     }
   }
+  const scaleCues = spec.cues.filter((c) => !c.muted && c.verb === "scale" && c.target);
+  const ikCues = spec.cues.filter((c) => !c.muted && (c.verb === "hand_lock" || c.verb === "foot_lock"));
+  for (const sc of scaleCues) {
+    const [st0, st1] = resolveCueWindow(sc, spec);
+    for (const ik of ikCues) {
+      const ikTarget = ik.target ?? (typeof ik.from === "string" ? ik.from : "");
+      if (!ikTarget) continue;
+      const sameRoot = ikTarget === sc.target || ikTarget.startsWith(`${sc.target}/`) || hierarchy.byName.get(ikTarget)?.rootPath === hierarchy.byName.get(sc.target)?.rootPath;
+      if (!sameRoot) continue;
+      const [it0, it1] = resolveCueWindow(ik, spec);
+      if (st0 < it1 && it0 < st1) {
+        findings.push({
+          severity: "warn",
+          kind: "scale_ik_conflict",
+          id: sc.id,
+          tS: round1(Math.max(st0, it0)),
+          message: `scale cue "${sc.id}" overlaps active ${ik.verb} "${ik.id}" on "${sc.target}"`,
+          fix: "avoid scaling a rig while 2-bone IK is locked, or end the IK cue before scaling"
+        });
+      }
+    }
+  }
+  const forwardAxisYaw = (axis) => {
+    switch (axis) {
+      case "+X":
+        return 0;
+      case "-X":
+        return 180;
+      case "-Y":
+        return -90;
+      case "+Y":
+      default:
+        return 90;
+    }
+  };
+  const normDeltaDeg = (deg) => {
+    let d = ((deg + 180) % 360 + 360) % 360 - 180;
+    if (d === -180) d = 180;
+    return d;
+  };
+  for (const cue of spec.cues) {
+    if (cue.muted || cue.verb !== "move" || cue.autoYaw) continue;
+    if (!Array.isArray(cue.waypoints) || cue.waypoints.length < 2) continue;
+    const sortedWp = [...cue.waypoints].sort((a, b) => a[0] - b[0]);
+    const restOffset = forwardAxisYaw(cue.forwardAxis ?? "+Y");
+    for (let i = 0; i < sortedWp.length - 1; i++) {
+      const w0 = sortedWp[i];
+      const w1 = sortedWp[i + 1];
+      const dx = w1[1] - w0[1];
+      const dy = w1[2] - w0[2];
+      if (Math.hypot(dx, dy) < 50) continue;
+      const explicitRz = w0.length >= 5 && typeof w0[4] === "number" && Number.isFinite(w0[4]) ? w0[4] : w1.length >= 5 && typeof w1[4] === "number" && Number.isFinite(w1[4]) ? w1[4] : null;
+      if (explicitRz === null) continue;
+      const headingDeg = Math.atan2(dy, dx) * 180 / Math.PI;
+      const expectedRz = normDeltaDeg(headingDeg - restOffset);
+      const diff = Math.abs(normDeltaDeg(explicitRz - expectedRz));
+      if (diff > 75) {
+        findings.push({
+          severity: "warn",
+          kind: "wrong_facing",
+          id: cue.id,
+          tS: round1(w0[0]),
+          message: `move cue "${cue.id}" explicit rz=${round1(explicitRz)}\xB0 diverges ${round1(diff)}\xB0 from waypoint velocity (expected ~${round1(expectedRz)}\xB0 for forwardAxis="${cue.forwardAxis ?? "+Y"}")`,
+          fix: `set autoYaw: true on "${cue.id}" or update waypoint rz to ~${round1(expectedRz)}\xB0`
+        });
+        break;
+      }
+    }
+  }
+  const optics = [];
+  const recordedOpticsShots = /* @__PURE__ */ new Set();
+  const reportedThinDof = /* @__PURE__ */ new Set();
   for (let s = 0; s < samples; s++) {
     const tS = samples === 1 ? 0 : durationS * s / (samples - 1);
-    const frame = evaluateReelAt(spec, hierarchy, tS);
+    const frame = evaluateReelAt(spec, hierarchy, tS, { actionClips: opts?.actionClips });
     const poses = [...frame.actors.values()];
     const colliders = [];
     for (const p of poses) {
@@ -4823,24 +5465,41 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10) {
       const shot = spec.shots.find((sh) => sh.id === shotId);
       const subjectPath = shot && typeof shot.subject === "string" && shot.subject !== "__scene__" ? hierarchy.byName.get(shot.subject)?.path ?? null : null;
       const subjectRoot = subjectPath ? hierarchy.byName.get(subjectPath)?.rootPath ?? subjectPath : null;
-      if (!reportedOcclusion.has(shotId)) {
-        for (const top of hierarchy.topActors) {
-          if (subjectRoot && top.path === subjectRoot) continue;
-          const p = frame.actors.get(top.path);
-          if (!p) continue;
-          if (segmentIntersectsBox(cam.eyeMm, cam.targetMm, p.worldBboxMm)) {
+      const pointInsideBox2 = (pt, b, margin = 0) => pt[0] >= b.min[0] - margin && pt[0] <= b.max[0] + margin && pt[1] >= b.min[1] - margin && pt[1] <= b.max[1] + margin && pt[2] >= b.min[2] - margin && pt[2] <= b.max[2] + margin;
+      if (!reportedOcclusion.has(shotId) && shot?.sightlineClearance !== "off") {
+        for (const c of colliders) {
+          if (subjectRoot && (c.name === subjectRoot || c.rootPath === subjectRoot)) continue;
+          const box = c.directWorldBboxMm ?? c.worldBboxMm;
+          if (box.max[2] - box.min[2] < 40) continue;
+          if (pointInsideBox2(cam.targetMm, box, 10) || pointInsideBox2(cam.eyeMm, box, 10)) continue;
+          if (segmentIntersectsBox(cam.eyeMm, cam.targetMm, box)) {
             reportedOcclusion.add(shotId);
             findings.push({
               severity: "warn",
               kind: "camera_occlusion",
               id: shotId,
               tS: round1(tS),
-              message: `shot "${shotId}" occluded by "${p.name}" at t=${round1(tS)}s`,
-              fix: `patch "${shotId}" with azimuthDeg +35 or elevationDeg +15`
+              message: `shot "${shotId}" occluded by "${c.name}" at t=${round1(tS)}s`,
+              fix: `adjust "${shotId}" azimuth/elevation around "${c.name}" or set sightlineClearance: "off" if foreground framing is intentional`
             });
             break;
           }
         }
+      }
+      if (cam.dof && !recordedOpticsShots.has(shotId)) {
+        recordedOpticsShots.add(shotId);
+        optics.push({ shotId, tS: round1(tS), ...cam.dof });
+      }
+      if (cam.dof && !reportedThinDof.has(shotId) && cam.dof.dofSpanMm !== null && cam.dof.dofSpanMm < 5) {
+        reportedThinDof.add(shotId);
+        findings.push({
+          severity: "warn",
+          kind: "optics",
+          id: shotId,
+          tS: round1(tS),
+          message: `shot "${shotId}" has razor-thin DoF span (${cam.dof.dofSpanMm}mm at f/${cam.dof.fStop}, ${cam.dof.lensMm}mm)`,
+          fix: `stop down dof.fStop (e.g. f/4..f/8) or adjust dof.observerScale if macro blur is too extreme`
+        });
       }
       if (!reportedFraming.has(shotId) && subjectPath) {
         const dist = Math.max(
@@ -4877,6 +5536,32 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10) {
       }
     }
   }
+  const shotTelemetry = [];
+  for (const shot of spec.shots) {
+    if (shot.muted) continue;
+    const [s0, s1] = resolveShotWindow(shot, spec);
+    const midT = Math.max(0, Math.min(durationS, (s0 + s1) / 2));
+    const midFrame = evaluateReelAt(spec, hierarchy, midT, { actionClips: opts?.actionClips });
+    const cam = evaluateCameraAt(spec, hierarchy, midFrame, midT);
+    const distMm = round1(
+      Math.hypot(
+        cam.eyeMm[0] - cam.targetMm[0],
+        cam.eyeMm[1] - cam.targetMm[1],
+        cam.eyeMm[2] - cam.targetMm[2]
+      )
+    );
+    const visibleHeight = 2 * Math.max(1, distMm) * Math.tan(cam.fovDeg * Math.PI / 360);
+    const fillPct = Math.round(2 * cam.subjectRadiusMm / Math.max(1, visibleHeight) * 100);
+    shotTelemetry.push({
+      id: shot.id,
+      move: shot.move,
+      eyeMm: [round1(cam.eyeMm[0]), round1(cam.eyeMm[1]), round1(cam.eyeMm[2])],
+      targetMm: [round1(cam.targetMm[0]), round1(cam.targetMm[1]), round1(cam.targetMm[2])],
+      distMm,
+      lensMm: round1(cam.lensMm),
+      fillPct
+    });
+  }
   const errorCount = findings.filter((f) => f.severity === "error").length;
   const warnCount = findings.filter((f) => f.severity === "warn").length;
   const elapsedMs = round1(performance.now() - tStart);
@@ -4890,7 +5575,9 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10) {
     elapsedMs,
     errorCount,
     warnCount,
-    findings
+    findings,
+    ...optics.length > 0 ? { optics } : {},
+    ...shotTelemetry.length > 0 ? { shotTelemetry } : {}
   };
 }
 
@@ -4912,134 +5599,158 @@ function sphericalEye2(target, dist, azimuthDeg, elevationDeg) {
     nz(target[2] + dist * Math.sin(el))
   ];
 }
-function resolvePreviewTimes(durationS, times) {
+function resolvePreviewTimes(durationS, times, layout = "2x2") {
   const dur = Math.max(0.1, durationS);
+  const maxFrames = layout === "3x3" ? 9 : layout === "4x2" ? 8 : 6;
   if (Array.isArray(times) && times.length > 0) {
-    const valid = times.filter((t) => typeof t === "number" && Number.isFinite(t)).map((t) => round1(Math.max(0, Math.min(dur, t)))).slice(0, 6);
+    const valid = times.filter((t) => typeof t === "number" && Number.isFinite(t)).map((t) => round1(Math.max(0, Math.min(dur, t)))).slice(0, maxFrames);
     if (valid.length > 0) return valid;
   }
-  return [0.1, 0.37, 0.65, 0.9].map((f) => round1(dur * f));
+  const targetCount = layout === "3x3" ? 9 : layout === "4x2" ? 8 : 4;
+  if (targetCount === 4) {
+    return [0.1, 0.37, 0.65, 0.9].map((f) => round1(dur * f));
+  }
+  return Array.from(
+    { length: targetCount },
+    (_, i) => round1(dur * (0.05 + 0.9 * i / Math.max(1, targetCount - 1)))
+  );
 }
-function buildReelRenderPlan(scene, spec, hierarchy, opts) {
-  const times = resolvePreviewTimes(spec.durationS, opts?.times);
-  const size = Math.max(256, Math.min(1024, Math.trunc(opts?.size ?? 512)));
+var MAX_EXPORT_FRAMES = 3600;
+function planFrame(spec, hierarchy, tS, opts) {
+  const index = opts?.index ?? 0;
   const cameraMode = opts?.camera ?? (spec.shots.some((s) => !s.muted) ? "director" : "auto");
-  const frames = times.map((tS, index) => {
-    const frame = evaluateReelAt(spec, hierarchy, tS);
-    const transforms = {};
-    const hiddenSet = /* @__PURE__ */ new Set();
-    for (const [path, pose] of frame.actors) {
-      if (!pose.visible) {
-        hiddenSet.add(path);
-        const node2 = hierarchy.byName.get(path);
-        if (node2) hiddenSet.add(node2.nodeName);
-      }
-      if (!pose.moved) continue;
-      transforms[path] = pose.worldMatrix;
-      const node = hierarchy.byName.get(path);
-      if (node && !(node.nodeName in transforms)) {
-        transforms[node.nodeName] = pose.worldMatrix;
-      }
+  const frame = evaluateReelAt(spec, hierarchy, tS, { actionClips: opts?.actionClips });
+  const transforms = {};
+  const hiddenSet = /* @__PURE__ */ new Set();
+  for (const [path, pose] of frame.actors) {
+    if (!pose.visible) {
+      hiddenSet.add(path);
+      const node2 = hierarchy.byName.get(path);
+      if (node2) hiddenSet.add(node2.nodeName);
     }
-    const lights = {};
-    for (const [name2, lp] of frame.lights) {
-      lights[name2] = { intensityScale: lp.intensityScale, colorHex: lp.colorHex };
+    if (!pose.moved) continue;
+    transforms[path] = pose.worldMatrix;
+    const node = hierarchy.byName.get(path);
+    if (node && !(node.nodeName in transforms)) {
+      transforms[node.nodeName] = pose.worldMatrix;
     }
-    let cam;
-    if (cameraMode === "director" && spec.shots.some((s) => !s.muted)) {
-      const cp = evaluateCameraAt(spec, hierarchy, frame, tS);
-      cam = {
-        eyeMm: cp.eyeMm,
-        targetMm: cp.targetMm,
-        lensMm: cp.lensMm,
-        fovDeg: cp.fovDeg,
-        shotId: cp.shotId
-      };
-    } else {
-      const ov = typeof cameraMode === "object" && cameraMode !== null ? cameraMode : {};
-      let box = null;
-      if (typeof ov.subject === "string" && ov.subject !== "__scene__") {
-        const sn = hierarchy.byName.get(ov.subject);
-        if (sn) {
-          box = frame.actors.get(sn.path)?.worldBboxMm ?? sn.bboxMm;
-        }
-      } else if (!Array.isArray(ov.subject)) {
-        for (const top of hierarchy.topActors) {
-          const p = frame.actors.get(top.path);
-          const b = p ? p.worldBboxMm : top.bboxMm;
-          if (p?.moved) {
-            box = box ? unionBbox3(box, b) : b;
-          }
-        }
+  }
+  const lights = {};
+  for (const [name2, lp] of frame.lights) {
+    lights[name2] = { intensityScale: lp.intensityScale, colorHex: lp.colorHex };
+  }
+  let cam;
+  if (cameraMode === "director" && spec.shots.some((s) => !s.muted)) {
+    const cp = evaluateCameraAt(spec, hierarchy, frame, tS);
+    cam = {
+      eyeMm: cp.eyeMm,
+      targetMm: cp.targetMm,
+      lensMm: cp.lensMm,
+      fovDeg: cp.fovDeg,
+      shotId: cp.shotId,
+      ...cp.dof ? { dof: { fStop: cp.dof.fStop, focusDistanceMm: cp.dof.focusDistanceMm } } : {}
+    };
+  } else {
+    const ov = typeof cameraMode === "object" && cameraMode !== null ? cameraMode : {};
+    let box = null;
+    if (typeof ov.subject === "string" && ov.subject !== "__scene__") {
+      const sn = hierarchy.byName.get(ov.subject);
+      if (sn) {
+        box = frame.actors.get(sn.path)?.worldBboxMm ?? sn.bboxMm;
       }
-      if (!box) {
-        for (const top of hierarchy.topActors) {
-          const b = frame.actors.get(top.path)?.worldBboxMm ?? top.bboxMm;
+    } else if (!Array.isArray(ov.subject)) {
+      for (const top of hierarchy.topActors) {
+        const p = frame.actors.get(top.path);
+        const b = p ? p.worldBboxMm : top.bboxMm;
+        if (p?.moved) {
           box = box ? unionBbox3(box, b) : b;
         }
       }
-      const fallbackBox = box ?? hierarchy.totalBboxMm ?? { min: [-500, -500, 0], max: [500, 500, 1e3] };
-      const targetMm = Array.isArray(ov.subject) && ov.subject.length === 3 ? [nz(ov.subject[0]), nz(ov.subject[1]), nz(ov.subject[2])] : [
-        nz((fallbackBox.min[0] + fallbackBox.max[0]) / 2),
-        nz((fallbackBox.min[1] + fallbackBox.max[1]) / 2),
-        nz((fallbackBox.min[2] + fallbackBox.max[2]) / 2)
-      ];
-      const diag = Math.max(
-        100,
-        Math.hypot(
-          fallbackBox.max[0] - fallbackBox.min[0],
-          fallbackBox.max[1] - fallbackBox.min[1],
-          fallbackBox.max[2] - fallbackBox.min[2]
-        )
-      );
-      const lensMm = ov.lensMm ?? 38;
-      const fovDeg = lensMmToFovDeg(lensMm);
-      const halfFov = fovDeg * Math.PI / 360;
-      const framingFactor = ov.framingFactor ?? 0.92;
-      const dist = 0.5 * diag * framingFactor / Math.max(0.1, Math.sin(halfFov));
-      const az = ov.azimuthDeg ?? 40;
-      const el = ov.elevationDeg ?? 20;
-      cam = {
-        eyeMm: sphericalEye2(targetMm, dist, az, el),
-        targetMm,
-        lensMm,
-        fovDeg,
-        shotId: null
-      };
     }
-    return {
-      index,
-      tS: frame.tS,
-      tickIndex: frame.tickIndex,
-      label: frame.tickIndex !== null ? `f${frame.tickIndex} (t=${frame.tS.toFixed(2)}s)` : `t=${frame.tS.toFixed(1)}s`,
-      transforms,
-      hidden: [...hiddenSet],
-      lights,
-      camera: cam
+    if (!box) {
+      for (const top of hierarchy.topActors) {
+        const b = frame.actors.get(top.path)?.worldBboxMm ?? top.bboxMm;
+        box = box ? unionBbox3(box, b) : b;
+      }
+    }
+    const fallbackBox = box ?? hierarchy.totalBboxMm ?? { min: [-500, -500, 0], max: [500, 500, 1e3] };
+    const targetMm = Array.isArray(ov.subject) && ov.subject.length === 3 ? [nz(ov.subject[0]), nz(ov.subject[1]), nz(ov.subject[2])] : [
+      nz((fallbackBox.min[0] + fallbackBox.max[0]) / 2),
+      nz((fallbackBox.min[1] + fallbackBox.max[1]) / 2),
+      nz((fallbackBox.min[2] + fallbackBox.max[2]) / 2)
+    ];
+    const diag = Math.max(
+      100,
+      Math.hypot(
+        fallbackBox.max[0] - fallbackBox.min[0],
+        fallbackBox.max[1] - fallbackBox.min[1],
+        fallbackBox.max[2] - fallbackBox.min[2]
+      )
+    );
+    const lensMm = ov.lensMm ?? 38;
+    const fovDeg = lensMmToFovDeg(lensMm);
+    const halfFov = fovDeg * Math.PI / 360;
+    const framingFactor = ov.framingFactor ?? 0.92;
+    const dist = 0.5 * diag * framingFactor / Math.max(0.1, Math.sin(halfFov));
+    const az = ov.azimuthDeg ?? 40;
+    const el = ov.elevationDeg ?? 20;
+    cam = {
+      eyeMm: sphericalEye2(targetMm, dist, az, el),
+      targetMm,
+      lensMm,
+      fovDeg,
+      shotId: null
     };
-  });
+  }
+  return {
+    index,
+    tS: frame.tS,
+    tickIndex: frame.tickIndex,
+    label: opts?.label ?? (frame.tickIndex !== null ? `f${frame.tickIndex} (t=${frame.tS.toFixed(2)}s)` : `t=${frame.tS.toFixed(1)}s`),
+    transforms,
+    hidden: [...hiddenSet],
+    lights,
+    camera: cam
+  };
+}
+function buildReelRenderPlan(scene, spec, hierarchy, opts) {
+  const layout = opts?.layout === "3x3" || opts?.layout === "4x2" ? opts.layout : "2x2";
+  const times = resolvePreviewTimes(spec.durationS, opts?.times, layout);
+  const defaultTile = layout === "2x2" ? 512 : 320;
+  const size = Math.max(256, Math.min(1024, Math.trunc(opts?.size ?? defaultTile)));
+  const cameraMode = opts?.camera ?? (spec.shots.some((s) => !s.muted) ? "director" : "auto");
+  const frames = times.map(
+    (tS, index) => planFrame(spec, hierarchy, tS, {
+      index,
+      camera: cameraMode,
+      actionClips: opts?.actionClips
+    })
+  );
   const background = resolveBackgroundSpec(spec.background, opts?.background);
   return {
     scene,
     reel: spec.name,
     durationS: spec.durationS,
     size,
+    layout,
     background,
     frames
   };
 }
 var REEL_EXPORT_PRESETS = {
+  "360p": { width: 640, height: 360 },
+  "480p": { width: 854, height: 480 },
   "720p": { width: 1280, height: 720 },
   "1080p": { width: 1920, height: 1080 },
   square: { width: 720, height: 720 }
 };
 var REEL_EXPORT_QUALITIES = {
-  draft: { samples: 8, defaultFps: 15 },
+  draft: { samples: 8, defaultFps: 12 },
   standard: { samples: 16, defaultFps: 24 },
   cinema: { samples: 48, defaultFps: 24 }
 };
 function buildReelExportPlan(scene, spec, hierarchy, opts) {
-  const preset = opts?.preset === "1080p" || opts?.preset === "square" ? opts.preset : "720p";
+  const preset = opts?.preset === "360p" || opts?.preset === "480p" || opts?.preset === "1080p" || opts?.preset === "square" ? opts.preset : "720p";
   const quality = opts?.quality === "draft" || opts?.quality === "cinema" ? opts.quality : "standard";
   const qualSpec = REEL_EXPORT_QUALITIES[quality];
   const baseDims = REEL_EXPORT_PRESETS[preset];
@@ -5048,80 +5759,28 @@ function buildReelExportPlan(scene, spec, hierarchy, opts) {
   const defaultFps = typeof spec.stepFps === "number" && Number.isFinite(spec.stepFps) && spec.stepFps > 0 ? spec.stepFps : qualSpec.defaultFps;
   const fps = Math.max(6, Math.min(60, Math.round(opts?.fps ?? defaultFps)));
   const durationS = Math.max(0.1, spec.durationS);
-  const totalFrames = Math.max(1, Math.min(3600, Math.round(durationS * fps)));
+  const requestedFrames = Math.ceil(durationS * fps);
+  if (requestedFrames > MAX_EXPORT_FRAMES) {
+    const maxFps = Math.max(1, Math.floor(MAX_EXPORT_FRAMES / durationS));
+    const maxDurationS = round1(MAX_EXPORT_FRAMES / fps);
+    throw new Error(
+      `Export exceeds ${MAX_EXPORT_FRAMES}-frame limit (${requestedFrames} frames for ${durationS}s @ ${fps}fps); lower fps to <= ${maxFps} or shorten durationS to <= ${maxDurationS}s`
+    );
+  }
+  const totalFrames = Math.max(1, Math.round(durationS * fps));
   const cameraMode = opts?.camera ?? (spec.shots.some((s) => !s.muted) ? "director" : "auto");
   const background = resolveBackgroundSpec(spec.background, opts?.background);
   const frames = [];
   for (let i = 0; i < totalFrames; i++) {
     const tS = Math.min(durationS, i / fps);
-    const frame = evaluateReelAt(spec, hierarchy, tS);
-    const transforms = {};
-    const hiddenSet = /* @__PURE__ */ new Set();
-    for (const [path, pose] of frame.actors) {
-      if (!pose.visible) {
-        hiddenSet.add(path);
-        const node2 = hierarchy.byName.get(path);
-        if (node2) hiddenSet.add(node2.nodeName);
-      }
-      if (!pose.moved) continue;
-      transforms[path] = pose.worldMatrix;
-      const node = hierarchy.byName.get(path);
-      if (node && !(node.nodeName in transforms)) {
-        transforms[node.nodeName] = pose.worldMatrix;
-      }
-    }
-    const lights = {};
-    for (const [name2, lp] of frame.lights) {
-      lights[name2] = { intensityScale: lp.intensityScale, colorHex: lp.colorHex };
-    }
-    let cam;
-    if (cameraMode === "director" && spec.shots.some((s) => !s.muted)) {
-      const cp = evaluateCameraAt(spec, hierarchy, frame, tS);
-      cam = {
-        eyeMm: cp.eyeMm,
-        targetMm: cp.targetMm,
-        lensMm: cp.lensMm,
-        fovDeg: cp.fovDeg,
-        shotId: cp.shotId
-      };
-    } else {
-      const ov = typeof cameraMode === "object" && cameraMode !== null ? cameraMode : {};
-      const fallbackBox = hierarchy.totalBboxMm ?? { min: [-500, -500, 0], max: [500, 500, 1e3] };
-      const targetMm = Array.isArray(ov.subject) && ov.subject.length === 3 ? [nz(ov.subject[0]), nz(ov.subject[1]), nz(ov.subject[2])] : [
-        nz((fallbackBox.min[0] + fallbackBox.max[0]) / 2),
-        nz((fallbackBox.min[1] + fallbackBox.max[1]) / 2),
-        nz((fallbackBox.min[2] + fallbackBox.max[2]) / 2)
-      ];
-      const diag = Math.max(
-        100,
-        Math.hypot(
-          fallbackBox.max[0] - fallbackBox.min[0],
-          fallbackBox.max[1] - fallbackBox.min[1],
-          fallbackBox.max[2] - fallbackBox.min[2]
-        )
-      );
-      const lensMm = ov.lensMm ?? 38;
-      const fovDeg = lensMmToFovDeg(lensMm);
-      const halfFov = fovDeg * Math.PI / 360;
-      const dist = 0.5 * diag * (ov.framingFactor ?? 0.92) / Math.max(0.1, Math.sin(halfFov));
-      cam = {
-        eyeMm: sphericalEye2(targetMm, dist, ov.azimuthDeg ?? 40, ov.elevationDeg ?? 20),
-        targetMm,
-        lensMm,
-        fovDeg,
-        shotId: null
-      };
-    }
-    frames.push({
-      index: i,
-      tS: frame.tS,
-      tickIndex: frame.tickIndex,
-      label: `f${i}`,
-      transforms,
-      hidden: [...hiddenSet],
-      lights,
-      camera: cam
-    });
+    frames.push(
+      planFrame(spec, hierarchy, tS, {
+        index: i,
+        label: `f${i}`,
+        camera: cameraMode,
+        actionClips: opts?.actionClips
+      })
+    );
   }
   return {
     plan: {
@@ -5257,8 +5916,8 @@ async function requestReelPilotVerdict(cfg, req, fetchImpl = fetch) {
 import { spawn as nodeSpawn2 } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir as mkdir2, readFile as readFile2, rm as rm2, stat as stat2, writeFile as writeFile2 } from "node:fs/promises";
-import { dirname, join as join3, resolve } from "node:path";
+import { mkdir as mkdir2, readdir as readdir2, readFile as readFile2, rename as rename2, rm as rm2, stat as stat2, writeFile as writeFile2 } from "node:fs/promises";
+import { dirname, join as join3, resolve as resolve2 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/host/ffmpeg.ts
@@ -5334,12 +5993,24 @@ async function encodeFrameSequence(input, explicitBin) {
     "pad=ceil(iw/2)*2:ceil(ih/2)*2",
     "-c:v",
     "libx264",
+    "-profile:v",
+    "main",
+    "-level",
+    "3.1",
     "-preset",
     preset,
     "-crf",
     String(crf),
     "-pix_fmt",
     "yuv420p",
+    "-colorspace",
+    "bt709",
+    "-color_primaries",
+    "bt709",
+    "-color_trc",
+    "bt709",
+    "-color_range",
+    "tv",
     "-movflags",
     "+faststart",
     "-threads",
@@ -5436,9 +6107,35 @@ function createFfmpegEncoder(explicitBin) {
 }
 
 // src/host/service.ts
+var BLENDER_CPU_SAFE_ENV = Object.freeze({
+  CUDA_VISIBLE_DEVICES: "",
+  HIP_VISIBLE_DEVICES: "",
+  LIBGL_ALWAYS_SOFTWARE: "1",
+  GALLIUM_DRIVER: "llvmpipe",
+  __GLX_VENDOR_LIBRARY_NAME: "mesa"
+});
+function buildBlenderSpawnEnv(renderDevice = "cpu", baseEnv = process.env, hasNvidiaDevice = existsSync("/dev/nvidia0")) {
+  if (renderDevice === "cpu") {
+    return { ...baseEnv, ...BLENDER_CPU_SAFE_ENV };
+  }
+  if (renderDevice === "gpu") {
+    const env = { ...baseEnv };
+    delete env.LIBGL_ALWAYS_SOFTWARE;
+    delete env.GALLIUM_DRIVER;
+    if (env.CUDA_VISIBLE_DEVICES === "") delete env.CUDA_VISIBLE_DEVICES;
+    if (env.HIP_VISIBLE_DEVICES === "") delete env.HIP_VISIBLE_DEVICES;
+    if (env.__GLX_VENDOR_LIBRARY_NAME === "mesa") delete env.__GLX_VENDOR_LIBRARY_NAME;
+    if (hasNvidiaDevice) {
+      env.__NV_PRIME_RENDER_OFFLOAD = "1";
+      env.__GLX_VENDOR_LIBRARY_NAME = "nvidia";
+    }
+    return env;
+  }
+  return { ...baseEnv };
+}
 var SCENE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 function defaultRenderScriptPath() {
-  const pkgRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const pkgRoot = resolve2(dirname(fileURLToPath(import.meta.url)), "..");
   return join3(pkgRoot, "sidecar", "render-reel.py");
 }
 async function runBlenderRenderScript(args) {
@@ -5462,11 +6159,13 @@ async function runBlenderRenderScript(args) {
   await mkdir2(args.outDir, { recursive: true });
   const planPath = join3(args.outDir, "plan.json");
   await writeFile2(planPath, JSON.stringify(args.plan), "utf8");
+  const renderDevice = args.renderDevice ?? "cpu";
+  const spawnEnv = buildBlenderSpawnEnv(renderDevice, process.env);
   return new Promise((resolveReceipt) => {
     const child = nodeSpawn2(
       args.pythonBin,
       [args.scriptPath, args.glbPath, "--plan", planPath, "--out-dir", args.outDir],
-      { stdio: ["ignore", "pipe", "pipe"] }
+      { stdio: ["ignore", "pipe", "pipe"], env: spawnEnv }
     );
     let stdout = "";
     let stderr = "";
@@ -5506,7 +6205,7 @@ async function runBlenderRenderScript(args) {
     }, args.timeoutMs);
     child.stdout.on("data", (chunk) => {
       stdout += chunk.toString("utf8");
-      if (stdout.length > 65536) stdout = stdout.slice(-65536);
+      if (stdout.length > 524288) stdout = stdout.slice(-524288);
     });
     child.stderr.on("data", (chunk) => {
       const text = chunk.toString("utf8");
@@ -5522,7 +6221,7 @@ async function runBlenderRenderScript(args) {
             try {
               const p = JSON.parse(t);
               if (p.progress && typeof p.done === "number" && typeof p.total === "number") {
-                args.onProgress(p.done, p.total);
+                args.onProgress(p.done, p.total, typeof p.renderer === "string" ? p.renderer : void 0);
               }
             } catch {
             }
@@ -5533,7 +6232,7 @@ async function runBlenderRenderScript(args) {
     child.on("error", (err) => {
       finish({ ok: false, stage: "spawn", error: err.message });
     });
-    child.on("exit", (code) => {
+    child.on("close", (code) => {
       if (cancelled) {
         finish({ ok: false, stage: "cancelled", error: "render cancelled" });
         return;
@@ -5563,6 +6262,7 @@ var ReelService = class {
   reels = new ReelStore();
   cfg;
   spruePeer = null;
+  kitboxPeer = null;
   hierarchyCache = null;
   /** Last live agent/UI mutation stamp for the Follow-Agent monitor. */
   lastActivity = null;
@@ -5579,7 +6279,7 @@ var ReelService = class {
   latestExportId = null;
   constructor(cfg) {
     this.cfg = cfg;
-    this.storeDir = resolve(cfg.storeDir);
+    this.storeDir = resolve2(cfg.storeDir);
     this.encoder = cfg.videoEncoder ?? createFfmpegEncoder(cfg.ffmpegBin);
   }
   recordActivity(kind, scene, reel, summary) {
@@ -5630,9 +6330,51 @@ var ReelService = class {
   attachSpruePeer(peer) {
     this.spruePeer = peer;
   }
+  attachKitboxPeer(peer) {
+    this.kitboxPeer = peer;
+  }
+  async resolveActionClipsDetailed(spec) {
+    const clips = {};
+    const missing = [];
+    const seenPins = /* @__PURE__ */ new Map();
+    for (const cue of spec.cues) {
+      if (cue.muted || cue.verb !== "action" || typeof cue.clip !== "string" || !cue.clip.trim()) continue;
+      const slug = cue.clip.trim();
+      const pin = typeof cue.clipSha256 === "string" && cue.clipSha256.trim() ? cue.clipSha256.trim() : "";
+      const cacheKey = `${slug}@${pin}`;
+      let clip = null;
+      if (seenPins.has(cacheKey)) {
+        clip = seenPins.get(cacheKey) ?? null;
+      } else if (this.kitboxPeer?.getAction) {
+        try {
+          const fetched = await this.kitboxPeer.getAction(slug, pin || void 0);
+          if (fetched && fetched.schema === "wk.action.v1") {
+            if (!pin || fetched.clipSha256 === pin) {
+              clip = fetched;
+            }
+          }
+        } catch {
+          clip = null;
+        }
+        seenPins.set(cacheKey, clip);
+      }
+      if (clip) {
+        clips[`__cue__:${cue.id}`] = clip;
+        if (pin) clips[`${slug}@${pin}`] = clip;
+        if (!(slug in clips)) clips[slug] = clip;
+      } else {
+        missing.push(pin ? `${cue.id} (${slug}@${pin.slice(0, 12)})` : `${cue.id} (${slug})`);
+      }
+    }
+    return { clips, missing };
+  }
+  async resolveActionClips(spec) {
+    const { clips } = await this.resolveActionClipsDetailed(spec);
+    return clips;
+  }
   effectiveStoreDir() {
     const peerDir = this.spruePeer?.cfg?.storeDir;
-    return typeof peerDir === "string" && peerDir.trim() ? resolve(peerDir) : this.storeDir;
+    return typeof peerDir === "string" && peerDir.trim() ? resolve2(peerDir) : this.storeDir;
   }
   effectivePythonBin() {
     return this.cfg.pythonBin || this.spruePeer?.cfg?.pythonBin || process.env.SPRUE_SIDECAR_PYTHON?.trim() || "";
@@ -5663,8 +6405,12 @@ var ReelService = class {
     return getReelApiRef(topic);
   }
   async resolveSceneName(explicit) {
-    if (explicit && SCENE_ID_RE.test(explicit.trim())) {
-      return explicit.trim();
+    if (explicit !== void 0 && explicit !== null && explicit.trim().length > 0) {
+      const trimmed = explicit.trim();
+      if (!SCENE_ID_RE.test(trimmed)) {
+        throw new Error(`dsh-reel: invalid scene name ${JSON.stringify(explicit)}`);
+      }
+      return trimmed;
     }
     if (typeof this.spruePeer?.modelId === "string" && SCENE_ID_RE.test(this.spruePeer.modelId)) {
       return this.spruePeer.modelId;
@@ -5829,7 +6575,9 @@ var ReelService = class {
         ]
       };
     }
-    return lintReel(scene, spec, loaded.hierarchy, sampleHz);
+    const actionClips = await this.resolveActionClips(spec);
+    const rigFingerprint = computeJointsRigFingerprint(loaded.hierarchy.joints);
+    return lintReel(scene, spec, loaded.hierarchy, sampleHz, { actionClips, rigFingerprint });
   }
   async preview(input = {}) {
     const loaded = await this.loadHierarchy(input.scene);
@@ -5847,15 +6595,18 @@ var ReelService = class {
       };
     }
     const sceneBg = await this.reels.getSceneBackground(dir);
+    const actionClips = await this.resolveActionClips(spec);
     const plan = buildReelRenderPlan(scene, spec, loaded.hierarchy, {
       times: input.times,
+      layout: input.layout,
       camera: input.camera,
       size: input.size,
-      background: sceneBg
+      background: sceneBg,
+      actionClips
     });
     const times = plan.frames.map((f) => f.tS);
     const bgStamp = plan.background ? `${plan.background.mode}:${plan.background.preset ?? ""}:${plan.background.showGrid ? 1 : 0}` : "";
-    const previewKey = `${scene}:${spec.name}:${spec.updatedAt ?? ""}:${bgStamp}:${loaded.stamp}:${times.join(",")}`;
+    const previewKey = `${scene}:${spec.name}:${spec.updatedAt ?? ""}:${bgStamp}:${loaded.stamp}:${plan.layout ?? "2x2"}:${times.join(",")}`;
     const operatorGateHint = "reel_check (10 ms) is the deterministic gate; this 2x2 contact sheet gives 1-shot visual confirmation per reel mutation.";
     if (!input.force && this.lastPreviewedKey === previewKey) {
       return {
@@ -5906,7 +6657,8 @@ var ReelService = class {
         outDir,
         pythonBin: this.effectivePythonBin(),
         scriptPath: this.cfg.renderScriptPath ?? defaultRenderScriptPath(),
-        timeoutMs
+        timeoutMs,
+        renderDevice: this.cfg.renderDevice ?? "cpu"
       });
       if (!renderRes.ok) {
         return {
@@ -6018,11 +6770,10 @@ var ReelService = class {
     const activeReel = await this.reels.setActive(this.sceneDir(scene), reel);
     return { scene, activeReel };
   }
-  async saveReel(spec, explicitScene) {
+  async saveReel(spec, explicitScene, opts) {
     const scene = await this.resolveSceneName(explicitScene);
     const dir = this.sceneDir(scene);
-    const saved = await this.reels.save(dir, spec);
-    await this.reels.setActive(dir, saved.name);
+    const saved = await this.reels.saveAndActivate(dir, spec, opts);
     return { scene, spec: saved };
   }
   async deleteReel(reel, explicitScene) {
@@ -6060,7 +6811,7 @@ var ReelService = class {
     ]);
     const eff = resolveBackgroundSpec(reel.background, sceneBg);
     if (eff.mode !== "hdri" || !eff.hdriPath) return null;
-    const filePath = resolve(eff.hdriPath);
+    const filePath = resolve2(eff.hdriPath);
     if (!existsSync(filePath)) return null;
     const ext = filePath.slice(filePath.lastIndexOf(".")).toLowerCase();
     const mimeByExt = {
@@ -6118,6 +6869,7 @@ var ReelService = class {
       this.reels.load(dir, activeReel),
       this.reels.getSceneBackground(dir)
     ]);
+    const actionClips = await this.resolveActionClips(reel);
     const effectiveBackground = resolveBackgroundSpec(reel.background, sceneBackground);
     const cast = loaded ? buildCastSheet(scene, loaded.hierarchy) : null;
     return {
@@ -6130,6 +6882,7 @@ var ReelService = class {
       reel,
       sceneBackground,
       effectiveBackground,
+      ...Object.keys(actionClips).length > 0 ? { actionClips } : {},
       cast,
       lastActivity: this.lastActivity
     };
@@ -6139,6 +6892,12 @@ var ReelService = class {
   }
   async startExport(input = {}) {
     if (this.activeExportId) {
+      if (this.activeExportId === "__reserving__") {
+        return {
+          ok: false,
+          error: "another export job is currently starting \u2014 retry in a moment"
+        };
+      }
       const active = this.exportJobs.get(this.activeExportId);
       if (active && (active.job.status === "queued" || active.job.status === "rendering" || active.job.status === "encoding")) {
         return {
@@ -6149,162 +6908,204 @@ var ReelService = class {
       }
       this.activeExportId = null;
     }
-    const loaded = await this.loadHierarchy(input.scene);
-    const scene = loaded?.scene ?? await this.resolveSceneName(input.scene);
-    if (!loaded) {
-      return { ok: false, error: `scene "${scene}" has no compiled asset.glb yet` };
-    }
-    const health = await this.encoder.probe();
-    if (!health.available) {
-      return {
-        ok: false,
-        error: `ffmpeg not available (${health.error ?? "missing binary"}) \u2014 install ffmpeg or set FFMPEG_BIN`
-      };
-    }
-    const dir = this.sceneDir(scene);
-    const [spec, sceneBg] = await Promise.all([
-      this.reels.load(dir, input.reel),
-      this.reels.getSceneBackground(dir)
-    ]);
-    const built = buildReelExportPlan(scene, spec, loaded.hierarchy, {
-      preset: input.preset,
-      quality: input.quality,
-      width: input.width,
-      height: input.height,
-      fps: input.fps,
-      camera: input.camera,
-      background: sceneBg
-    });
-    const id = `exp-${randomUUID().slice(0, 8)}`;
-    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-    const startedAtMs = Date.now();
-    const stamp = nowIso.replace(/[:.]/g, "-").slice(0, 19);
-    const filename = `${scene}-${spec.name}-${built.preset}-${stamp}.mp4`;
-    const exportsDir = join3(dir, "reels", "exports");
-    const outPath = join3(exportsDir, filename);
-    const tmpFramesDir = join3(exportsDir, `.tmp-${id}`);
-    const job = {
-      id,
-      scene,
-      reel: spec.name,
-      status: "queued",
-      preset: built.preset,
-      quality: built.quality,
-      width: built.width,
-      height: built.height,
-      fps: built.fps,
-      durationS: spec.durationS,
-      totalFrames: built.plan.frames.length,
-      framesRendered: 0,
-      framesEncoded: 0,
-      progressPct: 0,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-      elapsedMs: 0,
-      filename,
-      outPath,
-      downloadUrl: `/api/reel/export/download?id=${encodeURIComponent(id)}`
-    };
-    const abort = new AbortController();
-    this.exportJobs.set(id, { job, abort, startedAtMs });
-    this.activeExportId = id;
-    this.latestExportId = id;
-    if (this.exportJobs.size > 16) {
-      const oldest = this.exportJobs.keys().next().value;
-      if (oldest && oldest !== this.activeExportId) this.exportJobs.delete(oldest);
-    }
-    this.recordActivity(
-      "export",
-      scene,
-      spec.name,
-      `exporting ${built.preset}/${built.quality} @ ${built.fps}fps (${job.totalFrames}f)`
-    );
-    void (async () => {
-      try {
-        await mkdir2(exportsDir, { recursive: true });
-        job.status = "rendering";
-        job.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-        const renderFn = this.cfg.renderFramesFn ?? runBlenderRenderScript;
-        const timeoutMs = Math.max(6e5, built.plan.frames.length * 1e4);
-        const renderRes = await renderFn({
-          glbPath: this.glbPath(scene),
-          plan: built.plan,
-          outDir: tmpFramesDir,
-          pythonBin: this.effectivePythonBin(),
-          scriptPath: this.cfg.renderScriptPath ?? defaultRenderScriptPath(),
-          timeoutMs,
-          signal: abort.signal,
-          onProgress: (done, total) => {
-            job.framesRendered = done;
-            job.progressPct = Math.min(85, Math.round(done / Math.max(1, total) * 85));
-            job.elapsedMs = Date.now() - startedAtMs;
-            job.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-          }
-        });
-        if (abort.signal.aborted || renderRes.stage === "cancelled") {
-          job.status = "cancelled";
-          job.error = "export cancelled";
-          return;
-        }
-        if (!renderRes.ok) {
-          job.status = "error";
-          job.error = renderRes.error ?? "Blender frame render failed";
-          return;
-        }
-        job.framesRendered = job.totalFrames;
-        job.progressPct = 85;
-        job.status = "encoding";
-        job.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-        const encRes = await this.encoder.encodeFrames({
-          framesDir: tmpFramesDir,
-          framePattern: "frame-%05d.png",
-          fps: built.fps,
-          outPath,
-          crf: input.crf,
-          totalFrames: job.totalFrames,
-          signal: abort.signal,
-          onProgress: ({ frame, totalFrames }) => {
-            job.framesEncoded = frame;
-            const encRatio = totalFrames ? Math.min(1, frame / totalFrames) : 0.5;
-            job.progressPct = Math.min(99, 85 + Math.round(encRatio * 14));
-            job.elapsedMs = Date.now() - startedAtMs;
-            job.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-          }
-        });
-        if (abort.signal.aborted || encRes.cancelled) {
-          job.status = "cancelled";
-          job.error = "export cancelled";
-          return;
-        }
-        if (!encRes.ok) {
-          job.status = "error";
-          job.error = encRes.error ?? "ffmpeg encode failed";
-          return;
-        }
-        await rm2(tmpFramesDir, { recursive: true, force: true }).catch(() => void 0);
-        job.status = "done";
-        job.framesEncoded = job.totalFrames;
-        job.progressPct = 100;
-        job.bytes = encRes.bytes;
-        job.elapsedMs = Date.now() - startedAtMs;
-        job.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-        this.recordActivity(
-          "export",
-          scene,
-          spec.name,
-          `exported ${filename} (${Math.round((encRes.bytes ?? 0) / 1024)} KB)`
-        );
-      } catch (err) {
-        job.status = abort.signal.aborted ? "cancelled" : "error";
-        job.error = err instanceof Error ? err.message : String(err);
-      } finally {
-        job.elapsedMs = Date.now() - startedAtMs;
-        job.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-        if (this.activeExportId === id) this.activeExportId = null;
-        await rm2(tmpFramesDir, { recursive: true, force: true }).catch(() => void 0);
+    this.activeExportId = "__reserving__";
+    let reservedJobId = null;
+    try {
+      const loaded = await this.loadHierarchy(input.scene);
+      const scene = loaded?.scene ?? await this.resolveSceneName(input.scene);
+      if (!loaded) {
+        return { ok: false, error: `scene "${scene}" has no compiled asset.glb yet` };
       }
-    })();
-    return { ok: true, job: { ...job } };
+      const health = await this.encoder.probe();
+      if (!health.available) {
+        return {
+          ok: false,
+          error: `ffmpeg not available (${health.error ?? "missing binary"}) \u2014 install ffmpeg or set FFMPEG_BIN`
+        };
+      }
+      const dir = this.sceneDir(scene);
+      const [spec, sceneBg] = await Promise.all([
+        this.reels.load(dir, input.reel),
+        this.reels.getSceneBackground(dir)
+      ]);
+      const { clips: actionClips, missing: missingClips } = await this.resolveActionClipsDetailed(spec);
+      if (missingClips.length > 0) {
+        return {
+          ok: false,
+          error: `cannot export: missing or unverified action clip(s): ${missingClips.join(", ")}`
+        };
+      }
+      const built = buildReelExportPlan(scene, spec, loaded.hierarchy, {
+        preset: input.preset,
+        quality: input.quality,
+        width: input.width,
+        height: input.height,
+        fps: input.fps,
+        camera: input.camera,
+        background: sceneBg,
+        actionClips
+      });
+      const id = `exp-${randomUUID().slice(0, 8)}`;
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      const startedAtMs = Date.now();
+      const stamp = nowIso.replace(/[:.]/g, "-").slice(0, 19);
+      const filename = `${scene}-${spec.name}-${built.preset}-${stamp}-${id.slice(-4)}.mp4`;
+      const exportsDir = join3(dir, "reels", "exports");
+      const outPath = join3(exportsDir, filename);
+      const tmpOutPath = join3(exportsDir, `.tmp-${id}.mp4`);
+      const tmpFramesDir = join3(exportsDir, `.tmp-${id}`);
+      const renderDevice = input.renderDevice === "gpu" || input.renderDevice === "cpu" || input.renderDevice === "auto" ? input.renderDevice : this.cfg.renderDevice ?? "cpu";
+      const job = {
+        id,
+        scene,
+        reel: spec.name,
+        status: "queued",
+        preset: built.preset,
+        quality: built.quality,
+        width: built.width,
+        height: built.height,
+        fps: built.fps,
+        durationS: spec.durationS,
+        totalFrames: built.plan.frames.length,
+        framesRendered: 0,
+        framesEncoded: 0,
+        progressPct: 0,
+        renderFps: 0,
+        etaMs: null,
+        renderDevice,
+        renderer: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        elapsedMs: 0,
+        filename,
+        outPath,
+        downloadUrl: `/api/reel/export/download?id=${encodeURIComponent(id)}`
+      };
+      const abort = new AbortController();
+      this.exportJobs.set(id, { job, abort, startedAtMs });
+      this.activeExportId = id;
+      this.latestExportId = id;
+      reservedJobId = id;
+      if (this.exportJobs.size > 16) {
+        const oldest = this.exportJobs.keys().next().value;
+        if (oldest && oldest !== this.activeExportId) this.exportJobs.delete(oldest);
+      }
+      this.recordActivity(
+        "export",
+        scene,
+        spec.name,
+        `exporting ${built.preset}/${built.quality} @ ${built.fps}fps (${renderDevice.toUpperCase()}, ${job.totalFrames}f)`
+      );
+      void (async () => {
+        try {
+          await mkdir2(exportsDir, { recursive: true });
+          job.status = "rendering";
+          job.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+          const renderFn = this.cfg.renderFramesFn ?? runBlenderRenderScript;
+          const timeoutMs = Math.max(6e5, built.plan.frames.length * 1e4);
+          const renderRes = await renderFn({
+            glbPath: this.glbPath(scene),
+            plan: built.plan,
+            outDir: tmpFramesDir,
+            pythonBin: this.effectivePythonBin(),
+            scriptPath: this.cfg.renderScriptPath ?? defaultRenderScriptPath(),
+            timeoutMs,
+            renderDevice,
+            signal: abort.signal,
+            onProgress: (done, total, renderer) => {
+              const elapsed = Math.max(1, Date.now() - startedAtMs);
+              job.framesRendered = done;
+              if (renderer && !job.renderer) job.renderer = renderer;
+              job.progressPct = Math.min(85, Math.round(done / Math.max(1, total) * 85));
+              job.elapsedMs = elapsed;
+              if (done > 0) {
+                const fpsMeasured = done / (elapsed / 1e3);
+                job.renderFps = round1(fpsMeasured);
+                const remaining = Math.max(0, total - done);
+                job.etaMs = fpsMeasured > 0 ? Math.round(remaining / fpsMeasured * 1e3) : null;
+              }
+              job.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+            }
+          });
+          if (renderRes.renderer && !job.renderer) {
+            job.renderer = renderRes.renderer;
+          }
+          if (abort.signal.aborted || renderRes.stage === "cancelled") {
+            job.status = "cancelled";
+            job.error = "export cancelled";
+            return;
+          }
+          if (!renderRes.ok) {
+            job.status = "error";
+            job.error = renderRes.error ?? "Blender frame render failed";
+            return;
+          }
+          job.framesRendered = job.totalFrames;
+          job.progressPct = 85;
+          job.status = "encoding";
+          job.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+          const encRes = await this.encoder.encodeFrames({
+            framesDir: tmpFramesDir,
+            framePattern: "frame-%05d.png",
+            fps: built.fps,
+            outPath: tmpOutPath,
+            crf: input.crf,
+            totalFrames: job.totalFrames,
+            signal: abort.signal,
+            onProgress: ({ frame, totalFrames }) => {
+              job.framesEncoded = frame;
+              const encRatio = totalFrames ? Math.min(1, frame / totalFrames) : 0.5;
+              job.progressPct = Math.min(99, 85 + Math.round(encRatio * 14));
+              job.elapsedMs = Date.now() - startedAtMs;
+              job.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+            }
+          });
+          if (abort.signal.aborted || encRes.cancelled) {
+            await rm2(tmpOutPath, { force: true }).catch(() => void 0);
+            job.status = "cancelled";
+            job.error = "export cancelled";
+            return;
+          }
+          if (!encRes.ok) {
+            await rm2(tmpOutPath, { force: true }).catch(() => void 0);
+            job.status = "error";
+            job.error = encRes.error ?? "ffmpeg encode failed";
+            return;
+          }
+          await rename2(tmpOutPath, outPath);
+          await rm2(tmpFramesDir, { recursive: true, force: true }).catch(() => void 0);
+          job.status = "done";
+          job.framesEncoded = job.totalFrames;
+          job.progressPct = 100;
+          job.etaMs = 0;
+          job.bytes = encRes.bytes;
+          job.elapsedMs = Date.now() - startedAtMs;
+          job.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+          this.recordActivity(
+            "export",
+            scene,
+            spec.name,
+            `exported ${filename} (${Math.round((encRes.bytes ?? 0) / 1024)} KB)`
+          );
+        } catch (err) {
+          await rm2(tmpOutPath, { force: true }).catch(() => void 0);
+          job.status = abort.signal.aborted ? "cancelled" : "error";
+          job.error = err instanceof Error ? err.message : String(err);
+        } finally {
+          job.elapsedMs = Date.now() - startedAtMs;
+          job.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+          if (this.activeExportId === id) this.activeExportId = null;
+          await rm2(tmpFramesDir, { recursive: true, force: true }).catch(() => void 0);
+        }
+      })();
+      return { ok: true, job: { ...job } };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    } finally {
+      if (!reservedJobId && this.activeExportId === "__reserving__") {
+        this.activeExportId = null;
+      }
+    }
   }
   async getExportStatus(jobId) {
     const ffmpeg = await this.encoder.probe();
@@ -6320,7 +7121,7 @@ var ReelService = class {
     return { ok: true, job: { ...entry.job, elapsedMs: liveElapsed }, ffmpeg };
   }
   cancelExport(jobId) {
-    const targetId = jobId?.trim() || this.activeExportId;
+    const targetId = jobId?.trim() || (this.activeExportId !== "__reserving__" ? this.activeExportId : null);
     if (!targetId) return { ok: false, error: "no active export job to cancel" };
     const entry = this.exportJobs.get(targetId);
     if (!entry) return { ok: false, error: `export job "${targetId}" not found` };
@@ -6331,7 +7132,6 @@ var ReelService = class {
     entry.job.status = "cancelled";
     entry.job.error = "export cancelled";
     entry.job.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-    if (this.activeExportId === targetId) this.activeExportId = null;
     return { ok: true, job: { ...entry.job } };
   }
   async readExportFile(jobId) {
@@ -6342,6 +7142,48 @@ var ReelService = class {
     try {
       const bytes = await readFile2(entry.job.outPath);
       return { filename: entry.job.filename, bytes };
+    } catch {
+      return null;
+    }
+  }
+  async listExports(explicitScene) {
+    const scene = await this.resolveSceneName(explicitScene);
+    const exportsDir = join3(this.sceneDir(scene), "reels", "exports");
+    let entries;
+    try {
+      entries = await readdir2(exportsDir);
+    } catch {
+      return { ok: true, scene, exports: [] };
+    }
+    const items = [];
+    for (const filename of entries) {
+      if (!filename.endsWith(".mp4") && !filename.endsWith(".webm")) continue;
+      if (filename.startsWith(".")) continue;
+      try {
+        const st = await stat2(join3(exportsDir, filename));
+        if (!st.isFile() || st.size <= 0) continue;
+        items.push({
+          scene,
+          filename,
+          bytes: st.size,
+          updatedAt: st.mtime.toISOString(),
+          downloadUrl: `/api/reel/export/download?scene=${encodeURIComponent(scene)}&file=${encodeURIComponent(filename)}`
+        });
+      } catch {
+      }
+    }
+    items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return { ok: true, scene, exports: items };
+  }
+  async readExportFileByName(explicitScene, filename) {
+    const clean = filename.trim();
+    if (!clean || clean.includes("/") || clean.includes("\\") || clean.startsWith(".")) return null;
+    if (!clean.endsWith(".mp4") && !clean.endsWith(".webm")) return null;
+    const scene = await this.resolveSceneName(explicitScene);
+    const fullPath = join3(this.sceneDir(scene), "reels", "exports", clean);
+    try {
+      const bytes = await readFile2(fullPath);
+      return { filename: clean, bytes };
     } catch {
       return null;
     }
@@ -6358,7 +7200,7 @@ function renderJson(_args, value) {
   return [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }];
 }
 var DEFAULT_VISION_PROVIDERS = ["llama-local", "akqui-litellm"];
-var DEFAULT_MAX_VISUAL_PER_TURN = 2;
+var DEFAULT_MAX_VISUAL_PER_TURN = 4;
 function parseDataUrl(dataUrl) {
   const m = /^data:(image\/(?:png|jpeg|webp|gif));base64,(.+)$/i.exec(dataUrl.trim());
   if (!m) return null;
@@ -6376,7 +7218,35 @@ function getOptionalCtxService(ctx, key) {
     return void 0;
   }
 }
-async function resolveNativeVisionGate(ctx, exec, allowedProviders, turnCounts, maxPerTurn) {
+function attachSessionTurnTracker(ctx, sessionTurns) {
+  if (typeof ctx?.on !== "function") return;
+  try {
+    const dispose = ctx.on(
+      "session/event",
+      (arg1, arg2) => {
+        try {
+          const hasTwo = arg2 !== void 0 && arg2 !== null && typeof arg2 === "object";
+          const meta = hasTwo ? arg1 : null;
+          const ev = hasTwo ? arg2 : arg1;
+          if (!ev || ev.type !== "user/message") return;
+          const sid = meta?.id ?? meta?.sessionId ?? ev.sessionId ?? ev.data?.sessionId ?? "default";
+          sessionTurns.set(sid, (sessionTurns.get(sid) ?? 0) + 1);
+          if (sessionTurns.size > 128) {
+            const first = sessionTurns.keys().next().value;
+            if (first) sessionTurns.delete(first);
+          }
+        } catch {
+        }
+      },
+      { global: true }
+    );
+    if (typeof dispose === "function" && typeof ctx?.effect === "function") {
+      ctx.effect(() => dispose);
+    }
+  } catch {
+  }
+}
+async function resolveNativeVisionGate(ctx, exec, allowedProviders, turnCounts, maxPerTurn, sessionTurns) {
   const attachments = getOptionalCtxService(ctx, "attachments");
   if (!attachments || typeof attachments.saveImage !== "function") {
     return { allowed: false, reason: "attachment service not mounted" };
@@ -6405,7 +7275,7 @@ async function resolveNativeVisionGate(ctx, exec, allowedProviders, turnCounts, 
     }
   }
   const sessionId = exec?.agent?.session?.id ?? "default";
-  const turnNum = exec?.agent?.session?.turn ?? exec?.turn ?? 0;
+  const turnNum = exec?.turnIndex ?? exec?.agent?.session?.turn ?? exec?.turn ?? sessionTurns?.get(sessionId) ?? 0;
   const turnKey = `${sessionId}:t${turnNum}`;
   const used = turnCounts.get(turnKey) ?? 0;
   if (used >= maxPerTurn) {
@@ -6525,6 +7395,8 @@ function buildToolDefs(service, ctx, visionProviders, maxVisualPerTurn) {
     }
   };
   const visualTurnCounts = /* @__PURE__ */ new Map();
+  const sessionTurns = /* @__PURE__ */ new Map();
+  attachSessionTurnTracker(ctx, sessionTurns);
   return [
     {
       name: "reel_api",
@@ -6581,7 +7453,7 @@ function buildToolDefs(service, ctx, visionProviders, maxVisualPerTurn) {
     },
     {
       name: "reel_direct",
-      description: 'Choreograph actors and lights on a named reel (default "idle"; e.g. "idle" for ambient loops, "trailer" for directed cuts) without rebuilding CAD. Call reel_api() for exact schemas. Supports: move (additive by/to OR absolute waypoints [[t,x,y,z,rz?],...] + footContact), spin, bob, orbit, pose (keys [[t,deg],...] & wave sine/cosine/triangle), pose_frame (whole-body keyframes + handL/handR presets), hand_lock (2-bone Arm-IK + 3-DOF wrist lock), couple_orbit (coupled partner frame + active/passive handLink), swap, look_at, light_cue, attach. Pass cloneFrom to copy cues from another reel first.',
+      description: 'Choreograph actors and lights on a named reel (default "idle"; e.g. "idle" for ambient loops, "trailer" for directed cuts) without rebuilding CAD. Call reel_api() for exact schemas. Supports: move (additive by/to OR absolute waypoints [[t,x,y,z,rz?],...] + footContact), spin, bob, orbit, scale, action, pose (keys [[t,deg],...] & wave sine/cosine/triangle), pose_frame (whole-body keyframes + handL/handR presets), hand_lock (2-bone Arm-IK + 3-DOF wrist lock), couple_orbit (coupled partner frame + active/passive handLink), swap, hide (unshow/show actors or parts whole-reel, by window t, targets[], or visKeys), look_at, light_cue, attach. Pass cloneFrom to copy cues from another reel first.',
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -6768,7 +7640,12 @@ function buildToolDefs(service, ctx, visionProviders, maxVisualPerTurn) {
               }
             ]
           },
-          size: { type: "integer", description: "Per-tile render resolution in px (256..512, default 448)." },
+          size: { type: "integer", description: "Per-tile render resolution in px (256..512, default 448 for 2x2 or 320 for 3x3/4x2)." },
+          layout: {
+            type: "string",
+            enum: ["2x2", "3x3", "4x2"],
+            description: 'Contact-sheet grid layout: "2x2" (default 4 frames), "4x2" (8-frame motion filmstrip), or "3x3" (9-frame motion filmstrip).'
+          },
           pilot: { type: "boolean", description: "Optional legacy external VLM critique (default false \u2014 native vision attaches the image directly)." },
           focus: { type: "string", description: "Optional focus hint when pilot: true." },
           source: {
@@ -6784,10 +7661,28 @@ function buildToolDefs(service, ctx, visionProviders, maxVisualPerTurn) {
         render: renderPreviewOutput
       },
       execute: (args, exec) => wrap(async () => {
+        const wantPilot = args.pilot === true;
+        const preGate = await resolveNativeVisionGate(
+          ctx,
+          exec,
+          visionProviders,
+          visualTurnCounts,
+          maxVisualPerTurn,
+          sessionTurns
+        );
+        if (!wantPilot && (!preGate.allowed || !preGate.attachments)) {
+          return {
+            ok: true,
+            skipped: true,
+            visualAttached: false,
+            visionBlockedReason: preGate.reason ?? "native vision unavailable"
+          };
+        }
         const report = await service.preview({
           scene: strOpt(args.scene),
           reel: strOpt(args.reel),
           times: numArrayOpt(args.times),
+          layout: args.layout === "2x2" || args.layout === "3x3" || args.layout === "4x2" ? args.layout : void 0,
           camera: cameraOpt(args.camera),
           size: numOpt(args.size),
           pilot: typeof args.pilot === "boolean" ? args.pilot : void 0,
@@ -6799,7 +7694,7 @@ function buildToolDefs(service, ctx, visionProviders, maxVisualPerTurn) {
         if (!report.ok || report.skipped || !imageDataUrl) {
           return { ...clean, visualAttached: false };
         }
-        const gate = await resolveNativeVisionGate(ctx, exec, visionProviders, visualTurnCounts, maxVisualPerTurn);
+        const gate = preGate;
         if (!gate.allowed || !gate.attachments) {
           return {
             ...clean,
@@ -6859,13 +7754,13 @@ function buildToolDefs(service, ctx, visionProviders, maxVisualPerTurn) {
           reel: { type: "string", description: "Optional reel name (defaults to active reel)." },
           preset: {
             type: "string",
-            enum: ["720p", "1080p", "square"],
-            description: 'Resolution preset: "720p" (1280x720, default), "1080p" (1920x1080), or "square" (720x720).'
+            enum: ["360p", "480p", "720p", "1080p", "square"],
+            description: 'Resolution preset: "360p" (640x360), "480p" (854x480, fast CPU dailies), "720p" (1280x720, default), "1080p" (1920x1080), or "square" (720x720).'
           },
           quality: {
             type: "string",
             enum: ["draft", "standard", "cinema"],
-            description: 'Render speed/quality: "draft" (8 EEVEE samples, 15fps default, fastest), "standard" (16 samples, raytracing off, default), or "cinema" (48 samples, full EEVEE).'
+            description: 'Render speed/quality: "draft" (8 EEVEE samples, 12fps default, fastest), "standard" (16 samples, raytracing off, default), or "cinema" (48 samples, full EEVEE).'
           },
           fps: { type: "integer", description: "Frames per second (6..60; defaults to reel.stepFps or 24; 15 for draft)." },
           camera: {
@@ -6873,7 +7768,12 @@ function buildToolDefs(service, ctx, visionProviders, maxVisualPerTurn) {
             enum: ["director", "auto"],
             description: 'Camera mode: "director" (default when shots exist) or "auto".'
           },
-          crf: { type: "integer", description: "H.264 CRF quality (14..32, lower=sharper, default 18)." }
+          crf: { type: "integer", description: "H.264 CRF quality (14..32, lower=sharper, default 18)." },
+          renderDevice: {
+            type: "string",
+            enum: ["cpu", "gpu", "auto"],
+            description: 'Blender render device: "cpu" (default, GPU-safe when local LLMs use VRAM), "gpu" (hardware GPU, 20-50x faster for 720p/1080p/cinema when VRAM is free, e.g. with remote models), or "auto" (inherit host env).'
+          }
         }
       },
       output: {
@@ -6888,8 +7788,9 @@ function buildToolDefs(service, ctx, visionProviders, maxVisualPerTurn) {
         if (action === "cancel") {
           return service.cancelExport(strOpt(args.jobId));
         }
-        const preset = args.preset === "1080p" || args.preset === "square" ? args.preset : "720p";
+        const preset = args.preset === "360p" || args.preset === "480p" || args.preset === "1080p" || args.preset === "square" ? args.preset : "720p";
         const quality = args.quality === "draft" || args.quality === "cinema" ? args.quality : "standard";
+        const renderDevice = args.renderDevice === "cpu" || args.renderDevice === "gpu" || args.renderDevice === "auto" ? args.renderDevice : void 0;
         return service.startExport({
           scene: strOpt(args.scene),
           reel: strOpt(args.reel),
@@ -6897,14 +7798,15 @@ function buildToolDefs(service, ctx, visionProviders, maxVisualPerTurn) {
           quality,
           fps: numOpt(args.fps),
           camera: cameraOpt(args.camera),
-          crf: numOpt(args.crf)
+          crf: numOpt(args.crf),
+          renderDevice
         });
       })
     }
   ];
 }
 function apply(ctx, rawConfig) {
-  const storeDir = resolve2(
+  const storeDir = resolve3(
     typeof rawConfig?.storeDir === "string" && rawConfig.storeDir.trim() ? rawConfig.storeDir.trim() : process.env.SPRUE_STORE_DIR?.trim() || join4(process.cwd(), ".dsh", "sprue")
   );
   const svcCfg = {
@@ -6913,6 +7815,10 @@ function apply(ctx, rawConfig) {
     ...typeof rawConfig?.ffmpegBin === "string" && rawConfig.ffmpegBin.trim() ? { ffmpegBin: rawConfig.ffmpegBin.trim() } : {},
     ...rawConfig?.videoEncoder && typeof rawConfig.videoEncoder === "object" ? { videoEncoder: rawConfig.videoEncoder } : {},
     ...typeof rawConfig?.renderScriptPath === "string" && rawConfig.renderScriptPath.trim() ? { renderScriptPath: rawConfig.renderScriptPath.trim() } : {},
+    renderDevice: (() => {
+      const raw = rawConfig?.renderDevice ?? process.env.REEL_RENDER_DEVICE ?? process.env.SPRUE_RENDER_DEVICE;
+      return raw === "gpu" || raw === "auto" ? raw : "cpu";
+    })(),
     ...rawConfig?.pilot && typeof rawConfig.pilot === "object" ? { pilot: rawConfig.pilot } : {},
     ...typeof rawConfig?.renderFramesFn === "function" ? { renderFramesFn: rawConfig.renderFramesFn } : {},
     ...typeof rawConfig?.fetchImpl === "function" ? { fetchImpl: rawConfig.fetchImpl } : {}
@@ -6932,6 +7838,17 @@ function apply(ctx, rawConfig) {
       service.attachSpruePeer(sprueSvc);
       if (typeof innerCtx.effect === "function") {
         innerCtx.effect(() => () => service.attachSpruePeer(null));
+      }
+    }
+  );
+  withOptionalService(
+    ctx,
+    "kitbox",
+    (v) => Boolean(v && typeof v === "object"),
+    (innerCtx, kitboxSvc) => {
+      service.attachKitboxPeer(kitboxSvc);
+      if (typeof innerCtx.effect === "function") {
+        innerCtx.effect(() => () => service.attachKitboxPeer(null));
       }
     }
   );
@@ -6956,7 +7873,7 @@ function apply(ctx, rawConfig) {
       }
     }
   );
-  const pkgRoot = resolve2(dirname2(fileURLToPath2(import.meta.url)), "..");
+  const pkgRoot = resolve3(dirname2(fileURLToPath2(import.meta.url)), "..");
   const playerJsPath = join4(pkgRoot, "lib", "player.js");
   withOptionalService(
     ctx,
@@ -7247,8 +8164,9 @@ function apply(ctx, rawConfig) {
           handler: async (req, res) => {
             try {
               const body = await readJsonBody(req);
-              const preset = body.preset === "1080p" || body.preset === "square" ? body.preset : "720p";
+              const preset = body.preset === "360p" || body.preset === "480p" || body.preset === "1080p" || body.preset === "square" ? body.preset : "720p";
               const quality = body.quality === "draft" || body.quality === "cinema" ? body.quality : "standard";
+              const renderDevice = body.renderDevice === "cpu" || body.renderDevice === "gpu" || body.renderDevice === "auto" ? body.renderDevice : void 0;
               const out = await service.startExport({
                 scene: strOpt(body.scene),
                 reel: strOpt(body.reel),
@@ -7258,7 +8176,8 @@ function apply(ctx, rawConfig) {
                 height: numOpt(body.height),
                 fps: numOpt(body.fps),
                 camera: cameraOpt(body.camera),
-                crf: numOpt(body.crf)
+                crf: numOpt(body.crf),
+                renderDevice
               });
               sendJson(res, out.ok ? 202 : 400, out);
             } catch (err) {
@@ -7291,19 +8210,60 @@ function apply(ctx, rawConfig) {
           }
         },
         {
+          path: "/api/reel/exports",
+          handler: async (req, res) => {
+            try {
+              const q = queryParams(req);
+              const out = await service.listExports(q.get("scene") ?? void 0);
+              sendJson(res, 200, out);
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) });
+            }
+          }
+        },
+        {
           path: "/api/reel/export/download",
           handler: async (req, res) => {
             try {
               const q = queryParams(req);
               const id = q.get("id")?.trim();
-              if (!id) return sendJson(res, 400, { ok: false, error: "missing export job id" });
-              const file = await service.readExportFile(id);
+              const filenameParam = q.get("file")?.trim();
+              let file = null;
+              if (id) {
+                file = await service.readExportFile(id);
+              } else if (filenameParam) {
+                file = await service.readExportFileByName(q.get("scene") ?? void 0, filenameParam);
+              } else {
+                return sendJson(res, 400, { ok: false, error: "missing export job id or file parameter" });
+              }
               if (!file) return sendJson(res, 404, { ok: false, error: "export MP4 not found or not finished yet" });
-              res.statusCode = 200;
+              const total = file.bytes.byteLength;
+              const inline = q.get("inline") === "1";
+              const disp = inline ? "inline" : `attachment; filename="${file.filename.replace(/"/g, "")}"`;
               res.setHeader("cache-control", "no-store");
-              res.setHeader("content-type", "video/mp4");
-              res.setHeader("content-disposition", `attachment; filename="${file.filename.replace(/"/g, "")}"`);
-              res.setHeader("content-length", file.bytes.byteLength);
+              res.setHeader("content-type", file.filename.endsWith(".webm") ? "video/webm" : "video/mp4");
+              res.setHeader("accept-ranges", "bytes");
+              res.setHeader("content-disposition", disp);
+              const rangeHdr = typeof req.headers?.range === "string" ? req.headers.range : "";
+              const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHdr.trim());
+              if (m) {
+                const start = m[1] ? Number(m[1]) : Math.max(0, total - Number(m[2] || 0));
+                const end = m[2] && m[1] ? Math.min(total - 1, Number(m[2])) : total - 1;
+                if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || end < start) {
+                  res.statusCode = 416;
+                  res.setHeader("content-range", `bytes */${total}`);
+                  res.end();
+                  return;
+                }
+                const slice = file.bytes.subarray(start, end + 1);
+                res.statusCode = 206;
+                res.setHeader("content-range", `bytes ${start}-${end}/${total}`);
+                res.setHeader("content-length", slice.byteLength);
+                res.end(slice);
+                return;
+              }
+              res.statusCode = 200;
+              res.setHeader("content-length", total);
               res.end(file.bytes);
             } catch (err) {
               sendJson(res, 500, { ok: false, error: msg(err) });
@@ -7368,8 +8328,10 @@ function apply(ctx, rawConfig) {
   );
 }
 export {
+  BLENDER_CPU_SAFE_ENV,
   ReelService,
   apply,
+  buildBlenderSpawnEnv,
   createFfmpegEncoder,
   encodeFrameSequence,
   inject,

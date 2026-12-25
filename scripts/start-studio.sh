@@ -119,13 +119,16 @@ compute_fingerprint() {
     const root = process.env.MONOREPO_ROOT;
     const bricks = (process.env.STUDIO_RUNTIME_BRICKS || "").split(/\s+/).filter(Boolean).sort();
     const extPaths = (process.env.STUDIO_EXTERNAL_PATHS || "").split(/\s+/).filter(Boolean).sort();
+    const SKIP_DIRS = new Set(["venv", ".venv", "__pycache__"]);
     const h = crypto.createHash("sha256");
     const walk = (dir) => {
       if (!fs.existsSync(dir)) return;
       for (const ent of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
         const full = path.join(dir, ent.name);
-        if (ent.isDirectory()) walk(full);
-        else if (ent.isFile() && !ent.name.endsWith(".map")) {
+        if (ent.isDirectory()) {
+          if (SKIP_DIRS.has(ent.name)) continue;
+          walk(full);
+        } else if (ent.isFile() && !ent.name.endsWith(".map") && !ent.name.endsWith(".pyc")) {
           h.update(full);
           h.update(fs.readFileSync(full));
         }
@@ -138,6 +141,7 @@ compute_fingerprint() {
         if (fs.existsSync(fp)) { h.update(fp); h.update(fs.readFileSync(fp)); }
       }
       walk(path.join(pdir, "lib"));
+      walk(path.join(pdir, "sidecar"));
     }
     for (const ep of extPaths) {
       if (fs.existsSync(ep)) {
@@ -146,6 +150,7 @@ compute_fingerprint() {
           if (fs.existsSync(fp)) { h.update(fp); h.update(fs.readFileSync(fp)); }
         }
         walk(path.join(ep, "lib"));
+        walk(path.join(ep, "sidecar"));
       } else {
         h.update("ext:" + ep);
       }
@@ -164,29 +169,64 @@ all_bricks_installed() {
 
 sync_tarball_packages() {
   target_sha="$1"
-  rm -f "${TARBALL_DIR:?}"/*.tgz
-  set --
+  stage_dir="$(mktemp -d "${TARBALL_DIR}/.pack-stage-XXXXXX")"
+  trap 'rm -rf "${stage_dir:-}"' EXIT HUP INT TERM
+
+  # Pack all tarballs into a staging directory first so a failed pack never
+  # destroys existing working tarballs or node_modules.
+  staged_items=""
   for pkg in $STUDIO_RUNTIME_BRICKS; do
     pkg_dir="$MONOREPO_ROOT/packages/$pkg"
     if [ ! -f "$pkg_dir/lib/index.js" ]; then
       echo "[wunderkammer] ERROR: missing built $pkg_dir/lib/index.js" >&2
+      rm -rf "$stage_dir"
       exit 1
     fi
-    echo "[wunderkammer] packing packages/$pkg -> $TARBALL_DIR"
-    tgz_path=$(cd "$pkg_dir" && pnpm pack --pack-destination "$TARBALL_DIR" | tail -n 1)
-    rm -rf "${STUDIO_HOME:?}/profiles/web/node_modules/${pkg:?}"
-    set -- "$@" "$tgz_path"
+    echo "[wunderkammer] packing packages/$pkg -> $stage_dir"
+    tgz_path=$(cd "$pkg_dir" && pnpm pack --pack-destination "$stage_dir" | tail -n 1)
+    tgz_base="$(basename "$tgz_path")"
+    staged_items="${staged_items}${TARBALL_DIR}/${tgz_base}
+"
   done
 
   for ep in $STUDIO_EXTERNAL_PATHS; do
     if [ -d "$ep" ] && [ -f "$ep/package.json" ]; then
-      echo "[wunderkammer] packing external $ep -> $TARBALL_DIR"
-      tgz_path=$(cd "$ep" && pnpm pack --pack-destination "$TARBALL_DIR" | tail -n 1)
-      set -- "$@" "$tgz_path"
+      echo "[wunderkammer] packing external $ep -> $stage_dir"
+      tgz_path=$(cd "$ep" && pnpm pack --pack-destination "$stage_dir" | tail -n 1)
+      tgz_base="$(basename "$tgz_path")"
+      staged_items="${staged_items}${TARBALL_DIR}/${tgz_base}
+"
     else
-      set -- "$@" "$ep"
+      staged_items="${staged_items}${ep}
+"
     fi
   done
+
+  # All packs succeeded: now atomically swap staged tarballs into TARBALL_DIR
+  # and clear stale node_modules entries before reinstalling.
+  rm -f "${TARBALL_DIR:?}"/*.tgz
+  for f in "$stage_dir"/*.tgz; do
+    if [ -f "$f" ]; then
+      mv "$f" "${TARBALL_DIR:?}/"
+    fi
+  done
+  rmdir "$stage_dir"
+  trap - EXIT HUP INT TERM
+
+  for pkg in $STUDIO_RUNTIME_BRICKS; do
+    rm -rf "${STUDIO_HOME:?}/profiles/web/node_modules/${pkg:?}"
+  done
+
+  set --
+  OLD_IFS="$IFS"
+  IFS='
+'
+  for item in $staged_items; do
+    if [ -n "$item" ]; then
+      set -- "$@" "$item"
+    fi
+  done
+  IFS="$OLD_IFS"
 
   echo "[wunderkammer] installing $# fresh Studio bundles into $STUDIO_HOME/profiles/web (zero symlinks)..."
   env -u DSH_WEB_URL -u DSH_SHELL -u DSH_SESSION_ID -u DSH_PROFILE -u DSH_PROFILE_DIR \

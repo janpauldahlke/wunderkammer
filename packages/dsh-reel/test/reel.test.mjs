@@ -27,7 +27,7 @@ import {
   resolveCueWindow,
   resolveShotWindow,
 } from '../lib/core.mjs'
-import { apply, ReelService } from '../lib/index.js'
+import { apply, buildBlenderSpawnEnv, ReelService } from '../lib/index.js'
 
 /** Build a valid minimal glTF 2.0 binary (.glb) from a glTF JSON object. */
 function makeGlb(gltfJson) {
@@ -2129,11 +2129,20 @@ test('Director Cut MP4 export: buildReelExportPlan, reel_export tool lifecycle, 
   assert.equal(built.plan.skipContactSheet, true)
   assert.equal(built.plan.background?.preset, 'golden_hour')
 
-  // Draft quality defaults to 8 samples & 15 fps when stepFps is not set
+  // Draft quality defaults to 8 samples & 12 fps when stepFps is not set
   const builtDraft = buildReelExportPlan('demo', { ...spec, stepFps: null }, h, { preset: '720p', quality: 'draft' })
   assert.equal(builtDraft.quality, 'draft')
   assert.equal(builtDraft.plan.samples, 8)
-  assert.equal(builtDraft.fps, 15)
+  assert.equal(builtDraft.fps, 12)
+
+  // Fast 480p & 360p presets + 3x3 motion filmstrip layout
+  const built480 = buildReelExportPlan('demo', { ...spec, stepFps: null }, h, { preset: '480p', quality: 'draft' })
+  assert.equal(built480.width, 854)
+  assert.equal(built480.height, 480)
+  const filmstrip = buildReelRenderPlan('demo', spec, h, { layout: '3x3' })
+  assert.equal(filmstrip.layout, '3x3')
+  assert.equal(filmstrip.frames.length, 9)
+  assert.equal(filmstrip.size, 320)
 
   // Rich 360° skydome fields (milkyWay, starDensity, clouds, horizonSilhouette) normalize cleanly
   const richNight = normalizeBackgroundSpec({
@@ -2160,7 +2169,9 @@ test('Director Cut MP4 export: buildReelExportPlan, reel_export tool lifecycle, 
 
     let encodedArgs = null
     let renderedTmpDir = null
+    const seenRenderDevices = []
     const tools = new Map()
+    const routes = new Map()
     const fakeCtx = {
       provide: () => {},
       effect: (fn) => fn(),
@@ -2170,18 +2181,30 @@ test('Director Cut MP4 export: buildReelExportPlan, reel_export tool lifecycle, 
           return () => {}
         },
       },
+      webServer: {
+        register: (r) => {
+          routes.set(r.path, r.handler)
+          return () => {}
+        },
+      },
     }
 
     apply(fakeCtx, {
       storeDir: tmpDir,
-      renderFramesFn: async ({ plan, outDir, onProgress }) => {
+      renderFramesFn: async ({ plan, outDir, renderDevice, onProgress }) => {
+        seenRenderDevices.push(renderDevice)
         renderedTmpDir = outDir
         await mkdir(outDir, { recursive: true })
         for (let i = 0; i < plan.frames.length; i++) {
           await writeFile(join(outDir, `frame-${String(i).padStart(5, '0')}.png`), Buffer.from([0x89, 0x50, 0x4e, 0x47]))
-          onProgress?.(i + 1, plan.frames.length)
+          onProgress?.(i + 1, plan.frames.length, renderDevice === 'gpu' ? 'NVIDIA GeForce RTX 4080 SUPER' : 'llvmpipe')
         }
-        return { ok: true, frames: [], contactSheet: null }
+        return {
+          ok: true,
+          frames: [],
+          contactSheet: null,
+          renderer: renderDevice === 'gpu' ? 'NVIDIA GeForce RTX 4080 SUPER' : 'llvmpipe',
+        }
       },
       videoEncoder: {
         probe: async () => ({ available: true, bin: 'ffmpeg', version: 'ffmpeg mock 7.0' }),
@@ -2206,11 +2229,50 @@ test('Director Cut MP4 export: buildReelExportPlan, reel_export tool lifecycle, 
     const exportTool = tools.get('reel_export')
     assert.ok(exportTool)
     assert.equal(exportTool.parameters.additionalProperties, false)
+    assert.deepEqual(exportTool.parameters.properties.renderDevice.enum, ['cpu', 'gpu', 'auto'])
 
-    const startRes = await exportTool.execute({ action: 'start', reel: 'trailer', preset: '720p', fps: 12 })
+    // Verify buildBlenderSpawnEnv isolation vs GPU offload
+    const cpuEnv = buildBlenderSpawnEnv('cpu', { PATH: '/usr/bin' }, true)
+    assert.equal(cpuEnv.LIBGL_ALWAYS_SOFTWARE, '1')
+    assert.equal(cpuEnv.GALLIUM_DRIVER, 'llvmpipe')
+    assert.equal(cpuEnv.CUDA_VISIBLE_DEVICES, '')
+
+    const gpuEnvNv = buildBlenderSpawnEnv(
+      'gpu',
+      {
+        PATH: '/usr/bin',
+        LIBGL_ALWAYS_SOFTWARE: '1',
+        GALLIUM_DRIVER: 'llvmpipe',
+        CUDA_VISIBLE_DEVICES: '',
+        __GLX_VENDOR_LIBRARY_NAME: 'mesa',
+      },
+      true,
+    )
+    assert.equal(gpuEnvNv.LIBGL_ALWAYS_SOFTWARE, undefined)
+    assert.equal(gpuEnvNv.GALLIUM_DRIVER, undefined)
+    assert.equal(gpuEnvNv.CUDA_VISIBLE_DEVICES, undefined)
+    assert.equal(gpuEnvNv.__NV_PRIME_RENDER_OFFLOAD, '1')
+    assert.equal(gpuEnvNv.__GLX_VENDOR_LIBRARY_NAME, 'nvidia')
+
+    const gpuEnvNoNv = buildBlenderSpawnEnv('gpu', { LIBGL_ALWAYS_SOFTWARE: '1', __GLX_VENDOR_LIBRARY_NAME: 'mesa' }, false)
+    assert.equal(gpuEnvNoNv.LIBGL_ALWAYS_SOFTWARE, undefined)
+    assert.equal(gpuEnvNoNv.__GLX_VENDOR_LIBRARY_NAME, undefined)
+    assert.equal(gpuEnvNoNv.__NV_PRIME_RENDER_OFFLOAD, undefined)
+
+    const startRes = await exportTool.execute({
+      action: 'start',
+      reel: 'trailer',
+      preset: '1080p',
+      quality: 'cinema',
+      renderDevice: 'gpu',
+      fps: 12,
+    })
     assert.equal(startRes.ok, true)
     assert.ok(startRes.job.id.startsWith('exp-'))
     assert.equal(startRes.job.totalFrames, 12)
+    assert.equal(startRes.job.renderDevice, 'gpu')
+    assert.equal(startRes.job.preset, '1080p')
+    assert.equal(startRes.job.quality, 'cinema')
 
     // Poll until background export completes
     let statusRes = null
@@ -2223,10 +2285,45 @@ test('Director Cut MP4 export: buildReelExportPlan, reel_export tool lifecycle, 
     assert.equal(statusRes.ok, true)
     assert.equal(statusRes.job.status, 'done')
     assert.equal(statusRes.job.progressPct, 100)
+    assert.equal(statusRes.job.renderDevice, 'gpu')
+    assert.equal(statusRes.job.renderer, 'NVIDIA GeForce RTX 4080 SUPER')
+    assert.equal(seenRenderDevices[0], 'gpu')
     assert.ok(statusRes.job.bytes > 0)
     assert.ok(statusRes.job.downloadUrl.includes(startRes.job.id))
     assert.equal(encodedArgs.fps, 12)
     assert.equal(encodedArgs.framePattern, 'frame-%05d.png')
+
+    // Verify /api/reel/export HTTP route accepts 480p preset + renderDevice: 'gpu'
+    const exportHandler = routes.get('/api/reel/export')
+    assert.ok(exportHandler)
+    const req = new EventEmitter()
+    let httpStatus = 0
+    let httpBody = ''
+    const res = {
+      setHeader: () => {},
+      end: (b) => {
+        httpBody = String(b)
+      },
+      set statusCode(v) {
+        httpStatus = v
+      },
+    }
+    const donePromise = exportHandler(req, res)
+    req.emit('data', Buffer.from(JSON.stringify({ reel: 'trailer', preset: '480p', quality: 'draft', renderDevice: 'gpu' })))
+    req.emit('end')
+    await donePromise
+    assert.equal(httpStatus, 202)
+    const httpJson = JSON.parse(httpBody)
+    assert.equal(httpJson.ok, true)
+    assert.equal(httpJson.job.preset, '480p')
+    assert.equal(httpJson.job.quality, 'draft')
+    assert.equal(httpJson.job.renderDevice, 'gpu')
+    // Wait for second background job to finish before cleaning tmpDir
+    for (let i = 0; i < 40; i++) {
+      const st2 = await exportTool.execute({ action: 'status', jobId: httpJson.job.id })
+      if (st2.job?.status === 'done' || st2.job?.status === 'error') break
+      await new Promise((r) => setTimeout(r, 15))
+    }
 
     // Verify temp PNG frame directory was cleanly swept after encode
     const { existsSync } = await import('node:fs')
@@ -2234,4 +2331,469 @@ test('Director Cut MP4 export: buildReelExportPlan, reel_export tool lifecycle, 
   } finally {
     await rm(tmpDir, { recursive: true, force: true })
   }
+})
+
+test('Wave 8 Pillar 2 & 3: verb action (sealed wk.action.v1 + hash/rig lint), verb scale, DoF optics, lensMm ramp, attachTo & flythrough spline', () => {
+  const glb = makeDioramaGlb()
+  const h = parseGlbHierarchy(glb)
+  const cast = buildCastSheet('wave8_demo', h)
+  assert.ok(cast.rigFingerprint && cast.rigFingerprint.length === 64)
+
+  const clip = {
+    schema: 'wk.action.v1',
+    slug: 'crane_salute',
+    rigFamily: 'mech_crane',
+    rigFingerprint: cast.rigFingerprint,
+    clipSha256: 'a'.repeat(64),
+    durationS: 2,
+    channels: {
+      crane_arm: [
+        [0, 0],
+        [1, 60],
+        [2, 20],
+      ],
+    },
+  }
+
+  const spec = {
+    name: 'wave8',
+    durationS: 4,
+    cues: [
+      {
+        id: 'act1',
+        verb: 'action',
+        target: 'crane_arm',
+        clip: 'crane_salute',
+        clipSha256: 'a'.repeat(64),
+        t: [0, 2],
+      },
+      {
+        id: 'sc1',
+        verb: 'scale',
+        target: 'orrery',
+        scale: [1, 2],
+        t: [0, 4],
+        ease: 'linear',
+      },
+    ],
+    shots: [
+      {
+        id: 'vertigo_dof',
+        t: [0, 2],
+        move: 'static',
+        subject: 'orrery',
+        lensMm: [24, 84],
+        ease: 'linear',
+        dof: { fStop: 1.8, focus: 'subject', observerScale: 0.2 },
+      },
+      {
+        id: 'fly_catmull',
+        t: [2, 4],
+        move: 'flythrough',
+        subject: 'orrery',
+        attachTo: 'orrery',
+        waypoints: [
+          [1000, 0, 500],
+          [0, 1000, 600],
+          [-1000, 0, 700],
+        ],
+      },
+    ],
+  }
+
+  // 1. Sealed action replay (strict scoped F3 clamps crane_arm to its [-45,45] joint range) + uniform scale FK
+  const f1 = evaluateReelAt(spec, h, 1, { actionClips: { crane_salute: clip } })
+  assert.equal(f1.actors.get('crane_arm').rotationDeg[2], 45)
+  assert.ok(Math.abs(f1.actors.get('orrery').scale - 1.25) < 1e-4)
+
+  // 2. lensMm ramp + deterministic thin-lens DoF
+  const camStart = evaluateCameraAt(spec, h, f1, 0)
+  const camMid = evaluateCameraAt(spec, h, f1, 1)
+  assert.equal(camStart.lensMm, 24)
+  assert.equal(camMid.lensMm, 54)
+  assert.ok(camMid.dof && camMid.dof.fStop === 1.8 && camMid.dof.observerScale === 0.2)
+  assert.ok(camMid.dof.dofNearMm < camMid.dof.focusDistanceMm)
+
+  // 3. flythrough Catmull-Rom spline + attachTo
+  const f3 = evaluateReelAt(spec, h, 3, { actionClips: { crane_salute: clip } })
+  const camFly = evaluateCameraAt(spec, h, f3, 3)
+  assert.equal(camFly.shotId, 'fly_catmull')
+  assert.ok(Number.isFinite(camFly.eyeMm[0]))
+
+  // 4. Linter passes with matching clipSha256 + rigFingerprint & emits optics[]
+  const okReport = lintReel('wave8_demo', spec, h, 5, {
+    actionClips: { crane_salute: clip },
+    rigFingerprint: cast.rigFingerprint,
+  })
+  assert.equal(okReport.ok, true)
+  assert.ok(Array.isArray(okReport.optics) && okReport.optics.length === 1)
+  assert.equal(okReport.optics[0].shotId, 'vertigo_dof')
+
+  // 5. Linter flags action_seal error on sha mismatch and action_rig warning on rig mismatch
+  const badReport = lintReel(
+    'wave8_demo',
+    { ...spec, cues: [{ ...spec.cues[0], clipSha256: 'b'.repeat(64) }] },
+    h,
+    5,
+    {
+      actionClips: { crane_salute: { ...clip, rigFingerprint: 'f'.repeat(64) } },
+      rigFingerprint: cast.rigFingerprint,
+    },
+  )
+  assert.equal(badReport.ok, false)
+  assert.ok(badReport.findings.some((f) => f.kind === 'action_seal'))
+  assert.ok(badReport.findings.some((f) => f.kind === 'action_rig'))
+  // Verify linter never emits hallucinated tool names
+  const allMsgs = badReport.findings.map((f) => f.message).join(' ')
+  assert.ok(!allMsgs.includes('kitbox_action_import'))
+  assert.ok(!allMsgs.includes('kitbox_action_list'))
+})
+
+test('Wave 8 Stabilization: S2 reserved names, S3 strict cloneFrom/scene/expectedRev, E1/E2/E3/E4 exports & listExports', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-reel-stab-'))
+  try {
+    const store = new ReelStore()
+    // S2: reserved reel names rejected case-insensitively
+    await assert.rejects(() => store.patchDirect(dir, { reel: 'active', cues: [] }), /reserved reel name/i)
+    await assert.rejects(() => store.patchDirect(dir, { reel: 'Background', cues: [] }), /reserved reel name/i)
+
+    // S3: missing cloneFrom never wipes an existing reel
+    await store.patchDirect(dir, {
+      reel: 'hero',
+      durationS: 6,
+      cues: [{ id: 'c1', verb: 'spin', target: 'orrery', t: [0, 6], degPerSec: 30 }],
+    })
+    await assert.rejects(() => store.patchDirect(dir, { reel: 'hero', cloneFrom: 'misspelt' }), /does not exist/i)
+    const intact = await store.readExisting(dir, 'hero')
+    assert.equal(intact.cues.length, 1)
+
+    // S3: expectedRev conflict check on saveAndActivate
+    const rev1 = intact.rev
+    assert.equal(rev1, 1)
+    await assert.rejects(
+      () => store.saveAndActivate(dir, { ...intact, durationS: 9 }, { expectedRev: 99 }),
+      /revision conflict/i,
+    )
+    const saved2 = await store.saveAndActivate(dir, { ...intact, durationS: 9 }, { expectedRev: rev1 })
+    assert.equal(saved2.rev, 2)
+
+    // Setup scene with GLB for service tests
+    const sceneDir = join(dir, 'demo_scene')
+    await mkdir(join(sceneDir, 'build'), { recursive: true })
+    await writeFile(join(sceneDir, 'build', 'asset.glb'), makeDioramaGlb())
+
+    let renderCalls = 0
+    const mockEncoder = {
+      probe: async () => ({ available: true, bin: 'ffmpeg', version: '6.1' }),
+      encodeFrames: async ({ outPath }) => {
+        await writeFile(outPath, Buffer.from('FAKE_MP4_BYTES'))
+        return { ok: true, bytes: 14 }
+      },
+    }
+    const svc = new ReelService({
+      storeDir: dir,
+      videoEncoder: mockEncoder,
+      renderFramesFn: async () => {
+        renderCalls++
+        await new Promise((r) => setTimeout(r, 40))
+        // E4: compact receipt with frameCount and empty frames[]
+        return { ok: true, frames: [], frameCount: 48, renderer: 'mock-gpu' }
+      },
+    })
+
+    // S3: invalid explicit scene throws instead of falling back to 'current'
+    await assert.rejects(() => svc.resolveSceneName('Bad Scene!'), /invalid scene name/i)
+
+    // E1: concurrent Promise.all([startExport, startExport]) launches only ONE job
+    const [r1, r2] = await Promise.all([
+      svc.startExport({ scene: 'demo_scene', preset: '480p', fps: 12 }),
+      svc.startExport({ scene: 'demo_scene', preset: '480p', fps: 12 }),
+    ])
+    assert.equal([r1.ok, r2.ok].filter(Boolean).length, 1)
+    await new Promise((r) => setTimeout(r, 120))
+    assert.equal(renderCalls, 1)
+
+    // E4 + Saved Exports API: listExports finds the atomically renamed MP4 on disk
+    const listed = await svc.listExports('demo_scene')
+    assert.equal(listed.exports.length, 1)
+    assert.ok(listed.exports[0].filename.endsWith('.mp4'))
+    const dl = await svc.readExportFileByName('demo_scene', listed.exports[0].filename)
+    assert.ok(dl && dl.bytes.byteLength === 14)
+
+    // E2: >3600 frames throws upfront instead of silent 180s -> 120s truncation
+    const h = parseGlbHierarchy(makeDioramaGlb())
+    const longSpec = { version: 1, name: 'long', durationS: 180, loop: false, cues: [], shots: [], updatedAt: '' }
+    assert.throws(() => buildReelExportPlan('demo_scene', longSpec, h, { fps: 30 }), /3600/)
+
+    // E3: preview plan & export plan share exact camera eye/target at t=0
+    const shortSpec = { version: 1, name: 'short', durationS: 4, loop: true, cues: [], shots: [], updatedAt: '' }
+    const prevPlan = buildReelRenderPlan('demo_scene', shortSpec, h, { times: [0] })
+    const expPlan = buildReelExportPlan('demo_scene', shortSpec, h, { fps: 1 })
+    assert.deepEqual(prevPlan.frames[0].camera.eyeMm, expPlan.plan.frames[0].camera.eyeMm)
+    assert.deepEqual(prevPlan.frames[0].camera.targetMm, expPlan.plan.frames[0].camera.targetMm)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('Wave 8 Stabilization: F1-F3, M1 rigid attachTo, Wave 7 camera rescue (eye/target/autoYaw/shotTelemetry) & per-turn vision cap', async () => {
+  const h = parseGlbHierarchy(makeDioramaGlb())
+
+  // F2: look_at updates BOTH rotationDeg AND worldMatrix (no stale identity matrix)
+  const lookSpec = {
+    version: 1,
+    name: 'look',
+    durationS: 2,
+    loop: false,
+    cues: [
+      { id: 'la', verb: 'look_at', target: 'orrery', t: [0, 2], aimAt: [0, 1000, 0] },
+    ],
+    shots: [],
+    updatedAt: '',
+  }
+  const fLook = evaluateReelAt(lookSpec, h, 1)
+  const orreryPose = fLook.actors.get('orrery')
+  assert.ok(Math.abs(orreryPose.rotationDeg[2]) > 1 || Math.abs(orreryPose.rotationDeg[0]) > 1)
+  const m = orreryPose.worldMatrix
+  const offDiag = Math.abs(m[1]) + Math.abs(m[4]) + Math.abs(m[2]) + Math.abs(m[8])
+  assert.ok(offDiag > 0.01, 'worldMatrix must reflect look_at rotation, not identity')
+
+  // F3: absent joint channel in action cue does NOT rotate the root actor; linter flags action_rig error
+  const badClip = {
+    schema: 'wk.action.v1',
+    name: 'bad_elbow',
+    durationS: 2,
+    fps: 10,
+    channels: { nonexistent_elbow: [[0, 0], [2, 35]] },
+    clipSha256: 'a'.repeat(64),
+  }
+  const f3Spec = {
+    version: 1,
+    name: 'f3',
+    durationS: 2,
+    loop: false,
+    cues: [{ id: 'a1', verb: 'action', target: 'orrery', t: [0, 2], clip: 'bad_elbow', clipSha256: 'a'.repeat(64) }],
+    shots: [],
+    updatedAt: '',
+  }
+  const f3Frame = evaluateReelAt(f3Spec, h, 2, { actionClips: { bad_elbow: badClip } })
+  assert.deepEqual(f3Frame.actors.get('orrery').rotationDeg, [0, 0, 0])
+  const f3Lint = lintReel('demo', f3Spec, h, 4, { actionClips: { bad_elbow: badClip } })
+  assert.equal(f3Lint.ok, false)
+  assert.ok(f3Lint.findings.some((f) => f.kind === 'action_rig' && f.severity === 'error'))
+
+  // M1: rigid attachTo camera keeps constant eye-to-mount distance through translation + scale
+  const m1Spec = {
+    version: 1,
+    name: 'm1',
+    durationS: 4,
+    loop: false,
+    cues: [
+      { id: 'mv', verb: 'move', target: 'orrery', t: [0, 4], deltaMm: [400, 0, 0] },
+      { id: 'sc', verb: 'scale', target: 'orrery', t: [0, 4], from: 1, to: 2 },
+    ],
+    shots: [
+      { id: 's1', t: [0, 4], move: 'static', subject: 'orrery', attachTo: 'orrery', distanceMm: 500, clearance: false },
+    ],
+    updatedAt: '',
+  }
+  const fm0 = evaluateReelAt(m1Spec, h, 0)
+  const fm2 = evaluateReelAt(m1Spec, h, 2)
+  const cm0 = evaluateCameraAt(m1Spec, h, fm0, 0)
+  const cm2 = evaluateCameraAt(m1Spec, h, fm2, 2)
+  const d0 = Math.hypot(
+    cm0.eyeMm[0] - fm0.actors.get('orrery').worldCenterMm[0],
+    cm0.eyeMm[1] - fm0.actors.get('orrery').worldCenterMm[1],
+    cm0.eyeMm[2] - fm0.actors.get('orrery').worldCenterMm[2],
+  )
+  const d2 = Math.hypot(
+    cm2.eyeMm[0] - fm2.actors.get('orrery').worldCenterMm[0],
+    cm2.eyeMm[1] - fm2.actors.get('orrery').worldCenterMm[1],
+    cm2.eyeMm[2] - fm2.actors.get('orrery').worldCenterMm[2],
+  )
+  assert.ok(Math.abs(d0 - d2) < 1e-2, `rigid mount distance drifted: ${d0} vs ${d2}`)
+
+  // Wave 7 Camera Rescue: explicit eye/target tripod shot + autoYaw + wrong_facing + shotTelemetry
+  const camSpec = {
+    version: 1,
+    name: 'cam_rescue',
+    durationS: 4,
+    loop: false,
+    cues: [
+      {
+        id: 'walk_auto',
+        verb: 'move',
+        target: 'orrery',
+        t: [0, 4],
+        autoYaw: true,
+        waypoints: [
+          [0, 0, 0, 0],
+          [4, -1000, 0, 0],
+        ],
+      },
+    ],
+    shots: [
+      { id: 'tripod', t: [0, 4], move: 'static', subject: 'orrery', eye: [100, -900, 300], target: [0, 0, 200], lensMm: 50 },
+    ],
+    updatedAt: '',
+  }
+  const fWalk = evaluateReelAt(camSpec, h, 2)
+  // Moving -X from +Y forward -> +90 deg around +Z
+  assert.ok(Math.abs(fWalk.actors.get('orrery').rotationDeg[2] - 90) < 1e-3)
+  const cTripod = evaluateCameraAt(camSpec, h, fWalk, 2)
+  assert.deepEqual(cTripod.eyeMm, [100, -900, 300])
+  assert.deepEqual(cTripod.targetMm, [0, 0, 200])
+  const camReport = lintReel('demo', camSpec, h, 4)
+  assert.ok(Array.isArray(camReport.shotTelemetry) && camReport.shotTelemetry.length === 1)
+  assert.equal(camReport.shotTelemetry[0].id, 'tripod')
+  assert.deepEqual(camReport.shotTelemetry[0].eyeMm, [100, -900, 300])
+
+  // Real per-turn vision cap reset via session/event user/message
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-reel-vcap-'))
+  try {
+    const tools = new Map()
+    const handlers = []
+    const mockCtx = {
+      provide: () => {},
+      effect: (fn) => fn(),
+      on: (ev, fn) => {
+        if (ev === 'session/event') handlers.push(fn)
+        return () => {}
+      },
+      get: (k) => {
+        if (k === 'attachments') {
+          return {
+            saveImage: async ({ bytes, mediaType, name }) => ({
+              attachmentId: 'att-1',
+              mediaType,
+              bytes: bytes.byteLength,
+              width: 10,
+              height: 10,
+              name,
+            }),
+          }
+        }
+        if (k === 'llm') {
+          return { resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }) }
+        }
+        return undefined
+      },
+      tools: {
+        register: (t) => {
+          tools.set(t.name, t)
+          return () => {}
+        },
+      },
+    }
+    apply(mockCtx, { storeDir: dir, visionProviders: ['llama-local'], maxVisualPerTurn: 1 })
+    const previewTool = tools.get('reel_preview')
+    const exec = { agent: { session: { id: 's-1', requestHeader: () => ({ config: { provider: 'llama-local', model: 'glimmer' } }) } } }
+    // OpenRouter is blocked BEFORE rendering
+    const orRes = await previewTool.execute({}, { agent: { session: { id: 's-1', requestHeader: () => ({ config: { provider: 'openrouter', model: 'neon' } }) } } })
+    assert.equal(orRes.skipped, true)
+    assert.match(orRes.visionBlockedReason, /disabled for provider/i)
+    // Emit user/message event to advance turn counter
+    for (const fn of handlers) fn({ id: 's-1' }, { type: 'user/message' })
+    const localRes = await previewTool.execute({}, exec)
+    assert.equal(localRes.visualAttached, false) // no GLB yet, but NOT blocked by vision gate
+    assert.equal(localRes.visionBlockedReason, undefined)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('verb hide: whole-reel, window, scalar start, show-only window, targets[], visKeys, Blender hiddenSet & linter', () => {
+  const glb = makeDioramaGlb()
+  const h = parseGlbHierarchy(glb)
+
+  // 1. Whole-reel hide on parent `orrery` hides parent AND descendants in kinematics + Blender render plan
+  const wholeSpec = {
+    version: 1,
+    name: 'hide_whole',
+    durationS: 10,
+    loop: true,
+    cues: [{ id: 'h_all', target: 'orrery', verb: 'hide' }],
+    shots: [],
+    updatedAt: '',
+  }
+  const fWhole = evaluateReelAt(wholeSpec, h, 3)
+  assert.equal(fWhole.actors.get('orrery').visible, false)
+  assert.equal(fWhole.actors.get('orrery/gear_main').visible, false)
+  assert.equal(fWhole.actors.get('orrery/ring').visible, false)
+  const plan = buildReelRenderPlan('demo', wholeSpec, h, { times: [3] })
+  assert.ok(plan.frames[0].hidden.includes('orrery'), 'parent path in Blender hiddenSet')
+  assert.ok(plan.frames[0].hidden.includes('orrery/gear_main'), 'descendant path in Blender hiddenSet')
+  assert.ok(plan.frames[0].hidden.includes('gear_main'), 'descendant nodeName in Blender hiddenSet')
+
+  // 2. Time window [2, 5] + scalar start t: 7
+  const winSpec = {
+    version: 1,
+    name: 'hide_windows',
+    durationS: 10,
+    loop: true,
+    cues: [
+      { id: 'h_win', target: 'orrery', verb: 'hide', t: [2, 5] },
+      { id: 'h_scalar', target: 'skiff', verb: 'hide', t: 7 },
+    ],
+    shots: [],
+    updatedAt: '',
+  }
+  assert.equal(evaluateReelAt(winSpec, h, 1).actors.get('orrery').visible, true)
+  assert.equal(evaluateReelAt(winSpec, h, 3).actors.get('orrery').visible, false)
+  assert.equal(evaluateReelAt(winSpec, h, 6).actors.get('orrery').visible, true)
+  assert.equal(evaluateReelAt(winSpec, h, 6.5).actors.get('skiff').visible, true)
+  assert.equal(evaluateReelAt(winSpec, h, 8).actors.get('skiff').visible, false)
+
+  // 3. Show-only window (visible: true with t) & multi-target targets[]
+  const showSpec = {
+    version: 1,
+    name: 'hide_show_only',
+    durationS: 10,
+    loop: true,
+    cues: [
+      { id: 'show_only', targets: ['orrery', 'skiff'], verb: 'hide', visible: true, t: [3, 6] },
+    ],
+    shots: [],
+    updatedAt: '',
+  }
+  assert.equal(evaluateReelAt(showSpec, h, 1).actors.get('orrery').visible, false)
+  assert.equal(evaluateReelAt(showSpec, h, 1).actors.get('skiff').visible, false)
+  assert.equal(evaluateReelAt(showSpec, h, 4).actors.get('orrery').visible, true)
+  assert.equal(evaluateReelAt(showSpec, h, 4).actors.get('skiff').visible, true)
+  assert.equal(evaluateReelAt(showSpec, h, 8).actors.get('orrery').visible, false)
+
+  // 4. Stepped visKeys timeline
+  const keysSpec = {
+    version: 1,
+    name: 'hide_viskeys',
+    durationS: 10,
+    loop: true,
+    cues: [
+      { id: 'vk', target: 'pillar', verb: 'hide', visKeys: [[0, false], [3, true], [7, false]] },
+    ],
+    shots: [],
+    updatedAt: '',
+  }
+  assert.equal(evaluateReelAt(keysSpec, h, 1).actors.get('pillar').visible, false)
+  assert.equal(evaluateReelAt(keysSpec, h, 4).actors.get('pillar').visible, true)
+  assert.equal(evaluateReelAt(keysSpec, h, 8).actors.get('pillar').visible, false)
+
+  // 5. Linter accepts valid hide targets and rejects unknown / missing targets
+  const cleanLint = lintReel('demo', showSpec, h, 4)
+  assert.equal(cleanLint.errorCount, 0)
+  const badSpec = {
+    version: 1,
+    name: 'hide_bad',
+    durationS: 10,
+    loop: true,
+    cues: [
+      { id: 'h_unknown', target: 'ghost_wall', verb: 'hide' },
+      { id: 'h_empty', verb: 'hide' },
+    ],
+    shots: [],
+    updatedAt: '',
+  }
+  const badLint = lintReel('demo', badSpec, h, 4)
+  assert.ok(badLint.findings.some((f) => f.id === 'h_unknown' && f.kind === 'missing_target' && f.severity === 'error'))
+  assert.ok(badLint.findings.some((f) => f.id === 'h_empty' && f.kind === 'missing_target' && f.severity === 'error'))
 })

@@ -62,6 +62,22 @@ def _apply_world_background(scene, bg_spec, has_scene_lights):
     bg_node = nodes.new("ShaderNodeBackground")
     links.new(bg_node.outputs["Background"], out_node.inputs["Surface"])
 
+    def _split_camera_and_ibl(camera_bg_node, ibl_strength):
+        """Keep the authored dark backdrop on camera rays while supplying soft
+        studio hemisphere IBL on diffuse/glossy lighting rays (Three.js RoomEnvironment parity)."""
+        try:
+            lp = nodes.new("ShaderNodeLightPath")
+            ibl_bg = nodes.new("ShaderNodeBackground")
+            ibl_bg.inputs["Color"].default_value = (0.58, 0.62, 0.70, 1.0)
+            ibl_bg.inputs["Strength"].default_value = ibl_strength
+            mix_sh = nodes.new("ShaderNodeMixShader")
+            links.new(lp.outputs["Is Camera Ray"], mix_sh.inputs["Fac"])
+            links.new(ibl_bg.outputs["Background"], mix_sh.inputs[1])
+            links.new(camera_bg_node.outputs["Background"], mix_sh.inputs[2])
+            links.new(mix_sh.outputs["Shader"], out_node.inputs["Surface"])
+        except Exception:
+            pass
+
     spec = bg_spec if isinstance(bg_spec, dict) else {}
     mode = str(spec.get("mode") or "grid").lower()
     strength = float(spec.get("strength") or 1.0)
@@ -326,6 +342,11 @@ def _apply_world_background(scene, bg_spec, has_scene_lights):
         )
         links.new(color_out, bg_node.inputs["Color"])
         bg_node.inputs["Strength"].default_value = strength * (0.65 if has_scene_lights else 0.9)
+        is_dark_gradient = bool(spec.get("stars") or spec.get("milkyWay")) or (
+            (top_rgb[0] + top_rgb[1] + top_rgb[2]) < 0.18 and (hor_rgb[0] + hor_rgb[1] + hor_rgb[2]) < 0.25
+        )
+        if is_dark_gradient:
+            _split_camera_and_ibl(bg_node, 0.36 if has_scene_lights else 0.62)
         return
 
     if mode == "hdri":
@@ -347,6 +368,8 @@ def _apply_world_background(scene, bg_spec, has_scene_lights):
         rgb = _hex_to_linear_rgb(str(spec.get("topColor") or "#14171c")) or (0.007, 0.009, 0.013)
         bg_node.inputs["Color"].default_value = (*rgb, 1.0)
         bg_node.inputs["Strength"].default_value = strength * (0.6 if has_scene_lights else 0.85)
+        if (rgb[0] + rgb[1] + rgb[2]) < 0.35:
+            _split_camera_and_ibl(bg_node, 0.42 if has_scene_lights else 0.72)
         return
 
     # Default 'grid' / workshop studio fill parity with render-views.py
@@ -555,6 +578,7 @@ def main(argv):
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     rendered_paths = []
+    renderer_name = None
 
     for fspec in frames_spec:
         idx = int(fspec.get("index", len(rendered_paths)))
@@ -608,6 +632,13 @@ def main(argv):
         cam_data.lens = max(12.0, min(200.0, lens_mm))
         cam_data.clip_start = max(dist * 0.002, 0.001)
         cam_data.clip_end = max(dist * 30.0, 1000.0)
+        dof_spec = cam_spec.get("dof")
+        if isinstance(dof_spec, dict):
+            cam_data.dof.use_dof = True
+            cam_data.dof.focus_distance = max(0.01, float(dof_spec.get("focusDistanceMm") or (dist * 1000.0)) / 1000.0)
+            cam_data.dof.aperture_fstop = max(0.7, min(32.0, float(dof_spec.get("fStop") or 4.0)))
+        else:
+            cam_data.dof.use_dof = False
         cam.location = eye
         direction = tgt - eye
         if direction.length < 1e-6:
@@ -620,9 +651,18 @@ def main(argv):
         out_path = args.out_dir / fname
         scene.render.filepath = str(out_path)
         bpy.ops.render.render(write_still=True)
+        if renderer_name is None:
+            try:
+                import gpu as _gpu
+                renderer_name = _gpu.platform.renderer_get() or None
+            except Exception:
+                renderer_name = None
         rendered_paths.append(str(out_path))
         if len(frames_spec) > 4:
-            sys.stderr.write(json.dumps({"progress": True, "done": len(rendered_paths), "total": len(frames_spec)}) + "\n")
+            prog = {"progress": True, "done": len(rendered_paths), "total": len(frames_spec)}
+            if renderer_name:
+                prog["renderer"] = renderer_name
+            sys.stderr.write(json.dumps(prog) + "\n")
             sys.stderr.flush()
 
     sheet_path = None
@@ -634,19 +674,18 @@ def main(argv):
         elif len(rendered_paths) == 1:
             sheet_path = rendered_paths[0]
 
-    print(
-        json.dumps(
-            {
-                "ok": True,
-                "frames": rendered_paths,
-                "contactSheet": sheet_path,
-                "size": tile_size,
-                "width": res_x,
-                "height": res_y,
-                "meshes": len(mesh_objs),
-            }
-        )
-    )
+    receipt = {
+        "ok": True,
+        "frames": rendered_paths if len(rendered_paths) <= 32 else [],
+        "frameCount": len(rendered_paths),
+        "contactSheet": sheet_path,
+        "size": tile_size,
+        "width": res_x,
+        "height": res_y,
+        "meshes": len(mesh_objs),
+        "renderer": renderer_name,
+    }
+    print(json.dumps(receipt), flush=True)
     return 0
 
 

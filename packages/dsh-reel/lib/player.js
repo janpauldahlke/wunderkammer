@@ -1207,22 +1207,29 @@
       1
     ];
   }
-  function makeLocalTransformMatrix(pivot, rotDeg, offset, axisRotations) {
+  function matScale(s) {
+    return [s, 0, 0, 0, 0, s, 0, 0, 0, 0, s, 0, 0, 0, 0, 1];
+  }
+  function makeLocalTransformMatrix(pivot, rotDeg, offset, axisRotations, scale = 1) {
     const hasEuler = rotDeg[0] !== 0 || rotDeg[1] !== 0 || rotDeg[2] !== 0;
-    const hasAxis = Boolean(axisRotations && axisRotations.some((r2) => r2.deg !== 0));
+    const hasAxis = Boolean(axisRotations && axisRotations.some((r) => r.deg !== 0));
     const hasRot = hasEuler || hasAxis;
+    const hasScale = Math.abs(scale - 1) > 1e-6;
     const hasOff = offset[0] !== 0 || offset[1] !== 0 || offset[2] !== 0;
-    if (!hasRot && !hasOff) return matIdentity();
-    if (!hasRot) return matTranslate(offset[0], offset[1], offset[2]);
-    let r = hasEuler ? matRotateEulerDeg(rotDeg) : matIdentity();
+    if (!hasRot && !hasOff && !hasScale) return matIdentity();
+    if (!hasRot && !hasScale) return matTranslate(offset[0], offset[1], offset[2]);
+    let rs = hasEuler ? matRotateEulerDeg(rotDeg) : matIdentity();
     if (hasAxis && axisRotations) {
       for (const ar of axisRotations) {
-        if (ar.deg !== 0) r = matMul(r, matRotateAxisAngleDeg(ar.axis, ar.deg));
+        if (ar.deg !== 0) rs = matMul(rs, matRotateAxisAngleDeg(ar.axis, ar.deg));
       }
+    }
+    if (hasScale) {
+      rs = matMul(rs, matScale(scale));
     }
     const tp = matTranslate(offset[0] + pivot[0], offset[1] + pivot[1], offset[2] + pivot[2]);
     const tm = matTranslate(-pivot[0], -pivot[1], -pivot[2]);
-    return matMul(matMul(tp, r), tm);
+    return matMul(matMul(tp, rs), tm);
   }
   function matTransformPoint(m, p) {
     const [x, y, z] = p;
@@ -1524,11 +1531,56 @@
     if (az >= 0.9995 && ax < 0.01 && ay < 0.01) return { idx: 2, sign: v[2] < 0 ? -1 : 1 };
     return null;
   }
+  function isDescendantOrSelf(node, ancestor) {
+    return node.path === ancestor.path || node.path.startsWith(`${ancestor.path}/`);
+  }
+  function resolveStrictScopedJoint(hierarchy, actorNode, key) {
+    const cleanKey = key.trim();
+    if (!cleanKey) return { ok: false, reason: "missing" };
+    const candidates = [];
+    const seenPaths = /* @__PURE__ */ new Set();
+    for (const j of hierarchy.joints) {
+      const jNode = (j.nodePath ? hierarchy.byName.get(j.nodePath) : null) ?? hierarchy.nodeByJointName.get(j.name);
+      if (!jNode || !isDescendantOrSelf(jNode, actorNode)) continue;
+      const dedupKey = `${jNode.path}::${j.name}`;
+      if (seenPaths.has(dedupKey)) continue;
+      seenPaths.add(dedupKey);
+      candidates.push({ node: jNode, jointMeta: j });
+    }
+    if (candidates.length === 0) return { ok: false, reason: "missing" };
+    const prefixed = `${actorNode.nodeName}_${cleanKey}`;
+    const scopedPath = `${actorNode.path}/${cleanKey}`;
+    const suffix = `_${cleanKey}`;
+    const tiers = [
+      (c) => c.jointMeta.name === cleanKey,
+      (c) => c.jointMeta.name === prefixed,
+      (c) => c.node.path === scopedPath || c.node.path === cleanKey || c.node.nodeName === cleanKey || c.jointMeta.node === cleanKey,
+      (c) => c.jointMeta.name.endsWith(suffix) || c.node.nodeName.endsWith(suffix)
+    ];
+    for (const match of tiers) {
+      const hits = candidates.filter(match);
+      if (hits.length === 1) {
+        return { ok: true, node: hits[0].node, jointMeta: hits[0].jointMeta };
+      }
+      if (hits.length > 1) {
+        return { ok: false, reason: "ambiguous", matches: hits.map((h) => h.jointMeta.name) };
+      }
+    }
+    return { ok: false, reason: "missing" };
+  }
   function resolvePoseTarget(hierarchy, targetName, explicitJoint) {
     if (explicitJoint) {
-      const jm2 = hierarchy.jointByName.get(explicitJoint) ?? hierarchy.joints.find((j) => j.name === explicitJoint) ?? null;
-      const jNode = hierarchy.nodeByJointName.get(explicitJoint) ?? hierarchy.byName.get(targetName) ?? null;
-      if (jNode) return { node: jNode, jointMeta: jm2 };
+      const actorNode = targetName ? hierarchy.byName.get(targetName) : void 0;
+      if (actorNode) {
+        const strict = resolveStrictScopedJoint(hierarchy, actorNode, explicitJoint);
+        return strict.ok ? { node: strict.node, jointMeta: strict.jointMeta } : null;
+      }
+      const byJoint2 = hierarchy.nodeByJointName.get(explicitJoint);
+      if (byJoint2) {
+        const jm2 = hierarchy.jointByName.get(explicitJoint) ?? hierarchy.joints.find((j) => j.name === explicitJoint) ?? null;
+        return { node: byJoint2, jointMeta: jm2 };
+      }
+      return null;
     }
     const byJoint = hierarchy.nodeByJointName.get(targetName);
     if (byJoint) {
@@ -1591,7 +1643,7 @@
     }
     return null;
   }
-  function evaluateReelAt(spec, hierarchy, rawTS) {
+  function evaluateReelAt(spec, hierarchy, rawTS, opts) {
     const durationS = Math.max(0.1, spec.durationS);
     const { tS, tickIndex } = quantizeReelTime(spec, rawTS);
     const groundZ = hierarchy.totalBboxMm?.min[2] ?? 0;
@@ -1608,6 +1660,7 @@
           rootPath: node.rootPath,
           offsetMm: [0, 0, 0],
           rotationDeg: [0, 0, 0],
+          scale: 1,
           pivotMm: [...node.centerMm],
           worldMatrix: matIdentity(),
           worldOriginMm: [...node.originMm],
@@ -1682,25 +1735,61 @@
       const targetYaw = Math.atan2(dy, dx) * 180 / Math.PI;
       return normalizeAngleDeltaDeg(targetYaw - restYaw);
     };
+    const jointAccum = /* @__PURE__ */ new Map();
     const applyJointAngle = (node, jointMeta, rawAngleDeg, explicitAxis) => {
       const res = ensureActor(node.path);
       if (!res) return;
-      let angle = rawAngleDeg;
-      if (jointMeta?.range) {
-        angle = Math.max(jointMeta.range[0], Math.min(jointMeta.range[1], angle));
-      }
       const axisVec = resolveAxisSpecToVec(explicitAxis) ?? resolveAxisSpecToVec(jointMeta?.axisVec) ?? resolveAxisSpecToVec(jointMeta?.axis) ?? [0, 0, 1];
       if (jointMeta) res.pose.pivotMm = [...jointMeta.positionMm];
       else res.pose.pivotMm = [...node.originMm];
-      const cardinal = cardinalFromUnitVec(axisVec);
-      if (cardinal) {
-        res.pose.rotationDeg[cardinal.idx] = nz(res.pose.rotationDeg[cardinal.idx] + angle * cardinal.sign);
-      } else {
-        if (!res.pose.axisRotations) res.pose.axisRotations = [];
-        res.pose.axisRotations.push({ axis: axisVec, deg: nz(angle) });
+      const dofKey = `${node.path}|${axisVec[0].toFixed(3)},${axisVec[1].toFixed(3)},${axisVec[2].toFixed(3)}`;
+      let entry = jointAccum.get(dofKey);
+      if (!entry) {
+        entry = {
+          node,
+          jointMeta,
+          axisVec,
+          deg: 0,
+          committedDeg: 0,
+          appliedOnce: false,
+          axisRotIdx: -1
+        };
+        jointAccum.set(dofKey, entry);
+      } else if (!entry.jointMeta && jointMeta) {
+        entry.jointMeta = jointMeta;
       }
+      entry.deg = nz(entry.deg + rawAngleDeg);
       res.pose.moved = true;
       res.pose.localMoved = true;
+    };
+    const commitJointAccum = () => {
+      for (const entry of jointAccum.values()) {
+        const res = ensureActor(entry.node.path);
+        if (!res) continue;
+        let clamped = entry.deg;
+        if (entry.jointMeta?.range) {
+          clamped = Math.max(entry.jointMeta.range[0], Math.min(entry.jointMeta.range[1], clamped));
+        }
+        clamped = nz(clamped);
+        const delta = nz(clamped - entry.committedDeg);
+        if (entry.appliedOnce && Math.abs(delta) < 1e-9) continue;
+        const cardinal = cardinalFromUnitVec(entry.axisVec);
+        if (cardinal) {
+          res.pose.rotationDeg[cardinal.idx] = nz(res.pose.rotationDeg[cardinal.idx] + delta * cardinal.sign);
+        } else {
+          if (!res.pose.axisRotations) res.pose.axisRotations = [];
+          if (entry.axisRotIdx >= 0 && entry.axisRotIdx < res.pose.axisRotations.length) {
+            res.pose.axisRotations[entry.axisRotIdx] = { axis: entry.axisVec, deg: clamped };
+          } else {
+            entry.axisRotIdx = res.pose.axisRotations.length;
+            res.pose.axisRotations.push({ axis: entry.axisVec, deg: clamped });
+          }
+        }
+        entry.committedDeg = clamped;
+        entry.appliedOnce = true;
+        res.pose.moved = true;
+        res.pose.localMoved = true;
+      }
     };
     for (const cue of activeCues) {
       const [t0, t1] = resolveCueWindow(cue, spec);
@@ -1813,6 +1902,47 @@
             res.pose.visible = inWindow || tS > t1 ? i === activeIdx : i === 0;
           }
           res.pose.moved = true;
+        }
+        continue;
+      }
+      if (cue.verb === "hide") {
+        const targetNames = [];
+        if (typeof cue.target === "string" && cue.target.trim()) targetNames.push(cue.target.trim());
+        if (Array.isArray(cue.targets)) {
+          for (const tn of cue.targets) {
+            if (typeof tn === "string" && tn.trim() && !targetNames.includes(tn.trim())) {
+              targetNames.push(tn.trim());
+            }
+          }
+        }
+        if (targetNames.length === 0) continue;
+        const durationS2 = Math.max(0.1, spec.durationS || 12);
+        const hasExplicitWindow = cue.t !== void 0 || cue.beats !== void 0;
+        const hideT0 = typeof cue.t === "number" && Number.isFinite(cue.t) ? Math.max(0, cue.t) : t0;
+        const hideT1 = typeof cue.t === "number" && Number.isFinite(cue.t) ? durationS2 : t1;
+        const inWindow = tS + 1e-6 >= hideT0 && tS <= hideT1 + 1e-6;
+        let nextVisible = null;
+        if (Array.isArray(cue.visKeys) && cue.visKeys.length > 0) {
+          const sortedKeys = [...cue.visKeys].filter((k) => Array.isArray(k) && k.length >= 2 && Number.isFinite(k[0])).sort((a, b) => a[0] - b[0]);
+          if (sortedKeys.length > 0) {
+            let chosen = sortedKeys[0][1];
+            for (const [kt, val] of sortedKeys) {
+              if (tS + 1e-6 >= kt) chosen = val;
+              else break;
+            }
+            nextVisible = Boolean(chosen);
+          }
+        } else if (cue.visible === true) {
+          nextVisible = hasExplicitWindow ? inWindow : true;
+        } else {
+          if (inWindow) nextVisible = false;
+        }
+        if (nextVisible !== null) {
+          for (const tn of targetNames) {
+            const res = ensureActor(tn);
+            if (!res) continue;
+            res.pose.visible = nextVisible;
+          }
         }
         continue;
       }
@@ -2113,10 +2243,66 @@
         applyJointAngle(node2, jointMeta, angle, cue.axis);
         continue;
       }
+      if (cue.verb === "action") {
+        const clipSlug = typeof cue.clip === "string" ? cue.clip.trim() : "";
+        const pinKey = clipSlug && typeof cue.clipSha256 === "string" && cue.clipSha256.trim() ? `${clipSlug}@${cue.clipSha256.trim()}` : "";
+        const clip = opts?.actionClips?.[`__cue__:${cue.id}`] ?? (pinKey ? opts?.actionClips?.[pinKey] : void 0) ?? (clipSlug ? opts?.actionClips?.[clipSlug] : void 0);
+        if (!clip || !clip.channels) continue;
+        const hasWindow = Array.isArray(cue.t) || Array.isArray(cue.beats);
+        if (hasWindow && tS < t0) continue;
+        const clampedT = Math.min(tS, t1);
+        const trimStart = Math.max(0, cue.trim?.[0] ?? 0);
+        const trimEnd = Math.max(trimStart + 1e-3, cue.trim?.[1] ?? Math.max(1e-3, clip.durationS));
+        const clipSpan = Math.max(1e-3, trimEnd - trimStart);
+        const speed = Math.max(0.05, Math.min(20, cue.speed ?? 1));
+        const rawElapsed = Math.max(0, (clampedT - t0) * speed);
+        const localT = cue.loopClip ? trimStart + (rawElapsed % clipSpan + clipSpan) % clipSpan : trimStart + Math.min(clipSpan, rawElapsed);
+        const gain = typeof cue.gain === "number" && Number.isFinite(cue.gain) ? cue.gain : 1;
+        let env = 1;
+        if (cue.fadeInS && cue.fadeInS > 0) env *= Math.min(1, Math.max(0, (clampedT - t0) / cue.fadeInS));
+        if (cue.fadeOutS && cue.fadeOutS > 0 && hasWindow) env *= Math.min(1, Math.max(0, (t1 - clampedT) / cue.fadeOutS));
+        const mult = gain * env;
+        if (Math.abs(mult) < 1e-6) continue;
+        const targetActor = cue.target ?? cue.actor ?? "";
+        const actorNode = targetActor ? hierarchy.byName.get(targetActor) ?? null : null;
+        if (!actorNode) continue;
+        for (const [chName, keys] of Object.entries(clip.channels)) {
+          if (!Array.isArray(keys) || keys.length === 0) continue;
+          const mapped = cue.jointMap?.[chName] ?? chName;
+          const bound = resolveStrictScopedJoint(hierarchy, actorNode, mapped);
+          if (!bound.ok) continue;
+          const angle = evalPoseKeys(keys, localT, "linear", "linear") * mult;
+          applyJointAngle(bound.node, bound.jointMeta, angle);
+        }
+        continue;
+      }
       const cueTarget = cue.target ?? "";
       const resolved = ensureActor(cueTarget);
       if (!resolved) continue;
       const { node, pose } = resolved;
+      if (cue.verb === "scale") {
+        const hasWindow = Array.isArray(cue.t) || Array.isArray(cue.beats);
+        if (hasWindow && tS < t0) continue;
+        const clampedT = Math.min(tS, t1);
+        let s = 1;
+        if (Array.isArray(cue.keys) && cue.keys.length > 0) {
+          s = evalPoseKeys(cue.keys, clampedT, cue.ease, cue.interp);
+        } else if (Array.isArray(cue.scale) && cue.scale.length >= 2) {
+          const u = applyEase(Math.max(0, Math.min(1, (clampedT - t0) / span)), cue.ease ?? "in_out");
+          s = cue.scale[0] + (cue.scale[1] - cue.scale[0]) * u;
+        } else {
+          const s0 = typeof cue.from === "number" ? cue.from : 1;
+          const s1 = typeof cue.toScale === "number" ? cue.toScale : typeof cue.scale === "number" ? cue.scale : 1;
+          const u = applyEase(Math.max(0, Math.min(1, (clampedT - t0) / span)), cue.ease ?? "in_out");
+          s = s0 + (s1 - s0) * u;
+        }
+        const clampedScale = Math.max(5e-3, Math.min(100, Number.isFinite(s) ? s : 1));
+        pose.scale = nz(pose.scale * clampedScale);
+        pose.pivotMm = cue.pivot === "origin" ? [...node.originMm] : cue.pivot === "bottom" ? [node.centerMm[0], node.centerMm[1], node.bboxMm.min[2]] : Array.isArray(cue.pivot) ? [...cue.pivot] : [...node.centerMm];
+        pose.moved = true;
+        pose.localMoved = true;
+        continue;
+      }
       if (cue.verb === "spin") {
         if (tS < t0) continue;
         const elapsed = Math.min(tS, t1) - t0;
@@ -2213,7 +2399,11 @@
           const refAnchor = resolveAnchor(node, cue.anchor ?? "bottom");
           pose.pivotMm = [...refAnchor];
           pose.offsetMm = sub3(wp.pos, refAnchor);
-          if (wp.rzDeg !== null) {
+          if (cue.autoYaw && wp.tangentXY) {
+            const headingDeg = Math.atan2(wp.tangentXY[1], wp.tangentXY[0]) * 180 / Math.PI;
+            const restOffset = forwardAxisToYawDeg(cue.forwardAxis ?? "+Y");
+            pose.rotationDeg[2] = nz(normalizeAngleDeltaDeg(headingDeg - restOffset));
+          } else if (wp.rzDeg !== null) {
             pose.rotationDeg[2] = wp.rzDeg;
           } else if (cue.faceMotion && wp.tangentXY) {
             const headingDeg = Math.atan2(wp.tangentXY[1], wp.tangentXY[0]) * 180 / Math.PI;
@@ -2254,7 +2444,11 @@
           pose.hasVerticalLift = true;
         }
         pose.offsetMm = add3(pose.offsetMm, [delta[0] * eu, delta[1] * eu, delta[2] * eu + arcZ]);
-        if (cue.faceMotion && (Math.abs(delta[0]) > 1e-3 || Math.abs(delta[1]) > 1e-3)) {
+        if (cue.autoYaw && (Math.abs(delta[0]) > 1e-3 || Math.abs(delta[1]) > 1e-3)) {
+          const headingDeg = Math.atan2(delta[1], delta[0]) * 180 / Math.PI;
+          const restOffset = forwardAxisToYawDeg(cue.forwardAxis ?? "+Y");
+          pose.rotationDeg[2] = nz(normalizeAngleDeltaDeg(headingDeg - restOffset));
+        } else if (cue.faceMotion && (Math.abs(delta[0]) > 1e-3 || Math.abs(delta[1]) > 1e-3)) {
           const headingDeg = Math.atan2(delta[1], delta[0]) * 180 / Math.PI;
           const restOffset = cue.forwardAxis ? forwardAxisToYawDeg(cue.forwardAxis) : 0;
           pose.rotationDeg[2] = nz(restOffset ? normalizeAngleDeltaDeg(headingDeg - restOffset) : headingDeg);
@@ -2310,6 +2504,7 @@
         applyJointAngle(resolved.node, resolved.jointMeta, angle);
       }
     }
+    commitJointAccum();
     for (const cue of activeCues) {
       if (cue.verb !== "attach" || !cue.parent) continue;
       const [t0, t1] = resolveCueWindow(cue, spec);
@@ -2355,14 +2550,14 @@
     }
     for (const top of hierarchy.topActors) {
       const topPose = actors.get(top.path);
-      const hasMovedDescendant = topPose?.moved || [...actors.values()].some((p) => p.rootPath === top.path && p.moved);
+      const hasMovedDescendant = topPose?.moved || topPose?.visible === false || [...actors.values()].some((p) => p.rootPath === top.path && (p.moved || !p.visible));
       if (hasMovedDescendant) {
         ensureSubtree(top);
       }
     }
     const propagateSubtree = (node, parentMatrix, parentMoved, parentVisible) => {
       const pose = actors.get(node.path);
-      const localMat = makeLocalTransformMatrix(pose.pivotMm, pose.rotationDeg, pose.offsetMm, pose.axisRotations);
+      const localMat = makeLocalTransformMatrix(pose.pivotMm, pose.rotationDeg, pose.offsetMm, pose.axisRotations, pose.scale);
       const worldMat = matMul(parentMatrix, localMat);
       const moved = pose.moved || parentMoved;
       const visible = pose.visible && parentVisible;
@@ -2427,6 +2622,7 @@
       walk(node);
       return best;
     };
+    commitJointAccum();
     for (const rootPath of pelvisIsolateActors) {
       const rootActor = hierarchy.byName.get(rootPath);
       if (!rootActor) continue;
@@ -2479,6 +2675,7 @@
         }
       }
     }
+    commitJointAccum();
     for (const top of hierarchy.topActors) {
       propagateSubtree(top, matIdentity(), false, true);
       const rootPose = actors.get(top.path);
@@ -2659,6 +2856,26 @@
         });
       }
     }
+    const worldDirToParentLocal = (parentMat, dir) => {
+      const s0 = Math.hypot(parentMat[0], parentMat[1], parentMat[2]) || 1;
+      const s1 = Math.hypot(parentMat[4], parentMat[5], parentMat[6]) || 1;
+      const s2 = Math.hypot(parentMat[8], parentMat[9], parentMat[10]) || 1;
+      const u0x = parentMat[0] / s0;
+      const u0y = parentMat[1] / s0;
+      const u0z = parentMat[2] / s0;
+      const u1x = parentMat[4] / s1;
+      const u1y = parentMat[5] / s1;
+      const u1z = parentMat[6] / s1;
+      const u2x = parentMat[8] / s2;
+      const u2y = parentMat[9] / s2;
+      const u2z = parentMat[10] / s2;
+      return [
+        nz(u0x * dir[0] + u0y * dir[1] + u0z * dir[2]),
+        nz(u1x * dir[0] + u1y * dir[1] + u1z * dir[2]),
+        nz(u2x * dir[0] + u2y * dir[1] + u2z * dir[2])
+      ];
+    };
+    const pendingLookAts = [];
     for (const cue of activeCues) {
       if (cue.verb !== "look_at" || cue.aimAt === void 0) continue;
       const [t0, t1] = resolveCueWindow(cue, spec);
@@ -2676,13 +2893,39 @@
         }
       }
       if (!aimPoint) continue;
-      const dir = sub3(aimPoint, res.pose.worldCenterMm);
-      const horiz = Math.hypot(dir[0], dir[1]);
-      if (horiz > 1e-3 || Math.abs(dir[2]) > 1e-3) {
-        res.pose.rotationDeg[2] = nz(Math.atan2(dir[1], dir[0]) * 180 / Math.PI);
-        res.pose.rotationDeg[0] = nz(Math.atan2(dir[2], Math.max(1e-3, horiz)) * 180 / Math.PI);
-        res.pose.moved = true;
-        res.pose.localMoved = true;
+      const worldDir = sub3(aimPoint, res.pose.worldCenterMm);
+      const parentPose = res.node.parentPath ? actors.get(res.node.parentPath) : void 0;
+      const localDir = parentPose ? worldDirToParentLocal(parentPose.worldMatrix, worldDir) : worldDir;
+      pendingLookAts.push({
+        node: res.node,
+        pose: res.pose,
+        localDir,
+        pivot: cue.pivot,
+        forwardAxis: cue.forwardAxis
+      });
+    }
+    if (pendingLookAts.length > 0) {
+      const affectedRoots = /* @__PURE__ */ new Set();
+      for (const la of pendingLookAts) {
+        const horiz = Math.hypot(la.localDir[0], la.localDir[1]);
+        if (horiz > 1e-3 || Math.abs(la.localDir[2]) > 1e-3) {
+          if (la.pivot !== void 0) {
+            la.pose.pivotMm = resolvePivot(la.node, la.pivot);
+          }
+          const rawYawDeg = Math.atan2(la.localDir[1], la.localDir[0]) * 180 / Math.PI;
+          const yawOffset = la.forwardAxis ? forwardAxisToYawDeg(la.forwardAxis) : 0;
+          la.pose.rotationDeg[2] = nz(yawOffset ? normalizeAngleDeltaDeg(rawYawDeg - yawOffset) : rawYawDeg);
+          la.pose.rotationDeg[0] = nz(Math.atan2(la.localDir[2], Math.max(1e-3, horiz)) * 180 / Math.PI);
+          la.pose.moved = true;
+          la.pose.localMoved = true;
+          affectedRoots.add(la.node.rootPath);
+        }
+      }
+      for (const rootPath of affectedRoots) {
+        const rootActor = hierarchy.byName.get(rootPath);
+        if (!rootActor) continue;
+        ensureSubtree(rootActor);
+        propagateSubtree(rootActor, matIdentity(), false, true);
       }
     }
     return { tS, tickIndex, actors, lights, handLinks };
@@ -2706,6 +2949,56 @@
   function lensMmToFovDeg(lensMm = 35) {
     const f = Math.max(12, Math.min(200, lensMm));
     return 2 * Math.atan(24 / (2 * f)) * 180 / Math.PI;
+  }
+  function dist3(a, b) {
+    return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+  }
+  function catmullRom3(p0, p1, p2, p3, t) {
+    const t2 = t * t;
+    const t3 = t2 * t;
+    const eval1 = (v0, v1, v2, v3) => 0.5 * (2 * v1 + (-v0 + v2) * t + (2 * v0 - 5 * v1 + 4 * v2 - v3) * t2 + (-v0 + 3 * v1 - 3 * v2 + v3) * t3);
+    return [
+      nz(eval1(p0[0], p1[0], p2[0], p3[0])),
+      nz(eval1(p0[1], p1[1], p2[1], p3[1])),
+      nz(eval1(p0[2], p1[2], p2[2], p3[2]))
+    ];
+  }
+  function computeDofMetrics(dof, lensMm, eyeMm, targetMm, hierarchy, frame) {
+    const fStop = Math.max(0.7, Math.min(32, Number.isFinite(dof.fStop) ? dof.fStop : 4));
+    const f = Math.max(12, Math.min(200, lensMm));
+    const observerScale = Math.max(1e-3, Math.min(1e3, dof.observerScale ?? 1));
+    const sensorHeightMm = Math.max(4, Math.min(70, dof.sensorHeightMm ?? 24));
+    let focusDistanceMm = Math.max(10, dist3(eyeMm, targetMm));
+    if (typeof dof.focus === "number" && Number.isFinite(dof.focus)) {
+      focusDistanceMm = Math.max(10, dof.focus);
+    } else if (Array.isArray(dof.focus) && dof.focus.length === 3) {
+      focusDistanceMm = Math.max(10, dist3(eyeMm, dof.focus));
+    } else if (typeof dof.focus === "string" && dof.focus !== "subject") {
+      const sub = resolveSubject(dof.focus, hierarchy, frame, "core");
+      focusDistanceMm = Math.max(10, dist3(eyeMm, sub.center));
+    }
+    const effDist = focusDistanceMm * observerScale;
+    const cocMm = sensorHeightMm / 800;
+    const hyperfocalEff = f * f / (fStop * cocMm) + f;
+    const nearEff = effDist * Math.max(1, hyperfocalEff - f) / Math.max(1e-3, hyperfocalEff + effDist - 2 * f);
+    const farEff = effDist < hyperfocalEff ? effDist * Math.max(1, hyperfocalEff - f) / Math.max(1e-3, hyperfocalEff - effDist) : null;
+    const dofNearMm = round1(nearEff / observerScale);
+    const dofFarMm = farEff !== null ? round1(farEff / observerScale) : null;
+    const dofSpanMm = dofFarMm !== null ? round1(Math.max(0, dofFarMm - dofNearMm)) : null;
+    const hyperfocalMm = round1(hyperfocalEff / observerScale);
+    const regime = effDist < 600 ? "macro_miniature" : effDist < 2500 ? "tabletop" : effDist < 15e3 ? "human" : "monumental";
+    return {
+      fStop: round1(fStop),
+      lensMm: round1(f),
+      focusDistanceMm: round1(focusDistanceMm),
+      dofNearMm,
+      dofFarMm,
+      dofSpanMm,
+      hyperfocalMm,
+      circleOfConfusionMm: Math.round(cocMm * 1e3) / 1e3,
+      observerScale,
+      regime
+    };
   }
   function bboxRadius(b) {
     const dx = b.max[0] - b.min[0];
@@ -2737,9 +3030,32 @@
     }
     return secondary;
   }
+  function isFiniteVec3(v) {
+    return Array.isArray(v) && v.length === 3 && typeof v[0] === "number" && Number.isFinite(v[0]) && typeof v[1] === "number" && Number.isFinite(v[1]) && typeof v[2] === "number" && Number.isFinite(v[2]);
+  }
+  function rigidRotateDir(m, v) {
+    const s0 = Math.hypot(m[0], m[1], m[2]) || 1;
+    const s1 = Math.hypot(m[4], m[5], m[6]) || 1;
+    const s2 = Math.hypot(m[8], m[9], m[10]) || 1;
+    const r00 = m[0] / s0;
+    const r10 = m[1] / s0;
+    const r20 = m[2] / s0;
+    const r01 = m[4] / s1;
+    const r11 = m[5] / s1;
+    const r21 = m[6] / s1;
+    const r02 = m[8] / s2;
+    const r12 = m[9] / s2;
+    const r22 = m[10] / s2;
+    return [
+      nz(r00 * v[0] + r01 * v[1] + r02 * v[2]),
+      nz(r10 * v[0] + r11 * v[1] + r12 * v[2]),
+      nz(r20 * v[0] + r21 * v[1] + r22 * v[2])
+    ];
+  }
   function resolveSubject(subject, hierarchy, frame, trackAnchor = "core") {
     if (Array.isArray(subject) && subject.length === 3) {
-      const fallbackR = hierarchy.totalBboxMm ? bboxRadius(hierarchy.totalBboxMm) * 0.25 : 500;
+      const sceneR = hierarchy.totalBboxMm ? bboxRadius(hierarchy.totalBboxMm) : 2e3;
+      const fallbackR = sceneR > 4800 ? 800 : Math.min(1200, sceneR * 0.25);
       return { center: [nz(subject[0]), nz(subject[1]), nz(subject[2])], radius: fallbackR, actorPath: null };
     }
     if (typeof subject === "string" && subject !== "__scene__") {
@@ -2936,81 +3252,121 @@
     const trackAnchor = shot.trackAnchor ?? "core";
     const startSub = resolveSubject(shot.subject, hierarchy, frame, trackAnchor);
     const endSub = shot.endSubject !== void 0 ? resolveSubject(shot.endSubject, hierarchy, frame, trackAnchor) : startSub;
-    const target = lerp3(startSub.center, endSub.center, u);
-    const radius = startSub.radius + (endSub.radius - startSub.radius) * u;
-    const lensMm = shot.lensMm ?? 35;
+    const hasExplicitTarget = isFiniteVec3(shot.target);
+    const hasExplicitEye = isFiniteVec3(shot.eye);
+    const liveTarget = hasExplicitTarget ? [nz(shot.target[0]), nz(shot.target[1]), nz(shot.target[2])] : lerp3(startSub.center, endSub.center, u);
+    const autoRadius = startSub.radius + (endSub.radius - startSub.radius) * u;
+    const radius = typeof shot.subjectRadiusMm === "number" && Number.isFinite(shot.subjectRadiusMm) && shot.subjectRadiusMm > 0 ? Math.max(10, shot.subjectRadiusMm) : autoRadius;
+    const lensMm = Array.isArray(shot.lensMm) ? shot.lensMm[0] + (shot.lensMm[1] - shot.lensMm[0]) * u : shot.lensMm ?? 35;
     const fovDeg = lensMmToFovDeg(lensMm);
     const halfFovRad = fovDeg * Math.PI / 360;
     const framingFactor = FRAMING_FACTOR[shot.framing ?? "medium"] ?? 1.65;
-    const baseDist = radius * framingFactor / Math.max(0.1, Math.sin(halfFovRad));
+    const baseDist = typeof shot.distanceMm === "number" && Number.isFinite(shot.distanceMm) && shot.distanceMm > 0 ? Math.max(10, shot.distanceMm) : radius * framingFactor / Math.max(0.1, Math.sin(halfFovRad));
     const baseAz = shot.azimuthDeg ?? 35;
     const baseEl = shot.elevationDeg ?? ANGLE_ELEVATION_DEG[shot.angle ?? "eye_level"] ?? 12;
+    const mountName = typeof shot.attachTo === "string" && shot.attachTo.trim() ? shot.attachTo.trim() : null;
+    const mountNode = mountName ? hierarchy.byName.get(mountName) ?? null : null;
+    const mountPose = mountNode ? frame.actors.get(mountNode.path) ?? null : null;
+    const mountRestCenter = mountNode ? bboxCenter(mountNode.bboxMm) : null;
+    const eyeAnchor = mountRestCenter && mountPose ? mountRestCenter : liveTarget;
     let eye;
-    switch (shot.move) {
-      case "static":
-      case "track": {
-        eye = sphericalEye(target, baseDist, baseAz, baseEl);
-        break;
-      }
-      case "establishing": {
-        const span = shot.azimuthSpanDeg ?? [baseAz - 15, baseAz + 15];
-        const az = span[0] + (span[1] - span[0]) * u;
-        eye = sphericalEye(target, baseDist * (1.15 - 0.1 * u), az, baseEl + 8);
-        break;
-      }
-      case "orbit": {
-        const span = shot.azimuthSpanDeg ?? [baseAz - 45, baseAz + 45];
-        const az = span[0] + (span[1] - span[0]) * u;
-        eye = sphericalEye(target, baseDist, az, baseEl);
-        break;
-      }
-      case "dolly_in": {
-        const d = baseDist * (1.35 - 0.55 * u);
-        eye = sphericalEye(target, d, baseAz, baseEl);
-        break;
-      }
-      case "dolly_out": {
-        const d = baseDist * (0.85 + 0.65 * u);
-        eye = sphericalEye(target, d, baseAz, baseEl);
-        break;
-      }
-      case "crane_up": {
-        const el = baseEl - 8 + 32 * u;
-        const az = baseAz + 14 * u;
-        eye = sphericalEye(target, baseDist * (0.95 + 0.2 * u), az, el);
-        break;
-      }
-      case "crane_down": {
-        const el = baseEl + 28 - 28 * u;
-        const az = baseAz - 10 * u;
-        eye = sphericalEye(target, baseDist * (1.15 - 0.2 * u), az, el);
-        break;
-      }
-      case "flythrough": {
-        const pts = shot.waypoints && shot.waypoints.length >= 2 ? shot.waypoints : null;
-        if (pts) {
-          const scaled = u * (pts.length - 1);
-          const idx = Math.min(pts.length - 2, Math.floor(scaled));
-          const frac = scaled - idx;
-          eye = lerp3(pts[idx], pts[idx + 1], frac);
-        } else {
-          eye = sphericalEye(target, baseDist * (1.2 - 0.4 * u), baseAz + 30 * u, baseEl);
+    if (hasExplicitEye) {
+      eye = [nz(shot.eye[0]), nz(shot.eye[1]), nz(shot.eye[2])];
+    } else {
+      switch (shot.move) {
+        case "static":
+        case "track": {
+          eye = sphericalEye(eyeAnchor, baseDist, baseAz, baseEl);
+          break;
         }
-        break;
+        case "establishing": {
+          const span = shot.azimuthSpanDeg ?? [baseAz - 15, baseAz + 15];
+          const az = span[0] + (span[1] - span[0]) * u;
+          eye = sphericalEye(eyeAnchor, baseDist * (1.15 - 0.1 * u), az, baseEl + 8);
+          break;
+        }
+        case "orbit": {
+          const span = shot.azimuthSpanDeg ?? [baseAz - 45, baseAz + 45];
+          const az = span[0] + (span[1] - span[0]) * u;
+          eye = sphericalEye(eyeAnchor, baseDist, az, baseEl);
+          break;
+        }
+        case "dolly_in": {
+          const d = baseDist * (1.35 - 0.55 * u);
+          eye = sphericalEye(eyeAnchor, d, baseAz, baseEl);
+          break;
+        }
+        case "dolly_out": {
+          const d = baseDist * (0.85 + 0.65 * u);
+          eye = sphericalEye(eyeAnchor, d, baseAz, baseEl);
+          break;
+        }
+        case "crane_up": {
+          const el = baseEl - 8 + 32 * u;
+          const az = baseAz + 14 * u;
+          eye = sphericalEye(eyeAnchor, baseDist * (0.95 + 0.2 * u), az, el);
+          break;
+        }
+        case "crane_down": {
+          const el = baseEl + 28 - 28 * u;
+          const az = baseAz - 10 * u;
+          eye = sphericalEye(eyeAnchor, baseDist * (1.15 - 0.2 * u), az, el);
+          break;
+        }
+        case "flythrough": {
+          const pts = shot.waypoints && shot.waypoints.length >= 2 ? shot.waypoints : null;
+          if (pts) {
+            const scaled = u * (pts.length - 1);
+            const idx = Math.min(pts.length - 2, Math.floor(scaled));
+            const frac = scaled - idx;
+            if (pts.length >= 3) {
+              const p0 = pts[Math.max(0, idx - 1)];
+              const p1 = pts[idx];
+              const p2 = pts[idx + 1];
+              const p3 = pts[Math.min(pts.length - 1, idx + 2)];
+              eye = catmullRom3(p0, p1, p2, p3, frac);
+            } else {
+              eye = lerp3(pts[idx], pts[idx + 1], frac);
+            }
+          } else {
+            eye = sphericalEye(eyeAnchor, baseDist * (1.2 - 0.4 * u), baseAz + 30 * u, baseEl);
+          }
+          break;
+        }
+        default:
+          eye = sphericalEye(eyeAnchor, baseDist, baseAz, baseEl);
       }
-      default:
-        eye = sphericalEye(target, baseDist, baseAz, baseEl);
+    }
+    let finalTarget = liveTarget;
+    if (mountNode && mountPose && mountRestCenter) {
+      const mountLiveCenter = matTransformPoint(mountPose.worldMatrix, mountRestCenter);
+      const localOffset = [
+        eye[0] - mountRestCenter[0],
+        eye[1] - mountRestCenter[1],
+        eye[2] - mountRestCenter[2]
+      ];
+      const rotatedOffset = rigidRotateDir(mountPose.worldMatrix, localOffset);
+      eye = [
+        nz(mountLiveCenter[0] + rotatedOffset[0]),
+        nz(mountLiveCenter[1] + rotatedOffset[1]),
+        nz(mountLiveCenter[2] + rotatedOffset[2])
+      ];
+      if (!hasExplicitTarget && shot.subject === mountName) {
+        finalTarget = mountLiveCenter;
+      }
     }
     const subjectRootPath = startSub.actorPath ? hierarchy.byName.get(startSub.actorPath)?.rootPath ?? startSub.actorPath : null;
-    const cleared = applyAutoClearance(eye, target, frame, groundZ, subjectRootPath);
+    const cleared = shot.sightlineClearance === "off" ? { eye, nudged: false } : applyAutoClearance(eye, finalTarget, frame, groundZ, subjectRootPath);
+    const dof = shot.dof ? computeDofMetrics(shot.dof, lensMm, cleared.eye, finalTarget, hierarchy, frame) : void 0;
     return {
       shotId: shot.id,
       eyeMm: cleared.eye,
-      targetMm: target,
+      targetMm: finalTarget,
       fovDeg,
       lensMm,
       subjectRadiusMm: radius,
-      nudged: cleared.nudged
+      nudged: cleared.nudged,
+      ...dof ? { dof } : {}
     };
   }
 
@@ -39898,6 +40254,9 @@ void main() {
     hasFramed = false;
     lastBbox = null;
     rafId = 0;
+    loopActive = false;
+    interacting = false;
+    idleFrames = 0;
     lastFrameMs = 0;
     lastHudEmitMs = 0;
     disposed = false;
@@ -39906,18 +40265,28 @@ void main() {
     onKeyDown;
     onKeyUp;
     onWindowBlur;
+    onVisibilityChange;
     onWheel;
     onControlsStart = () => {
+      this.interacting = true;
       if (this.cameraMode === "director") {
         this.cameraMode = "free";
         this.callbacks.onCameraModeChange?.("free");
       }
+      this.ensureLoop();
+    };
+    onControlsEnd = () => {
+      this.interacting = false;
+      this.ensureLoop();
+    };
+    onControlsChange = () => {
+      this.ensureLoop();
     };
     constructor(container, callbacks = {}) {
       this.container = container;
       this.callbacks = callbacks;
-      this.renderer = new WebGLRenderer({ antialias: true, alpha: false, powerPreference: "high-performance" });
-      this.renderer.setPixelRatio(Math.min(globalThis.devicePixelRatio ?? 1, 2));
+      this.renderer = new WebGLRenderer({ antialias: true, alpha: false, powerPreference: "default" });
+      this.renderer.setPixelRatio(Math.min(globalThis.devicePixelRatio ?? 1, 1.5));
       this.renderer.toneMapping = ACESFilmicToneMapping;
       this.renderer.toneMappingExposure = 1;
       this.renderer.outputColorSpace = SRGBColorSpace;
@@ -39947,6 +40316,8 @@ void main() {
       this.controls.rotateSpeed = 1.1;
       this.controls.enableZoom = false;
       this.controls.addEventListener("start", this.onControlsStart);
+      this.controls.addEventListener("end", this.onControlsEnd);
+      this.controls.addEventListener("change", this.onControlsChange);
       this.studioHemi = new HemisphereLight(14477567, 2500914, 0.85);
       this.studioKey = new DirectionalLight(16774890, 1.35);
       this.studioKey.position.set(2e3, 3200, 1800);
@@ -39974,6 +40345,7 @@ void main() {
         offset.setLength(nextLen);
         this.camera.position.copy(this.controls.target).add(offset);
         this.controls.update();
+        this.ensureLoop();
       };
       this.renderer.domElement.addEventListener("wheel", this.onWheel, { passive: false });
       this.onKeyDown = (ev) => {
@@ -39984,6 +40356,7 @@ void main() {
             this.cameraMode = "free";
             this.callbacks.onCameraModeChange?.("free");
           }
+          this.ensureLoop();
         } else if (ev.code === "Space" && document.activeElement === this.renderer.domElement) {
           ev.preventDefault();
           this.setPlaying(!this.playing);
@@ -39995,16 +40368,35 @@ void main() {
       this.onWindowBlur = () => {
         this.pressedKeys.clear();
       };
+      this.onVisibilityChange = () => {
+        if (typeof document !== "undefined" && document.hidden && !this.activeRecorder) {
+          cancelAnimationFrame(this.rafId);
+          this.loopActive = false;
+          this.pressedKeys.clear();
+        } else {
+          this.ensureLoop();
+        }
+      };
       this.renderer.domElement.addEventListener("keydown", this.onKeyDown);
       this.renderer.domElement.addEventListener("keyup", this.onKeyUp);
       window.addEventListener("blur", this.onWindowBlur);
+      document.addEventListener("visibilitychange", this.onVisibilityChange);
       this.resize();
       if (typeof ResizeObserver !== "undefined") {
         this.resizeObserver = new ResizeObserver(() => this.resize());
         this.resizeObserver.observe(container);
       }
       this.lastFrameMs = performance.now();
-      this.tick();
+      this.ensureLoop();
+    }
+    /** Demand-driven rAF wake: protects GPU by sleeping at 0% draw when paused, idle, or tab-hidden. */
+    ensureLoop() {
+      if (this.disposed || this.loopActive) return;
+      if (typeof document !== "undefined" && document.hidden && !this.activeRecorder) return;
+      this.loopActive = true;
+      this.idleFrames = 0;
+      this.lastFrameMs = performance.now();
+      this.rafId = requestAnimationFrame(this.tick);
     }
     resize() {
       const w = Math.max(1, this.container.clientWidth);
@@ -40012,6 +40404,7 @@ void main() {
       this.renderer.setSize(w, h, false);
       this.camera.aspect = w / h;
       this.camera.updateProjectionMatrix();
+      this.ensureLoop();
     }
     async loadGlb(buffer) {
       if (this.disposed) return;
@@ -40456,13 +40849,16 @@ void main() {
       this.renderer.toneMappingExposure = 1;
       this.scene.background = new Color(resolved.topColor ?? STAGE_BG);
       rebuildRoomEnv(Math.max(0.25, Math.min(0.9, 0.5 * strength)));
+      this.ensureLoop();
     }
+    actionClips = {};
     setReel(spec, sceneBackground, opts) {
       const prev = this.spec;
       if (!prev || prev.name !== spec.name || (prev.stepFps ?? null) !== (spec.stepFps ?? null)) {
         this.stepFpsOverride = void 0;
       }
       this.spec = spec;
+      this.actionClips = opts?.actionClips ?? {};
       this.loop = spec.loop;
       if (spec.background !== void 0 || sceneBackground !== void 0) {
         this.setBackground(resolveBackgroundSpec(spec.background, sceneBackground), {
@@ -40472,6 +40868,7 @@ void main() {
       if (this.hierarchy && this.modelRoot.children.length > 0) {
         this.compileReel(this.effectiveSpec());
       }
+      this.ensureLoop();
     }
     setStepFps(fps) {
       this.stepFpsOverride = fps;
@@ -40517,7 +40914,7 @@ void main() {
         }
       }
       const sampleCount = times.length;
-      const sampledFrames = times.map((t) => evaluateReelAt(spec, this.hierarchy, t));
+      const sampledFrames = times.map((t) => evaluateReelAt(spec, this.hierarchy, t, { actionClips: this.actionClips }));
       const animatedPaths = /* @__PURE__ */ new Set();
       const pivotByPathMm = /* @__PURE__ */ new Map();
       for (const frame of sampledFrames) {
@@ -40533,6 +40930,7 @@ void main() {
       const sortedPaths = [...animatedPaths].sort((a, b) => a.split("/").length - b.split("/").length);
       const posBuffers = /* @__PURE__ */ new Map();
       const quatBuffers = /* @__PURE__ */ new Map();
+      const scaleBuffers = /* @__PURE__ */ new Map();
       const pivotByPath = /* @__PURE__ */ new Map();
       for (const path of sortedPaths) {
         const node = this.hierarchy.byName.get(path);
@@ -40542,6 +40940,7 @@ void main() {
           pivotByPath.set(path, pivot);
           posBuffers.set(path, []);
           quatBuffers.set(path, []);
+          scaleBuffers.set(path, []);
         }
       }
       for (let i = 0; i < sampleCount; i++) {
@@ -40572,6 +40971,8 @@ void main() {
           }
           const q = pivot.restQuat.clone().multiply(qDelta);
           quatBuffers.get(path).push(q.x, q.y, q.z, q.w);
+          const sc = pose ? pose.scale : 1;
+          scaleBuffers.get(path).push(sc, sc, sc);
         }
       }
       const interp = stepFps ? InterpolateDiscrete : InterpolateLinear;
@@ -40580,6 +40981,10 @@ void main() {
         const wName = pivot.wrapper.name;
         tracks.push(new VectorKeyframeTrack(`${wName}.position`, times, posBuffers.get(path), interp));
         tracks.push(new QuaternionKeyframeTrack(`${wName}.quaternion`, times, quatBuffers.get(path), interp));
+        const sb = scaleBuffers.get(path);
+        if (sb.some((v) => Math.abs(v - 1) > 1e-5)) {
+          tracks.push(new VectorKeyframeTrack(`${wName}.scale`, times, sb, interp));
+        }
       }
       if (this.mixer) {
         this.mixer.stopAllAction();
@@ -40599,7 +41004,7 @@ void main() {
       const spec = this.effectiveSpec();
       if (!spec || !this.hierarchy) return;
       const tS = quantizeReelTime(spec, rawTS).tS;
-      const frame = evaluateReelAt(spec, this.hierarchy, tS);
+      const frame = evaluateReelAt(spec, this.hierarchy, tS, { actionClips: this.actionClips });
       for (const obj of this.hiddenNodes) {
         obj.visible = true;
       }
@@ -40663,12 +41068,20 @@ void main() {
       }
     }
     tick = () => {
-      if (this.disposed) return;
-      this.rafId = requestAnimationFrame(this.tick);
+      if (this.disposed) {
+        this.loopActive = false;
+        return;
+      }
+      if (typeof document !== "undefined" && document.hidden && !this.activeRecorder) {
+        this.loopActive = false;
+        return;
+      }
       const now = performance.now();
       const dtS = Math.min(0.1, (now - this.lastFrameMs) / 1e3);
       this.lastFrameMs = now;
+      let activeMotion = false;
       if (this.spec && this.playing) {
+        activeMotion = true;
         const durationS = Math.max(0.1, this.spec.durationS);
         let nextT = this.currentTimeS + dtS * this.speed;
         if (this.loop) {
@@ -40684,9 +41097,11 @@ void main() {
         if (this.mixer) this.mixer.setTime(tEval);
         this.applyDynamicFrame(tEval);
       }
+      let movedCam = false;
       if (this.cameraMode === "free") {
+        const hadKeys = this.pressedKeys.size > 0;
         this.applyKeyboardFly(dtS);
-        this.controls.update();
+        movedCam = this.controls.update() || hadKeys;
       }
       if (this.skyDome) {
         this.skyDome.position.copy(this.camera.position);
@@ -40696,10 +41111,22 @@ void main() {
         this.lastHudEmitMs = now;
         this.callbacks.onTimeUpdate?.(this.currentTimeS, this.lastShotId);
       }
+      if (activeMotion || movedCam || this.interacting || this.pressedKeys.size > 0 || this.activeRecorder) {
+        this.idleFrames = 0;
+        this.rafId = requestAnimationFrame(this.tick);
+        return;
+      }
+      this.idleFrames += 1;
+      if (this.idleFrames > 6) {
+        this.loopActive = false;
+        return;
+      }
+      this.rafId = requestAnimationFrame(this.tick);
     };
     setPlaying(playing) {
       this.playing = playing;
       this.callbacks.onPlayingChange?.(playing);
+      this.ensureLoop();
     }
     seek(tS) {
       const eff = this.effectiveSpec();
@@ -40709,6 +41136,7 @@ void main() {
       if (this.mixer) this.mixer.setTime(tEval);
       this.applyDynamicFrame(tEval);
       this.callbacks.onTimeUpdate?.(this.currentTimeS, this.lastShotId);
+      this.ensureLoop();
     }
     setLoop(loop) {
       this.loop = loop;
@@ -40724,6 +41152,7 @@ void main() {
       this.cameraMode = mode;
       this.callbacks.onCameraModeChange?.(mode);
       this.applyDynamicFrame(this.currentTimeS);
+      this.ensureLoop();
     }
     /** Return current Free-Orbit / Director camera pose in Sand3D z-up mm for 1-click human angle capture. */
     getCameraHint() {
@@ -40759,6 +41188,7 @@ void main() {
         this.cameraMode = "free";
         this.callbacks.onCameraModeChange?.("free");
       }
+      this.ensureLoop();
       return true;
     }
     /**
@@ -40778,9 +41208,11 @@ void main() {
       this.renderer.getSize(prevSize);
       const prevPixelRatio = this.renderer.getPixelRatio();
       const out = [];
-      const dim = Math.max(256, Math.min(512, Math.trunc(plan.size ?? 448)));
-      const framesToRender = plan.frames.slice(0, 4);
-      const cols = framesToRender.length <= 1 ? 1 : 2;
+      const maxN = plan.layout === "3x3" ? 9 : plan.layout === "4x2" ? 8 : Math.min(9, plan.frames.length);
+      const framesToRender = plan.frames.slice(0, maxN);
+      const defaultDim = framesToRender.length > 4 ? 320 : 448;
+      const dim = Math.max(256, Math.min(512, Math.trunc(plan.size ?? defaultDim)));
+      const cols = framesToRender.length <= 1 ? 1 : plan.layout === "4x2" ? 4 : framesToRender.length <= 4 ? 2 : 3;
       const rows = Math.ceil(framesToRender.length / cols);
       const gap = framesToRender.length <= 1 ? 0 : 4;
       let sheetCanvas = null;
@@ -40871,6 +41303,7 @@ void main() {
         this.cameraMode = "free";
         this.callbacks.onCameraModeChange?.("free");
       }
+      this.ensureLoop();
     }
     /**
      * Record the active reel at 1x real-time directly from the GPU WebGL canvas (MediaRecorder WebM).
@@ -40976,11 +41409,14 @@ void main() {
       cancelAnimationFrame(this.rafId);
       this.resizeObserver?.disconnect();
       this.controls.removeEventListener("start", this.onControlsStart);
+      this.controls.removeEventListener("end", this.onControlsEnd);
+      this.controls.removeEventListener("change", this.onControlsChange);
       this.controls.dispose();
       this.renderer.domElement.removeEventListener("wheel", this.onWheel);
       this.renderer.domElement.removeEventListener("keydown", this.onKeyDown);
       this.renderer.domElement.removeEventListener("keyup", this.onKeyUp);
       window.removeEventListener("blur", this.onWindowBlur);
+      document.removeEventListener("visibilitychange", this.onVisibilityChange);
       this.clearModel();
       if (this.skyDome) {
         this.scene.remove(this.skyDome);
@@ -41100,7 +41536,14 @@ void main() {
           <button id="wk-bg-upload" title="Upload 360\xB0 equirectangular panorama (.png/.jpg/.webp/.hdr)" style="padding:3px 7px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">\u{1F5BC} 360\xB0</button>
           <button id="wk-check" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">Check</button>
           <button id="wk-rec" title="Instant 1\xD7 real-time GPU WebGL recording (.webm)" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">\u26A1 Rec</button>
-          <button id="wk-export" title="Export Director Cut MP4 (720p fast Blender EEVEE + Skydome + FFmpeg)" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">\u{1F3AC} MP4</button>
+          <button id="wk-export-dev" title="Toggle CPU (GPU-safe) vs hardware GPU export rendering" style="padding:3px 7px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">CPU</button>
+          <select id="wk-export-prof" title="MP4 export resolution & Blender EEVEE quality" style="background:#14171c;color:#e8e2d5;border:1px solid #343946;border-radius:4px;padding:3px 6px;font-size:11px;cursor:pointer;">
+            <option value="480p-draft">480p Draft</option>
+            <option value="720p-standard" selected>720p Std</option>
+            <option value="1080p-standard">1080p Std</option>
+            <option value="1080p-cinema">1080p Cinema</option>
+          </select>
+          <button id="wk-export" title="Export Director Cut MP4 (Blender EEVEE + Skydome + FFmpeg)" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">\u{1F3AC} MP4</button>
           <a id="wk-export-dl" style="display:none;padding:3px 8px;border-radius:4px;border:1px solid #d4a14c;background:rgba(212,161,76,0.2);color:#d4a14c;text-decoration:none;font-size:11px;font-weight:600;">\u2B07 MP4</a>
           <button id="wk-reset" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">Reset</button>
         </div>
@@ -41147,6 +41590,8 @@ void main() {
     const bgUploadBtn = document.getElementById("wk-bg-upload");
     const checkBtn = document.getElementById("wk-check");
     const recBtn = document.getElementById("wk-rec");
+    const exportDevBtn = document.getElementById("wk-export-dev");
+    const exportProfSel = document.getElementById("wk-export-prof");
     const exportBtn = document.getElementById("wk-export");
     const exportDlLink = document.getElementById("wk-export-dl");
     const resetBtn = document.getElementById("wk-reset");
@@ -41602,13 +42047,51 @@ void main() {
         recBtn.style.color = "#e8e2d5";
       }
     };
+    let exportDevice = "cpu";
+    try {
+      const savedDev = globalThis.localStorage?.getItem("wunderkammer.reel.player.exportDevice");
+      if (savedDev === "gpu") exportDevice = "gpu";
+      const savedProf = globalThis.localStorage?.getItem("wunderkammer.reel.player.exportProfile");
+      if (savedProf && ["480p-draft", "720p-standard", "1080p-standard", "1080p-cinema"].includes(savedProf)) {
+        exportProfSel.value = savedProf;
+      }
+    } catch {
+    }
+    const paintExportDevice = () => {
+      exportDevBtn.textContent = exportDevice === "gpu" ? "\u26A1 GPU" : "CPU";
+      exportDevBtn.style.borderColor = exportDevice === "gpu" ? "#d4a14c" : "#343946";
+      exportDevBtn.style.background = exportDevice === "gpu" ? "rgba(212,161,76,0.2)" : "transparent";
+      exportDevBtn.style.color = exportDevice === "gpu" ? "#d4a14c" : "#e8e2d5";
+      exportDevBtn.title = exportDevice === "gpu" ? "GPU hardware render ON (20\u201350\xD7 faster; click to switch back to CPU GPU-safe)" : "CPU GPU-safe mode ON (click to enable fast hardware GPU rendering when VRAM is free)";
+    };
+    paintExportDevice();
+    exportDevBtn.onclick = () => {
+      exportDevice = exportDevice === "gpu" ? "cpu" : "gpu";
+      if (exportDevice === "gpu" && exportProfSel.value === "480p-draft") {
+        exportProfSel.value = "1080p-cinema";
+      } else if (exportDevice === "cpu" && exportProfSel.value === "1080p-cinema") {
+        exportProfSel.value = "480p-draft";
+      }
+      try {
+        globalThis.localStorage?.setItem("wunderkammer.reel.player.exportDevice", exportDevice);
+        globalThis.localStorage?.setItem("wunderkammer.reel.player.exportProfile", exportProfSel.value);
+      } catch {
+      }
+      paintExportDevice();
+    };
+    exportProfSel.onchange = () => {
+      try {
+        globalThis.localStorage?.setItem("wunderkammer.reel.player.exportProfile", exportProfSel.value);
+      } catch {
+      }
+    };
     let activeExportJob = null;
     let exportPollTimer = 0;
     const paintExportControls = (job) => {
       activeExportJob = job;
       const running = Boolean(job && (job.status === "queued" || job.status === "rendering" || job.status === "encoding"));
       if (running && job) {
-        exportBtn.textContent = `\u23F3 ${job.progressPct}% \u2715`;
+        exportBtn.textContent = `\u23F3 ${job.progressPct}%${job.etaMs ? ` \xB7 ${Math.ceil(job.etaMs / 1e3)}s` : ""} \u2715`;
         exportBtn.style.borderColor = "#d4a14c";
         exportBtn.style.background = "rgba(212,161,76,0.2)";
         exportBtn.style.color = "#d4a14c";
@@ -41664,7 +42147,8 @@ void main() {
         return;
       }
       if (!lastPayload) return;
-      showToast("Starting Director Cut MP4 export (720p)\u2026");
+      const [preset, quality] = exportProfSel.value.split("-");
+      showToast(`Starting ${exportDevice.toUpperCase()} MP4 export (${preset} ${quality})\u2026`);
       try {
         const res = await fetch("/api/reel/export", {
           method: "POST",
@@ -41672,7 +42156,9 @@ void main() {
           body: JSON.stringify({
             scene: lastPayload.scene,
             reel: lastPayload.activeReel,
-            preset: "720p",
+            preset,
+            quality,
+            renderDevice: exportDevice,
             camera: "director"
           })
         });
@@ -41830,11 +42316,12 @@ void main() {
         const bgKey = JSON.stringify(effBg);
         stage.setBackground(effBg, { imageUrl: bgImgUrl });
         paintBgControls(effBg);
-        const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ""}:${r.bpm ?? ""}:${r.jitterMm ?? ""}:${r.jitterDeg ?? ""}:${bgKey}`;
+        const clipsKey = payload.actionClips ? Object.keys(payload.actionClips).sort().join(",") : "";
+        const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ""}:${r.bpm ?? ""}:${r.jitterMm ?? ""}:${r.jitterDeg ?? ""}:${bgKey}:${clipsKey}`;
         if (reelKey !== loadedReelKey) {
           durationS = r.durationS;
           scrubEl.max = String(durationS);
-          stage.setReel(r, payload.sceneBackground, { backgroundImageUrl: bgImgUrl });
+          stage.setReel(r, payload.sceneBackground, { backgroundImageUrl: bgImgUrl, actionClips: payload.actionClips });
           if (viewKind === "sprue") {
             stage.setPlaying(false);
             stage.seek(0);

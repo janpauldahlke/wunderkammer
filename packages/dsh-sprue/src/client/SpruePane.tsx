@@ -784,7 +784,12 @@ export function SpruePane(): React.JSX.Element {
         },
         (r) => {
           const label = (r as { activeScene?: string }).activeScene ?? scene ?? state?.activeScene ?? 'current'
-          if (action === 'clear') return `cleared scene "${label}"`
+          if (action === 'clear') {
+            const trashedTo = (r as { trashedTo?: string }).trashedTo
+            return trashedTo
+              ? `cleared scene "${label}" (archived to ${trashedTo})`
+              : `cleared scene "${label}"`
+          }
           if (action === 'new') return `new scene "${label}"`
           if (action === 'save_as') return `saved as "${label}"`
           return `switched to "${label}"`
@@ -902,11 +907,15 @@ export function SpruePane(): React.JSX.Element {
           style={btnStyle}
           disabled={busy !== null}
           onClick={() => {
-            if (globalThis.confirm?.(`Clear scene "${state?.activeScene ?? 'current'}"? This empties the stage.`)) {
+            if (
+              globalThis.confirm?.(
+                `Clear scene "${state?.activeScene ?? 'current'}"? The existing scene (including history, reels, skies, and builds) will be moved to recoverable .trash/ and replaced with a fresh empty stage.`,
+              )
+            ) {
               void doSceneAction('clear')
             }
           }}
-          title="Clear the active scene stage"
+          title="Move active scene (history, reels, skies, builds) to recoverable .trash/ and start a fresh empty stage"
         >
           Clear
         </button>
@@ -920,15 +929,25 @@ export function SpruePane(): React.JSX.Element {
                 const res = await fetch('/api/sprue/scene', {
                   method: 'POST',
                   headers: { 'content-type': 'application/json' },
-                  body: JSON.stringify({ action: 'sweep_cache', olderThanDays: 0 }),
+                  body: JSON.stringify({ action: 'sweep_cache' }),
                 })
-                return (await res.json()) as { ok?: boolean; error?: string; sweptScenes?: number; freedMb?: number }
+                return (await res.json()) as {
+                  ok?: boolean
+                  error?: string
+                  sweptScenes?: number
+                  skippedImported?: number
+                  freedMb?: number
+                }
               },
-              (r) =>
-                `cache swept: ${(r as { sweptScenes?: number }).sweptScenes ?? 0} inactive scenes · ${(r as { freedMb?: number }).freedMb ?? 0} MB freed (program.py & revs preserved)`,
+              (r) => {
+                const swept = (r as { sweptScenes?: number }).sweptScenes ?? 0
+                const skipped = (r as { skippedImported?: number }).skippedImported ?? 0
+                const freedMb = (r as { freedMb?: number }).freedMb ?? 0
+                return `cache swept: ${swept} proven-generated inactive scenes · ${freedMb} MB freed${skipped > 0 ? ` · ${skipped} imported/unverified skipped` : ''}`
+              },
             )
           }}
-          title="Lossless .dsh cache cleanup: remove regenerable GLB/stills from inactive scenes (preserves all program.py & revs/)"
+          title="Sweep proven-generated build caches from inactive scenes older than 3 days (preserves program.py, revs/, and all imported or unverified meshes)"
         >
           Clean Cache
         </button>

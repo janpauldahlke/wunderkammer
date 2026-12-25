@@ -4,7 +4,8 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-const { KitboxStore, normalizeSlug, resolveEntryDef } = await import(new URL('../lib/core.mjs', import.meta.url).href)
+const core = await import(new URL('../lib/core.mjs', import.meta.url).href)
+const { KitboxStore, normalizeSlug, resolveEntryDef } = core
 const hostMod = await import(new URL('../lib/index.js', import.meta.url).href)
 
 const dirs = []
@@ -107,8 +108,8 @@ test('dsh-kitbox host registers 7 tools + 3 routes, stashes from sprue peer, for
   }
   hostMod.apply(ctx, { storeDir: dir })
   assert.ok(provided.kitbox)
-  assert.equal(tools.length, 7)
-  assert.equal(routes.length, 3)
+  assert.equal(tools.length, 9)
+  assert.equal(routes.length, 6)
 
   const stash = tools.find((t) => t.name === 'kitbox_stash_current')
   const res = await stash.execute({ slug: 'snow_bench', tags: ['plaza'] })
@@ -326,4 +327,161 @@ test('kitbox_stash_current(part=...) extracts one def + transitive helpers + con
   assert.match(checkedSource, /def scene\(\):\n    return _moth\(\)/)
   assert.doesNotMatch(checkedSource, /def _table/)
   assert.deepEqual(res.asset.bboxMm, { min: [-10, -2.5, 0], max: [10, 2.5, 1] })
+})
+
+test('Wave 8: node:sqlite vault.db + sealed wk.action.v1 importer (idle trim, spike filter, RDP decimation, immutable versions, fail-safe errors & kitbox_query)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kitbox-vault-'))
+  dirs.push(dir)
+  const store = new KitboxStore(dir)
+
+  // 1. Build a 10Hz CSV with 3s dead intro, a 110° single-frame spike, and smooth 45° bow stance
+  const rows = ['t,hum_knee_L,hum_hip_L_pitch,extra_unmapped']
+  for (let i = 0; i <= 60; i++) {
+    const t = +(i * 0.1).toFixed(2)
+    let knee = 0
+    let hip = 0
+    if (t >= 3.0 && t <= 5.0) {
+      const u = (t - 3.0) / 2.0
+      knee = +(u * 60).toFixed(2)
+      hip = +(-u * 35).toFixed(2)
+    } else if (t > 5.0) {
+      knee = 60
+      hip = -35
+    }
+    if (i === 40) knee = 175 // isolated single-frame clamp spike!
+    rows.push(`${t},${knee},${hip},12.5`)
+  }
+  const csv = rows.join('\n')
+
+  const rigFp = core.computeRigFingerprint([
+    { name: 'hum_knee_L', parentPath: 'hum_human/thigh_L', axisVec: [1, 0, 0], range: [0, 145] },
+    { name: 'hum_hip_L_pitch', parentPath: 'hum_human/pelvis', axisVec: [1, 0, 0], range: [-120, 45] },
+  ])
+  assert.equal(rigFp.length, 64)
+
+  // Dry-run inspects without saving
+  const dry = await store.importAction({
+    slug: 'shaolin_bow',
+    data: csv,
+    rigFamily: 'puppenspiel_cast',
+    rigFingerprint: rigFp,
+    allowedJoints: ['hum_knee_L', 'hum_hip_L_pitch'],
+    tags: ['shaolin', 'stance'],
+    dryRun: true,
+  })
+  assert.equal(dry.ok, true)
+  assert.equal(dry.saved, false)
+  assert.ok(dry.stats.trimmedLeadingS >= 2.9, `expected >=2.9s idle trimmed, got ${dry.stats.trimmedLeadingS}`)
+  assert.equal(dry.stats.spikesClamped, 1)
+  assert.deepEqual(dry.stats.droppedChannels, ['extra_unmapped'])
+  assert.ok(dry.stats.keptKeys < dry.stats.rawKeys * 0.35, `expected strong RDP compression: ${dry.stats.keptKeys}/${dry.stats.rawKeys}`)
+  assert.equal(store.getAction('shaolin_bow'), null)
+
+  // Commit to SQLite vault.db & verify seal
+  const committed = await store.importAction({
+    slug: 'shaolin_bow',
+    data: csv,
+    rigFamily: 'puppenspiel_cast',
+    rigFingerprint: rigFp,
+    allowedJoints: ['hum_knee_L', 'hum_hip_L_pitch'],
+    tags: ['shaolin', 'stance'],
+  })
+  assert.equal(committed.ok, true)
+  assert.equal(committed.saved, true)
+  const v1Hash = committed.summary.clipSha256
+  assert.equal(v1Hash.length, 64)
+  const fetched = store.getAction('shaolin_bow')
+  assert.ok(fetched)
+  assert.equal(core.verifyClipSeal(fetched).ok, true)
+
+  // Re-import under same slug with modified angles -> old pinned clipSha256 STILL resolves from immutable action_versions!
+  const poseJson = JSON.stringify({
+    frames: [
+      { t: 0, joints: { hum_knee_L: 0, hum_hip_L_pitch: 0 } },
+      { t: 1.5, joints: { hum_knee_L: 90, hum_hip_L_pitch: -40 } },
+    ],
+  })
+  const v2 = await store.importAction({
+    slug: 'shaolin_bow',
+    data: poseJson,
+    rigFamily: 'puppenspiel_cast',
+    rigFingerprint: rigFp,
+    tags: ['shaolin', 'v2'],
+  })
+  assert.equal(v2.ok, true)
+  assert.notEqual(v2.summary.clipSha256, v1Hash)
+  const pinnedOld = store.getAction('shaolin_bow', v1Hash)
+  assert.ok(pinnedOld && pinnedOld.clipSha256 === v1Hash, 'immutable action_versions preserves pinned clipSha256')
+
+  // Safe structured SQLite query
+  const q = store.queryVault({ kind: 'actions', rigFamily: 'puppenspiel', joint: 'hum_knee_L', maxDurationS: 5 })
+  assert.equal(q.actions.length, 1)
+  assert.equal(q.actions[0].slug, 'shaolin_bow')
+  assert.equal(q.totals.actionVersions, 2)
+
+  // Fail-safe: garbage input NEVER throws
+  const bad1 = await store.importAction({ slug: 'bad_csv', data: 'not,a,valid,csv\nx,y,z,w' })
+  assert.equal(bad1.ok, false)
+  assert.equal(bad1.saved, false)
+  assert.ok(bad1.errors.length > 0)
+
+  const bad2 = await store.importAction({ slug: 'bad_json', data: '{broken json' })
+  assert.equal(bad2.ok, false)
+  assert.equal(bad2.stage, 'parse')
+
+  store.close()
+})
+
+test('S6: legacy index.json migrates once via vault_meta (no 1 -> 0 -> 1 resurrection) and save rolls back staged file on DB failure', async () => {
+  const { mkdirSync, readFileSync, writeFileSync } = await import('node:fs')
+  const dir = mkdtempSync(join(tmpdir(), 'kitbox-s6-'))
+  dirs.push(dir)
+
+  // Seed legacy index.json + asset file
+  mkdirSync(join(dir, 'assets'), { recursive: true })
+  const srcV1 = 'import sand3d as s3d\n\ndef lamp():\n    return s3d.box("v1", 10, 10, 10)\n'
+  writeFileSync(join(dir, 'assets', 'legacy_lamp.py'), srcV1, 'utf8')
+  writeFileSync(
+    join(dir, 'index.json'),
+    JSON.stringify({
+      version: 1,
+      assets: {
+        legacy_lamp: {
+          slug: 'legacy_lamp',
+          entryDef: 'lamp',
+          defs: ['lamp'],
+          tags: ['legacy'],
+          chars: srcV1.length,
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+      },
+    }),
+    'utf8',
+  )
+
+  // Open -> 1 asset migrated -> remove last asset -> 0 assets -> close -> reopen -> MUST stay 0!
+  const store1 = new KitboxStore(dir)
+  assert.equal((await store1.list()).length, 1)
+  assert.equal(await store1.remove('legacy_lamp'), true)
+  assert.equal((await store1.list()).length, 0)
+  store1.close()
+
+  const store2 = new KitboxStore(dir)
+  assert.equal((await store2.list()).length, 0, 'deleted last asset must not resurrect from legacy index.json')
+
+  // Save consistency: failed DB upsert must NOT overwrite existing assets/<slug>.py
+  await store2.save({ slug: 'keep_me', source: srcV1 })
+  const origUpsert = store2.vault.upsertAsset.bind(store2.vault)
+  store2.vault.upsertAsset = () => {
+    throw new Error('simulated sqlite failure')
+  }
+  const srcV2 = 'import sand3d as s3d\n\ndef lamp():\n    return s3d.box("v2", 99, 99, 99)\n'
+  await assert.rejects(() => store2.save({ slug: 'keep_me', source: srcV2 }), /simulated sqlite failure/)
+  store2.vault.upsertAsset = origUpsert
+  assert.equal(
+    readFileSync(join(dir, 'assets', 'keep_me.py'), 'utf8'),
+    srcV1,
+    'existing source file must remain untouched when DB upsert fails',
+  )
+  store2.close()
 })

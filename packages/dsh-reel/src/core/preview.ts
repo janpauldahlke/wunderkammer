@@ -10,11 +10,13 @@
 import {
   nz,
   round1,
+  type ActionClipData,
   type BboxMm,
   type ReelBackgroundSpec,
   type ReelExportPreset,
   type ReelExportQuality,
   type ReelPilotVerdict,
+  type ReelPreviewLayout,
   type ReelSpec,
   type Vec3,
 } from '../shared/types.ts'
@@ -50,6 +52,7 @@ export interface PlannedFrame {
     lensMm: number
     fovDeg: number
     shotId: string | null
+    dof?: { fStop: number; focusDistanceMm: number }
   }
 }
 
@@ -58,6 +61,7 @@ export interface ReelRenderPlan {
   reel: string
   durationS: number
   size: number
+  layout?: ReelPreviewLayout
   width?: number
   height?: number
   zeroPad?: boolean
@@ -107,21 +111,158 @@ function sphericalEye(target: Vec3, dist: number, azimuthDeg: number, elevationD
   ]
 }
 
-export function resolvePreviewTimes(durationS: number, times?: number[]): number[] {
+export function resolvePreviewTimes(
+  durationS: number,
+  times?: number[],
+  layout: ReelPreviewLayout = '2x2',
+): number[] {
   const dur = Math.max(0.1, durationS)
+  const maxFrames = layout === '3x3' ? 9 : layout === '4x2' ? 8 : 6
   if (Array.isArray(times) && times.length > 0) {
     const valid = times
       .filter((t) => typeof t === 'number' && Number.isFinite(t))
       .map((t) => round1(Math.max(0, Math.min(dur, t))))
-      .slice(0, 6)
+      .slice(0, maxFrames)
     if (valid.length > 0) return valid
   }
-  // Default 4 canonical timestamps spread cleanly across the reel
-  return [0.1, 0.37, 0.65, 0.9].map((f) => round1(dur * f))
+  const targetCount = layout === '3x3' ? 9 : layout === '4x2' ? 8 : 4
+  if (targetCount === 4) {
+    // Default 4 canonical timestamps spread cleanly across the reel
+    return [0.1, 0.37, 0.65, 0.9].map((f) => round1(dur * f))
+  }
+  // Evenly spread motion filmstrip from 5%..95% of duration
+  return Array.from({ length: targetCount }, (_, i) =>
+    round1(dur * (0.05 + (0.9 * i) / Math.max(1, targetCount - 1))),
+  )
+}
+
+export const MAX_EXPORT_FRAMES = 3600
+
+/**
+ * Authoritative single-frame planner shared by `buildReelRenderPlan` (preview) and
+ * `buildReelExportPlan` (export) so both emit identical transforms, visibility, lights,
+ * and camera poses at any shared timestamp.
+ */
+export function planFrame(
+  spec: ReelSpec,
+  hierarchy: ParsedGlbHierarchy,
+  tS: number,
+  opts?: {
+    index?: number
+    label?: string
+    camera?: PreviewCameraOption
+    actionClips?: Record<string, ActionClipData>
+  },
+): PlannedFrame {
+  const index = opts?.index ?? 0
+  const cameraMode = opts?.camera ?? (spec.shots.some((s) => !s.muted) ? 'director' : 'auto')
+  const frame = evaluateReelAt(spec, hierarchy, tS, { actionClips: opts?.actionClips })
+
+  const transforms: Record<string, Mat4> = {}
+  const hiddenSet = new Set<string>()
+  for (const [path, pose] of frame.actors) {
+    if (!pose.visible) {
+      hiddenSet.add(path)
+      const node = hierarchy.byName.get(path)
+      if (node) hiddenSet.add(node.nodeName)
+    }
+    if (!pose.moved) continue
+    transforms[path] = pose.worldMatrix
+    const node = hierarchy.byName.get(path)
+    if (node && !(node.nodeName in transforms)) {
+      transforms[node.nodeName] = pose.worldMatrix
+    }
+  }
+
+  const lights: Record<string, { intensityScale: number; colorHex: string | null }> = {}
+  for (const [name, lp] of frame.lights) {
+    lights[name] = { intensityScale: lp.intensityScale, colorHex: lp.colorHex }
+  }
+
+  let cam: PlannedFrame['camera']
+  if (cameraMode === 'director' && spec.shots.some((s) => !s.muted)) {
+    const cp = evaluateCameraAt(spec, hierarchy, frame, tS)
+    cam = {
+      eyeMm: cp.eyeMm,
+      targetMm: cp.targetMm,
+      lensMm: cp.lensMm,
+      fovDeg: cp.fovDeg,
+      shotId: cp.shotId,
+      ...(cp.dof ? { dof: { fStop: cp.dof.fStop, focusDistanceMm: cp.dof.focusDistanceMm } } : {}),
+    }
+  } else {
+    const ov = typeof cameraMode === 'object' && cameraMode !== null ? cameraMode : {}
+    // Frame the evaluated live bbox of moved actors (or subject override, else whole scene)
+    let box: BboxMm | null = null
+    if (typeof ov.subject === 'string' && ov.subject !== '__scene__') {
+      const sn = hierarchy.byName.get(ov.subject)
+      if (sn) {
+        box = frame.actors.get(sn.path)?.worldBboxMm ?? sn.bboxMm
+      }
+    } else if (!Array.isArray(ov.subject)) {
+      for (const top of hierarchy.topActors) {
+        const p = frame.actors.get(top.path)
+        const b = p ? p.worldBboxMm : top.bboxMm
+        if (p?.moved) {
+          box = box ? unionBbox(box, b) : b
+        }
+      }
+    }
+    if (!box) {
+      for (const top of hierarchy.topActors) {
+        const b = frame.actors.get(top.path)?.worldBboxMm ?? top.bboxMm
+        box = box ? unionBbox(box, b) : b
+      }
+    }
+    const fallbackBox: BboxMm = box ?? hierarchy.totalBboxMm ?? { min: [-500, -500, 0], max: [500, 500, 1000] }
+    const targetMm: Vec3 =
+      Array.isArray(ov.subject) && ov.subject.length === 3
+        ? [nz(ov.subject[0]), nz(ov.subject[1]), nz(ov.subject[2])]
+        : [
+            nz((fallbackBox.min[0] + fallbackBox.max[0]) / 2),
+            nz((fallbackBox.min[1] + fallbackBox.max[1]) / 2),
+            nz((fallbackBox.min[2] + fallbackBox.max[2]) / 2),
+          ]
+    const diag = Math.max(
+      100,
+      Math.hypot(
+        fallbackBox.max[0] - fallbackBox.min[0],
+        fallbackBox.max[1] - fallbackBox.min[1],
+        fallbackBox.max[2] - fallbackBox.min[2],
+      ),
+    )
+    const lensMm = ov.lensMm ?? 38
+    const fovDeg = lensMmToFovDeg(lensMm)
+    const halfFov = (fovDeg * Math.PI) / 360
+    const framingFactor = ov.framingFactor ?? 0.92
+    const dist = (0.5 * diag * framingFactor) / Math.max(0.1, Math.sin(halfFov))
+    const az = ov.azimuthDeg ?? 40
+    const el = ov.elevationDeg ?? 20
+    cam = {
+      eyeMm: sphericalEye(targetMm, dist, az, el),
+      targetMm,
+      lensMm,
+      fovDeg,
+      shotId: null,
+    }
+  }
+
+  return {
+    index,
+    tS: frame.tS,
+    tickIndex: frame.tickIndex,
+    label:
+      opts?.label ??
+      (frame.tickIndex !== null ? `f${frame.tickIndex} (t=${frame.tS.toFixed(2)}s)` : `t=${frame.tS.toFixed(1)}s`),
+    transforms,
+    hidden: [...hiddenSet],
+    lights,
+    camera: cam,
+  }
 }
 
 /**
- * Compile a deterministic per-timestamp render plan for `sidecar/render-reel.py`.
+ * Compile a deterministic per-timestamp render plan for `sidecar/render-reel.py` & live WebGL relay.
  */
 export function buildReelRenderPlan(
   scene: string,
@@ -129,115 +270,26 @@ export function buildReelRenderPlan(
   hierarchy: ParsedGlbHierarchy,
   opts?: {
     times?: number[]
+    layout?: ReelPreviewLayout
     camera?: PreviewCameraOption
     size?: number
     background?: ReelBackgroundSpec | null
+    actionClips?: Record<string, ActionClipData>
   },
 ): ReelRenderPlan {
-  const times = resolvePreviewTimes(spec.durationS, opts?.times)
-  const size = Math.max(256, Math.min(1024, Math.trunc(opts?.size ?? 512)))
+  const layout: ReelPreviewLayout = opts?.layout === '3x3' || opts?.layout === '4x2' ? opts.layout : '2x2'
+  const times = resolvePreviewTimes(spec.durationS, opts?.times, layout)
+  const defaultTile = layout === '2x2' ? 512 : 320
+  const size = Math.max(256, Math.min(1024, Math.trunc(opts?.size ?? defaultTile)))
   const cameraMode = opts?.camera ?? (spec.shots.some((s) => !s.muted) ? 'director' : 'auto')
 
-  const frames: PlannedFrame[] = times.map((tS, index) => {
-    const frame = evaluateReelAt(spec, hierarchy, tS)
-    const transforms: Record<string, Mat4> = {}
-    const hiddenSet = new Set<string>()
-    for (const [path, pose] of frame.actors) {
-      if (!pose.visible) {
-        hiddenSet.add(path)
-        const node = hierarchy.byName.get(path)
-        if (node) hiddenSet.add(node.nodeName)
-      }
-      if (!pose.moved) continue
-      transforms[path] = pose.worldMatrix
-      const node = hierarchy.byName.get(path)
-      if (node && !(node.nodeName in transforms)) {
-        transforms[node.nodeName] = pose.worldMatrix
-      }
-    }
-
-    const lights: Record<string, { intensityScale: number; colorHex: string | null }> = {}
-    for (const [name, lp] of frame.lights) {
-      lights[name] = { intensityScale: lp.intensityScale, colorHex: lp.colorHex }
-    }
-
-    let cam: PlannedFrame['camera']
-    if (cameraMode === 'director' && spec.shots.some((s) => !s.muted)) {
-      const cp = evaluateCameraAt(spec, hierarchy, frame, tS)
-      cam = {
-        eyeMm: cp.eyeMm,
-        targetMm: cp.targetMm,
-        lensMm: cp.lensMm,
-        fovDeg: cp.fovDeg,
-        shotId: cp.shotId,
-      }
-    } else {
-      const ov = typeof cameraMode === 'object' && cameraMode !== null ? cameraMode : {}
-      // Frame the evaluated live bbox of moved actors (or subject override, else whole scene)
-      let box: BboxMm | null = null
-      if (typeof ov.subject === 'string' && ov.subject !== '__scene__') {
-        const sn = hierarchy.byName.get(ov.subject)
-        if (sn) {
-          box = frame.actors.get(sn.path)?.worldBboxMm ?? sn.bboxMm
-        }
-      } else if (!Array.isArray(ov.subject)) {
-        for (const top of hierarchy.topActors) {
-          const p = frame.actors.get(top.path)
-          const b = p ? p.worldBboxMm : top.bboxMm
-          if (p?.moved) {
-            box = box ? unionBbox(box, b) : b
-          }
-        }
-      }
-      if (!box) {
-        for (const top of hierarchy.topActors) {
-          const b = frame.actors.get(top.path)?.worldBboxMm ?? top.bboxMm
-          box = box ? unionBbox(box, b) : b
-        }
-      }
-      const fallbackBox: BboxMm = box ?? hierarchy.totalBboxMm ?? { min: [-500, -500, 0], max: [500, 500, 1000] }
-      const targetMm: Vec3 = Array.isArray(ov.subject) && ov.subject.length === 3
-        ? [nz(ov.subject[0]), nz(ov.subject[1]), nz(ov.subject[2])]
-        : [
-            nz((fallbackBox.min[0] + fallbackBox.max[0]) / 2),
-            nz((fallbackBox.min[1] + fallbackBox.max[1]) / 2),
-            nz((fallbackBox.min[2] + fallbackBox.max[2]) / 2),
-          ]
-      const diag = Math.max(
-        100,
-        Math.hypot(
-          fallbackBox.max[0] - fallbackBox.min[0],
-          fallbackBox.max[1] - fallbackBox.min[1],
-          fallbackBox.max[2] - fallbackBox.min[2],
-        ),
-      )
-      const lensMm = ov.lensMm ?? 38
-      const fovDeg = lensMmToFovDeg(lensMm)
-      const halfFov = (fovDeg * Math.PI) / 360
-      const framingFactor = ov.framingFactor ?? 0.92
-      const dist = (0.5 * diag * framingFactor) / Math.max(0.1, Math.sin(halfFov))
-      const az = ov.azimuthDeg ?? 40
-      const el = ov.elevationDeg ?? 20
-      cam = {
-        eyeMm: sphericalEye(targetMm, dist, az, el),
-        targetMm,
-        lensMm,
-        fovDeg,
-        shotId: null,
-      }
-    }
-
-    return {
+  const frames: PlannedFrame[] = times.map((tS, index) =>
+    planFrame(spec, hierarchy, tS, {
       index,
-      tS: frame.tS,
-      tickIndex: frame.tickIndex,
-      label: frame.tickIndex !== null ? `f${frame.tickIndex} (t=${frame.tS.toFixed(2)}s)` : `t=${frame.tS.toFixed(1)}s`,
-      transforms,
-      hidden: [...hiddenSet],
-      lights,
-      camera: cam,
-    }
-  })
+      camera: cameraMode,
+      actionClips: opts?.actionClips,
+    }),
+  )
 
   const background = resolveBackgroundSpec(spec.background, opts?.background)
 
@@ -246,12 +298,15 @@ export function buildReelRenderPlan(
     reel: spec.name,
     durationS: spec.durationS,
     size,
+    layout,
     background,
     frames,
   }
 }
 
 export const REEL_EXPORT_PRESETS: Readonly<Record<ReelExportPreset, { width: number; height: number }>> = {
+  '360p': { width: 640, height: 360 },
+  '480p': { width: 854, height: 480 },
   '720p': { width: 1280, height: 720 },
   '1080p': { width: 1920, height: 1080 },
   square: { width: 720, height: 720 },
@@ -260,7 +315,7 @@ export const REEL_EXPORT_PRESETS: Readonly<Record<ReelExportPreset, { width: num
 export const REEL_EXPORT_QUALITIES: Readonly<
   Record<ReelExportQuality, { samples: number; defaultFps: number }>
 > = {
-  draft: { samples: 8, defaultFps: 15 },
+  draft: { samples: 8, defaultFps: 12 },
   standard: { samples: 16, defaultFps: 24 },
   cinema: { samples: 48, defaultFps: 24 },
 }
@@ -273,6 +328,7 @@ export interface BuildExportPlanOptions {
   fps?: number
   camera?: PreviewCameraOption
   background?: ReelBackgroundSpec | null
+  actionClips?: Record<string, ActionClipData>
 }
 
 /**
@@ -292,7 +348,9 @@ export function buildReelExportPlan(
   quality: ReelExportQuality
 } {
   const preset: ReelExportPreset =
-    opts?.preset === '1080p' || opts?.preset === 'square' ? opts.preset : '720p'
+    opts?.preset === '360p' || opts?.preset === '480p' || opts?.preset === '1080p' || opts?.preset === 'square'
+      ? opts.preset
+      : '720p'
   const quality: ReelExportQuality =
     opts?.quality === 'draft' || opts?.quality === 'cinema' ? opts.quality : 'standard'
   const qualSpec = REEL_EXPORT_QUALITIES[quality]
@@ -305,86 +363,29 @@ export function buildReelExportPlan(
       : qualSpec.defaultFps
   const fps = Math.max(6, Math.min(60, Math.round(opts?.fps ?? defaultFps)))
   const durationS = Math.max(0.1, spec.durationS)
-  const totalFrames = Math.max(1, Math.min(3600, Math.round(durationS * fps)))
+  const requestedFrames = Math.ceil(durationS * fps)
+  if (requestedFrames > MAX_EXPORT_FRAMES) {
+    const maxFps = Math.max(1, Math.floor(MAX_EXPORT_FRAMES / durationS))
+    const maxDurationS = round1(MAX_EXPORT_FRAMES / fps)
+    throw new Error(
+      `Export exceeds ${MAX_EXPORT_FRAMES}-frame limit (${requestedFrames} frames for ${durationS}s @ ${fps}fps); lower fps to <= ${maxFps} or shorten durationS to <= ${maxDurationS}s`,
+    )
+  }
+  const totalFrames = Math.max(1, Math.round(durationS * fps))
   const cameraMode = opts?.camera ?? (spec.shots.some((s) => !s.muted) ? 'director' : 'auto')
   const background = resolveBackgroundSpec(spec.background, opts?.background)
 
   const frames: PlannedFrame[] = []
   for (let i = 0; i < totalFrames; i++) {
     const tS = Math.min(durationS, i / fps)
-    const frame = evaluateReelAt(spec, hierarchy, tS)
-    const transforms: Record<string, Mat4> = {}
-    const hiddenSet = new Set<string>()
-    for (const [path, pose] of frame.actors) {
-      if (!pose.visible) {
-        hiddenSet.add(path)
-        const node = hierarchy.byName.get(path)
-        if (node) hiddenSet.add(node.nodeName)
-      }
-      if (!pose.moved) continue
-      transforms[path] = pose.worldMatrix
-      const node = hierarchy.byName.get(path)
-      if (node && !(node.nodeName in transforms)) {
-        transforms[node.nodeName] = pose.worldMatrix
-      }
-    }
-
-    const lights: Record<string, { intensityScale: number; colorHex: string | null }> = {}
-    for (const [name, lp] of frame.lights) {
-      lights[name] = { intensityScale: lp.intensityScale, colorHex: lp.colorHex }
-    }
-
-    let cam: PlannedFrame['camera']
-    if (cameraMode === 'director' && spec.shots.some((s) => !s.muted)) {
-      const cp = evaluateCameraAt(spec, hierarchy, frame, tS)
-      cam = {
-        eyeMm: cp.eyeMm,
-        targetMm: cp.targetMm,
-        lensMm: cp.lensMm,
-        fovDeg: cp.fovDeg,
-        shotId: cp.shotId,
-      }
-    } else {
-      const ov = typeof cameraMode === 'object' && cameraMode !== null ? cameraMode : {}
-      const fallbackBox: BboxMm = hierarchy.totalBboxMm ?? { min: [-500, -500, 0], max: [500, 500, 1000] }
-      const targetMm: Vec3 = Array.isArray(ov.subject) && ov.subject.length === 3
-        ? [nz(ov.subject[0]), nz(ov.subject[1]), nz(ov.subject[2])]
-        : [
-            nz((fallbackBox.min[0] + fallbackBox.max[0]) / 2),
-            nz((fallbackBox.min[1] + fallbackBox.max[1]) / 2),
-            nz((fallbackBox.min[2] + fallbackBox.max[2]) / 2),
-          ]
-      const diag = Math.max(
-        100,
-        Math.hypot(
-          fallbackBox.max[0] - fallbackBox.min[0],
-          fallbackBox.max[1] - fallbackBox.min[1],
-          fallbackBox.max[2] - fallbackBox.min[2],
-        ),
-      )
-      const lensMm = ov.lensMm ?? 38
-      const fovDeg = lensMmToFovDeg(lensMm)
-      const halfFov = (fovDeg * Math.PI) / 360
-      const dist = (0.5 * diag * (ov.framingFactor ?? 0.92)) / Math.max(0.1, Math.sin(halfFov))
-      cam = {
-        eyeMm: sphericalEye(targetMm, dist, ov.azimuthDeg ?? 40, ov.elevationDeg ?? 20),
-        targetMm,
-        lensMm,
-        fovDeg,
-        shotId: null,
-      }
-    }
-
-    frames.push({
-      index: i,
-      tS: frame.tS,
-      tickIndex: frame.tickIndex,
-      label: `f${i}`,
-      transforms,
-      hidden: [...hiddenSet],
-      lights,
-      camera: cam,
-    })
+    frames.push(
+      planFrame(spec, hierarchy, tS, {
+        index: i,
+        label: `f${i}`,
+        camera: cameraMode,
+        actionClips: opts?.actionClips,
+      }),
+    )
   }
 
   return {

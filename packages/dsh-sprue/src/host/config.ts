@@ -69,10 +69,12 @@ export interface SprueConfig {
   visionProviders: string[]
   /** Hard mechanical cap on attached visual previews per agent turn. */
   maxVisualPerTurn: number
+  /** Headless Blender render isolation: 'cpu' (default, protects local LLM GPUs), 'gpu', or 'auto'. */
+  renderDevice: 'cpu' | 'gpu' | 'auto'
 }
 
 const DEFAULT_VISION_PROVIDERS = ['llama-local', 'akqui-litellm'] as const
-const DEFAULT_MAX_VISUAL_PER_TURN = 2
+const DEFAULT_MAX_VISUAL_PER_TURN = 4
 
 const KNOWN_KEYS = new Set([
   'draftProvider',
@@ -97,6 +99,7 @@ const KNOWN_KEYS = new Set([
   'studioMode',
   'visionProviders',
   'maxVisualPerTurn',
+  'renderDevice',
 ])
 
 const PROVIDER_KEYS = new Set(['baseUrl', 'model', 'apiKey', 'systemMessage'])
@@ -275,5 +278,12 @@ export function resolveSprueConfig(
       10,
       'maxVisualPerTurn',
     ),
+    renderDevice: (() => {
+      const rawDev = str(src.renderDevice) ?? str(env.SPRUE_RENDER_DEVICE) ?? 'cpu'
+      if (rawDev !== 'cpu' && rawDev !== 'gpu' && rawDev !== 'auto') {
+        throw new Error(`sprue config: renderDevice must be "cpu", "gpu", or "auto", got "${rawDev}"`)
+      }
+      return rawDev
+    })(),
   }
 }

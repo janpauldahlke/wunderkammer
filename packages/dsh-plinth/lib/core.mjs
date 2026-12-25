@@ -119,7 +119,17 @@ var STANDARD_IMPORTS = /* @__PURE__ */ new Set([
   "import random"
 ]);
 function sanitizePrefix(slug) {
-  return `kb_${slug.replace(/[^A-Za-z0-9_]/g, "_")}`;
+  if (/^[A-Za-z0-9_]+$/.test(slug)) {
+    return `kb_${slug}`;
+  }
+  let escaped = "";
+  for (const ch of slug) {
+    if (ch === "_") escaped += "_u";
+    else if (ch === "-") escaped += "_d";
+    else if (/[A-Za-z0-9]/.test(ch)) escaped += ch;
+    else escaped += `_x${ch.codePointAt(0).toString(16)}_`;
+  }
+  return `kbx_${escaped}`;
 }
 function normalizeAssetFacets(source) {
   return source.replace(/\bs3d\.facets\(\s*smooth\s*=\s*(?:True|False)\s*\)/g, "pass").replace(/(\bs3d\.facets\([^)]*?),\s*smooth\s*=\s*(?:True|False)\b/g, "$1").replace(/(\bs3d\.facets\()\s*smooth\s*=\s*(?:True|False)\s*,\s*/g, "$1");
@@ -230,9 +240,17 @@ function composeSceneProgram(input) {
     throw new Error("plinth: composeSceneProgram requires at least one placement or a ground spec");
   }
   const assetMap = /* @__PURE__ */ new Map();
+  const seenPrefixes = /* @__PURE__ */ new Map();
   const extraImports = [];
   for (const a of input.assets) {
     const ns = namespaceAssetSource(a.slug, a.source);
+    const prevSlug = seenPrefixes.get(ns.prefix);
+    if (prevSlug !== void 0 && prevSlug !== a.slug) {
+      throw new Error(
+        `plinth: identifier prefix collision "${ns.prefix}" between distinct slugs "${prevSlug}" and "${a.slug}"`
+      );
+    }
+    seenPrefixes.set(ns.prefix, a.slug);
     for (const imp of ns.imports) {
       if (!extraImports.includes(imp)) extraImports.push(imp);
     }

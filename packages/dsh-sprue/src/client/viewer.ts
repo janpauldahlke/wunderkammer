@@ -87,6 +87,7 @@ export class SprueViewer {
   private onKeyDown: (ev: KeyboardEvent) => void
   private onKeyUp: (ev: KeyboardEvent) => void
   private onWindowBlur: () => void
+  private onVisibilityChange: () => void
   private pressedKeys = new Set<string>()
   private lastLoopTime = 0
   private downPos: { x: number; y: number } | null = null
@@ -222,9 +223,19 @@ export class SprueViewer {
     this.onKeyDown = (ev: KeyboardEvent) => this.handleKeyDown(ev)
     this.onKeyUp = (ev: KeyboardEvent) => this.handleKeyUp(ev)
     this.onWindowBlur = () => this.pressedKeys.clear()
+    this.onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        cancelAnimationFrame(this.rafId)
+        this.loopActive = false
+        this.pressedKeys.clear()
+      } else {
+        this.ensureLoop()
+      }
+    }
     globalThis.addEventListener?.('keydown', this.onKeyDown)
     globalThis.addEventListener?.('keyup', this.onKeyUp)
     globalThis.addEventListener?.('blur', this.onWindowBlur)
+    globalThis.document?.addEventListener?.('visibilitychange', this.onVisibilityChange)
 
     this.resizeObserver = new ResizeObserver(() => this.resize())
     this.resizeObserver.observe(container)
@@ -234,6 +245,7 @@ export class SprueViewer {
   /** Start the rAF chain if it is not already running (idempotent). */
   private ensureLoop(): void {
     if (this.disposed || this.loopActive) return
+    if (typeof document !== 'undefined' && document.hidden) return
     this.loopActive = true
     this.idleFrames = 0
     this.lastLoopTime = performance.now()
@@ -1135,6 +1147,7 @@ export class SprueViewer {
     globalThis.removeEventListener?.('keydown', this.onKeyDown)
     globalThis.removeEventListener?.('keyup', this.onKeyUp)
     globalThis.removeEventListener?.('blur', this.onWindowBlur)
+    globalThis.document?.removeEventListener?.('visibilitychange', this.onVisibilityChange)
     this.controls.removeEventListener('start', this.onControlsStart)
     this.controls.removeEventListener('end', this.onControlsEnd)
     this.controls.removeEventListener('change', this.onControlsChange)

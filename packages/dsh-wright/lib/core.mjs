@@ -292,16 +292,35 @@ var HorizonStore = class {
       if (currentSessionId && sanitizeKey(ptr.lastSessionId) === sanitizeKey(currentSessionId)) {
         return null;
       }
+      const source = await this.read(ptr.lastSessionId);
+      if (source.linkedScene !== sceneId || !hasPendingWork(source)) {
+        return null;
+      }
       return ptr;
     } catch {
       return null;
     }
   }
-  async persist(h) {
+  async clearScenePointerIfOwned(sceneId, ownerKey, maxRev) {
+    try {
+      const raw = await readFile2(this.scenePath(sceneId), "utf8");
+      const existing = JSON.parse(raw);
+      const sameOwner = sanitizeKey(existing?.lastSessionId) === ownerKey;
+      const revOk = maxRev === void 0 || typeof existing?.sourceRev !== "number" || existing.sourceRev <= maxRev;
+      if (sameOwner && revOk) {
+        await rm2(this.scenePath(sceneId), { force: true });
+      }
+    } catch {
+    }
+  }
+  async persist(h, prevLinkedScene) {
     const key = sanitizeKey(h.sessionId, "default");
     await mkdir2(this.horizonDir(), { recursive: true });
     await atomicWrite2(this.horizonPath(key), JSON.stringify(h, null, 2));
     this.cache.set(key, h);
+    if (prevLinkedScene && prevLinkedScene !== h.linkedScene) {
+      await this.clearScenePointerIfOwned(prevLinkedScene, key, h.rev);
+    }
     if (h.linkedScene) {
       await mkdir2(this.sceneDir(), { recursive: true });
       const pendingCount = (h.inFlight ? 1 : 0) + h.next.length;
@@ -309,6 +328,7 @@ var HorizonStore = class {
         const ptr = {
           sceneId: h.linkedScene,
           lastSessionId: h.sessionId,
+          sourceRev: h.rev,
           phase: h.phase,
           inFlightSummary: h.inFlight?.summary ?? null,
           nextCount: h.next.length,
@@ -318,14 +338,7 @@ var HorizonStore = class {
         };
         await atomicWrite2(this.scenePath(h.linkedScene), JSON.stringify(ptr, null, 2));
       } else {
-        try {
-          const raw = await readFile2(this.scenePath(h.linkedScene), "utf8");
-          const existing = JSON.parse(raw);
-          if (sanitizeKey(existing?.lastSessionId) === key) {
-            await rm2(this.scenePath(h.linkedScene), { force: true });
-          }
-        } catch {
-        }
+        await this.clearScenePointerIfOwned(h.linkedScene, key, h.rev);
       }
     }
     return h;
@@ -354,7 +367,7 @@ var HorizonStore = class {
         next: nextBeats,
         updatedAt: (/* @__PURE__ */ new Date()).toISOString()
       };
-      return this.persist(updated);
+      return this.persist(updated, cur.linkedScene);
     });
   }
   async start(sessionId, opts) {
@@ -370,8 +383,21 @@ var HorizonStore = class {
       const rawSummary = typeof opts.summary === "string" ? opts.summary.trim() : "";
       if (rawSummary) {
         beat = parseBeatInput(rawSummary, opts.gate);
-        if (remainingNext.length > 0 && remainingNext[0].summary.toLowerCase() === beat.summary.toLowerCase()) {
-          remainingNext = remainingNext.slice(1);
+        if (remainingNext.length > 0) {
+          const norm = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+          const targetNorm = norm(beat.summary);
+          const targetWords = new Set(targetNorm.split(" ").filter((w) => w.length >= 3));
+          const exactIdx = remainingNext.findIndex((b) => norm(b.summary) === targetNorm);
+          if (exactIdx >= 0) {
+            remainingNext.splice(exactIdx, 1);
+          } else {
+            const headNorm = norm(remainingNext[0].summary);
+            const headWords = headNorm.split(" ").filter((w) => w.length >= 3);
+            const overlap = headWords.length > 0 ? headWords.filter((w) => targetWords.has(w)).length / headWords.length : 0;
+            if (headNorm.length >= 8 && (targetNorm.startsWith(headNorm) || headNorm.startsWith(targetNorm)) || overlap >= 0.65) {
+              remainingNext = remainingNext.slice(1);
+            }
+          }
         }
       } else if (remainingNext.length > 0) {
         beat = remainingNext.shift();
@@ -390,7 +416,7 @@ var HorizonStore = class {
         blocked: null,
         updatedAt: now
       };
-      return this.persist(updated);
+      return this.persist(updated, cur.linkedScene);
     });
   }
   async done(sessionId, opts) {
@@ -432,7 +458,7 @@ var HorizonStore = class {
         } : cur.awaitingHuman,
         updatedAt: now
       };
-      const saved = await this.persist(updated);
+      const saved = await this.persist(updated, cur.linkedScene);
       return { horizon: saved, item, handoffRequired };
     });
   }
@@ -453,7 +479,7 @@ var HorizonStore = class {
         awaitingHuman: null,
         updatedAt: now
       };
-      return this.persist(updated);
+      return this.persist(updated, cur.linkedScene);
     });
   }
   async block(sessionId, reason, sceneId) {
@@ -469,7 +495,7 @@ var HorizonStore = class {
         blocked: { reason: clean, since: now },
         updatedAt: now
       };
-      return this.persist(updated);
+      return this.persist(updated, cur.linkedScene);
     });
   }
   async unblock(sessionId, sceneId) {
@@ -482,19 +508,40 @@ var HorizonStore = class {
         blocked: null,
         updatedAt: (/* @__PURE__ */ new Date()).toISOString()
       };
-      return this.persist(updated);
+      return this.persist(updated, cur.linkedScene);
     });
   }
   /**
    * Adopt unfinished beats from the scene's last active chat into `targetSessionId`.
+   * Verifies `source.linkedScene === sceneId` and refuses to overwrite a non-empty
+   * target horizon unless `opts.force === true`.
    */
-  async resumeFromScene(targetSessionId, sceneId) {
+  async resumeFromScene(targetSessionId, sceneId, opts) {
     return this.withLock(async () => {
-      const ptr = await this.readSceneResume(sceneId, targetSessionId);
-      if (!ptr) return null;
+      if (!sceneId || !sceneId.trim()) return null;
+      let ptr = null;
+      try {
+        const raw = await readFile2(this.scenePath(sceneId), "utf8");
+        ptr = JSON.parse(raw);
+      } catch {
+        return null;
+      }
+      if (!ptr || typeof ptr.lastSessionId !== "string") return null;
+      if (ptr.pendingCount <= 0 && !ptr.awaitingHuman) return null;
+      if (sanitizeKey(ptr.lastSessionId) === sanitizeKey(targetSessionId)) return null;
       const source = await this.read(ptr.lastSessionId);
+      if (source.linkedScene !== sceneId) {
+        throw new Error(
+          `dsh-wright horizon: scene "${sceneId}" pointer references session "${ptr.lastSessionId}", which is now linked to "${source.linkedScene ?? "(none)"}" \u2014 refusing mismatched resume`
+        );
+      }
       if (!hasPendingWork(source)) return null;
       const cur = await this.read(targetSessionId);
+      if (!isHorizonEmpty(cur) && opts?.force !== true) {
+        throw new Error(
+          `dsh-wright horizon: target session "${targetSessionId}" already has an active horizon \u2014 clear it or pass force: true to overwrite`
+        );
+      }
       const now = (/* @__PURE__ */ new Date()).toISOString();
       const adopted = {
         sessionId: targetSessionId,
@@ -508,7 +555,7 @@ var HorizonStore = class {
         blocked: source.blocked,
         updatedAt: now
       };
-      const saved = await this.persist(adopted);
+      const saved = await this.persist(adopted, cur.linkedScene);
       return { horizon: saved, resumedFromSessionId: ptr.lastSessionId };
     });
   }
@@ -520,7 +567,7 @@ var HorizonStore = class {
         rev: cur.rev + 1,
         updatedAt: (/* @__PURE__ */ new Date()).toISOString()
       };
-      return this.persist(empty);
+      return this.persist(empty, cur.linkedScene);
     });
   }
 };

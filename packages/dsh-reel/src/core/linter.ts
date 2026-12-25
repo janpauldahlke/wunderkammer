@@ -15,9 +15,13 @@
  */
 import {
   round1,
+  type ActionClipData,
   type BboxMm,
+  type ForwardAxis,
   type LintFinding,
   type ReelCheckReport,
+  type ReelDofMetrics,
+  type ReelShotTelemetry,
   type ReelSpec,
   type Vec3,
 } from '../shared/types.ts'
@@ -31,6 +35,7 @@ import {
   resolveCueWindow,
   resolvePoseTarget,
   resolveScopedJoint,
+  resolveStrictScopedJoint,
   resolveSwapVariant,
   type ActorPose,
 } from './kinematics.ts'
@@ -87,11 +92,19 @@ function closestName(needle: string, candidates: string[]): string | null {
   return sub ?? candidates[0]!
 }
 
+export interface LintReelOptions {
+  /** Pre-resolved sealed `wk.action.v1` motion clips keyed by slug. */
+  actionClips?: Record<string, ActionClipData>
+  /** Canonical SHA-256 rig fingerprint of the current scene's joint hierarchy. */
+  rigFingerprint?: string | null
+}
+
 export function lintReel(
   scene: string,
   spec: ReelSpec,
   hierarchy: ParsedGlbHierarchy,
   sampleHz = 10,
+  opts?: LintReelOptions,
 ): ReelCheckReport {
   const tStart = performance.now()
   const hz = Math.max(2, Math.min(20, Math.round(sampleHz)))
@@ -124,6 +137,94 @@ export function lintReel(
           message: `light_cue "${cue.id}" targets unknown light "${cueTarget}"`,
           fix: hint ? `replace target with "${hint}" or call reel_cast() to list lights` : 'call reel_cast() — scene has no punctual lights',
         })
+      }
+    } else if (cue.verb === 'action') {
+      const actorName = cueTarget || cue.actor || ''
+      const actorNode = actorName ? (hierarchy.byName.get(actorName) ?? null) : null
+      if (!actorNode) {
+        const hint = closestName(actorName, actorNames)
+        findings.push({
+          severity: 'error',
+          kind: 'missing_target',
+          id: cue.id,
+          tS: startT,
+          message: `action cue "${cue.id}" targets unknown actor "${actorName}"`,
+          fix: hint ? `replace target with "${hint}" or call reel_cast()` : 'call reel_cast() to list valid actors',
+        })
+      }
+      const clipSlug = typeof cue.clip === 'string' ? cue.clip.trim() : ''
+      if (!clipSlug) {
+        findings.push({
+          severity: 'error',
+          kind: 'action_seal',
+          id: cue.id,
+          tS: startT,
+          message: `action cue "${cue.id}" is missing required "clip" slug`,
+          fix: 'set clip: "<kitbox_action_slug>" (call kitbox_query(kind="actions") to see sealed clips)',
+        })
+      } else {
+        const pinKey = clipSlug && typeof cue.clipSha256 === 'string' && cue.clipSha256.trim() ? `${clipSlug}@${cue.clipSha256.trim()}` : ''
+        const clip =
+          opts?.actionClips?.[`__cue__:${cue.id}`] ??
+          (pinKey ? opts?.actionClips?.[pinKey] : undefined) ??
+          opts?.actionClips?.[clipSlug]
+        if (!clip) {
+          findings.push({
+            severity: 'error',
+            kind: 'action_seal',
+            id: cue.id,
+            tS: startT,
+            message: `action cue "${cue.id}" references sealed clip "${clipSlug}" which is not in Kitbox vault.db`,
+            fix: `import "${clipSlug}" via kitbox_import_action() or check kitbox_query(kind="actions")`,
+          })
+        } else {
+          if (cue.clipSha256 && clip.clipSha256 !== cue.clipSha256.trim().toLowerCase()) {
+            findings.push({
+              severity: 'error',
+              kind: 'action_seal',
+              id: cue.id,
+              tS: startT,
+              message: `action cue "${cue.id}" pinned clipSha256 ${cue.clipSha256.slice(0, 12)}… does not match vault clip "${clipSlug}" (${clip.clipSha256.slice(0, 12)}…)`,
+              fix: `update clipSha256 to "${clip.clipSha256}" or import the expected immutable clip version`,
+            })
+          }
+          if (clip.rigFingerprint && opts?.rigFingerprint && clip.rigFingerprint !== opts.rigFingerprint) {
+            findings.push({
+              severity: 'warn',
+              kind: 'action_rig',
+              id: cue.id,
+              tS: startT,
+              message: `action cue "${cue.id}" clip "${clipSlug}" rigFingerprint (${clip.rigFingerprint.slice(0, 10)}…) differs from scene rig (${opts.rigFingerprint.slice(0, 10)}…)`,
+              fix: 'verify jointMap bindings or re-import clip against the current rig fingerprint',
+            })
+          }
+          // Strict actor-scoped joint channel binding check (identical to runtime kinematics)
+          if (actorNode && clip.channels) {
+            for (const chName of Object.keys(clip.channels)) {
+              const mapped = cue.jointMap?.[chName] ?? chName
+              const bound = resolveStrictScopedJoint(hierarchy, actorNode, mapped)
+              if (!bound.ok) {
+                const hint = closestName(mapped, actorNode.joints.length > 0 ? actorNode.joints : jointNames)
+                findings.push({
+                  severity: 'error',
+                  kind: 'action_rig',
+                  id: cue.id,
+                  tS: startT,
+                  message:
+                    bound.reason === 'ambiguous'
+                      ? `action cue "${cue.id}" channel "${chName}" (mapped "${mapped}") is ambiguous on "${actorName}" (matches: ${(bound.matches ?? []).join(', ')})`
+                      : `action cue "${cue.id}" channel "${chName}" (mapped "${mapped}") does not bind to any joint on "${actorName}"`,
+                  fix:
+                    bound.reason === 'ambiguous'
+                      ? `disambiguate "${chName}" in cue.jointMap using a full joint name on "${actorName}"`
+                      : hint
+                        ? `map "${chName}" -> "${hint}" in cue.jointMap or call reel_cast()`
+                        : `ensure "${actorName}" has matching joints or set cue.jointMap`,
+                })
+              }
+            }
+          }
+        }
       }
     } else if (cue.verb === 'pose') {
       if (!resolvePoseTarget(hierarchy, cueTarget, cue.joint)) {
@@ -373,6 +474,40 @@ export function lintReel(
           })
         }
       }
+    } else if (cue.verb === 'hide') {
+      const hideTargets: string[] = []
+      if (cueTarget) hideTargets.push(cueTarget)
+      if (Array.isArray(cue.targets)) {
+        for (const tn of cue.targets) {
+          if (typeof tn === 'string' && tn.trim() && !hideTargets.includes(tn.trim())) {
+            hideTargets.push(tn.trim())
+          }
+        }
+      }
+      if (hideTargets.length === 0) {
+        findings.push({
+          severity: 'error',
+          kind: 'missing_target',
+          id: cue.id,
+          tS: startT,
+          message: `hide "${cue.id}" has no target or targets[]`,
+          fix: 'set target: "<actor>" or targets: ["<actor1>", "<actor2>"]',
+        })
+      } else {
+        for (const ht of hideTargets) {
+          if (!hierarchy.byName.has(ht) && !hierarchy.nodeByJointName.has(ht)) {
+            const hint = closestName(ht, actorNames)
+            findings.push({
+              severity: 'error',
+              kind: 'missing_target',
+              id: cue.id,
+              tS: startT,
+              message: `hide "${cue.id}" targets unknown actor/part "${ht}"`,
+              fix: hint ? `replace "${ht}" with "${hint}" or call reel_cast()` : 'call reel_cast() to list valid actor/part names',
+            })
+          }
+        }
+      }
     } else if (!hierarchy.byName.has(cueTarget) && !hierarchy.nodeByJointName.has(cueTarget)) {
       const hint = closestName(cueTarget, actorNames)
       findings.push({
@@ -562,10 +697,91 @@ export function lintReel(
     }
   }
 
+  // Check for scale + active IK (hand_lock / foot_lock) overlap on the same actor
+  const scaleCues = spec.cues.filter((c) => !c.muted && c.verb === 'scale' && c.target)
+  const ikCues = spec.cues.filter((c) => !c.muted && (c.verb === 'hand_lock' || c.verb === 'foot_lock'))
+  for (const sc of scaleCues) {
+    const [st0, st1] = resolveCueWindow(sc, spec)
+    for (const ik of ikCues) {
+      const ikTarget = ik.target ?? (typeof ik.from === 'string' ? ik.from : '')
+      if (!ikTarget) continue
+      const sameRoot =
+        ikTarget === sc.target ||
+        ikTarget.startsWith(`${sc.target}/`) ||
+        hierarchy.byName.get(ikTarget)?.rootPath === hierarchy.byName.get(sc.target!)?.rootPath
+      if (!sameRoot) continue
+      const [it0, it1] = resolveCueWindow(ik, spec)
+      if (st0 < it1 && it0 < st1) {
+        findings.push({
+          severity: 'warn',
+          kind: 'scale_ik_conflict',
+          id: sc.id,
+          tS: round1(Math.max(st0, it0)),
+          message: `scale cue "${sc.id}" overlaps active ${ik.verb} "${ik.id}" on "${sc.target}"`,
+          fix: 'avoid scaling a rig while 2-bone IK is locked, or end the IK cue before scaling',
+        })
+      }
+    }
+  }
+
+  // Check move cues with explicit waypoint rz for >75° divergence from waypoint velocity (unless autoYaw is set)
+  const forwardAxisYaw = (axis?: ForwardAxis): number => {
+    switch (axis) {
+      case '+X': return 0
+      case '-X': return 180
+      case '-Y': return -90
+      case '+Y':
+      default: return 90
+    }
+  }
+  const normDeltaDeg = (deg: number): number => {
+    let d = ((deg + 180) % 360 + 360) % 360 - 180
+    if (d === -180) d = 180
+    return d
+  }
+  for (const cue of spec.cues) {
+    if (cue.muted || cue.verb !== 'move' || cue.autoYaw) continue
+    if (!Array.isArray(cue.waypoints) || cue.waypoints.length < 2) continue
+    const sortedWp = [...cue.waypoints].sort((a, b) => a[0] - b[0])
+    const restOffset = forwardAxisYaw(cue.forwardAxis ?? '+Y')
+    for (let i = 0; i < sortedWp.length - 1; i++) {
+      const w0 = sortedWp[i]!
+      const w1 = sortedWp[i + 1]!
+      const dx = w1[1] - w0[1]
+      const dy = w1[2] - w0[2]
+      if (Math.hypot(dx, dy) < 50) continue
+      const explicitRz =
+        w0.length >= 5 && typeof w0[4] === 'number' && Number.isFinite(w0[4])
+          ? w0[4]
+          : w1.length >= 5 && typeof w1[4] === 'number' && Number.isFinite(w1[4])
+            ? w1[4]
+            : null
+      if (explicitRz === null) continue
+      const headingDeg = (Math.atan2(dy, dx) * 180) / Math.PI
+      const expectedRz = normDeltaDeg(headingDeg - restOffset)
+      const diff = Math.abs(normDeltaDeg(explicitRz - expectedRz))
+      if (diff > 75) {
+        findings.push({
+          severity: 'warn',
+          kind: 'wrong_facing',
+          id: cue.id,
+          tS: round1(w0[0]),
+          message: `move cue "${cue.id}" explicit rz=${round1(explicitRz)}° diverges ${round1(diff)}° from waypoint velocity (expected ~${round1(expectedRz)}° for forwardAxis="${cue.forwardAxis ?? '+Y'}")`,
+          fix: `set autoYaw: true on "${cue.id}" or update waypoint rz to ~${round1(expectedRz)}°`,
+        })
+        break
+      }
+    }
+  }
+
+  const optics: Array<{ shotId: string; tS: number } & ReelDofMetrics> = []
+  const recordedOpticsShots = new Set<string>()
+  const reportedThinDof = new Set<string>()
+
   // 2. Kinematic sampling at `hz`
   for (let s = 0; s < samples; s++) {
     const tS = samples === 1 ? 0 : (durationS * s) / (samples - 1)
-    const frame = evaluateReelAt(spec, hierarchy, tS)
+    const frame = evaluateReelAt(spec, hierarchy, tS, { actionClips: opts?.actionClips })
     const poses = [...frame.actors.values()]
 
     // Build leaf/mesh collider set so articulated skeletons test true limb geometry
@@ -740,25 +956,53 @@ export function lintReel(
       const subjectRoot =
         subjectPath ? hierarchy.byName.get(subjectPath)?.rootPath ?? subjectPath : null
 
-      // Sightline occlusion (test top-level actors excluding subject's character)
-      if (!reportedOcclusion.has(shotId)) {
-        for (const top of hierarchy.topActors) {
-          if (subjectRoot && top.path === subjectRoot) continue
-          const p = frame.actors.get(top.path)
-          if (!p) continue
-          if (segmentIntersectsBox(cam.eyeMm, cam.targetMm, p.worldBboxMm)) {
+      // Sightline occlusion (test leaf mesh colliders — never giant enclosing root/cavern bboxes —
+      // skipping thin ground slabs, merged static buckets, shells containing eye/target, and sightlineClearance:'off').
+      const pointInsideBox = (pt: Vec3, b: BboxMm, margin = 0): boolean =>
+        pt[0] >= b.min[0] - margin &&
+        pt[0] <= b.max[0] + margin &&
+        pt[1] >= b.min[1] - margin &&
+        pt[1] <= b.max[1] + margin &&
+        pt[2] >= b.min[2] - margin &&
+        pt[2] <= b.max[2] + margin
+
+      if (!reportedOcclusion.has(shotId) && shot?.sightlineClearance !== 'off') {
+        for (const c of colliders) {
+          if (subjectRoot && (c.name === subjectRoot || c.rootPath === subjectRoot)) continue
+          const box = c.directWorldBboxMm ?? c.worldBboxMm
+          // Skip thin floor slabs and enclosing diorama shells that contain eye or target
+          if (box.max[2] - box.min[2] < 40) continue
+          if (pointInsideBox(cam.targetMm, box, 10) || pointInsideBox(cam.eyeMm, box, 10)) continue
+          if (segmentIntersectsBox(cam.eyeMm, cam.targetMm, box)) {
             reportedOcclusion.add(shotId)
             findings.push({
               severity: 'warn',
               kind: 'camera_occlusion',
               id: shotId,
               tS: round1(tS),
-              message: `shot "${shotId}" occluded by "${p.name}" at t=${round1(tS)}s`,
-              fix: `patch "${shotId}" with azimuthDeg +35 or elevationDeg +15`,
+              message: `shot "${shotId}" occluded by "${c.name}" at t=${round1(tS)}s`,
+              fix: `adjust "${shotId}" azimuth/elevation around "${c.name}" or set sightlineClearance: "off" if foreground framing is intentional`,
             })
             break
           }
         }
+      }
+
+      // Deterministic thin-lens Depth-of-Field (Tiefenschärfe) telemetry
+      if (cam.dof && !recordedOpticsShots.has(shotId)) {
+        recordedOpticsShots.add(shotId)
+        optics.push({ shotId, tS: round1(tS), ...cam.dof })
+      }
+      if (cam.dof && !reportedThinDof.has(shotId) && cam.dof.dofSpanMm !== null && cam.dof.dofSpanMm < 5) {
+        reportedThinDof.add(shotId)
+        findings.push({
+          severity: 'warn',
+          kind: 'optics',
+          id: shotId,
+          tS: round1(tS),
+          message: `shot "${shotId}" has razor-thin DoF span (${cam.dof.dofSpanMm}mm at f/${cam.dof.fStop}, ${cam.dof.lensMm}mm)`,
+          fix: `stop down dof.fStop (e.g. f/4..f/8) or adjust dof.observerScale if macro blur is too extreme`,
+        })
       }
 
       // Vertical screen framing ratio
@@ -798,6 +1042,34 @@ export function lintReel(
     }
   }
 
+  // Per-shot midpoint camera telemetry (exact eye/target/distance/lens/fill%) for blind/text-only models
+  const shotTelemetry: ReelShotTelemetry[] = []
+  for (const shot of spec.shots) {
+    if (shot.muted) continue
+    const [s0, s1] = resolveShotWindow(shot, spec)
+    const midT = Math.max(0, Math.min(durationS, (s0 + s1) / 2))
+    const midFrame = evaluateReelAt(spec, hierarchy, midT, { actionClips: opts?.actionClips })
+    const cam = evaluateCameraAt(spec, hierarchy, midFrame, midT)
+    const distMm = round1(
+      Math.hypot(
+        cam.eyeMm[0] - cam.targetMm[0],
+        cam.eyeMm[1] - cam.targetMm[1],
+        cam.eyeMm[2] - cam.targetMm[2],
+      ),
+    )
+    const visibleHeight = 2 * Math.max(1, distMm) * Math.tan((cam.fovDeg * Math.PI) / 360)
+    const fillPct = Math.round(((2 * cam.subjectRadiusMm) / Math.max(1, visibleHeight)) * 100)
+    shotTelemetry.push({
+      id: shot.id,
+      move: shot.move,
+      eyeMm: [round1(cam.eyeMm[0]), round1(cam.eyeMm[1]), round1(cam.eyeMm[2])],
+      targetMm: [round1(cam.targetMm[0]), round1(cam.targetMm[1]), round1(cam.targetMm[2])],
+      distMm,
+      lensMm: round1(cam.lensMm),
+      fillPct,
+    })
+  }
+
   const errorCount = findings.filter((f) => f.severity === 'error').length
   const warnCount = findings.filter((f) => f.severity === 'warn').length
   const elapsedMs = round1(performance.now() - tStart)
@@ -813,5 +1085,7 @@ export function lintReel(
     errorCount,
     warnCount,
     findings,
+    ...(optics.length > 0 ? { optics } : {}),
+    ...(shotTelemetry.length > 0 ? { shotTelemetry } : {}),
   }
 }

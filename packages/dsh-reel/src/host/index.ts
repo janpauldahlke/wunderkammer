@@ -18,15 +18,16 @@ import {
   type ReelCue,
   type ReelExportPreset,
   type ReelExportQuality,
+  type ReelRenderDevice,
   type ReelShot,
   type ReelSpec,
 } from '../core/index.ts'
-import { ReelService, type ReelServiceConfig, type SpruePeerLike } from './service.ts'
+import { ReelService, type KitboxPeerLike, type ReelServiceConfig, type SpruePeerLike } from './service.ts'
 
-export { ReelService } from './service.ts'
+export { BLENDER_CPU_SAFE_ENV, buildBlenderSpawnEnv, ReelService } from './service.ts'
 export { createFfmpegEncoder, encodeFrameSequence, probeFfmpeg, resolveFfmpegBin } from './ffmpeg.ts'
 export type { EncodeFramesInput, EncodeFramesResult, FfmpegHealth, VideoEncoder } from './ffmpeg.ts'
-export type { ExportReelInput, ReelRenderFn, ReelRenderReceipt, ReelServiceConfig, SpruePeerLike } from './service.ts'
+export type { ExportReelInput, KitboxPeerLike, ReelRenderFn, ReelRenderReceipt, ReelServiceConfig, SpruePeerLike } from './service.ts'
 export const name = PLUGIN_NAME
 export const inject: string[] = []
 
@@ -41,7 +42,7 @@ function renderJson(_args: unknown, value: unknown) {
 }
 
 const DEFAULT_VISION_PROVIDERS = ['llama-local', 'akqui-litellm'] as const
-const DEFAULT_MAX_VISUAL_PER_TURN = 2
+const DEFAULT_MAX_VISUAL_PER_TURN = 4
 
 interface VisionGateResult {
   allowed: boolean
@@ -70,12 +71,44 @@ function getOptionalCtxService(ctx: any, key: string): any {
   }
 }
 
+function attachSessionTurnTracker(ctx: any, sessionTurns: Map<string, number>): void {
+  if (typeof ctx?.on !== 'function') return
+  try {
+    const dispose = ctx.on(
+      'session/event',
+      (arg1: unknown, arg2?: unknown) => {
+        try {
+          const hasTwo = arg2 !== undefined && arg2 !== null && typeof arg2 === 'object'
+          const meta = (hasTwo ? arg1 : null) as { id?: string; sessionId?: string } | null
+          const ev = (hasTwo ? arg2 : arg1) as { type?: string; sessionId?: string; data?: { sessionId?: string } } | null
+          if (!ev || ev.type !== 'user/message') return
+          const sid = meta?.id ?? meta?.sessionId ?? ev.sessionId ?? ev.data?.sessionId ?? 'default'
+          sessionTurns.set(sid, (sessionTurns.get(sid) ?? 0) + 1)
+          if (sessionTurns.size > 128) {
+            const first = sessionTurns.keys().next().value
+            if (first) sessionTurns.delete(first)
+          }
+        } catch {
+          /* non-fatal observer */
+        }
+      },
+      { global: true },
+    )
+    if (typeof dispose === 'function' && typeof ctx?.effect === 'function') {
+      ctx.effect(() => dispose)
+    }
+  } catch {
+    /* ignore in mock contexts */
+  }
+}
+
 async function resolveNativeVisionGate(
   ctx: any,
   exec: any,
   allowedProviders: readonly string[],
   turnCounts: Map<string, number>,
   maxPerTurn: number,
+  sessionTurns?: Map<string, number>,
 ): Promise<VisionGateResult> {
   const attachments = getOptionalCtxService(ctx, 'attachments')
   if (!attachments || typeof attachments.saveImage !== 'function') {
@@ -105,7 +138,12 @@ async function resolveNativeVisionGate(
     }
   }
   const sessionId = exec?.agent?.session?.id ?? 'default'
-  const turnNum = exec?.agent?.session?.turn ?? exec?.turn ?? 0
+  const turnNum =
+    exec?.turnIndex ??
+    exec?.agent?.session?.turn ??
+    exec?.turn ??
+    sessionTurns?.get(sessionId) ??
+    0
   const turnKey = `${sessionId}:t${turnNum}`
   const used = turnCounts.get(turnKey) ?? 0
   if (used >= maxPerTurn) {
@@ -191,7 +229,7 @@ function cameraOpt(v: unknown): PreviewCameraOption | undefined {
 
 function withOptionalService<T>(
   ctx: any,
-  key: 'tools' | 'webServer' | 'sprue',
+  key: 'tools' | 'webServer' | 'sprue' | 'kitbox',
   isValid: (v: unknown) => v is T,
   fn: (innerCtx: any, svc: T) => void,
 ): void {
@@ -246,6 +284,8 @@ function buildToolDefs(
     }
   }
   const visualTurnCounts = new Map<string, number>()
+  const sessionTurns = new Map<string, number>()
+  attachSessionTurnTracker(ctx, sessionTurns)
 
   return [
     {
@@ -307,7 +347,7 @@ function buildToolDefs(
     {
       name: 'reel_direct',
       description:
-        'Choreograph actors and lights on a named reel (default "idle"; e.g. "idle" for ambient loops, "trailer" for directed cuts) without rebuilding CAD. Call reel_api() for exact schemas. Supports: move (additive by/to OR absolute waypoints [[t,x,y,z,rz?],...] + footContact), spin, bob, orbit, pose (keys [[t,deg],...] & wave sine/cosine/triangle), pose_frame (whole-body keyframes + handL/handR presets), hand_lock (2-bone Arm-IK + 3-DOF wrist lock), couple_orbit (coupled partner frame + active/passive handLink), swap, look_at, light_cue, attach. Pass cloneFrom to copy cues from another reel first.',
+        'Choreograph actors and lights on a named reel (default "idle"; e.g. "idle" for ambient loops, "trailer" for directed cuts) without rebuilding CAD. Call reel_api() for exact schemas. Supports: move (additive by/to OR absolute waypoints [[t,x,y,z,rz?],...] + footContact), spin, bob, orbit, scale, action, pose (keys [[t,deg],...] & wave sine/cosine/triangle), pose_frame (whole-body keyframes + handL/handR presets), hand_lock (2-bone Arm-IK + 3-DOF wrist lock), couple_orbit (coupled partner frame + active/passive handLink), swap, hide (unshow/show actors or parts whole-reel, by window t, targets[], or visKeys), look_at, light_cue, attach. Pass cloneFrom to copy cues from another reel first.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -508,7 +548,12 @@ function buildToolDefs(
               },
             ],
           },
-          size: { type: 'integer', description: 'Per-tile render resolution in px (256..512, default 448).' },
+          size: { type: 'integer', description: 'Per-tile render resolution in px (256..512, default 448 for 2x2 or 320 for 3x3/4x2).' },
+          layout: {
+            type: 'string',
+            enum: ['2x2', '3x3', '4x2'],
+            description: 'Contact-sheet grid layout: "2x2" (default 4 frames), "4x2" (8-frame motion filmstrip), or "3x3" (9-frame motion filmstrip).',
+          },
           pilot: { type: 'boolean', description: 'Optional legacy external VLM critique (default false — native vision attaches the image directly).' },
           focus: { type: 'string', description: 'Optional focus hint when pilot: true.' },
           source: {
@@ -525,10 +570,31 @@ function buildToolDefs(
       },
       execute: (args: Json, exec?: any) =>
         wrap(async () => {
+          const wantPilot = args.pilot === true
+          const preGate = await resolveNativeVisionGate(
+            ctx,
+            exec,
+            visionProviders,
+            visualTurnCounts,
+            maxVisualPerTurn,
+            sessionTurns,
+          )
+          if (!wantPilot && (!preGate.allowed || !preGate.attachments)) {
+            return {
+              ok: true,
+              skipped: true,
+              visualAttached: false,
+              visionBlockedReason: preGate.reason ?? 'native vision unavailable',
+            }
+          }
           const report = await service.preview({
             scene: strOpt(args.scene),
             reel: strOpt(args.reel),
             times: numArrayOpt(args.times),
+            layout:
+              args.layout === '2x2' || args.layout === '3x3' || args.layout === '4x2'
+                ? args.layout
+                : undefined,
             camera: cameraOpt(args.camera),
             size: numOpt(args.size),
             pilot: typeof args.pilot === 'boolean' ? args.pilot : undefined,
@@ -543,7 +609,7 @@ function buildToolDefs(
           if (!report.ok || report.skipped || !imageDataUrl) {
             return { ...clean, visualAttached: false }
           }
-          const gate = await resolveNativeVisionGate(ctx, exec, visionProviders, visualTurnCounts, maxVisualPerTurn)
+          const gate = preGate
           if (!gate.allowed || !gate.attachments) {
             return {
               ...clean,
@@ -604,14 +670,14 @@ function buildToolDefs(
           reel: { type: 'string', description: 'Optional reel name (defaults to active reel).' },
           preset: {
             type: 'string',
-            enum: ['720p', '1080p', 'square'],
-            description: 'Resolution preset: "720p" (1280x720, default), "1080p" (1920x1080), or "square" (720x720).',
+            enum: ['360p', '480p', '720p', '1080p', 'square'],
+            description: 'Resolution preset: "360p" (640x360), "480p" (854x480, fast CPU dailies), "720p" (1280x720, default), "1080p" (1920x1080), or "square" (720x720).',
           },
           quality: {
             type: 'string',
             enum: ['draft', 'standard', 'cinema'],
             description:
-              'Render speed/quality: "draft" (8 EEVEE samples, 15fps default, fastest), "standard" (16 samples, raytracing off, default), or "cinema" (48 samples, full EEVEE).',
+              'Render speed/quality: "draft" (8 EEVEE samples, 12fps default, fastest), "standard" (16 samples, raytracing off, default), or "cinema" (48 samples, full EEVEE).',
           },
           fps: { type: 'integer', description: 'Frames per second (6..60; defaults to reel.stepFps or 24; 15 for draft).' },
           camera: {
@@ -620,6 +686,12 @@ function buildToolDefs(
             description: 'Camera mode: "director" (default when shots exist) or "auto".',
           },
           crf: { type: 'integer', description: 'H.264 CRF quality (14..32, lower=sharper, default 18).' },
+          renderDevice: {
+            type: 'string',
+            enum: ['cpu', 'gpu', 'auto'],
+            description:
+              'Blender render device: "cpu" (default, GPU-safe when local LLMs use VRAM), "gpu" (hardware GPU, 20-50x faster for 720p/1080p/cinema when VRAM is free, e.g. with remote models), or "auto" (inherit host env).',
+          },
         },
       },
       output: {
@@ -635,10 +707,16 @@ function buildToolDefs(
           if (action === 'cancel') {
             return service.cancelExport(strOpt(args.jobId))
           }
-          const preset =
-            args.preset === '1080p' || args.preset === 'square' ? (args.preset as ReelExportPreset) : '720p'
+          const preset: ReelExportPreset =
+            args.preset === '360p' || args.preset === '480p' || args.preset === '1080p' || args.preset === 'square'
+              ? (args.preset as ReelExportPreset)
+              : '720p'
           const quality: ReelExportQuality =
             args.quality === 'draft' || args.quality === 'cinema' ? (args.quality as ReelExportQuality) : 'standard'
+          const renderDevice: ReelRenderDevice | undefined =
+            args.renderDevice === 'cpu' || args.renderDevice === 'gpu' || args.renderDevice === 'auto'
+              ? (args.renderDevice as ReelRenderDevice)
+              : undefined
           return service.startExport({
             scene: strOpt(args.scene),
             reel: strOpt(args.reel),
@@ -647,6 +725,7 @@ function buildToolDefs(
             fps: numOpt(args.fps),
             camera: cameraOpt(args.camera),
             crf: numOpt(args.crf),
+            renderDevice,
           })
         }),
     },
@@ -673,6 +752,10 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
     ...(typeof rawConfig?.renderScriptPath === 'string' && rawConfig.renderScriptPath.trim()
       ? { renderScriptPath: rawConfig.renderScriptPath.trim() }
       : {}),
+    renderDevice: (() => {
+      const raw = rawConfig?.renderDevice ?? process.env.REEL_RENDER_DEVICE ?? process.env.SPRUE_RENDER_DEVICE
+      return raw === 'gpu' || raw === 'auto' ? raw : 'cpu'
+    })(),
     ...(rawConfig?.pilot && typeof rawConfig.pilot === 'object'
       ? { pilot: rawConfig.pilot as ReelServiceConfig['pilot'] }
       : {}),
@@ -702,6 +785,19 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
       service.attachSpruePeer(sprueSvc)
       if (typeof innerCtx.effect === 'function') {
         innerCtx.effect(() => () => service.attachSpruePeer(null))
+      }
+    },
+  )
+
+  // Attach dsh-kitbox peer when present so verb:"action" hydrates sealed wk.action.v1 clips from vault.db
+  withOptionalService<KitboxPeerLike>(
+    ctx,
+    'kitbox',
+    (v): v is KitboxPeerLike => Boolean(v && typeof v === 'object'),
+    (innerCtx, kitboxSvc) => {
+      service.attachKitboxPeer(kitboxSvc)
+      if (typeof innerCtx.effect === 'function') {
+        innerCtx.effect(() => () => service.attachKitboxPeer(null))
       }
     },
   )
@@ -1039,10 +1135,19 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
           handler: async (req, res) => {
             try {
               const body = await readJsonBody(req)
-              const preset =
-                body.preset === '1080p' || body.preset === 'square' ? (body.preset as ReelExportPreset) : '720p'
+              const preset: ReelExportPreset =
+                body.preset === '360p' ||
+                body.preset === '480p' ||
+                body.preset === '1080p' ||
+                body.preset === 'square'
+                  ? (body.preset as ReelExportPreset)
+                  : '720p'
               const quality: ReelExportQuality =
                 body.quality === 'draft' || body.quality === 'cinema' ? (body.quality as ReelExportQuality) : 'standard'
+              const renderDevice: ReelRenderDevice | undefined =
+                body.renderDevice === 'cpu' || body.renderDevice === 'gpu' || body.renderDevice === 'auto'
+                  ? (body.renderDevice as ReelRenderDevice)
+                  : undefined
               const out = await service.startExport({
                 scene: strOpt(body.scene),
                 reel: strOpt(body.reel),
@@ -1053,6 +1158,7 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
                 fps: numOpt(body.fps),
                 camera: cameraOpt(body.camera),
                 crf: numOpt(body.crf),
+                renderDevice,
               })
               sendJson(res, out.ok ? 202 : 400, out)
             } catch (err) {
@@ -1085,19 +1191,60 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
           },
         },
         {
+          path: '/api/reel/exports',
+          handler: async (req, res) => {
+            try {
+              const q = queryParams(req)
+              const out = await service.listExports(q.get('scene') ?? undefined)
+              sendJson(res, 200, out)
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
           path: '/api/reel/export/download',
           handler: async (req, res) => {
             try {
               const q = queryParams(req)
               const id = q.get('id')?.trim()
-              if (!id) return sendJson(res, 400, { ok: false, error: 'missing export job id' })
-              const file = await service.readExportFile(id)
+              const filenameParam = q.get('file')?.trim()
+              let file: { filename: string; bytes: Uint8Array } | null = null
+              if (id) {
+                file = await service.readExportFile(id)
+              } else if (filenameParam) {
+                file = await service.readExportFileByName(q.get('scene') ?? undefined, filenameParam)
+              } else {
+                return sendJson(res, 400, { ok: false, error: 'missing export job id or file parameter' })
+              }
               if (!file) return sendJson(res, 404, { ok: false, error: 'export MP4 not found or not finished yet' })
-              res.statusCode = 200
+              const total = file.bytes.byteLength
+              const inline = q.get('inline') === '1'
+              const disp = inline ? 'inline' : `attachment; filename="${file.filename.replace(/"/g, '')}"`
               res.setHeader('cache-control', 'no-store')
-              res.setHeader('content-type', 'video/mp4')
-              res.setHeader('content-disposition', `attachment; filename="${file.filename.replace(/"/g, '')}"`)
-              res.setHeader('content-length', file.bytes.byteLength)
+              res.setHeader('content-type', file.filename.endsWith('.webm') ? 'video/webm' : 'video/mp4')
+              res.setHeader('accept-ranges', 'bytes')
+              res.setHeader('content-disposition', disp)
+              const rangeHdr = typeof req.headers?.range === 'string' ? req.headers.range : ''
+              const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHdr.trim())
+              if (m) {
+                const start = m[1] ? Number(m[1]) : Math.max(0, total - Number(m[2] || 0))
+                const end = m[2] && m[1] ? Math.min(total - 1, Number(m[2])) : total - 1
+                if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || end < start) {
+                  res.statusCode = 416
+                  res.setHeader('content-range', `bytes */${total}`)
+                  res.end()
+                  return
+                }
+                const slice = file.bytes.subarray(start, end + 1)
+                res.statusCode = 206
+                res.setHeader('content-range', `bytes ${start}-${end}/${total}`)
+                res.setHeader('content-length', slice.byteLength)
+                res.end(slice)
+                return
+              }
+              res.statusCode = 200
+              res.setHeader('content-length', total)
               res.end(file.bytes)
             } catch (err) {
               sendJson(res, 500, { ok: false, error: msg(err) })

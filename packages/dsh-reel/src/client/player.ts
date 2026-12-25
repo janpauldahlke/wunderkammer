@@ -132,7 +132,14 @@ function mountStandalonePlayer(): void {
           <button id="wk-bg-upload" title="Upload 360° equirectangular panorama (.png/.jpg/.webp/.hdr)" style="padding:3px 7px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">🖼 360°</button>
           <button id="wk-check" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">Check</button>
           <button id="wk-rec" title="Instant 1× real-time GPU WebGL recording (.webm)" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">⚡ Rec</button>
-          <button id="wk-export" title="Export Director Cut MP4 (720p fast Blender EEVEE + Skydome + FFmpeg)" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">🎬 MP4</button>
+          <button id="wk-export-dev" title="Toggle CPU (GPU-safe) vs hardware GPU export rendering" style="padding:3px 7px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">CPU</button>
+          <select id="wk-export-prof" title="MP4 export resolution & Blender EEVEE quality" style="background:#14171c;color:#e8e2d5;border:1px solid #343946;border-radius:4px;padding:3px 6px;font-size:11px;cursor:pointer;">
+            <option value="480p-draft">480p Draft</option>
+            <option value="720p-standard" selected>720p Std</option>
+            <option value="1080p-standard">1080p Std</option>
+            <option value="1080p-cinema">1080p Cinema</option>
+          </select>
+          <button id="wk-export" title="Export Director Cut MP4 (Blender EEVEE + Skydome + FFmpeg)" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">🎬 MP4</button>
           <a id="wk-export-dl" style="display:none;padding:3px 8px;border-radius:4px;border:1px solid #d4a14c;background:rgba(212,161,76,0.2);color:#d4a14c;text-decoration:none;font-size:11px;font-weight:600;">⬇ MP4</a>
           <button id="wk-reset" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">Reset</button>
         </div>
@@ -180,6 +187,8 @@ function mountStandalonePlayer(): void {
   const bgUploadBtn = document.getElementById('wk-bg-upload') as HTMLButtonElement
   const checkBtn = document.getElementById('wk-check') as HTMLButtonElement
   const recBtn = document.getElementById('wk-rec') as HTMLButtonElement
+  const exportDevBtn = document.getElementById('wk-export-dev') as HTMLButtonElement
+  const exportProfSel = document.getElementById('wk-export-prof') as HTMLSelectElement
   const exportBtn = document.getElementById('wk-export') as HTMLButtonElement
   const exportDlLink = document.getElementById('wk-export-dl') as HTMLAnchorElement
   const resetBtn = document.getElementById('wk-reset') as HTMLButtonElement
@@ -655,13 +664,58 @@ function mountStandalonePlayer(): void {
     }
   }
 
+  let exportDevice: 'cpu' | 'gpu' = 'cpu'
+  try {
+    const savedDev = globalThis.localStorage?.getItem('wunderkammer.reel.player.exportDevice')
+    if (savedDev === 'gpu') exportDevice = 'gpu'
+    const savedProf = globalThis.localStorage?.getItem('wunderkammer.reel.player.exportProfile')
+    if (savedProf && ['480p-draft', '720p-standard', '1080p-standard', '1080p-cinema'].includes(savedProf)) {
+      exportProfSel.value = savedProf
+    }
+  } catch {
+    /* ignore */
+  }
+  const paintExportDevice = () => {
+    exportDevBtn.textContent = exportDevice === 'gpu' ? '⚡ GPU' : 'CPU'
+    exportDevBtn.style.borderColor = exportDevice === 'gpu' ? '#d4a14c' : '#343946'
+    exportDevBtn.style.background = exportDevice === 'gpu' ? 'rgba(212,161,76,0.2)' : 'transparent'
+    exportDevBtn.style.color = exportDevice === 'gpu' ? '#d4a14c' : '#e8e2d5'
+    exportDevBtn.title =
+      exportDevice === 'gpu'
+        ? 'GPU hardware render ON (20–50× faster; click to switch back to CPU GPU-safe)'
+        : 'CPU GPU-safe mode ON (click to enable fast hardware GPU rendering when VRAM is free)'
+  }
+  paintExportDevice()
+  exportDevBtn.onclick = () => {
+    exportDevice = exportDevice === 'gpu' ? 'cpu' : 'gpu'
+    if (exportDevice === 'gpu' && exportProfSel.value === '480p-draft') {
+      exportProfSel.value = '1080p-cinema'
+    } else if (exportDevice === 'cpu' && exportProfSel.value === '1080p-cinema') {
+      exportProfSel.value = '480p-draft'
+    }
+    try {
+      globalThis.localStorage?.setItem('wunderkammer.reel.player.exportDevice', exportDevice)
+      globalThis.localStorage?.setItem('wunderkammer.reel.player.exportProfile', exportProfSel.value)
+    } catch {
+      /* ignore */
+    }
+    paintExportDevice()
+  }
+  exportProfSel.onchange = () => {
+    try {
+      globalThis.localStorage?.setItem('wunderkammer.reel.player.exportProfile', exportProfSel.value)
+    } catch {
+      /* ignore */
+    }
+  }
+
   let activeExportJob: ReelExportJob | null = null
   let exportPollTimer = 0
   const paintExportControls = (job: ReelExportJob | null) => {
     activeExportJob = job
     const running = Boolean(job && (job.status === 'queued' || job.status === 'rendering' || job.status === 'encoding'))
     if (running && job) {
-      exportBtn.textContent = `⏳ ${job.progressPct}% ✕`
+      exportBtn.textContent = `⏳ ${job.progressPct}%${job.etaMs ? ` · ${Math.ceil(job.etaMs / 1000)}s` : ''} ✕`
       exportBtn.style.borderColor = '#d4a14c'
       exportBtn.style.background = 'rgba(212,161,76,0.2)'
       exportBtn.style.color = '#d4a14c'
@@ -719,7 +773,8 @@ function mountStandalonePlayer(): void {
       return
     }
     if (!lastPayload) return
-    showToast('Starting Director Cut MP4 export (720p)…')
+    const [preset, quality] = exportProfSel.value.split('-') as [string, string]
+    showToast(`Starting ${exportDevice.toUpperCase()} MP4 export (${preset} ${quality})…`)
     try {
       const res = await fetch('/api/reel/export', {
         method: 'POST',
@@ -727,7 +782,9 @@ function mountStandalonePlayer(): void {
         body: JSON.stringify({
           scene: lastPayload.scene,
           reel: lastPayload.activeReel,
-          preset: '720p',
+          preset,
+          quality,
+          renderDevice: exportDevice,
           camera: 'director',
         }),
       })
@@ -922,11 +979,12 @@ function mountStandalonePlayer(): void {
       const bgKey = JSON.stringify(effBg)
       stage.setBackground(effBg, { imageUrl: bgImgUrl })
       paintBgControls(effBg)
-      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ''}:${r.bpm ?? ''}:${r.jitterMm ?? ''}:${r.jitterDeg ?? ''}:${bgKey}`
+      const clipsKey = payload.actionClips ? Object.keys(payload.actionClips).sort().join(',') : ''
+      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ''}:${r.bpm ?? ''}:${r.jitterMm ?? ''}:${r.jitterDeg ?? ''}:${bgKey}:${clipsKey}`
       if (reelKey !== loadedReelKey) {
         durationS = r.durationS
         scrubEl.max = String(durationS)
-        stage.setReel(r, payload.sceneBackground, { backgroundImageUrl: bgImgUrl })
+        stage.setReel(r, payload.sceneBackground, { backgroundImageUrl: bgImgUrl, actionClips: payload.actionClips })
         if (viewKind === 'sprue') {
           stage.setPlaying(false)
           stage.seek(0)

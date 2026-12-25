@@ -88,6 +88,8 @@ export type ReelCueVerb =
   | 'orbit'
   | 'move'
   | 'turn'
+  | 'scale'
+  | 'action'
   | 'pose'
   | 'pose_frame'
   | 'couple'
@@ -95,9 +97,46 @@ export type ReelCueVerb =
   | 'hand_lock'
   | 'foot_lock'
   | 'swap'
+  | 'hide'
   | 'look_at'
   | 'light_cue'
   | 'attach'
+
+/** Portable sealed motion clip wire payload (`wk.action.v1`) resolved from Kitbox vault.db. */
+export interface ActionClipData {
+  schema: 'wk.action.v1'
+  slug: string
+  rigFamily: string
+  rigFingerprint: string | null
+  clipSha256: string
+  durationS: number
+  channels: Record<string, Array<[number, number]>>
+  roles?: Record<string, string>
+}
+
+export interface ReelDofSpec {
+  /** Lens aperture f-number (0.7..32, e.g. 1.8 for shallow macro bokeh, 8 for deep tabletop). */
+  fStop: number
+  /** Focus target: 'subject' (default), an actor name, world [x,y,z] mm point, or explicit distance in mm. */
+  focus?: 'subject' | string | Vec3 | number
+  /** Virtual observer scale multiplier (default 1.0; e.g. 0.05 = 20x miniature/ant-scale observer). */
+  observerScale?: number
+  /** Sensor height in mm (default 24 = full-frame 35mm). */
+  sensorHeightMm?: number
+}
+
+export interface ReelDofMetrics {
+  fStop: number
+  lensMm: number
+  focusDistanceMm: number
+  dofNearMm: number
+  dofFarMm: number | null
+  dofSpanMm: number | null
+  hyperfocalMm: number
+  circleOfConfusionMm: number
+  observerScale: number
+  regime: 'macro_miniature' | 'tabletop' | 'human' | 'monumental'
+}
 
 export interface LightFlickerSpec {
   amp: number
@@ -163,6 +202,8 @@ export interface ReelCue {
   flatFeet?: boolean
   /** Canonical rest facing direction of the doll in Sand3D XY plane (default '+Y'). */
   forwardAxis?: ForwardAxis
+  /** Automatically compute right-handed Z-up yaw along the waypoint velocity vector (respects forwardAxis, default '+Y'). */
+  autoYaw?: boolean
   /** In-place `turn` target: cardinal ('+Y'|'-Y'|'+X'|'-X'), another actor name, or world [x,y,z] mm. */
   face?: ForwardAxis | string | Vec3
   /** Explicit yaw delta/target in degrees for in-place `turn` around the actor's bottom bbox center. */
@@ -270,6 +311,14 @@ export interface ReelCue {
   /** Explicit timestamped variant switches [[tS, variantNameOrIndex], ...]. */
   swapKeys?: SwapKey[]
 
+  // hide (single-truth visibility toggle across Three.js, Blender export, camera occlusion & collision lint)
+  /** Optional list of actor/part/joint names to hide or show in one cue (combines with `target`). */
+  targets?: string[]
+  /** hide: false (default) hides target(s) during [t0, t1]; true shows target(s) ONLY during [t0, t1] (or always if no window). */
+  visible?: boolean
+  /** Stepped visibility keyframes [[tS, boolean], ...] (true = visible, false = hidden). */
+  visKeys?: Array<[number, boolean | number]>
+
   // look_at
   aimAt?: string | Vec3
 
@@ -281,6 +330,28 @@ export interface ReelCue {
   // attach
   parent?: string
   keepOffset?: boolean
+
+  // scale (uniform continuous observer/actor scale, propagated through 4x4 FK worldMatrix)
+  /** Uniform scale target or [startScale, endScale] ramp (0.005..100). Also supports `from` + `toScale` or `keys: [[tS, s], ...]`. */
+  scale?: number | [number, number]
+  /** Optional explicit end scale when paired with numeric `from`. */
+  toScale?: number
+
+  // action (sealed wk.action.v1 Kitbox motion clip replay)
+  /** Kitbox action clip slug (e.g. "shaolin_bow_stance"). */
+  clip?: string
+  /** Optional pinned immutable SHA-256 clip seal (zero shadow staleness). */
+  clipSha256?: string
+  /** Optional [startS, endS] trim window inside the source clip. */
+  trim?: [number, number]
+  /** Playback speed multiplier (default 1.0). */
+  speed?: number
+  /** Loop the clip when cue window exceeds clip duration (default false). */
+  loopClip?: boolean
+  /** Amplitude gain multiplier on clip angles (default 1.0). */
+  gain?: number
+  /** Optional clipChannel -> targetJoint rename map. */
+  jointMap?: Record<string, string>
 
   // shared easing
   ease?: EaseKind
@@ -316,7 +387,12 @@ export interface ReelShot {
   azimuthDeg?: number
   azimuthSpanDeg?: [number, number]
   elevationDeg?: number
-  lensMm?: number
+  /** Scalar focal length in mm (12..200) OR [startMm, endMm] ramp (Vertigo / dolly-zoom). */
+  lensMm?: number | [number, number]
+  /** Optional actor name whose live 4x4 FK transform carries this camera in apparatus-local space. */
+  attachTo?: string
+  /** Optional deterministic thin-lens Depth of Field (Tiefenschärfe) spec (Blender EEVEE + opt-in WebGL Bokeh). */
+  dof?: ReelDofSpec
   ease?: EaseKind
   waypoints?: Vec3[]
   /**
@@ -326,6 +402,16 @@ export interface ReelShot {
    * - 'bbox': recomputes center & radius from the live animated subtree AABB every frame.
    */
   trackAnchor?: 'core' | 'bbox'
+  /** Explicit subject framing radius in mm (overrides auto bbox/point fallback so closeups on [x,y,z] points are predictable). */
+  subjectRadiusMm?: number
+  /** Explicit tripod camera eye position [x, y, z] in Sand3D world mm (bypasses spherical distance math). */
+  eye?: Vec3
+  /** Explicit camera look-at target [x, y, z] in Sand3D world mm (overrides subject center). */
+  target?: Vec3
+  /** Explicit camera-to-target distance in mm (overrides framing/radius distance math). */
+  distanceMm?: number
+  /** Auto sightline-pullback mode: 'smooth' (default) or 'off' (disables pullback & occlusion warning for this shot). */
+  sightlineClearance?: 'smooth' | 'off'
   muted?: boolean
   note?: string
 }
@@ -484,6 +570,8 @@ export interface CastSheet {
   joints: CastJoint[]
   /** Compact scannable nested joint tree lines (`joint (parent) @ pivot · axis · range`). */
   jointTree?: string[]
+  /** Deterministic SHA-256 rig topology fingerprint (matches Kitbox wk.action.v1 rigFingerprint). */
+  rigFingerprint?: string | null
   /** Explicit IK/contact anchors (e.g. grip_l/r, sole_l/r, s3d_anchor extras) when present. */
   anchors?: CastAnchor[]
   /** Active reel summary & cues when requested via reel_cast(). */
@@ -505,10 +593,26 @@ export interface LintFinding {
     | 'missing_target'
     | 'timing'
     | 'double_rotation'
+    | 'unknown_field'
+    | 'scale_ik_conflict'
+    | 'action_seal'
+    | 'action_rig'
+    | 'optics'
+    | 'wrong_facing'
   id: string
   tS: number
   message: string
   fix: string
+}
+
+export interface ReelShotTelemetry {
+  id: string
+  move: ShotMoveKind
+  eyeMm: Vec3
+  targetMm: Vec3
+  distMm: number
+  lensMm: number
+  fillPct: number
 }
 
 export interface ReelCheckReport {
@@ -522,6 +626,10 @@ export interface ReelCheckReport {
   errorCount: number
   warnCount: number
   findings: LintFinding[]
+  /** Deterministic thin-lens Depth-of-Field (Tiefenschärfe) metrics for shots declaring `dof`. */
+  optics?: Array<{ shotId: string; tS: number } & ReelDofMetrics>
+  /** Per-shot midpoint camera telemetry (eye, target, distance, lens, subject fill %) for text-only models. */
+  shotTelemetry?: ReelShotTelemetry[]
 }
 
 export interface ReelPilotVerdict {
@@ -577,9 +685,13 @@ export interface ReelPreviewReport {
 
 export type CameraMode = 'free' | 'director'
 
-export type ReelExportPreset = '720p' | '1080p' | 'square'
+export type ReelPreviewLayout = '2x2' | '3x3' | '4x2'
+
+export type ReelExportPreset = '360p' | '480p' | '720p' | '1080p' | 'square'
 
 export type ReelExportQuality = 'draft' | 'standard' | 'cinema'
+
+export type ReelRenderDevice = 'cpu' | 'gpu' | 'auto'
 
 export type ReelExportStatus = 'queued' | 'rendering' | 'encoding' | 'done' | 'error' | 'cancelled'
 
@@ -598,6 +710,14 @@ export interface ReelExportJob {
   framesRendered: number
   framesEncoded: number
   progressPct: number
+  /** Measured Blender frame render throughput (frames/sec) once >= 1 frame has finished. */
+  renderFps?: number
+  /** Estimated remaining wall time in milliseconds (null until first frame completes). */
+  etaMs?: number | null
+  /** Active Blender render device mode ('cpu' protects local LLM GPUs; 'gpu' uses hardware GPU). */
+  renderDevice?: ReelRenderDevice
+  /** OpenGL/GPU renderer string reported by Blender (e.g. 'NVIDIA GeForce RTX 4080 SUPER' or 'llvmpipe'). */
+  renderer?: string | null
   createdAt: string
   updatedAt: string
   elapsedMs: number
@@ -636,6 +756,8 @@ export interface ReelStatePayload {
   /** Effective resolved skydome backdrop for the active reel (reel.background ?? sceneBackground ?? workshop_grid). */
   effectiveBackground?: ReelBackgroundSpec
   cast: CastSheet | null
+  /** Sealed wk.action.v1 clips referenced by the active reel (for 60 FPS browser playback). */
+  actionClips?: Record<string, ActionClipData>
   lastActivity?: ReelActivityStamp | null
   error?: string
 }

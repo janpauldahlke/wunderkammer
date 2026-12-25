@@ -56,6 +56,7 @@ export interface ProductionHorizon {
 export interface SceneResumePointer {
   sceneId: string
   lastSessionId: string
+  sourceRev?: number
   phase: string
   inFlightSummary: string | null
   nextCount: number
@@ -254,17 +255,44 @@ export class HorizonStore {
       if (currentSessionId && sanitizeKey(ptr.lastSessionId) === sanitizeKey(currentSessionId)) {
         return null
       }
+      // Verify the referenced session is still linked to this scene and has pending work
+      const source = await this.read(ptr.lastSessionId)
+      if (source.linkedScene !== sceneId || !hasPendingWork(source)) {
+        return null
+      }
       return ptr
     } catch {
       return null
     }
   }
 
-  private async persist(h: ProductionHorizon): Promise<ProductionHorizon> {
+  private async clearScenePointerIfOwned(sceneId: string, ownerKey: string, maxRev?: number): Promise<void> {
+    try {
+      const raw = await readFile(this.scenePath(sceneId), 'utf8')
+      const existing = JSON.parse(raw) as SceneResumePointer
+      const sameOwner = sanitizeKey(existing?.lastSessionId) === ownerKey
+      const revOk =
+        maxRev === undefined ||
+        typeof existing?.sourceRev !== 'number' ||
+        existing.sourceRev <= maxRev
+      if (sameOwner && revOk) {
+        await rm(this.scenePath(sceneId), { force: true })
+      }
+    } catch {
+      /* no existing pointer */
+    }
+  }
+
+  private async persist(h: ProductionHorizon, prevLinkedScene?: string | null): Promise<ProductionHorizon> {
     const key = sanitizeKey(h.sessionId, 'default')
     await mkdir(this.horizonDir(), { recursive: true })
     await atomicWrite(this.horizonPath(key), JSON.stringify(h, null, 2))
     this.cache.set(key, h)
+
+    // If this session moved away from a previous scene, release the old pointer only if still owned by us
+    if (prevLinkedScene && prevLinkedScene !== h.linkedScene) {
+      await this.clearScenePointerIfOwned(prevLinkedScene, key, h.rev)
+    }
 
     if (h.linkedScene) {
       await mkdir(this.sceneDir(), { recursive: true })
@@ -273,6 +301,7 @@ export class HorizonStore {
         const ptr: SceneResumePointer = {
           sceneId: h.linkedScene,
           lastSessionId: h.sessionId,
+          sourceRev: h.rev,
           phase: h.phase,
           inFlightSummary: h.inFlight?.summary ?? null,
           nextCount: h.next.length,
@@ -282,16 +311,7 @@ export class HorizonStore {
         }
         await atomicWrite(this.scenePath(h.linkedScene), JSON.stringify(ptr, null, 2))
       } else {
-        // Clear pointer only if this session owned it
-        try {
-          const raw = await readFile(this.scenePath(h.linkedScene), 'utf8')
-          const existing = JSON.parse(raw) as SceneResumePointer
-          if (sanitizeKey(existing?.lastSessionId) === key) {
-            await rm(this.scenePath(h.linkedScene), { force: true })
-          }
-        } catch {
-          /* no existing pointer */
-        }
+        await this.clearScenePointerIfOwned(h.linkedScene, key, h.rev)
       }
     }
     return h
@@ -324,7 +344,7 @@ export class HorizonStore {
         next: nextBeats,
         updatedAt: new Date().toISOString(),
       }
-      return this.persist(updated)
+      return this.persist(updated, cur.linkedScene)
     })
   }
 
@@ -344,11 +364,29 @@ export class HorizonStore {
       const rawSummary = typeof opts.summary === 'string' ? opts.summary.trim() : ''
       if (rawSummary) {
         beat = parseBeatInput(rawSummary, opts.gate)
-        if (
-          remainingNext.length > 0 &&
-          remainingNext[0].summary.toLowerCase() === beat.summary.toLowerCase()
-        ) {
-          remainingNext = remainingNext.slice(1)
+        if (remainingNext.length > 0) {
+          const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+          const targetNorm = norm(beat.summary)
+          const targetWords = new Set(targetNorm.split(' ').filter((w) => w.length >= 3))
+          // Exact match anywhere in next[] first
+          const exactIdx = remainingNext.findIndex((b) => norm(b.summary) === targetNorm)
+          if (exactIdx >= 0) {
+            remainingNext.splice(exactIdx, 1)
+          } else {
+            // Prefix or high word-overlap match against next[0] (avoids stale next[0] when agent expands a queued beat)
+            const headNorm = norm(remainingNext[0]!.summary)
+            const headWords = headNorm.split(' ').filter((w) => w.length >= 3)
+            const overlap =
+              headWords.length > 0
+                ? headWords.filter((w) => targetWords.has(w)).length / headWords.length
+                : 0
+            if (
+              (headNorm.length >= 8 && (targetNorm.startsWith(headNorm) || headNorm.startsWith(targetNorm))) ||
+              overlap >= 0.65
+            ) {
+              remainingNext = remainingNext.slice(1)
+            }
+          }
         }
       } else if (remainingNext.length > 0) {
         beat = remainingNext.shift()!
@@ -368,7 +406,7 @@ export class HorizonStore {
         blocked: null,
         updatedAt: now,
       }
-      return this.persist(updated)
+      return this.persist(updated, cur.linkedScene)
     })
   }
 
@@ -418,7 +456,7 @@ export class HorizonStore {
           : cur.awaitingHuman,
         updatedAt: now,
       }
-      const saved = await this.persist(updated)
+      const saved = await this.persist(updated, cur.linkedScene)
       return { horizon: saved, item, handoffRequired }
     })
   }
@@ -443,7 +481,7 @@ export class HorizonStore {
         awaitingHuman: null,
         updatedAt: now,
       }
-      return this.persist(updated)
+      return this.persist(updated, cur.linkedScene)
     })
   }
 
@@ -460,7 +498,7 @@ export class HorizonStore {
         blocked: { reason: clean, since: now },
         updatedAt: now,
       }
-      return this.persist(updated)
+      return this.persist(updated, cur.linkedScene)
     })
   }
 
@@ -474,23 +512,48 @@ export class HorizonStore {
         blocked: null,
         updatedAt: new Date().toISOString(),
       }
-      return this.persist(updated)
+      return this.persist(updated, cur.linkedScene)
     })
   }
 
   /**
    * Adopt unfinished beats from the scene's last active chat into `targetSessionId`.
+   * Verifies `source.linkedScene === sceneId` and refuses to overwrite a non-empty
+   * target horizon unless `opts.force === true`.
    */
   async resumeFromScene(
     targetSessionId: string,
     sceneId: string,
+    opts?: { force?: boolean },
   ): Promise<{ horizon: ProductionHorizon; resumedFromSessionId: string } | null> {
     return this.withLock(async () => {
-      const ptr = await this.readSceneResume(sceneId, targetSessionId)
-      if (!ptr) return null
+      if (!sceneId || !sceneId.trim()) return null
+      let ptr: SceneResumePointer | null = null
+      try {
+        const raw = await readFile(this.scenePath(sceneId), 'utf8')
+        ptr = JSON.parse(raw) as SceneResumePointer
+      } catch {
+        return null
+      }
+      if (!ptr || typeof ptr.lastSessionId !== 'string') return null
+      if (ptr.pendingCount <= 0 && !ptr.awaitingHuman) return null
+      if (sanitizeKey(ptr.lastSessionId) === sanitizeKey(targetSessionId)) return null
+
       const source = await this.read(ptr.lastSessionId)
+      if (source.linkedScene !== sceneId) {
+        throw new Error(
+          `dsh-wright horizon: scene "${sceneId}" pointer references session "${ptr.lastSessionId}", which is now linked to "${source.linkedScene ?? '(none)'}" — refusing mismatched resume`,
+        )
+      }
       if (!hasPendingWork(source)) return null
+
       const cur = await this.read(targetSessionId)
+      if (!isHorizonEmpty(cur) && opts?.force !== true) {
+        throw new Error(
+          `dsh-wright horizon: target session "${targetSessionId}" already has an active horizon — clear it or pass force: true to overwrite`,
+        )
+      }
+
       const now = new Date().toISOString()
       const adopted: ProductionHorizon = {
         sessionId: targetSessionId,
@@ -504,7 +567,7 @@ export class HorizonStore {
         blocked: source.blocked,
         updatedAt: now,
       }
-      const saved = await this.persist(adopted)
+      const saved = await this.persist(adopted, cur.linkedScene)
       return { horizon: saved, resumedFromSessionId: ptr.lastSessionId }
     })
   }
@@ -517,7 +580,7 @@ export class HorizonStore {
         rev: cur.rev + 1,
         updatedAt: new Date().toISOString(),
       }
-      return this.persist(empty)
+      return this.persist(empty, cur.linkedScene)
     })
   }
 }
