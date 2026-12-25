@@ -52,6 +52,10 @@ Clone shortcut: pass cloneFrom: "trailer" on reel_direct (or call reel_clone) to
 - foot_lock (2-Bone Leg-IK + flat-foot ground plant): { target: actor, t|beats, stance?: "both"|"left"|"right" (default "both"), footTargetL?: [x,y,z], footTargetR?: [x,y,z], groundZ?, flatFeet? (default true), blendS? }. Keeps feet planted during dips, kneels, and hip grooves!
 - couple_orbit (alias: couple): Shared moving/spinning virtual pivot for 2 coupled partners (waltz, twirl, dip, lift; optional active handLink). See topic "couple".
 - swap (stop-motion replacement animation): { target, variants: ["v1","v2",...], mode?: "exclusive"|"cumulative", fps?, stepS?, stepBeats?, loop?, swapKeys?: [[tS, variantOrIdx], ...] }. See topic "stopmotion".
+- hide (visibility toggle \u2014 works in Three.js, Blender export, occlusion & collision lint): { target?, targets?: ["a","b"], verb: "hide", t?: [t0,t1] | tStartS, visible?: boolean, visKeys?: [[tS, true|false], ...] }.
+  - Default (no visible/visKeys): hides target(s) during [t0, t1] (whole reel if t omitted; scalar t hides from t onward).
+  - visible: true with t: [t0, t1] shows target(s) ONLY during [t0, t1] (appear on cue).
+  - visKeys: [[0, false], [10, true], [25, false]] for stepped visibility timelines.
 - look_at: { aimAt: actor|[x,y,z] } \u2014 continuously aims target toward aimAt's live evaluated world center.
 - light_cue: { target: lightName, intensity?: number|[start,end], color?: '#rrggbb'|['#a','#b'], flicker?: { amp, periodS }, ease? }
 - attach: { target: childActor, parent: parentActor, t?: [t0, t1] } \u2014 full rigid parent-child lock (inherits parent translation AND rotation around parent pivot).`,
@@ -2733,6 +2737,47 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
       }
       continue;
     }
+    if (cue.verb === "hide") {
+      const targetNames = [];
+      if (typeof cue.target === "string" && cue.target.trim()) targetNames.push(cue.target.trim());
+      if (Array.isArray(cue.targets)) {
+        for (const tn of cue.targets) {
+          if (typeof tn === "string" && tn.trim() && !targetNames.includes(tn.trim())) {
+            targetNames.push(tn.trim());
+          }
+        }
+      }
+      if (targetNames.length === 0) continue;
+      const durationS2 = Math.max(0.1, spec.durationS || 12);
+      const hasExplicitWindow = cue.t !== void 0 || cue.beats !== void 0;
+      const hideT0 = typeof cue.t === "number" && Number.isFinite(cue.t) ? Math.max(0, cue.t) : t0;
+      const hideT1 = typeof cue.t === "number" && Number.isFinite(cue.t) ? durationS2 : t1;
+      const inWindow = tS + 1e-6 >= hideT0 && tS <= hideT1 + 1e-6;
+      let nextVisible = null;
+      if (Array.isArray(cue.visKeys) && cue.visKeys.length > 0) {
+        const sortedKeys = [...cue.visKeys].filter((k) => Array.isArray(k) && k.length >= 2 && Number.isFinite(k[0])).sort((a, b) => a[0] - b[0]);
+        if (sortedKeys.length > 0) {
+          let chosen = sortedKeys[0][1];
+          for (const [kt, val] of sortedKeys) {
+            if (tS + 1e-6 >= kt) chosen = val;
+            else break;
+          }
+          nextVisible = Boolean(chosen);
+        }
+      } else if (cue.visible === true) {
+        nextVisible = hasExplicitWindow ? inWindow : true;
+      } else {
+        if (inWindow) nextVisible = false;
+      }
+      if (nextVisible !== null) {
+        for (const tn of targetNames) {
+          const res = ensureActor(tn);
+          if (!res) continue;
+          res.pose.visible = nextVisible;
+        }
+      }
+      continue;
+    }
     if (cue.verb === "light_cue") {
       if (tS < t0 || tS > t1) continue;
       const lightTarget = cue.target ?? "";
@@ -3337,7 +3382,7 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
   }
   for (const top of hierarchy.topActors) {
     const topPose = actors.get(top.path);
-    const hasMovedDescendant = topPose?.moved || [...actors.values()].some((p) => p.rootPath === top.path && p.moved);
+    const hasMovedDescendant = topPose?.moved || topPose?.visible === false || [...actors.values()].some((p) => p.rootPath === top.path && (p.moved || !p.visible));
     if (hasMovedDescendant) {
       ensureSubtree(top);
     }
@@ -5009,6 +5054,40 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10, opts) {
             message: `swap "${cue.id}" references unknown variant "${v}"`,
             fix: hint ? `replace variant "${v}" with "${hint}" or call reel_cast(expand=...)` : "call reel_cast(expand=...) to list variant nodes"
           });
+        }
+      }
+    } else if (cue.verb === "hide") {
+      const hideTargets = [];
+      if (cueTarget) hideTargets.push(cueTarget);
+      if (Array.isArray(cue.targets)) {
+        for (const tn of cue.targets) {
+          if (typeof tn === "string" && tn.trim() && !hideTargets.includes(tn.trim())) {
+            hideTargets.push(tn.trim());
+          }
+        }
+      }
+      if (hideTargets.length === 0) {
+        findings.push({
+          severity: "error",
+          kind: "missing_target",
+          id: cue.id,
+          tS: startT,
+          message: `hide "${cue.id}" has no target or targets[]`,
+          fix: 'set target: "<actor>" or targets: ["<actor1>", "<actor2>"]'
+        });
+      } else {
+        for (const ht of hideTargets) {
+          if (!hierarchy.byName.has(ht) && !hierarchy.nodeByJointName.has(ht)) {
+            const hint = closestName(ht, actorNames);
+            findings.push({
+              severity: "error",
+              kind: "missing_target",
+              id: cue.id,
+              tS: startT,
+              message: `hide "${cue.id}" targets unknown actor/part "${ht}"`,
+              fix: hint ? `replace "${ht}" with "${hint}" or call reel_cast()` : "call reel_cast() to list valid actor/part names"
+            });
+          }
         }
       }
     } else if (!hierarchy.byName.has(cueTarget) && !hierarchy.nodeByJointName.has(cueTarget)) {
@@ -7374,7 +7453,7 @@ function buildToolDefs(service, ctx, visionProviders, maxVisualPerTurn) {
     },
     {
       name: "reel_direct",
-      description: 'Choreograph actors and lights on a named reel (default "idle"; e.g. "idle" for ambient loops, "trailer" for directed cuts) without rebuilding CAD. Call reel_api() for exact schemas. Supports: move (additive by/to OR absolute waypoints [[t,x,y,z,rz?],...] + footContact), spin, bob, orbit, pose (keys [[t,deg],...] & wave sine/cosine/triangle), pose_frame (whole-body keyframes + handL/handR presets), hand_lock (2-bone Arm-IK + 3-DOF wrist lock), couple_orbit (coupled partner frame + active/passive handLink), swap, look_at, light_cue, attach. Pass cloneFrom to copy cues from another reel first.',
+      description: 'Choreograph actors and lights on a named reel (default "idle"; e.g. "idle" for ambient loops, "trailer" for directed cuts) without rebuilding CAD. Call reel_api() for exact schemas. Supports: move (additive by/to OR absolute waypoints [[t,x,y,z,rz?],...] + footContact), spin, bob, orbit, scale, action, pose (keys [[t,deg],...] & wave sine/cosine/triangle), pose_frame (whole-body keyframes + handL/handR presets), hand_lock (2-bone Arm-IK + 3-DOF wrist lock), couple_orbit (coupled partner frame + active/passive handLink), swap, hide (unshow/show actors or parts whole-reel, by window t, targets[], or visKeys), look_at, light_cue, attach. Pass cloneFrom to copy cues from another reel first.',
       parameters: {
         type: "object",
         additionalProperties: false,

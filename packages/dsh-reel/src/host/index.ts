@@ -347,7 +347,7 @@ function buildToolDefs(
     {
       name: 'reel_direct',
       description:
-        'Choreograph actors and lights on a named reel (default "idle"; e.g. "idle" for ambient loops, "trailer" for directed cuts) without rebuilding CAD. Call reel_api() for exact schemas. Supports: move (additive by/to OR absolute waypoints [[t,x,y,z,rz?],...] + footContact), spin, bob, orbit, pose (keys [[t,deg],...] & wave sine/cosine/triangle), pose_frame (whole-body keyframes + handL/handR presets), hand_lock (2-bone Arm-IK + 3-DOF wrist lock), couple_orbit (coupled partner frame + active/passive handLink), swap, look_at, light_cue, attach. Pass cloneFrom to copy cues from another reel first.',
+        'Choreograph actors and lights on a named reel (default "idle"; e.g. "idle" for ambient loops, "trailer" for directed cuts) without rebuilding CAD. Call reel_api() for exact schemas. Supports: move (additive by/to OR absolute waypoints [[t,x,y,z,rz?],...] + footContact), spin, bob, orbit, scale, action, pose (keys [[t,deg],...] & wave sine/cosine/triangle), pose_frame (whole-body keyframes + handL/handR presets), hand_lock (2-bone Arm-IK + 3-DOF wrist lock), couple_orbit (coupled partner frame + active/passive handLink), swap, hide (unshow/show actors or parts whole-reel, by window t, targets[], or visKeys), look_at, light_cue, attach. Pass cloneFrom to copy cues from another reel first.',
       parameters: {
         type: 'object',
         additionalProperties: false,

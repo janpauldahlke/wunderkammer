@@ -97,6 +97,7 @@ export type ReelCueVerb =
   | 'hand_lock'
   | 'foot_lock'
   | 'swap'
+  | 'hide'
   | 'look_at'
   | 'light_cue'
   | 'attach'
@@ -309,6 +310,14 @@ export interface ReelCue {
   loop?: boolean
   /** Explicit timestamped variant switches [[tS, variantNameOrIndex], ...]. */
   swapKeys?: SwapKey[]
+
+  // hide (single-truth visibility toggle across Three.js, Blender export, camera occlusion & collision lint)
+  /** Optional list of actor/part/joint names to hide or show in one cue (combines with `target`). */
+  targets?: string[]
+  /** hide: false (default) hides target(s) during [t0, t1]; true shows target(s) ONLY during [t0, t1] (or always if no window). */
+  visible?: boolean
+  /** Stepped visibility keyframes [[tS, boolean], ...] (true = visible, false = hidden). */
+  visKeys?: Array<[number, boolean | number]>
 
   // look_at
   aimAt?: string | Vec3

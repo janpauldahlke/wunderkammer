@@ -2701,3 +2701,99 @@ test('Wave 8 Stabilization: F1-F3, M1 rigid attachTo, Wave 7 camera rescue (eye/
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('verb hide: whole-reel, window, scalar start, show-only window, targets[], visKeys, Blender hiddenSet & linter', () => {
+  const glb = makeDioramaGlb()
+  const h = parseGlbHierarchy(glb)
+
+  // 1. Whole-reel hide on parent `orrery` hides parent AND descendants in kinematics + Blender render plan
+  const wholeSpec = {
+    version: 1,
+    name: 'hide_whole',
+    durationS: 10,
+    loop: true,
+    cues: [{ id: 'h_all', target: 'orrery', verb: 'hide' }],
+    shots: [],
+    updatedAt: '',
+  }
+  const fWhole = evaluateReelAt(wholeSpec, h, 3)
+  assert.equal(fWhole.actors.get('orrery').visible, false)
+  assert.equal(fWhole.actors.get('orrery/gear_main').visible, false)
+  assert.equal(fWhole.actors.get('orrery/ring').visible, false)
+  const plan = buildReelRenderPlan('demo', wholeSpec, h, { times: [3] })
+  assert.ok(plan.frames[0].hidden.includes('orrery'), 'parent path in Blender hiddenSet')
+  assert.ok(plan.frames[0].hidden.includes('orrery/gear_main'), 'descendant path in Blender hiddenSet')
+  assert.ok(plan.frames[0].hidden.includes('gear_main'), 'descendant nodeName in Blender hiddenSet')
+
+  // 2. Time window [2, 5] + scalar start t: 7
+  const winSpec = {
+    version: 1,
+    name: 'hide_windows',
+    durationS: 10,
+    loop: true,
+    cues: [
+      { id: 'h_win', target: 'orrery', verb: 'hide', t: [2, 5] },
+      { id: 'h_scalar', target: 'skiff', verb: 'hide', t: 7 },
+    ],
+    shots: [],
+    updatedAt: '',
+  }
+  assert.equal(evaluateReelAt(winSpec, h, 1).actors.get('orrery').visible, true)
+  assert.equal(evaluateReelAt(winSpec, h, 3).actors.get('orrery').visible, false)
+  assert.equal(evaluateReelAt(winSpec, h, 6).actors.get('orrery').visible, true)
+  assert.equal(evaluateReelAt(winSpec, h, 6.5).actors.get('skiff').visible, true)
+  assert.equal(evaluateReelAt(winSpec, h, 8).actors.get('skiff').visible, false)
+
+  // 3. Show-only window (visible: true with t) & multi-target targets[]
+  const showSpec = {
+    version: 1,
+    name: 'hide_show_only',
+    durationS: 10,
+    loop: true,
+    cues: [
+      { id: 'show_only', targets: ['orrery', 'skiff'], verb: 'hide', visible: true, t: [3, 6] },
+    ],
+    shots: [],
+    updatedAt: '',
+  }
+  assert.equal(evaluateReelAt(showSpec, h, 1).actors.get('orrery').visible, false)
+  assert.equal(evaluateReelAt(showSpec, h, 1).actors.get('skiff').visible, false)
+  assert.equal(evaluateReelAt(showSpec, h, 4).actors.get('orrery').visible, true)
+  assert.equal(evaluateReelAt(showSpec, h, 4).actors.get('skiff').visible, true)
+  assert.equal(evaluateReelAt(showSpec, h, 8).actors.get('orrery').visible, false)
+
+  // 4. Stepped visKeys timeline
+  const keysSpec = {
+    version: 1,
+    name: 'hide_viskeys',
+    durationS: 10,
+    loop: true,
+    cues: [
+      { id: 'vk', target: 'pillar', verb: 'hide', visKeys: [[0, false], [3, true], [7, false]] },
+    ],
+    shots: [],
+    updatedAt: '',
+  }
+  assert.equal(evaluateReelAt(keysSpec, h, 1).actors.get('pillar').visible, false)
+  assert.equal(evaluateReelAt(keysSpec, h, 4).actors.get('pillar').visible, true)
+  assert.equal(evaluateReelAt(keysSpec, h, 8).actors.get('pillar').visible, false)
+
+  // 5. Linter accepts valid hide targets and rejects unknown / missing targets
+  const cleanLint = lintReel('demo', showSpec, h, 4)
+  assert.equal(cleanLint.errorCount, 0)
+  const badSpec = {
+    version: 1,
+    name: 'hide_bad',
+    durationS: 10,
+    loop: true,
+    cues: [
+      { id: 'h_unknown', target: 'ghost_wall', verb: 'hide' },
+      { id: 'h_empty', verb: 'hide' },
+    ],
+    shots: [],
+    updatedAt: '',
+  }
+  const badLint = lintReel('demo', badSpec, h, 4)
+  assert.ok(badLint.findings.some((f) => f.id === 'h_unknown' && f.kind === 'missing_target' && f.severity === 'error'))
+  assert.ok(badLint.findings.some((f) => f.id === 'h_empty' && f.kind === 'missing_target' && f.severity === 'error'))
+})

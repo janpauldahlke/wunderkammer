@@ -474,6 +474,40 @@ export function lintReel(
           })
         }
       }
+    } else if (cue.verb === 'hide') {
+      const hideTargets: string[] = []
+      if (cueTarget) hideTargets.push(cueTarget)
+      if (Array.isArray(cue.targets)) {
+        for (const tn of cue.targets) {
+          if (typeof tn === 'string' && tn.trim() && !hideTargets.includes(tn.trim())) {
+            hideTargets.push(tn.trim())
+          }
+        }
+      }
+      if (hideTargets.length === 0) {
+        findings.push({
+          severity: 'error',
+          kind: 'missing_target',
+          id: cue.id,
+          tS: startT,
+          message: `hide "${cue.id}" has no target or targets[]`,
+          fix: 'set target: "<actor>" or targets: ["<actor1>", "<actor2>"]',
+        })
+      } else {
+        for (const ht of hideTargets) {
+          if (!hierarchy.byName.has(ht) && !hierarchy.nodeByJointName.has(ht)) {
+            const hint = closestName(ht, actorNames)
+            findings.push({
+              severity: 'error',
+              kind: 'missing_target',
+              id: cue.id,
+              tS: startT,
+              message: `hide "${cue.id}" targets unknown actor/part "${ht}"`,
+              fix: hint ? `replace "${ht}" with "${hint}" or call reel_cast()` : 'call reel_cast() to list valid actor/part names',
+            })
+          }
+        }
+      }
     } else if (!hierarchy.byName.has(cueTarget) && !hierarchy.nodeByJointName.has(cueTarget)) {
       const hint = closestName(cueTarget, actorNames)
       findings.push({

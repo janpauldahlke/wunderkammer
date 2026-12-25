@@ -1905,6 +1905,47 @@
         }
         continue;
       }
+      if (cue.verb === "hide") {
+        const targetNames = [];
+        if (typeof cue.target === "string" && cue.target.trim()) targetNames.push(cue.target.trim());
+        if (Array.isArray(cue.targets)) {
+          for (const tn of cue.targets) {
+            if (typeof tn === "string" && tn.trim() && !targetNames.includes(tn.trim())) {
+              targetNames.push(tn.trim());
+            }
+          }
+        }
+        if (targetNames.length === 0) continue;
+        const durationS2 = Math.max(0.1, spec.durationS || 12);
+        const hasExplicitWindow = cue.t !== void 0 || cue.beats !== void 0;
+        const hideT0 = typeof cue.t === "number" && Number.isFinite(cue.t) ? Math.max(0, cue.t) : t0;
+        const hideT1 = typeof cue.t === "number" && Number.isFinite(cue.t) ? durationS2 : t1;
+        const inWindow = tS + 1e-6 >= hideT0 && tS <= hideT1 + 1e-6;
+        let nextVisible = null;
+        if (Array.isArray(cue.visKeys) && cue.visKeys.length > 0) {
+          const sortedKeys = [...cue.visKeys].filter((k) => Array.isArray(k) && k.length >= 2 && Number.isFinite(k[0])).sort((a, b) => a[0] - b[0]);
+          if (sortedKeys.length > 0) {
+            let chosen = sortedKeys[0][1];
+            for (const [kt, val] of sortedKeys) {
+              if (tS + 1e-6 >= kt) chosen = val;
+              else break;
+            }
+            nextVisible = Boolean(chosen);
+          }
+        } else if (cue.visible === true) {
+          nextVisible = hasExplicitWindow ? inWindow : true;
+        } else {
+          if (inWindow) nextVisible = false;
+        }
+        if (nextVisible !== null) {
+          for (const tn of targetNames) {
+            const res = ensureActor(tn);
+            if (!res) continue;
+            res.pose.visible = nextVisible;
+          }
+        }
+        continue;
+      }
       if (cue.verb === "light_cue") {
         if (tS < t0 || tS > t1) continue;
         const lightTarget = cue.target ?? "";
@@ -2509,7 +2550,7 @@
     }
     for (const top of hierarchy.topActors) {
       const topPose = actors.get(top.path);
-      const hasMovedDescendant = topPose?.moved || [...actors.values()].some((p) => p.rootPath === top.path && p.moved);
+      const hasMovedDescendant = topPose?.moved || topPose?.visible === false || [...actors.values()].some((p) => p.rootPath === top.path && (p.moved || !p.visible));
       if (hasMovedDescendant) {
         ensureSubtree(top);
       }
