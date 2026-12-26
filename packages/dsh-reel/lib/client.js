@@ -48,6 +48,10 @@ function round1(v) {
   if (!Number.isFinite(v)) return 0;
   return nz(Math.round(v * 10) / 10);
 }
+function round3(v) {
+  if (!Number.isFinite(v)) return 0;
+  return nz(Math.round(v * 1e3) / 1e3);
+}
 
 // src/client/ReelPane.tsx
 var React = __toESM(require("react"), 1);
@@ -1127,6 +1131,25 @@ function solveFootLock(access, input) {
 }
 
 // src/core/kinematics.ts
+var DEFAULT_WIREFRAME_COLOR = "#58e6d9";
+function normalizeMaterialStyle(raw) {
+  if (typeof raw !== "string") return null;
+  const k = raw.trim().toLowerCase().replace(/-/g, "_");
+  if (k === "solid" || k === "normal" || k === "default") return "solid";
+  if (k === "wireframe" || k === "wire") return "wireframe";
+  if (k === "bbox" || k === "bbox_cage" || k === "cage" || k === "bounds") return "bbox";
+  if (k === "wireframe_bbox" || k === "wire_bbox" || k === "both") return "wireframe_bbox";
+  return null;
+}
+function normalizeHexColor(raw, fallback = DEFAULT_WIREFRAME_COLOR) {
+  if (typeof raw !== "string") return fallback;
+  const s2 = raw.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(s2)) return s2.toLowerCase();
+  if (/^#[0-9a-fA-F]{3}$/.test(s2)) {
+    return `#${s2[1]}${s2[1]}${s2[2]}${s2[2]}${s2[3]}${s2[3]}`.toLowerCase();
+  }
+  return fallback;
+}
 function beatToSeconds(beat, bpm) {
   return nz(beat * 60 / Math.max(1, bpm));
 }
@@ -1988,6 +2011,57 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
       }
       continue;
     }
+    if (cue.verb === "material" || cue.verb === "wireframe") {
+      const targetNames = [];
+      if (typeof cue.target === "string" && cue.target.trim()) targetNames.push(cue.target.trim());
+      if (Array.isArray(cue.targets)) {
+        for (const tn of cue.targets) {
+          if (typeof tn === "string" && tn.trim() && !targetNames.includes(tn.trim())) {
+            targetNames.push(tn.trim());
+          }
+        }
+      }
+      if (targetNames.length === 0) continue;
+      const durationS2 = Math.max(0.1, spec.durationS || 12);
+      const matT0 = typeof cue.t === "number" && Number.isFinite(cue.t) ? Math.max(0, cue.t) : t0;
+      const matT1 = typeof cue.t === "number" && Number.isFinite(cue.t) ? durationS2 : t1;
+      const inWindow = tS + 1e-6 >= matT0 && tS <= matT1 + 1e-6;
+      let chosenStyle = null;
+      if (Array.isArray(cue.matKeys) && cue.matKeys.length > 0) {
+        const sortedKeys = [...cue.matKeys].filter((k) => Array.isArray(k) && k.length >= 2 && Number.isFinite(k[0])).sort((a, b) => a[0] - b[0]);
+        if (sortedKeys.length > 0) {
+          let chosen = sortedKeys[0][1];
+          for (const [kt, val] of sortedKeys) {
+            if (tS + 1e-6 >= kt) chosen = val;
+            else break;
+          }
+          chosenStyle = normalizeMaterialStyle(chosen);
+        }
+      } else if (inWindow) {
+        chosenStyle = normalizeMaterialStyle(cue.style ?? "wireframe") ?? "wireframe";
+      }
+      if (chosenStyle !== null) {
+        const rawColor = Array.isArray(cue.color) ? cue.color[0] : cue.color;
+        const color = normalizeHexColor(rawColor, DEFAULT_WIREFRAME_COLOR);
+        const opacity = typeof cue.opacity === "number" && Number.isFinite(cue.opacity) ? Math.max(0.05, Math.min(1, cue.opacity)) : 1;
+        const thicknessMm = typeof cue.thicknessMm === "number" && Number.isFinite(cue.thicknessMm) && cue.thicknessMm > 0 ? Math.max(0.5, Math.min(50, cue.thicknessMm)) : void 0;
+        const nextState = chosenStyle === "solid" ? "solid" : {
+          mode: chosenStyle,
+          color,
+          opacity,
+          ...thicknessMm !== void 0 ? { thicknessMm } : {}
+        };
+        for (const tn of targetNames) {
+          const res = ensureActor(tn);
+          if (!res) continue;
+          res.pose.ownMaterialState = nextState;
+        }
+      }
+      continue;
+    }
+    if (cue.verb === "text_card") {
+      continue;
+    }
     if (cue.verb === "light_cue") {
       if (tS < t0 || tS > t1) continue;
       const lightTarget = cue.target ?? "";
@@ -2592,27 +2666,40 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
   }
   for (const top of hierarchy.topActors) {
     const topPose = actors.get(top.path);
-    const hasMovedDescendant = topPose?.moved || topPose?.visible === false || [...actors.values()].some((p) => p.rootPath === top.path && (p.moved || !p.visible));
+    const hasMovedDescendant = topPose?.moved || topPose?.visible === false || topPose?.ownMaterialState !== void 0 || [...actors.values()].some(
+      (p) => p.rootPath === top.path && (p.moved || !p.visible || p.ownMaterialState !== void 0)
+    );
     if (hasMovedDescendant) {
       ensureSubtree(top);
     }
   }
-  const propagateSubtree = (node, parentMatrix, parentMoved, parentVisible) => {
+  const propagateSubtree = (node, parentMatrix, parentMoved, parentVisible, parentMaterial = null) => {
     const pose = actors.get(node.path);
     const localMat = makeLocalTransformMatrix(pose.pivotMm, pose.rotationDeg, pose.offsetMm, pose.axisRotations, pose.scale);
     const worldMat = matMul(parentMatrix, localMat);
     const moved = pose.moved || parentMoved;
     const visible = pose.visible && parentVisible;
+    let effectiveMaterial = parentMaterial;
+    let isCageRoot = false;
+    if (pose.ownMaterialState === "solid") {
+      effectiveMaterial = null;
+      isCageRoot = false;
+    } else if (pose.ownMaterialState) {
+      effectiveMaterial = pose.ownMaterialState;
+      isCageRoot = effectiveMaterial.mode === "bbox" || effectiveMaterial.mode === "wireframe_bbox";
+    }
     pose.worldMatrix = worldMat;
     pose.moved = moved;
     pose.visible = visible;
+    pose.materialOverride = effectiveMaterial;
+    pose.materialCageRoot = isCageRoot;
     pose.worldOriginMm = matTransformPoint(worldMat, node.originMm);
     const ownBox = node.directMeshBboxMm ? matTransformBbox(node.directMeshBboxMm, worldMat) : null;
     pose.directWorldBboxMm = ownBox;
     let accBox = ownBox;
     for (const child of node.children) {
       if (actors.has(child.path)) {
-        const cb = propagateSubtree(child, worldMat, moved, visible);
+        const cb = propagateSubtree(child, worldMat, moved, visible, effectiveMaterial);
         const childVisible = actors.get(child.path).visible;
         if (childVisible && !child.isAnchor) {
           accBox = accBox ? unionBbox(accBox, cb) : cb;
@@ -3410,6 +3497,150 @@ function evaluateCameraAt(spec, hierarchy, frame, rawTS) {
     nudged: cleared.nudged,
     ...dof ? { dof } : {}
   };
+}
+
+// src/core/safe-frame.ts
+var ASPECT_16_9 = 16 / 9;
+var ASPECT_9_16 = 9 / 16;
+var SAFE_9_16_IN_16_9_RATIO = ASPECT_9_16 / ASPECT_16_9;
+function computeSafeFrameGuide(width, height) {
+  const w = Math.max(1, Number.isFinite(width) ? width : 1);
+  const h = Math.max(1, Number.isFinite(height) ? height : 1);
+  const aspect2 = w / h;
+  let cropW;
+  let cropH;
+  if (aspect2 >= ASPECT_9_16) {
+    cropH = h;
+    cropW = h * ASPECT_9_16;
+  } else {
+    cropW = w;
+    cropH = w / ASPECT_9_16;
+  }
+  const cropX = (w - cropW) * 0.5;
+  const cropY = (h - cropH) * 0.5;
+  const leftPct = nz(cropX / w * 100);
+  const widthPct = nz(cropW / w * 100);
+  const rightPct = nz((cropX + cropW) / w * 100);
+  const topSafeY = nz(cropY + cropH * 0.1);
+  const bottomSafeY = nz(cropY + cropH * 0.8);
+  const actionInset = cropW * 0.05;
+  const actionSafeX = nz(cropX + actionInset);
+  const actionSafeW = nz(cropW - actionInset * 2);
+  let frame16x9 = null;
+  if (aspect2 > ASPECT_16_9 + 0.02) {
+    const fw = h * ASPECT_16_9;
+    frame16x9 = { x: nz((w - fw) * 0.5), y: 0, w: nz(fw), h: nz(h) };
+  }
+  return {
+    mode: "9:16",
+    viewportWidth: nz(w),
+    viewportHeight: nz(h),
+    cropX: nz(cropX),
+    cropY: nz(cropY),
+    cropW: nz(cropW),
+    cropH: nz(cropH),
+    leftPct,
+    rightPct,
+    widthPct,
+    topSafeY,
+    bottomSafeY,
+    actionSafeX,
+    actionSafeW,
+    frame16x9
+  };
+}
+function computeSafeFramePreviewTileDims(size) {
+  const clamped = Math.max(256, Math.min(1024, Math.trunc(Number.isFinite(size) ? size : 448)));
+  const rawW = Math.min(768, Math.max(384, Math.round(clamped * 16 / 9 / 2) * 2));
+  const height = Math.max(216, Math.round(rawW * 9 / 16 / 2) * 2);
+  const width = Math.round(height * 16 / 9 / 2) * 2;
+  return { width, height };
+}
+
+// src/core/text-cards.ts
+function formatSrtTimecode(seconds) {
+  const clamped = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
+  const totalMs = Math.round(clamped * 1e3);
+  const ms = totalMs % 1e3;
+  const totalS = Math.floor(totalMs / 1e3);
+  const sec = totalS % 60;
+  const totalM = Math.floor(totalS / 60);
+  const min = totalM % 60;
+  const hr = Math.floor(totalM / 60);
+  return `${String(hr).padStart(2, "0")}:${String(min).padStart(2, "0")}:${String(sec).padStart(2, "0")},${String(ms).padStart(3, "0")}`;
+}
+function resolveTextCardWindow(card, spec) {
+  const dur = Math.max(0.1, spec.durationS || 12);
+  if (Array.isArray(card.t) && card.t.length >= 2) {
+    const t0 = Number.isFinite(card.t[0]) ? Math.max(0, Math.min(dur, card.t[0])) : 0;
+    const t1 = Number.isFinite(card.t[1]) ? Math.max(t0, Math.min(dur, card.t[1])) : dur;
+    return [nz(t0), nz(t1)];
+  }
+  if (Array.isArray(card.beats) && card.beats.length >= 2 && typeof spec.bpm === "number" && Number.isFinite(spec.bpm) && spec.bpm > 0) {
+    const b0 = Number.isFinite(card.beats[0]) ? Math.max(0, beatToSeconds(card.beats[0], spec.bpm)) : 0;
+    const b1 = Number.isFinite(card.beats[1]) ? Math.max(b0, beatToSeconds(card.beats[1], spec.bpm)) : dur;
+    return [nz(Math.min(dur, b0)), nz(Math.min(dur, b1))];
+  }
+  return [0, nz(dur)];
+}
+function resolveReelTextCards(spec, opts) {
+  const fps = Math.max(1, Math.min(120, Math.round(opts?.fps ?? (spec.stepFps && spec.stepFps > 0 ? spec.stepFps : 24))));
+  const rawMap = /* @__PURE__ */ new Map();
+  for (const cue of spec.cues ?? []) {
+    if (cue.muted || cue.verb !== "text_card") continue;
+    const text = typeof cue.text === "string" ? cue.text.trim() : "";
+    if (!text) continue;
+    const tWin = Array.isArray(cue.t) && cue.t.length >= 2 ? [cue.t[0], cue.t[1]] : void 0;
+    const bWin = Array.isArray(cue.beats) && cue.beats.length >= 2 ? [cue.beats[0], cue.beats[1]] : void 0;
+    rawMap.set(cue.id, {
+      id: cue.id,
+      ...tWin ? { t: tWin } : {},
+      ...bWin ? { beats: bWin } : {},
+      text,
+      ...typeof cue.role === "string" && cue.role.trim() ? { role: cue.role.trim() } : {},
+      ...typeof cue.speaker === "string" && cue.speaker.trim() ? { speaker: cue.speaker.trim() } : {},
+      ...cue.position ? { position: cue.position } : {},
+      ...typeof cue.style === "string" && cue.style.trim() ? { style: cue.style.trim() } : {},
+      ...typeof cue.note === "string" && cue.note.trim() ? { note: cue.note.trim() } : {}
+    });
+  }
+  for (const card of spec.textCards ?? []) {
+    if (!card || card.muted) continue;
+    const text = typeof card.text === "string" ? card.text.trim() : "";
+    if (!text) continue;
+    rawMap.set(card.id, { ...card, text });
+  }
+  const resolved = [];
+  for (const card of rawMap.values()) {
+    const [rawStart, rawEnd] = resolveTextCardWindow(card, spec);
+    const startS = round3(rawStart);
+    const endS = round3(Math.max(rawStart, rawEnd));
+    if (endS <= startS + 1e-4) continue;
+    const startFrame = Math.max(0, Math.round(startS * fps));
+    const endFrame = Math.max(startFrame + 1, Math.round(endS * fps));
+    resolved.push({
+      id: card.id,
+      startS,
+      endS,
+      durationS: round3(endS - startS),
+      startFrame,
+      endFrame,
+      startTimecode: formatSrtTimecode(startS),
+      endTimecode: formatSrtTimecode(endS),
+      text: card.text.replace(/\r\n/g, "\n"),
+      role: typeof card.role === "string" && card.role.trim() ? card.role.trim() : null,
+      speaker: typeof card.speaker === "string" && card.speaker.trim() ? card.speaker.trim() : null,
+      position: card.position ?? null,
+      style: typeof card.style === "string" && card.style.trim() ? card.style.trim() : null,
+      note: typeof card.note === "string" && card.note.trim() ? card.note.trim() : null
+    });
+  }
+  resolved.sort((a, b) => a.startS - b.startS || a.endS - b.endS || a.id.localeCompare(b.id));
+  return resolved.map((c, i) => ({ index: i + 1, ...c }));
+}
+function getActiveTextCardsAt(spec, tS) {
+  const cards = resolveReelTextCards(spec);
+  return cards.filter((c) => tS + 1e-4 >= c.startS && tS < c.endS - 1e-4);
 }
 
 // ../../node_modules/.pnpm/three@0.187.0/node_modules/three/build/three.core.js
@@ -18302,6 +18533,100 @@ var BoxGeometry = class _BoxGeometry extends BufferGeometry {
     return new _BoxGeometry(data.width, data.height, data.depth, data.widthSegments, data.heightSegments, data.depthSegments);
   }
 };
+var _v0 = /* @__PURE__ */ new Vector3();
+var _v1$1 = /* @__PURE__ */ new Vector3();
+var _normal = /* @__PURE__ */ new Vector3();
+var _triangle = /* @__PURE__ */ new Triangle();
+var EdgesGeometry = class extends BufferGeometry {
+  /**
+   * Constructs a new edges geometry.
+   *
+   * @param {?BufferGeometry} [geometry=null] - The geometry.
+   * @param {number} [thresholdAngle=1] - An edge is only rendered if the angle (in degrees)
+   * between the face normals of the adjoining faces exceeds this value.
+   */
+  constructor(geometry = null, thresholdAngle = 1) {
+    super();
+    this.type = "EdgesGeometry";
+    this.parameters = {
+      geometry,
+      thresholdAngle
+    };
+    if (geometry !== null) {
+      const precisionPoints = 4;
+      const precision = Math.pow(10, precisionPoints);
+      const thresholdDot = Math.cos(DEG2RAD2 * thresholdAngle);
+      const indexAttr = geometry.getIndex();
+      const positionAttr = geometry.getAttribute("position");
+      const indexCount = indexAttr ? indexAttr.count : positionAttr.count;
+      const indexArr = [0, 0, 0];
+      const vertKeys = ["a", "b", "c"];
+      const hashes = new Array(3);
+      const edgeData = /* @__PURE__ */ new Map();
+      const vertices = [];
+      for (let i = 0; i < indexCount; i += 3) {
+        if (indexAttr) {
+          indexArr[0] = indexAttr.getX(i);
+          indexArr[1] = indexAttr.getX(i + 1);
+          indexArr[2] = indexAttr.getX(i + 2);
+        } else {
+          indexArr[0] = i;
+          indexArr[1] = i + 1;
+          indexArr[2] = i + 2;
+        }
+        const { a, b, c } = _triangle;
+        a.fromBufferAttribute(positionAttr, indexArr[0]);
+        b.fromBufferAttribute(positionAttr, indexArr[1]);
+        c.fromBufferAttribute(positionAttr, indexArr[2]);
+        _triangle.getNormal(_normal);
+        hashes[0] = `${Math.round(a.x * precision)},${Math.round(a.y * precision)},${Math.round(a.z * precision)}`;
+        hashes[1] = `${Math.round(b.x * precision)},${Math.round(b.y * precision)},${Math.round(b.z * precision)}`;
+        hashes[2] = `${Math.round(c.x * precision)},${Math.round(c.y * precision)},${Math.round(c.z * precision)}`;
+        if (hashes[0] === hashes[1] || hashes[1] === hashes[2] || hashes[2] === hashes[0]) {
+          continue;
+        }
+        for (let j = 0; j < 3; j++) {
+          const jNext = (j + 1) % 3;
+          const vecHash0 = hashes[j];
+          const vecHash1 = hashes[jNext];
+          const v0 = _triangle[vertKeys[j]];
+          const v1 = _triangle[vertKeys[jNext]];
+          const hash = `${vecHash0}_${vecHash1}`;
+          const reverseHash = `${vecHash1}_${vecHash0}`;
+          const sibling = edgeData.get(reverseHash);
+          if (sibling) {
+            if (_normal.dot(sibling.normal) <= thresholdDot) {
+              vertices.push(v0.x, v0.y, v0.z);
+              vertices.push(v1.x, v1.y, v1.z);
+            }
+            edgeData.set(reverseHash, null);
+          } else if (!edgeData.has(hash)) {
+            edgeData.set(hash, {
+              index0: indexArr[j],
+              index1: indexArr[jNext],
+              normal: _normal.clone()
+            });
+          }
+        }
+      }
+      for (const edge of edgeData.values()) {
+        if (edge) {
+          const { index0, index1 } = edge;
+          _v0.fromBufferAttribute(positionAttr, index0);
+          _v1$1.fromBufferAttribute(positionAttr, index1);
+          vertices.push(_v0.x, _v0.y, _v0.z);
+          vertices.push(_v1$1.x, _v1$1.y, _v1$1.z);
+        }
+      }
+      this.setAttribute("position", new Float32BufferAttribute(vertices, 3));
+    }
+  }
+  copy(source) {
+    super.copy(source);
+    this.parameters = Object.assign({}, source.parameters);
+    return this;
+  }
+};
 var PlaneGeometry = class _PlaneGeometry extends BufferGeometry {
   /**
    * Constructs a new plane geometry.
@@ -27849,12 +28174,12 @@ function getToneMappingFunction(functionName, toneMapping) {
   }
   return "vec3 " + functionName + "( vec3 color ) { return " + toneMappingName + "ToneMapping( color ); }";
 }
-var _v0 = /* @__PURE__ */ new Vector3();
+var _v02 = /* @__PURE__ */ new Vector3();
 function getLuminanceFunction() {
-  ColorManagement.getLuminanceCoefficients(_v0);
-  const r = _v0.x.toFixed(4);
-  const g = _v0.y.toFixed(4);
-  const b = _v0.z.toFixed(4);
+  ColorManagement.getLuminanceCoefficients(_v02);
+  const r = _v02.x.toFixed(4);
+  const g = _v02.y.toFixed(4);
+  const b = _v02.z.toFixed(4);
   return [
     "float luminance( const in vec3 rgb ) {",
     `	const vec3 weights = vec3( ${r}, ${g}, ${b} );`,
@@ -40291,6 +40616,13 @@ var ReelStage = class {
   /** Optional live UI override for stop-motion tick rate (undefined = inherit spec.stepFps, null/0 = smooth 60 FPS). */
   stepFpsOverride = void 0;
   hiddenNodes = /* @__PURE__ */ new Set();
+  origMaterials = /* @__PURE__ */ new Map();
+  overriddenMeshes = /* @__PURE__ */ new Set();
+  bboxHiddenMeshes = /* @__PURE__ */ new Set();
+  wireframeMatCache = /* @__PURE__ */ new Map();
+  cageLineMatCache = /* @__PURE__ */ new Map();
+  unitBoxEdges = null;
+  bboxCageGroup;
   cameraMode = "free";
   lastShotId = null;
   hasFramed = false;
@@ -40373,6 +40705,9 @@ var ReelStage = class {
     this.modelRoot = new Group();
     this.modelRoot.name = "__reel_model_root";
     this.scene.add(this.modelRoot);
+    this.bboxCageGroup = new Group();
+    this.bboxCageGroup.name = "__reel_bbox_cages";
+    this.scene.add(this.bboxCageGroup);
     this.onWheel = (ev) => {
       ev.preventDefault();
       if (this.cameraMode === "director") {
@@ -40547,6 +40882,10 @@ var ReelStage = class {
     this.pivots.clear();
     this.lightsByName.clear();
     this.hiddenNodes.clear();
+    this.origMaterials.clear();
+    this.overriddenMeshes.clear();
+    this.bboxHiddenMeshes.clear();
+    this.clearBboxCages();
     if (this.grid) {
       this.scene.remove(this.grid);
       this.grid.dispose();
@@ -41051,13 +41390,49 @@ var ReelStage = class {
       obj.visible = true;
     }
     this.hiddenNodes.clear();
+    for (const mesh of this.bboxHiddenMeshes) {
+      mesh.visible = true;
+    }
+    this.bboxHiddenMeshes.clear();
+    for (const mesh of this.overriddenMeshes) {
+      const orig = this.origMaterials.get(mesh);
+      if (orig) mesh.material = orig;
+    }
+    this.overriddenMeshes.clear();
+    this.clearBboxCages();
     for (const [path, pose] of frame.actors) {
+      const leaf = path.includes("/") ? path.slice(path.lastIndexOf("/") + 1) : path;
+      const obj = this.nodeByName.get(path) ?? this.nodeByName.get(leaf);
       if (!pose.visible) {
-        const leaf = path.includes("/") ? path.slice(path.lastIndexOf("/") + 1) : path;
-        const obj = this.nodeByName.get(path) ?? this.nodeByName.get(leaf);
         if (obj) {
           obj.visible = false;
           this.hiddenNodes.add(obj);
+        }
+        continue;
+      }
+      if (pose.materialOverride) {
+        const mo = pose.materialOverride;
+        if (obj) {
+          const applyMeshOverride = (m) => {
+            if (!this.origMaterials.has(m)) this.origMaterials.set(m, m.material);
+            if (mo.mode === "bbox") {
+              m.visible = false;
+              this.bboxHiddenMeshes.add(m);
+            } else {
+              m.material = this.getWireframeMaterial(mo.color, mo.opacity);
+              this.overriddenMeshes.add(m);
+            }
+          };
+          if (obj.isMesh) {
+            applyMeshOverride(obj);
+          } else {
+            obj.traverse((child) => {
+              if (child.isMesh) applyMeshOverride(child);
+            });
+          }
+        }
+        if (pose.materialCageRoot && (mo.mode === "bbox" || mo.mode === "wireframe_bbox")) {
+          this.addBboxCage(pose.worldBboxMm, mo.color, mo.opacity);
         }
       }
     }
@@ -41233,6 +41608,55 @@ var ReelStage = class {
     this.ensureLoop();
     return true;
   }
+  getWireframeMaterial(color, opacity) {
+    const key = `${color.toLowerCase()}:${opacity.toFixed(2)}`;
+    let mat = this.wireframeMatCache.get(key);
+    if (!mat) {
+      mat = new MeshBasicMaterial({
+        color: new Color(color),
+        wireframe: true,
+        transparent: opacity < 0.99,
+        opacity
+      });
+      this.wireframeMatCache.set(key, mat);
+    }
+    return mat;
+  }
+  getCageLineMaterial(color, opacity) {
+    const key = `${color.toLowerCase()}:${opacity.toFixed(2)}`;
+    let mat = this.cageLineMatCache.get(key);
+    if (!mat) {
+      mat = new LineBasicMaterial({
+        color: new Color(color),
+        transparent: opacity < 0.99,
+        opacity
+      });
+      this.cageLineMatCache.set(key, mat);
+    }
+    return mat;
+  }
+  clearBboxCages() {
+    while (this.bboxCageGroup.children.length > 0) {
+      this.bboxCageGroup.remove(this.bboxCageGroup.children[0]);
+    }
+  }
+  addBboxCage(bboxMm, color, opacity) {
+    if (!this.unitBoxEdges) {
+      const boxGeo = new BoxGeometry(1, 1, 1);
+      this.unitBoxEdges = new EdgesGeometry(boxGeo);
+      boxGeo.dispose();
+    }
+    const cx = (bboxMm.min[0] + bboxMm.max[0]) * 0.5;
+    const cy = (bboxMm.min[2] + bboxMm.max[2]) * 0.5;
+    const cz = -((bboxMm.min[1] + bboxMm.max[1]) * 0.5);
+    const sx = Math.max(2, bboxMm.max[0] - bboxMm.min[0]);
+    const sy = Math.max(2, bboxMm.max[2] - bboxMm.min[2]);
+    const sz = Math.max(2, bboxMm.max[1] - bboxMm.min[1]);
+    const cage = new LineSegments(this.unitBoxEdges, this.getCageLineMaterial(color, opacity));
+    cage.position.set(cx, cy, cz);
+    cage.scale.set(sx, sy, sz);
+    this.bboxCageGroup.add(cage);
+  }
   /**
    * Render a ReelRenderPlan's frames directly on the live WebGL canvas (<300ms, 1:1 visual parity,
    * 0 bytes written to disk!) and return JPEG data URLs, restoring camera & playback state afterward.
@@ -41254,15 +41678,19 @@ var ReelStage = class {
     const framesToRender = plan.frames.slice(0, maxN);
     const defaultDim = framesToRender.length > 4 ? 320 : 448;
     const dim = Math.max(256, Math.min(512, Math.trunc(plan.size ?? defaultDim)));
+    const drawSafeFrame = plan.safeFrame === "9:16";
+    const safeDims = drawSafeFrame ? computeSafeFramePreviewTileDims(dim) : null;
+    const tileW = typeof plan.width === "number" && plan.width >= 256 ? Math.min(768, Math.trunc(plan.width)) : safeDims?.width ?? dim;
+    const tileH = typeof plan.height === "number" && plan.height >= 216 ? Math.min(512, Math.trunc(plan.height)) : safeDims?.height ?? dim;
     const cols = framesToRender.length <= 1 ? 1 : plan.layout === "4x2" ? 4 : framesToRender.length <= 4 ? 2 : 3;
     const rows = Math.ceil(framesToRender.length / cols);
     const gap = framesToRender.length <= 1 ? 0 : 4;
     let sheetCanvas = null;
     let sheetCtx = null;
-    if (typeof document !== "undefined" && framesToRender.length > 1) {
+    if (typeof document !== "undefined" && (framesToRender.length > 1 || drawSafeFrame)) {
       sheetCanvas = document.createElement("canvas");
-      sheetCanvas.width = cols * dim + (cols - 1) * gap;
-      sheetCanvas.height = rows * dim + (rows - 1) * gap;
+      sheetCanvas.width = cols * tileW + (cols - 1) * gap;
+      sheetCanvas.height = rows * tileH + (rows - 1) * gap;
       sheetCtx = sheetCanvas.getContext("2d");
       if (sheetCtx) {
         sheetCtx.fillStyle = "#14171c";
@@ -41272,8 +41700,8 @@ var ReelStage = class {
     try {
       this.playing = false;
       this.renderer.setPixelRatio(1);
-      this.renderer.setSize(dim, dim, false);
-      this.camera.aspect = 1;
+      this.renderer.setSize(tileW, tileH, false);
+      this.camera.aspect = tileW / tileH;
       for (let i = 0; i < framesToRender.length; i++) {
         const fr = framesToRender[i];
         if (this.mixer) this.mixer.setTime(fr.tS);
@@ -41289,9 +41717,44 @@ var ReelStage = class {
         if (sheetCtx && sheetCanvas) {
           const r = Math.floor(i / cols);
           const c = i % cols;
-          const x = c * (dim + gap);
-          const y = r * (dim + gap);
-          sheetCtx.drawImage(this.renderer.domElement, x, y, dim, dim);
+          const x = c * (tileW + gap);
+          const y = r * (tileH + gap);
+          sheetCtx.drawImage(this.renderer.domElement, x, y, tileW, tileH);
+          if (drawSafeFrame) {
+            const g = computeSafeFrameGuide(tileW, tileH);
+            const leftX = x + g.cropX;
+            const rightX = x + g.cropX + g.cropW;
+            sheetCtx.fillStyle = "rgba(10, 12, 16, 0.28)";
+            if (g.cropX > 0) sheetCtx.fillRect(x, y, g.cropX, tileH);
+            if (g.cropX + g.cropW < tileW) sheetCtx.fillRect(rightX, y, tileW - (g.cropX + g.cropW), tileH);
+            sheetCtx.save();
+            sheetCtx.strokeStyle = "rgba(212, 161, 76, 0.95)";
+            sheetCtx.lineWidth = 2;
+            sheetCtx.setLineDash([6, 4]);
+            sheetCtx.beginPath();
+            sheetCtx.moveTo(leftX, y);
+            sheetCtx.lineTo(leftX, y + tileH);
+            sheetCtx.moveTo(rightX, y);
+            sheetCtx.lineTo(rightX, y + tileH);
+            sheetCtx.stroke();
+            sheetCtx.strokeStyle = "rgba(212, 161, 76, 0.55)";
+            sheetCtx.lineWidth = 1;
+            sheetCtx.setLineDash([4, 4]);
+            sheetCtx.beginPath();
+            sheetCtx.moveTo(leftX + 3, y + g.topSafeY);
+            sheetCtx.lineTo(rightX - 3, y + g.topSafeY);
+            sheetCtx.moveTo(leftX + 3, y + g.bottomSafeY);
+            sheetCtx.lineTo(rightX - 3, y + g.bottomSafeY);
+            sheetCtx.stroke();
+            sheetCtx.restore();
+            sheetCtx.font = "bold 11px ui-monospace, monospace";
+            const badge = "9:16";
+            const bw = sheetCtx.measureText(badge).width;
+            sheetCtx.fillStyle = "rgba(20, 23, 28, 0.78)";
+            sheetCtx.fillRect(leftX + (g.cropW - bw - 10) * 0.5, y + 6, bw + 10, 17);
+            sheetCtx.fillStyle = "#d4a14c";
+            sheetCtx.fillText(badge, leftX + (g.cropW - bw) * 0.5, y + 18);
+          }
           const label = `t=${fr.tS.toFixed(1)}s`;
           sheetCtx.font = "bold 14px ui-monospace, monospace";
           const tw = sheetCtx.measureText(label).width;
@@ -41460,6 +41923,12 @@ var ReelStage = class {
     window.removeEventListener("blur", this.onWindowBlur);
     document.removeEventListener("visibilitychange", this.onVisibilityChange);
     this.clearModel();
+    for (const m of this.wireframeMatCache.values()) m.dispose();
+    this.wireframeMatCache.clear();
+    for (const m of this.cageLineMatCache.values()) m.dispose();
+    this.cageLineMatCache.clear();
+    this.unitBoxEdges?.dispose();
+    this.unitBoxEdges = null;
     if (this.skyDome) {
       this.scene.remove(this.skyDome);
       this.skyDome.geometry.dispose();
@@ -41695,6 +42164,11 @@ function ReelPane() {
   const [timeS, setTimeS] = React.useState(0);
   const [activeShotId, setActiveShotId] = React.useState(null);
   const [drawerOpen, setDrawerOpen] = React.useState(Boolean(initialPrefsRef.current.drawerOpen));
+  const [safeFrameOn, setSafeFrameOn] = React.useState(Boolean(initialPrefsRef.current.safeFrame));
+  const [safeFrameUserTouched, setSafeFrameUserTouched] = React.useState(
+    initialPrefsRef.current.safeFrame !== void 0
+  );
+  const [stageSize, setStageSize] = React.useState({ w: 0, h: 0 });
   const [checkReport, setCheckReport] = React.useState(null);
   const [exportJob, setExportJob] = React.useState(null);
   const [exportDevice, setExportDevice] = React.useState(
@@ -41709,8 +42183,25 @@ function ReelPane() {
   const bgUploadInputRef = React.useRef(null);
   const [statusMsg, setStatusMsg] = React.useState("");
   React.useEffect(() => {
-    saveReelUiPrefs({ cameraMode, drawerOpen, speedIdx, exportDevice, exportProfile });
-  }, [cameraMode, drawerOpen, speedIdx, exportDevice, exportProfile]);
+    saveReelUiPrefs({
+      cameraMode,
+      drawerOpen,
+      speedIdx,
+      exportDevice,
+      exportProfile,
+      ...safeFrameUserTouched ? { safeFrame: safeFrameOn } : {}
+    });
+  }, [cameraMode, drawerOpen, speedIdx, exportDevice, exportProfile, safeFrameOn, safeFrameUserTouched]);
+  React.useEffect(() => {
+    const el = stageContainerRef.current;
+    if (!el) return;
+    const update = () => setStageSize({ w: el.clientWidth, h: el.clientHeight });
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
   React.useEffect(() => {
     const el = stageContainerRef.current;
     if (!el) return;
@@ -41760,7 +42251,7 @@ function ReelPane() {
       const bgKey = JSON.stringify(effBg);
       stage.setBackground(effBg, { imageUrl: bgImgUrl });
       const clipsKey = payload.actionClips ? Object.keys(payload.actionClips).sort().join(",") : "";
-      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ""}:${r.bpm ?? ""}:${r.jitterMm ?? ""}:${r.jitterDeg ?? ""}:${bgKey}:${clipsKey}`;
+      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.textCards?.length ?? 0}:${r.safeFrame ?? ""}:${r.stepFps ?? ""}:${r.bpm ?? ""}:${r.jitterMm ?? ""}:${r.jitterDeg ?? ""}:${bgKey}:${clipsKey}`;
       if (reelKey !== loadedReelKeyRef.current) {
         stage.setReel(r, payload.sceneBackground, { backgroundImageUrl: bgImgUrl, actionClips: payload.actionClips });
         setLoop(r.loop);
@@ -42017,6 +42508,15 @@ function ReelPane() {
   };
   const reel = state?.reel;
   const durationS = reel?.durationS ?? 12;
+  const effectiveSafeFrame = safeFrameUserTouched ? safeFrameOn : reel?.safeFrame === "9:16";
+  const activeTextCards = React.useMemo(
+    () => reel ? getActiveTextCardsAt(reel, timeS) : [],
+    [reel, timeS]
+  );
+  const safeRect = React.useMemo(
+    () => effectiveSafeFrame && stageSize.w > 20 && stageSize.h > 20 ? computeSafeFrameGuide(stageSize.w, stageSize.h) : null,
+    [effectiveSafeFrame, stageSize.w, stageSize.h]
+  );
   const effectiveStepFps = tickOverride !== void 0 ? tickOverride : typeof reel?.stepFps === "number" && reel.stepFps > 0 ? reel.stepFps : null;
   const reelNames = React.useMemo(() => {
     const set = /* @__PURE__ */ new Set(["idle"]);
@@ -42064,12 +42564,132 @@ function ReelPane() {
     ] }),
     /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: s.stageWrap, children: [
       /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { ref: stageContainerRef, style: { width: "100%", height: "100%" } }),
+      safeRect && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+        "svg",
+        {
+          width: safeRect.viewportWidth,
+          height: safeRect.viewportHeight,
+          viewBox: `0 0 ${safeRect.viewportWidth} ${safeRect.viewportHeight}`,
+          style: { position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" },
+          "aria-hidden": true,
+          children: [
+            safeRect.cropX > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("rect", { x: 0, y: 0, width: safeRect.cropX, height: safeRect.viewportHeight, fill: "rgba(10,12,16,0.24)" }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                "rect",
+                {
+                  x: safeRect.cropX + safeRect.cropW,
+                  y: 0,
+                  width: Math.max(0, safeRect.viewportWidth - (safeRect.cropX + safeRect.cropW)),
+                  height: safeRect.viewportHeight,
+                  fill: "rgba(10,12,16,0.24)"
+                }
+              )
+            ] }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              "line",
+              {
+                x1: safeRect.cropX,
+                y1: safeRect.cropY,
+                x2: safeRect.cropX,
+                y2: safeRect.cropY + safeRect.cropH,
+                stroke: "rgba(212,161,76,0.92)",
+                strokeWidth: 1.5,
+                strokeDasharray: "6 4"
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              "line",
+              {
+                x1: safeRect.cropX + safeRect.cropW,
+                y1: safeRect.cropY,
+                x2: safeRect.cropX + safeRect.cropW,
+                y2: safeRect.cropY + safeRect.cropH,
+                stroke: "rgba(212,161,76,0.92)",
+                strokeWidth: 1.5,
+                strokeDasharray: "6 4"
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              "line",
+              {
+                x1: safeRect.cropX + 4,
+                y1: safeRect.topSafeY,
+                x2: safeRect.cropX + safeRect.cropW - 4,
+                y2: safeRect.topSafeY,
+                stroke: "rgba(212,161,76,0.45)",
+                strokeWidth: 1,
+                strokeDasharray: "3 4"
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              "line",
+              {
+                x1: safeRect.cropX + 4,
+                y1: safeRect.bottomSafeY,
+                x2: safeRect.cropX + safeRect.cropW - 4,
+                y2: safeRect.bottomSafeY,
+                stroke: "rgba(212,161,76,0.45)",
+                strokeWidth: 1,
+                strokeDasharray: "3 4"
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              "rect",
+              {
+                x: safeRect.cropX + (safeRect.cropW - 34) * 0.5,
+                y: safeRect.cropY + 6,
+                width: 34,
+                height: 16,
+                rx: 3,
+                fill: "rgba(20,23,28,0.8)"
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              "text",
+              {
+                x: safeRect.cropX + safeRect.cropW * 0.5,
+                y: safeRect.cropY + 17,
+                textAnchor: "middle",
+                fill: "#d4a14c",
+                fontSize: 10,
+                fontFamily: "ui-monospace, monospace",
+                fontWeight: 700,
+                children: "9:16"
+              }
+            )
+          ]
+        }
+      ),
       /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: s.hudPill, children: [
         cameraMode === "director" ? `\u{1F3AC} ${activeShotId ?? "Director Cut"}` : "\u{1F310} Free Orbit",
         effectiveStepFps ? ` \xB7 \u{1F39E} ${effectiveStepFps} fps` : "",
         reel?.bpm ? ` \xB7 \u2669 ${reel.bpm} bpm` : "",
         reel ? ` \xB7 ${reel.cues.length} cues \xB7 ${reel.shots.length} shots` : ""
       ] }),
+      activeTextCards.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+        "div",
+        {
+          style: {
+            position: "absolute",
+            left: "50%",
+            bottom: 12,
+            transform: "translateX(-50%)",
+            maxWidth: "88%",
+            padding: "5px 10px",
+            borderRadius: 6,
+            background: "rgba(14, 17, 22, 0.84)",
+            border: "1px solid rgba(212, 161, 76, 0.45)",
+            color: "#f5efe2",
+            fontSize: 12,
+            fontWeight: 600,
+            textAlign: "center",
+            whiteSpace: "pre-line",
+            pointerEvents: "none"
+          },
+          children: activeTextCards.map((c) => c.text).join("\n")
+        }
+      ),
       !state?.hasGlb && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: s.emptyOverlay, children: [
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { style: { fontWeight: 600, color: "#e8e2d5" }, children: "The Reel \u2014 Cinema Stage" }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { children: "Build a scene in The Sprue first, then direct it with reel_direct / reel_camera." })
@@ -42231,6 +42851,20 @@ function ReelPane() {
             )
           ] });
         })(),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+          "button",
+          {
+            type: "button",
+            style: effectiveSafeFrame ? s.btnActive : s.btn,
+            onClick: () => {
+              const next = !effectiveSafeFrame;
+              setSafeFrameUserTouched(true);
+              setSafeFrameOn(next);
+            },
+            title: "Toggle 9:16 center-third Dual-Delivery safe-frame guides (16:9 feature + 9:16 vertical Short crop)",
+            children: "\u{1F4F1} 9:16"
+          }
+        ),
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", style: s.btn, onClick: () => stageRef.current?.resetView(), children: "Reset" }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", style: s.btn, onClick: () => void runCheck(), children: "Check" }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
@@ -42296,16 +42930,38 @@ function ReelPane() {
             children: "\u{1F3AC} MP4"
           }
         ),
-        exportJob?.status === "done" && exportJob.downloadUrl && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-          "a",
-          {
-            href: exportJob.downloadUrl,
-            download: exportJob.filename ?? "director-cut.mp4",
-            style: { ...s.btnActive, textDecoration: "none" },
-            title: `Download ${exportJob.filename ?? "MP4"}`,
-            children: "\u2B07 MP4"
-          }
-        ),
+        exportJob?.status === "done" && exportJob.downloadUrl && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "a",
+            {
+              href: exportJob.downloadUrl,
+              download: exportJob.filename ?? "director-cut.mp4",
+              style: { ...s.btnActive, textDecoration: "none" },
+              title: `Download ${exportJob.filename ?? "MP4"}`,
+              children: "\u2B07 MP4"
+            }
+          ),
+          exportJob.sidecars?.srtDownloadUrl && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "a",
+            {
+              href: exportJob.sidecars.srtDownloadUrl,
+              download: exportJob.sidecars.srtFilename ?? "text-cards.srt",
+              style: { ...s.btn, textDecoration: "none" },
+              title: `Download ${exportJob.sidecars.srtFilename ?? "SRT"} (${exportJob.sidecars.cardCount} cards)`,
+              children: "\u2B07 .srt"
+            }
+          ),
+          exportJob.sidecars?.jsonDownloadUrl && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "a",
+            {
+              href: exportJob.sidecars.jsonDownloadUrl,
+              download: exportJob.sidecars.jsonFilename ?? "text-cards.json",
+              style: { ...s.btn, textDecoration: "none" },
+              title: `Download ${exportJob.sidecars.jsonFilename ?? "JSON"} timing sidecar for Flimmerkiste`,
+              children: "\u2B07 .json"
+            }
+          )
+        ] }),
         savedExports.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
           "select",
           {

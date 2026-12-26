@@ -98,9 +98,51 @@ export type ReelCueVerb =
   | 'foot_lock'
   | 'swap'
   | 'hide'
+  | 'material'
+  | 'wireframe'
+  | 'text_card'
   | 'look_at'
   | 'light_cue'
   | 'attach'
+
+/** Per-actor material / cage override style (P2: 4th-wall Wunderkammer hacks). */
+export type MaterialStyleName = 'solid' | 'wireframe' | 'bbox' | 'bbox_cage' | 'wireframe_bbox'
+
+export type NormalizedMaterialOverrideMode = 'wireframe' | 'bbox' | 'wireframe_bbox'
+
+export interface ActorMaterialOverride {
+  mode: NormalizedMaterialOverrideMode
+  /** Hex color for wireframe / bbox-cage lines (default '#58e6d9'). */
+  color: string
+  /** Line/material opacity (0.05..1, default 1). */
+  opacity: number
+  /** Optional strut / wireframe thickness in mm for Blender EEVEE export. */
+  thicknessMm?: number
+}
+
+/** Dual-delivery safe-frame guide overlay mode (P1: 16:9 feature + 9:16 Short center-third crop). */
+export type ReelSafeFrameMode = 'off' | '9:16'
+
+/** Timed text card / caption entry exported as .srt and .json sidecars alongside MP4 (P3). */
+export interface ReelTextCard {
+  id: string
+  /** Time window [startS, endS] in seconds (optional when `beats` is provided with `reel.bpm`). */
+  t?: [number, number]
+  /** Optional musical beat window [startBeat, endBeat] (converted to seconds when reel.bpm > 0). */
+  beats?: [number, number]
+  /** Display text (multi-line supported via \n). */
+  text: string
+  /** Optional semantic role (e.g. 'title', 'chapter', 'narration', 'dialogue', 'lower_third', 'hack_overlay'). */
+  role?: string
+  /** Optional speaker name. */
+  speaker?: string
+  /** Optional placement hint for Flimmerkiste NLE ingest. */
+  position?: 'top' | 'center' | 'bottom' | 'lower_third' | 'safe_9x16'
+  /** Optional style / template tag for Flimmerkiste. */
+  style?: string
+  muted?: boolean
+  note?: string
+}
 
 /** Portable sealed motion clip wire payload (`wk.action.v1`) resolved from Kitbox vault.db. */
 export interface ActionClipData {
@@ -319,6 +361,26 @@ export interface ReelCue {
   /** Stepped visibility keyframes [[tS, boolean], ...] (true = visible, false = hidden). */
   visKeys?: Array<[number, boolean | number]>
 
+  // material / wireframe (P2: per-actor wireframe / bbox-cage toggle for 4th-wall Wunderkammer hacks)
+  /** Material render mode ('solid'|'wireframe'|'bbox'|'bbox_cage'|'wireframe_bbox') OR Flimmerkiste style tag on text_card. */
+  style?: MaterialStyleName | string
+  /** Opacity for wireframe / bbox-cage override (0.05..1, default 1.0). */
+  opacity?: number
+  /** Strut / wireframe thickness in mm for Blender EEVEE export (optional; auto-scaled by actor size if omitted). */
+  thicknessMm?: number
+  /** Stepped material keyframes [[tS, 'solid'|'wireframe'|'bbox'|'bbox_cage'|'wireframe_bbox'], ...]. */
+  matKeys?: Array<[number, MaterialStyleName]>
+
+  // text_card (P3: timed text-card cue alternative to top-level reel.textCards[])
+  /** Text content for verb: "text_card" cues. */
+  text?: string
+  /** Semantic role for verb: "text_card" ('title'|'chapter'|'narration'|'dialogue'|'lower_third'|'hack_overlay'). */
+  role?: string
+  /** Optional speaker name for verb: "text_card". */
+  speaker?: string
+  /** Optional screen placement hint for Flimmerkiste NLE ingest. */
+  position?: ReelTextCard['position']
+
   // look_at
   aimAt?: string | Vec3
 
@@ -485,6 +547,10 @@ export interface ReelSpec {
   jitterDeg?: number
   /** Optional World/Stage skydome backdrop (overrides scene default when set). */
   background?: ReelBackgroundSpec
+  /** Optional dual-delivery safe-frame guide overlay ('9:16' shows center-third vertical Short crop in viewport & reel_preview). */
+  safeFrame?: ReelSafeFrameMode
+  /** Optional timed text cards exported as .srt + wk.textcards.v1 .json sidecars alongside MP4. */
+  textCards?: ReelTextCard[]
   cues: ReelCue[]
   shots: ReelShot[]
   updatedAt: string
@@ -659,6 +725,8 @@ export interface ReelPreviewReport {
   scene: string
   reel: string
   times: number[]
+  /** Active dual-delivery safe-frame guide overlay applied to the preview sheet ('9:16' | 'off'). */
+  safeFrame?: ReelSafeFrameMode
   /** 'browser_webgl' (zero disk writes, <400ms, 1:1 viewport parity) | 'blender' (fixed overwrite slots). */
   source?: 'browser_webgl' | 'blender'
   /** True when call was skipped by the 1-shot per-reel-state cap on an unchanged reel. */
@@ -725,7 +793,19 @@ export interface ReelExportJob {
   outPath?: string
   bytes?: number
   downloadUrl?: string
+  /** Text-card timing sidecars (.json always, .srt when cardCount > 0) written alongside the MP4. */
+  sidecars?: ReelExportSidecars
   error?: string
+}
+
+export interface ReelExportSidecars {
+  cardCount: number
+  jsonFilename: string
+  jsonPath: string
+  jsonDownloadUrl: string
+  srtFilename?: string
+  srtPath?: string
+  srtDownloadUrl?: string
 }
 
 export interface ReelActivityStamp {

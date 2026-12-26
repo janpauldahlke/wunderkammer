@@ -10,11 +10,14 @@ import {
   type ReelBackgroundPreset,
   type ReelBackgroundSpec,
   type ReelCue,
+  type ReelSafeFrameMode,
   type ReelShot,
   type ReelSpec,
+  type ReelTextCard,
 } from '../shared/types.ts'
 import { normalizeBackgroundSpec } from './background.ts'
 import { resolveShotWindow } from './camera.ts'
+import { normalizeSafeFrameMode } from './safe-frame.ts'
 
 const REEL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const RESERVED_REEL_NAMES = new Set(['active', 'background'])
@@ -79,6 +82,9 @@ export interface DirectPatchInput {
   jitterMm?: number
   jitterDeg?: number
   background?: ReelBackgroundSpec | ReelBackgroundPreset | null
+  safeFrame?: ReelSafeFrameMode | boolean | null
+  textCards?: ReelTextCard[]
+  removeTextCardIds?: string[]
   cues?: ReelCue[]
   removeIds?: string[]
   mode?: 'merge' | 'replace'
@@ -105,6 +111,7 @@ export interface CameraPatchInput {
   background?: ReelBackgroundSpec | ReelBackgroundPreset | null
   /** 'reel' (default) sets background on this reel only; 'scene' sets the default for all reels in the scene. */
   backgroundScope?: 'reel' | 'scene'
+  safeFrame?: ReelSafeFrameMode | boolean | null
   shots?: ReelShot[]
   removeIds?: string[]
   mode?: 'merge' | 'replace'
@@ -297,6 +304,8 @@ export class ReelStore {
       ...(typeof parsed.jitterMm === 'number' && parsed.jitterMm > 0 ? { jitterMm: parsed.jitterMm } : {}),
       ...(typeof parsed.jitterDeg === 'number' && parsed.jitterDeg > 0 ? { jitterDeg: parsed.jitterDeg } : {}),
       ...(normalizeBackgroundSpec(parsed.background) ? { background: normalizeBackgroundSpec(parsed.background)! } : {}),
+      ...(normalizeSafeFrameMode(parsed.safeFrame) === '9:16' ? { safeFrame: '9:16' as const } : {}),
+      ...(Array.isArray(parsed.textCards) && parsed.textCards.length > 0 ? { textCards: parsed.textCards } : {}),
       cues: Array.isArray(parsed.cues) ? parsed.cues : [],
       shots: Array.isArray(parsed.shots) ? parsed.shots : [],
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
@@ -392,6 +401,8 @@ export class ReelStore {
         ? { jitterDeg: Math.min(15, spec.jitterDeg) }
         : {}),
       ...(normalizeBackgroundSpec(spec.background) ? { background: normalizeBackgroundSpec(spec.background)! } : {}),
+      ...(normalizeSafeFrameMode(spec.safeFrame) === '9:16' ? { safeFrame: '9:16' as const } : {}),
+      ...(Array.isArray(spec.textCards) && spec.textCards.length > 0 ? { textCards: spec.textCards } : {}),
       cues: Array.isArray(spec.cues) ? spec.cues : [],
       shots: Array.isArray(spec.shots) ? spec.shots : [],
       updatedAt: new Date().toISOString(),
@@ -427,6 +438,10 @@ export class ReelStore {
           beatsPerBar: src.beatsPerBar,
           jitterMm: src.jitterMm,
           jitterDeg: src.jitterDeg,
+          ...(src.safeFrame ? { safeFrame: src.safeFrame } : {}),
+          ...(src.textCards && src.textCards.length > 0
+            ? { textCards: src.textCards.map((tc) => structuredClone(tc)) }
+            : {}),
           cues: src.cues.map((c) => structuredClone(c)),
         }
       }
@@ -465,9 +480,23 @@ export class ReelStore {
         const normBg = normalizeBackgroundSpec(input.background)
         if (normBg) current.background = normBg
       }
+      if (input.safeFrame === null) {
+        delete current.safeFrame
+      } else if (input.safeFrame !== undefined) {
+        const sf = normalizeSafeFrameMode(input.safeFrame)
+        if (sf === '9:16') current.safeFrame = '9:16'
+        else if (sf === 'off') delete current.safeFrame
+      }
       const mode = input.mode ?? 'merge'
       if (mode === 'replace') {
-        current.cues = Array.isArray(input.cues) ? [...input.cues] : []
+        if (Array.isArray(input.cues)) {
+          current.cues = [...input.cues]
+        } else if (!Array.isArray(input.textCards)) {
+          current.cues = []
+        }
+        if (Array.isArray(input.textCards)) {
+          current.textCards = [...input.textCards]
+        }
       } else {
         const removeSet = new Set(input.removeIds ?? [])
         const next = current.cues.filter((c) => !removeSet.has(c.id))
@@ -482,6 +511,22 @@ export class ReelStore {
           }
         }
         current.cues = next
+
+        if (Array.isArray(input.textCards) || Array.isArray(input.removeTextCardIds) || removeSet.size > 0) {
+          const rmTc = new Set([...(input.removeTextCardIds ?? []), ...removeSet])
+          const nextTc = (current.textCards ?? []).filter((tc) => !rmTc.has(tc.id))
+          const tcById = new Map(nextTc.map((tc, idx) => [tc.id, idx]))
+          for (const tc of input.textCards ?? []) {
+            const idx = tcById.get(tc.id)
+            if (idx !== undefined) nextTc[idx] = tc
+            else {
+              tcById.set(tc.id, nextTc.length)
+              nextTc.push(tc)
+            }
+          }
+          if (nextTc.length > 0) current.textCards = nextTc
+          else delete current.textCards
+        }
       }
       const saved = await this.saveUnlocked(sceneDir, current)
       await this.setActiveUnlocked(sceneDir, saved.name)
@@ -518,6 +563,12 @@ export class ReelStore {
         ...(src.jitterMm ? { jitterMm: src.jitterMm } : {}),
         ...(src.jitterDeg ? { jitterDeg: src.jitterDeg } : {}),
         ...(src.background ? { background: structuredClone(src.background) } : {}),
+        ...(src.safeFrame ? { safeFrame: src.safeFrame } : {}),
+        ...(includeCues && src.textCards && src.textCards.length > 0
+          ? { textCards: src.textCards.map((tc) => structuredClone(tc)) }
+          : !includeCues && dstExisting.textCards && dstExisting.textCards.length > 0
+            ? { textCards: dstExisting.textCards }
+            : {}),
         cues: includeCues ? src.cues.map((c) => structuredClone(c)) : dstExisting.cues,
         shots: includeShots ? src.shots.map((s) => structuredClone(s)) : dstExisting.shots,
         updatedAt: new Date().toISOString(),
@@ -545,6 +596,13 @@ export class ReelStore {
           const normBg = normalizeBackgroundSpec(input.background)
           if (normBg) current.background = normBg
         }
+      }
+      if (input.safeFrame === null) {
+        delete current.safeFrame
+      } else if (input.safeFrame !== undefined) {
+        const sf = normalizeSafeFrameMode(input.safeFrame)
+        if (sf === '9:16') current.safeFrame = '9:16'
+        else if (sf === 'off') delete current.safeFrame
       }
       const mode = input.mode ?? 'merge'
       if (mode === 'replace') {

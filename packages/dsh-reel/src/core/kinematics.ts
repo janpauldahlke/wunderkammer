@@ -19,6 +19,7 @@
 import {
   nz,
   type ActionClipData,
+  type ActorMaterialOverride,
   type AxisName,
   type AxisSpec,
   type BboxMm,
@@ -30,6 +31,7 @@ import {
   type HandPresetName,
   type InterpKind,
   type MoveWaypoint,
+  type NormalizedMaterialOverrideMode,
   type PoseFrameKeyframe,
   type PoseKey,
   type ReelCue,
@@ -75,6 +77,12 @@ export interface ActorPose {
   worldCenterMm: Vec3
   /** Visibility flag (false when swapped out by a `swap` replacement-animation cue). */
   visible: boolean
+  /** Resolved material override (wireframe / bbox-cage / wireframe_bbox) inherited down subtree. */
+  materialOverride?: ActorMaterialOverride | null
+  /** True when THIS node is the explicit root for a bbox-cage (prevents duplicate cages on descendants). */
+  materialCageRoot?: boolean
+  /** Internal own material intent before inheritance (keeps propagateSubtree idempotent). */
+  ownMaterialState?: 'solid' | ActorMaterialOverride
   /** True if this node or any ancestor moved/rotated at time tS. */
   moved: boolean
   /** True if THIS node itself had a local transform applied (for Three.js/Blender track emission). */
@@ -117,6 +125,28 @@ export interface ReelFrame {
   actors: Map<string, ActorPose>
   lights: Map<string, LightPose>
   handLinks: ActiveHandLink[]
+}
+
+export const DEFAULT_WIREFRAME_COLOR = '#58e6d9'
+
+export function normalizeMaterialStyle(raw: unknown): 'solid' | NormalizedMaterialOverrideMode | null {
+  if (typeof raw !== 'string') return null
+  const k = raw.trim().toLowerCase().replace(/-/g, '_')
+  if (k === 'solid' || k === 'normal' || k === 'default') return 'solid'
+  if (k === 'wireframe' || k === 'wire') return 'wireframe'
+  if (k === 'bbox' || k === 'bbox_cage' || k === 'cage' || k === 'bounds') return 'bbox'
+  if (k === 'wireframe_bbox' || k === 'wire_bbox' || k === 'both') return 'wireframe_bbox'
+  return null
+}
+
+function normalizeHexColor(raw: unknown, fallback = DEFAULT_WIREFRAME_COLOR): string {
+  if (typeof raw !== 'string') return fallback
+  const s = raw.trim()
+  if (/^#[0-9a-fA-F]{6}$/.test(s)) return s.toLowerCase()
+  if (/^#[0-9a-fA-F]{3}$/.test(s)) {
+    return `#${s[1]}${s[1]}${s[2]}${s[2]}${s[3]}${s[3]}`.toLowerCase()
+  }
+  return fallback
 }
 
 export function beatToSeconds(beat: number, bpm: number): number {
@@ -1267,6 +1297,74 @@ export function evaluateReelAt(
       continue
     }
 
+    if (cue.verb === 'material' || cue.verb === 'wireframe') {
+      const targetNames: string[] = []
+      if (typeof cue.target === 'string' && cue.target.trim()) targetNames.push(cue.target.trim())
+      if (Array.isArray(cue.targets)) {
+        for (const tn of cue.targets) {
+          if (typeof tn === 'string' && tn.trim() && !targetNames.includes(tn.trim())) {
+            targetNames.push(tn.trim())
+          }
+        }
+      }
+      if (targetNames.length === 0) continue
+
+      const durationS = Math.max(0.1, spec.durationS || 12)
+      const matT0 = typeof cue.t === 'number' && Number.isFinite(cue.t) ? Math.max(0, cue.t) : t0
+      const matT1 = typeof cue.t === 'number' && Number.isFinite(cue.t) ? durationS : t1
+      const inWindow = tS + 1e-6 >= matT0 && tS <= matT1 + 1e-6
+
+      let chosenStyle: 'solid' | NormalizedMaterialOverrideMode | null = null
+      if (Array.isArray(cue.matKeys) && cue.matKeys.length > 0) {
+        const sortedKeys = [...cue.matKeys]
+          .filter((k) => Array.isArray(k) && k.length >= 2 && Number.isFinite(k[0]))
+          .sort((a, b) => a[0] - b[0])
+        if (sortedKeys.length > 0) {
+          let chosen: unknown = sortedKeys[0]![1]
+          for (const [kt, val] of sortedKeys) {
+            if (tS + 1e-6 >= kt) chosen = val
+            else break
+          }
+          chosenStyle = normalizeMaterialStyle(chosen)
+        }
+      } else if (inWindow) {
+        chosenStyle = normalizeMaterialStyle(cue.style ?? 'wireframe') ?? 'wireframe'
+      }
+
+      if (chosenStyle !== null) {
+        const rawColor = Array.isArray(cue.color) ? cue.color[0] : cue.color
+        const color = normalizeHexColor(rawColor, DEFAULT_WIREFRAME_COLOR)
+        const opacity =
+          typeof cue.opacity === 'number' && Number.isFinite(cue.opacity)
+            ? Math.max(0.05, Math.min(1, cue.opacity))
+            : 1
+        const thicknessMm =
+          typeof cue.thicknessMm === 'number' && Number.isFinite(cue.thicknessMm) && cue.thicknessMm > 0
+            ? Math.max(0.5, Math.min(50, cue.thicknessMm))
+            : undefined
+        const nextState: 'solid' | ActorMaterialOverride =
+          chosenStyle === 'solid'
+            ? 'solid'
+            : {
+                mode: chosenStyle,
+                color,
+                opacity,
+                ...(thicknessMm !== undefined ? { thicknessMm } : {}),
+              }
+        for (const tn of targetNames) {
+          const res = ensureActor(tn)
+          if (!res) continue
+          res.pose.ownMaterialState = nextState
+        }
+      }
+      continue
+    }
+
+    if (cue.verb === 'text_card') {
+      // Timed text cards are exported to .srt/.json sidecars & shown in UI HUD (no 3D transform).
+      continue
+    }
+
     if (cue.verb === 'light_cue') {
       if (tS < t0 || tS > t1) continue
       const lightTarget = cue.target ?? ''
@@ -1975,18 +2073,22 @@ export function evaluateReelAt(
     const hasMovedDescendant =
       topPose?.moved ||
       topPose?.visible === false ||
-      [...actors.values()].some((p) => p.rootPath === top.path && (p.moved || !p.visible))
+      topPose?.ownMaterialState !== undefined ||
+      [...actors.values()].some(
+        (p) => p.rootPath === top.path && (p.moved || !p.visible || p.ownMaterialState !== undefined),
+      )
     if (hasMovedDescendant) {
       ensureSubtree(top)
     }
   }
 
-  // Pass 3: Top-down FK propagation, visibility inheritance & bottom-up bbox union
+  // Pass 3: Top-down FK propagation, visibility & material-override inheritance, bottom-up bbox union
   const propagateSubtree = (
     node: ParsedActorNode,
     parentMatrix: Mat4,
     parentMoved: boolean,
     parentVisible: boolean,
+    parentMaterial: ActorMaterialOverride | null = null,
   ): BboxMm => {
     const pose = actors.get(node.path)!
     const localMat = makeLocalTransformMatrix(pose.pivotMm, pose.rotationDeg, pose.offsetMm, pose.axisRotations, pose.scale)
@@ -1994,9 +2096,21 @@ export function evaluateReelAt(
     const moved = pose.moved || parentMoved
     const visible = pose.visible && parentVisible
 
+    let effectiveMaterial: ActorMaterialOverride | null = parentMaterial
+    let isCageRoot = false
+    if (pose.ownMaterialState === 'solid') {
+      effectiveMaterial = null
+      isCageRoot = false
+    } else if (pose.ownMaterialState) {
+      effectiveMaterial = pose.ownMaterialState
+      isCageRoot = effectiveMaterial.mode === 'bbox' || effectiveMaterial.mode === 'wireframe_bbox'
+    }
+
     pose.worldMatrix = worldMat
     pose.moved = moved
     pose.visible = visible
+    pose.materialOverride = effectiveMaterial
+    pose.materialCageRoot = isCageRoot
     pose.worldOriginMm = matTransformPoint(worldMat, node.originMm)
 
     const ownBox = node.directMeshBboxMm ? matTransformBbox(node.directMeshBboxMm, worldMat) : null
@@ -2004,7 +2118,7 @@ export function evaluateReelAt(
     let accBox: BboxMm | null = ownBox
     for (const child of node.children) {
       if (actors.has(child.path)) {
-        const cb = propagateSubtree(child, worldMat, moved, visible)
+        const cb = propagateSubtree(child, worldMat, moved, visible, effectiveMaterial)
         const childVisible = actors.get(child.path)!.visible
         if (childVisible && !child.isAnchor) {
           accBox = accBox ? unionBbox(accBox, cb) : cb

@@ -17,7 +17,8 @@ import { REEL_BACKGROUND_PRESETS, resolveBackgroundSpec } from '../core/backgrou
 import { parseGlbHierarchy, type ParsedGlbHierarchy } from '../core/cast.ts'
 import { evaluateCameraAt } from '../core/camera.ts'
 import { evaluateReelAt, quantizeReelTime, sand3dToGltfVec3 } from '../core/kinematics.ts'
-import type { ActionClipData, CameraMode, ReelBackgroundSpec, ReelSpec } from '../shared/types.ts'
+import { computeSafeFrameGuide, computeSafeFramePreviewTileDims } from '../core/safe-frame.ts'
+import type { ActionClipData, CameraMode, ReelBackgroundSpec, ReelSafeFrameMode, ReelSpec } from '../shared/types.ts'
 
 const STAGE_BG = 0x14171c
 const GRID_MINOR = 0x262c38
@@ -96,6 +97,13 @@ export class ReelStage {
   /** Optional live UI override for stop-motion tick rate (undefined = inherit spec.stepFps, null/0 = smooth 60 FPS). */
   private stepFpsOverride: number | null | undefined = undefined
   private hiddenNodes = new Set<THREE.Object3D>()
+  private origMaterials = new Map<THREE.Mesh, THREE.Material | THREE.Material[]>()
+  private overriddenMeshes = new Set<THREE.Mesh>()
+  private bboxHiddenMeshes = new Set<THREE.Mesh>()
+  private wireframeMatCache = new Map<string, THREE.MeshBasicMaterial>()
+  private cageLineMatCache = new Map<string, THREE.LineBasicMaterial>()
+  private unitBoxEdges: THREE.EdgesGeometry | null = null
+  private bboxCageGroup: THREE.Group
   private cameraMode: CameraMode = 'free'
   private lastShotId: string | null = null
   private hasFramed = false
@@ -188,6 +196,10 @@ export class ReelStage {
     this.modelRoot = new THREE.Group()
     this.modelRoot.name = '__reel_model_root'
     this.scene.add(this.modelRoot)
+
+    this.bboxCageGroup = new THREE.Group()
+    this.bboxCageGroup.name = '__reel_bbox_cages'
+    this.scene.add(this.bboxCageGroup)
 
     this.onWheel = (ev: WheelEvent) => {
       ev.preventDefault()
@@ -384,6 +396,10 @@ export class ReelStage {
     this.pivots.clear()
     this.lightsByName.clear()
     this.hiddenNodes.clear()
+    this.origMaterials.clear()
+    this.overriddenMeshes.clear()
+    this.bboxHiddenMeshes.clear()
+    this.clearBboxCages()
     if (this.grid) {
       this.scene.remove(this.grid)
       this.grid.dispose()
@@ -964,18 +980,55 @@ export class ReelStage {
     const tS = quantizeReelTime(spec, rawTS).tS
     const frame = evaluateReelAt(spec, this.hierarchy, tS, { actionClips: this.actionClips })
 
-    // Apply `swap` replacement-animation visibility toggles
+    // Apply `swap` / `hide` visibility toggles
     for (const obj of this.hiddenNodes) {
       obj.visible = true
     }
     this.hiddenNodes.clear()
+    for (const mesh of this.bboxHiddenMeshes) {
+      mesh.visible = true
+    }
+    this.bboxHiddenMeshes.clear()
+    for (const mesh of this.overriddenMeshes) {
+      const orig = this.origMaterials.get(mesh)
+      if (orig) mesh.material = orig
+    }
+    this.overriddenMeshes.clear()
+    this.clearBboxCages()
+
     for (const [path, pose] of frame.actors) {
+      const leaf = path.includes('/') ? path.slice(path.lastIndexOf('/') + 1) : path
+      const obj = this.nodeByName.get(path) ?? this.nodeByName.get(leaf)
       if (!pose.visible) {
-        const leaf = path.includes('/') ? path.slice(path.lastIndexOf('/') + 1) : path
-        const obj = this.nodeByName.get(path) ?? this.nodeByName.get(leaf)
         if (obj) {
           obj.visible = false
           this.hiddenNodes.add(obj)
+        }
+        continue
+      }
+      if (pose.materialOverride) {
+        const mo = pose.materialOverride
+        if (obj) {
+          const applyMeshOverride = (m: THREE.Mesh) => {
+            if (!this.origMaterials.has(m)) this.origMaterials.set(m, m.material)
+            if (mo.mode === 'bbox') {
+              m.visible = false
+              this.bboxHiddenMeshes.add(m)
+            } else {
+              m.material = this.getWireframeMaterial(mo.color, mo.opacity)
+              this.overriddenMeshes.add(m)
+            }
+          }
+          if ((obj as THREE.Mesh).isMesh) {
+            applyMeshOverride(obj as THREE.Mesh)
+          } else {
+            obj.traverse((child) => {
+              if ((child as THREE.Mesh).isMesh) applyMeshOverride(child as THREE.Mesh)
+            })
+          }
+        }
+        if (pose.materialCageRoot && (mo.mode === 'bbox' || mo.mode === 'wireframe_bbox')) {
+          this.addBboxCage(pose.worldBboxMm, mo.color, mo.opacity)
         }
       }
     }
@@ -1178,12 +1231,73 @@ export class ReelStage {
     return true
   }
 
+  private getWireframeMaterial(color: string, opacity: number): THREE.MeshBasicMaterial {
+    const key = `${color.toLowerCase()}:${opacity.toFixed(2)}`
+    let mat = this.wireframeMatCache.get(key)
+    if (!mat) {
+      mat = new THREE.MeshBasicMaterial({
+        color: new THREE.Color(color),
+        wireframe: true,
+        transparent: opacity < 0.99,
+        opacity,
+      })
+      this.wireframeMatCache.set(key, mat)
+    }
+    return mat
+  }
+
+  private getCageLineMaterial(color: string, opacity: number): THREE.LineBasicMaterial {
+    const key = `${color.toLowerCase()}:${opacity.toFixed(2)}`
+    let mat = this.cageLineMatCache.get(key)
+    if (!mat) {
+      mat = new THREE.LineBasicMaterial({
+        color: new THREE.Color(color),
+        transparent: opacity < 0.99,
+        opacity,
+      })
+      this.cageLineMatCache.set(key, mat)
+    }
+    return mat
+  }
+
+  private clearBboxCages(): void {
+    while (this.bboxCageGroup.children.length > 0) {
+      this.bboxCageGroup.remove(this.bboxCageGroup.children[0]!)
+    }
+  }
+
+  private addBboxCage(
+    bboxMm: { min: [number, number, number]; max: [number, number, number] },
+    color: string,
+    opacity: number,
+  ): void {
+    if (!this.unitBoxEdges) {
+      const boxGeo = new THREE.BoxGeometry(1, 1, 1)
+      this.unitBoxEdges = new THREE.EdgesGeometry(boxGeo)
+      boxGeo.dispose()
+    }
+    // Sand3D z-up (x, y, z) -> glTF/Three y-up (x, z, -y)
+    const cx = (bboxMm.min[0] + bboxMm.max[0]) * 0.5
+    const cy = (bboxMm.min[2] + bboxMm.max[2]) * 0.5
+    const cz = -((bboxMm.min[1] + bboxMm.max[1]) * 0.5)
+    const sx = Math.max(2, bboxMm.max[0] - bboxMm.min[0])
+    const sy = Math.max(2, bboxMm.max[2] - bboxMm.min[2])
+    const sz = Math.max(2, bboxMm.max[1] - bboxMm.min[1])
+    const cage = new THREE.LineSegments(this.unitBoxEdges, this.getCageLineMaterial(color, opacity))
+    cage.position.set(cx, cy, cz)
+    cage.scale.set(sx, sy, sz)
+    this.bboxCageGroup.add(cage)
+  }
+
   /**
    * Render a ReelRenderPlan's frames directly on the live WebGL canvas (<300ms, 1:1 visual parity,
    * 0 bytes written to disk!) and return JPEG data URLs, restoring camera & playback state afterward.
    */
   renderSnapshotPlan(plan: {
     size?: number
+    width?: number
+    height?: number
+    safeFrame?: ReelSafeFrameMode
     layout?: '2x2' | '3x3' | '4x2'
     frames: Array<{
       tS: number
@@ -1207,6 +1321,17 @@ export class ReelStage {
     const framesToRender = plan.frames.slice(0, maxN)
     const defaultDim = framesToRender.length > 4 ? 320 : 448
     const dim = Math.max(256, Math.min(512, Math.trunc(plan.size ?? defaultDim)))
+    const drawSafeFrame = plan.safeFrame === '9:16'
+    const safeDims = drawSafeFrame ? computeSafeFramePreviewTileDims(dim) : null
+    const tileW =
+      typeof plan.width === 'number' && plan.width >= 256
+        ? Math.min(768, Math.trunc(plan.width))
+        : (safeDims?.width ?? dim)
+    const tileH =
+      typeof plan.height === 'number' && plan.height >= 216
+        ? Math.min(512, Math.trunc(plan.height))
+        : (safeDims?.height ?? dim)
+
     // Composite up to 9 timestamps into ONE JPEG contact sheet (2x2, 4x2, or 3x3 motion filmstrip)
     const cols =
       framesToRender.length <= 1
@@ -1220,10 +1345,10 @@ export class ReelStage {
     const gap = framesToRender.length <= 1 ? 0 : 4
     let sheetCanvas: HTMLCanvasElement | null = null
     let sheetCtx: CanvasRenderingContext2D | null = null
-    if (typeof document !== 'undefined' && framesToRender.length > 1) {
+    if (typeof document !== 'undefined' && (framesToRender.length > 1 || drawSafeFrame)) {
       sheetCanvas = document.createElement('canvas')
-      sheetCanvas.width = cols * dim + (cols - 1) * gap
-      sheetCanvas.height = rows * dim + (rows - 1) * gap
+      sheetCanvas.width = cols * tileW + (cols - 1) * gap
+      sheetCanvas.height = rows * tileH + (rows - 1) * gap
       sheetCtx = sheetCanvas.getContext('2d')
       if (sheetCtx) {
         sheetCtx.fillStyle = '#14171c'
@@ -1233,8 +1358,8 @@ export class ReelStage {
     try {
       this.playing = false
       this.renderer.setPixelRatio(1)
-      this.renderer.setSize(dim, dim, false)
-      this.camera.aspect = 1
+      this.renderer.setSize(tileW, tileH, false)
+      this.camera.aspect = tileW / tileH
       for (let i = 0; i < framesToRender.length; i++) {
         const fr = framesToRender[i]!
         if (this.mixer) this.mixer.setTime(fr.tS)
@@ -1250,9 +1375,50 @@ export class ReelStage {
         if (sheetCtx && sheetCanvas) {
           const r = Math.floor(i / cols)
           const c = i % cols
-          const x = c * (dim + gap)
-          const y = r * (dim + gap)
-          sheetCtx.drawImage(this.renderer.domElement, x, y, dim, dim)
+          const x = c * (tileW + gap)
+          const y = r * (tileH + gap)
+          sheetCtx.drawImage(this.renderer.domElement, x, y, tileW, tileH)
+
+          if (drawSafeFrame) {
+            const g = computeSafeFrameGuide(tileW, tileH)
+            const leftX = x + g.cropX
+            const rightX = x + g.cropX + g.cropW
+            // Subtle darkened outer wings outside the 9:16 vertical Short column
+            sheetCtx.fillStyle = 'rgba(10, 12, 16, 0.28)'
+            if (g.cropX > 0) sheetCtx.fillRect(x, y, g.cropX, tileH)
+            if (g.cropX + g.cropW < tileW) sheetCtx.fillRect(rightX, y, tileW - (g.cropX + g.cropW), tileH)
+            // Crisp dashed golden vertical crop lines
+            sheetCtx.save()
+            sheetCtx.strokeStyle = 'rgba(212, 161, 76, 0.95)'
+            sheetCtx.lineWidth = 2
+            sheetCtx.setLineDash([6, 4])
+            sheetCtx.beginPath()
+            sheetCtx.moveTo(leftX, y)
+            sheetCtx.lineTo(leftX, y + tileH)
+            sheetCtx.moveTo(rightX, y)
+            sheetCtx.lineTo(rightX, y + tileH)
+            sheetCtx.stroke()
+            // Top 10% & bottom 20% Shorts UI safe-zone horizontal ticks
+            sheetCtx.strokeStyle = 'rgba(212, 161, 76, 0.55)'
+            sheetCtx.lineWidth = 1
+            sheetCtx.setLineDash([4, 4])
+            sheetCtx.beginPath()
+            sheetCtx.moveTo(leftX + 3, y + g.topSafeY)
+            sheetCtx.lineTo(rightX - 3, y + g.topSafeY)
+            sheetCtx.moveTo(leftX + 3, y + g.bottomSafeY)
+            sheetCtx.lineTo(rightX - 3, y + g.bottomSafeY)
+            sheetCtx.stroke()
+            sheetCtx.restore()
+            // Compact 9:16 center badge
+            sheetCtx.font = 'bold 11px ui-monospace, monospace'
+            const badge = '9:16'
+            const bw = sheetCtx.measureText(badge).width
+            sheetCtx.fillStyle = 'rgba(20, 23, 28, 0.78)'
+            sheetCtx.fillRect(leftX + (g.cropW - bw - 10) * 0.5, y + 6, bw + 10, 17)
+            sheetCtx.fillStyle = '#d4a14c'
+            sheetCtx.fillText(badge, leftX + (g.cropW - bw) * 0.5, y + 18)
+          }
+
           // Subtle timestamp pill in top-left of each tile
           const label = `t=${fr.tS.toFixed(1)}s`
           sheetCtx.font = 'bold 14px ui-monospace, monospace'
@@ -1439,6 +1605,12 @@ export class ReelStage {
     window.removeEventListener('blur', this.onWindowBlur)
     document.removeEventListener('visibilitychange', this.onVisibilityChange)
     this.clearModel()
+    for (const m of this.wireframeMatCache.values()) m.dispose()
+    this.wireframeMatCache.clear()
+    for (const m of this.cageLineMatCache.values()) m.dispose()
+    this.cageLineMatCache.clear()
+    this.unitBoxEdges?.dispose()
+    this.unitBoxEdges = null
     if (this.skyDome) {
       this.scene.remove(this.skyDome)
       this.skyDome.geometry.dispose()

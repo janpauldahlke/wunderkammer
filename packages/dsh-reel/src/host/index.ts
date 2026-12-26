@@ -8,6 +8,7 @@ import { readFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
+  normalizeSafeFrameMode,
   PLUGIN_NAME,
   PLUGIN_VERSION,
   REEL_API_TOPICS,
@@ -19,8 +20,10 @@ import {
   type ReelExportPreset,
   type ReelExportQuality,
   type ReelRenderDevice,
+  type ReelSafeFrameMode,
   type ReelShot,
   type ReelSpec,
+  type ReelTextCard,
 } from '../core/index.ts'
 import { ReelService, type KitboxPeerLike, type ReelServiceConfig, type SpruePeerLike } from './service.ts'
 
@@ -347,7 +350,7 @@ function buildToolDefs(
     {
       name: 'reel_direct',
       description:
-        'Choreograph actors and lights on a named reel (default "idle"; e.g. "idle" for ambient loops, "trailer" for directed cuts) without rebuilding CAD. Call reel_api() for exact schemas. Supports: move (additive by/to OR absolute waypoints [[t,x,y,z,rz?],...] + footContact), spin, bob, orbit, scale, action, pose (keys [[t,deg],...] & wave sine/cosine/triangle), pose_frame (whole-body keyframes + handL/handR presets), hand_lock (2-bone Arm-IK + 3-DOF wrist lock), couple_orbit (coupled partner frame + active/passive handLink), swap, hide (unshow/show actors or parts whole-reel, by window t, targets[], or visKeys), look_at, light_cue, attach. Pass cloneFrom to copy cues from another reel first.',
+        'Choreograph actors, lights, material overrides, and timed text cards on a named reel (default "idle"; e.g. "idle" for ambient loops, "trailer" for directed cuts) without rebuilding CAD. Call reel_api() for exact schemas. Supports: move (additive by/to OR absolute waypoints [[t,x,y,z,rz?],...] + footContact), spin, bob, orbit, scale, action, pose (keys [[t,deg],...] & wave sine/cosine/triangle), pose_frame (whole-body keyframes + handL/handR presets), hand_lock (2-bone Arm-IK + 3-DOF wrist lock), couple_orbit (coupled partner frame + active/passive handLink), swap, hide (unshow/show actors or parts whole-reel, by window t, targets[], or visKeys), material/wireframe (per-actor wireframe / bbox-cage material toggle with style, color, opacity, matKeys), text_card (or textCards[] for .srt/.json sidecar export), look_at, light_cue, attach. Pass cloneFrom to copy cues from another reel first.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -362,11 +365,29 @@ function buildToolDefs(
           beatsPerBar: { type: 'integer', description: 'Optional beats per bar (default 4; e.g. 3 for 3/4 waltz).' },
           jitterMm: { type: 'number', description: 'Optional deterministic per-tick stop-motion puppet position tremor in mm (e.g. 1.2).' },
           jitterDeg: { type: 'number', description: 'Optional deterministic per-tick stop-motion puppet angle tremor in deg (e.g. 0.4).' },
+          safeFrame: {
+            description: 'Optional dual-delivery safe-frame guide overlay ("9:16" shows center-third vertical Short crop in viewport & reel_preview; "off" or null disables).',
+            oneOf: [
+              { type: 'string', enum: ['9:16', 'off'] },
+              { type: 'boolean' },
+              { type: 'null' },
+            ],
+          },
           mode: { type: 'string', enum: ['merge', 'replace'], description: 'Merge cues by id (default) or replace all cues.' },
           removeIds: {
             type: 'array',
             items: { type: 'string' },
-            description: 'Optional cue ids to remove when mode="merge".',
+            description: 'Optional cue (or textCard) ids to remove when mode="merge".',
+          },
+          removeTextCardIds: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional textCard ids to remove when mode="merge".',
+          },
+          textCards: {
+            type: 'array',
+            description: 'Timed text cards ({ id, t?: [startS, endS], beats?: [b0, b1], text, role?, speaker?, position?, style? }) exported as .srt + .json sidecars alongside MP4.',
+            items: { type: 'object', additionalProperties: true },
           },
           cues: {
             type: 'array',
@@ -392,8 +413,11 @@ function buildToolDefs(
             beatsPerBar: args.beatsPerBar === null ? null : numOpt(args.beatsPerBar),
             jitterMm: numOpt(args.jitterMm),
             jitterDeg: numOpt(args.jitterDeg),
+            safeFrame: args.safeFrame === null ? null : normalizeSafeFrameMode(args.safeFrame),
             mode: args.mode === 'replace' ? 'replace' : 'merge',
             removeIds: Array.isArray(args.removeIds) ? (args.removeIds as string[]) : undefined,
+            removeTextCardIds: Array.isArray(args.removeTextCardIds) ? (args.removeTextCardIds as string[]) : undefined,
+            textCards: Array.isArray(args.textCards) ? (args.textCards as ReelTextCard[]) : undefined,
             cues: Array.isArray(args.cues) ? (args.cues as ReelCue[]) : undefined,
           }),
         ),
@@ -429,6 +453,14 @@ function buildToolDefs(
             enum: ['reel', 'scene'],
             description: '"reel" (default) sets skydome on this reel only; "scene" sets the default skydome for all reels in the scene.',
           },
+          safeFrame: {
+            description: 'Optional dual-delivery safe-frame guide overlay ("9:16" shows center-third vertical Short crop in viewport & reel_preview; "off" or null disables).',
+            oneOf: [
+              { type: 'string', enum: ['9:16', 'off'] },
+              { type: 'boolean' },
+              { type: 'null' },
+            ],
+          },
           shots: {
             type: 'array',
             description: 'Array of camera shots (each needs id, t: [startS, endS], move, subject).',
@@ -453,6 +485,7 @@ function buildToolDefs(
                   ? (args.background as ReelBackgroundSpec | ReelBackgroundPreset)
                   : undefined,
             backgroundScope: args.backgroundScope === 'scene' ? 'scene' : 'reel',
+            safeFrame: args.safeFrame === null ? null : normalizeSafeFrameMode(args.safeFrame),
             mode: args.mode === 'replace' ? 'replace' : 'merge',
             removeIds: Array.isArray(args.removeIds) ? (args.removeIds as string[]) : undefined,
             shots: Array.isArray(args.shots) ? (args.shots as ReelShot[]) : undefined,
@@ -554,6 +587,13 @@ function buildToolDefs(
             enum: ['2x2', '3x3', '4x2'],
             description: 'Contact-sheet grid layout: "2x2" (default 4 frames), "4x2" (8-frame motion filmstrip), or "3x3" (9-frame motion filmstrip).',
           },
+          safeFrame: {
+            description: 'Overlay 9:16 center-third dual-delivery safe-frame guide lines on 16:9 preview tiles ("9:16" / true, or "off" / false; defaults to reel.safeFrame).',
+            oneOf: [
+              { type: 'string', enum: ['9:16', 'off'] },
+              { type: 'boolean' },
+            ],
+          },
           pilot: { type: 'boolean', description: 'Optional legacy external VLM critique (default false — native vision attaches the image directly).' },
           focus: { type: 'string', description: 'Optional focus hint when pilot: true.' },
           source: {
@@ -597,6 +637,7 @@ function buildToolDefs(
                 : undefined,
             camera: cameraOpt(args.camera),
             size: numOpt(args.size),
+            safeFrame: normalizeSafeFrameMode(args.safeFrame),
             pilot: typeof args.pilot === 'boolean' ? args.pilot : undefined,
             focus: strOpt(args.focus),
             source:
@@ -655,7 +696,7 @@ function buildToolDefs(
     {
       name: 'reel_export',
       description:
-        'Export a Director Cut MP4 video of a named reel via headless Blender EEVEE (including World Skydome) + FFmpeg H.264. Runs asynchronously: call with action="start" (default) to launch, action="status" to poll progress & get outPath/downloadUrl, or action="cancel" to stop.',
+        'Export a Director Cut MP4 video of a named reel via headless Blender EEVEE (including World Skydome & per-actor wireframe/bbox-cage overrides) + FFmpeg H.264, automatically writing text-card timing sidecars (.json wk.textcards.v1 + .srt when textCards / verb:"text_card" cues exist) alongside the MP4. Runs asynchronously: call with action="start" (default) to launch, action="status" to poll progress & get outPath/downloadUrl/sidecars, or action="cancel" to stop.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -950,8 +991,11 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
                 beatsPerBar: body.beatsPerBar === null ? null : numOpt(body.beatsPerBar),
                 jitterMm: numOpt(body.jitterMm),
                 jitterDeg: numOpt(body.jitterDeg),
+                safeFrame: body.safeFrame === null ? null : normalizeSafeFrameMode(body.safeFrame),
                 mode: body.mode === 'replace' ? 'replace' : 'merge',
                 removeIds: Array.isArray(body.removeIds) ? (body.removeIds as string[]) : undefined,
+                removeTextCardIds: Array.isArray(body.removeTextCardIds) ? (body.removeTextCardIds as string[]) : undefined,
+                textCards: Array.isArray(body.textCards) ? (body.textCards as ReelTextCard[]) : undefined,
                 cues: Array.isArray(body.cues) ? (body.cues as ReelCue[]) : undefined,
               })
               sendJson(res, 200, out)
@@ -1000,6 +1044,7 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
                       ? (body.background as ReelBackgroundSpec | ReelBackgroundPreset)
                       : undefined,
                 backgroundScope: body.backgroundScope === 'scene' ? 'scene' : 'reel',
+                safeFrame: body.safeFrame === null ? null : normalizeSafeFrameMode(body.safeFrame),
                 mode: body.mode === 'replace' ? 'replace' : 'merge',
                 removeIds: Array.isArray(body.removeIds) ? (body.removeIds as string[]) : undefined,
                 shots: Array.isArray(body.shots) ? (body.shots as ReelShot[]) : undefined,
@@ -1121,6 +1166,7 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
                 times: numArrayOpt(body.times),
                 camera: cameraOpt(body.camera),
                 size: numOpt(body.size),
+                safeFrame: normalizeSafeFrameMode(body.safeFrame),
                 pilot: typeof body.pilot === 'boolean' ? body.pilot : undefined,
                 focus: strOpt(body.focus),
               })
@@ -1217,12 +1263,19 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
               } else {
                 return sendJson(res, 400, { ok: false, error: 'missing export job id or file parameter' })
               }
-              if (!file) return sendJson(res, 404, { ok: false, error: 'export MP4 not found or not finished yet' })
+              if (!file) return sendJson(res, 404, { ok: false, error: 'export file not found or not finished yet' })
               const total = file.bytes.byteLength
               const inline = q.get('inline') === '1'
               const disp = inline ? 'inline' : `attachment; filename="${file.filename.replace(/"/g, '')}"`
+              const contentType = file.filename.endsWith('.webm')
+                ? 'video/webm'
+                : file.filename.endsWith('.srt')
+                  ? 'application/x-subrip; charset=utf-8'
+                  : file.filename.endsWith('.json')
+                    ? 'application/json; charset=utf-8'
+                    : 'video/mp4'
               res.setHeader('cache-control', 'no-store')
-              res.setHeader('content-type', file.filename.endsWith('.webm') ? 'video/webm' : 'video/mp4')
+              res.setHeader('content-type', contentType)
               res.setHeader('accept-ranges', 'bytes')
               res.setHeader('content-disposition', disp)
               const rangeHdr = typeof req.headers?.range === 'string' ? req.headers.range : ''
@@ -1246,6 +1299,34 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
               res.statusCode = 200
               res.setHeader('content-length', total)
               res.end(file.bytes)
+            } catch (err) {
+              sendJson(res, 500, { ok: false, error: msg(err) })
+            }
+          },
+        },
+        {
+          path: '/api/reel/sidecar',
+          handler: async (req, res) => {
+            try {
+              const q = queryParams(req)
+              const fmt = q.get('format')?.toLowerCase() === 'srt' ? 'srt' : 'json'
+              const fpsRaw = q.get('fps')
+              const fps = fpsRaw ? Number(fpsRaw) : undefined
+              const out = await service.getTextCardSidecar(
+                q.get('scene') ?? undefined,
+                q.get('reel') ?? undefined,
+                fmt,
+                typeof fps === 'number' && Number.isFinite(fps) ? fps : undefined,
+              )
+              const buf = Buffer.from(out.body, 'utf8')
+              res.statusCode = 200
+              res.setHeader('cache-control', 'no-store')
+              res.setHeader('content-type', out.contentType)
+              if (q.get('download') === '1') {
+                res.setHeader('content-disposition', `attachment; filename="${out.filename.replace(/"/g, '')}"`)
+              }
+              res.setHeader('content-length', buf.byteLength)
+              res.end(buf)
             } catch (err) {
               sendJson(res, 500, { ok: false, error: msg(err) })
             }

@@ -12,6 +12,8 @@
  */
 import { REEL_BACKGROUND_PRESETS, REEL_BACKGROUND_PRESET_LIST, resolveBackgroundSpec } from '../core/background.ts'
 import { resolveShotWindow } from '../core/camera.ts'
+import { computeSafeFrameGuide } from '../core/safe-frame.ts'
+import { getActiveTextCardsAt } from '../core/text-cards.ts'
 import {
   round1,
   type CameraMode,
@@ -104,8 +106,10 @@ function mountStandalonePlayer(): void {
       <!-- Main Body: 3D Stage + Optional Structured Logic Sidebar -->
       <div style="display:flex;flex:1 1 0;min-height:0;overflow:hidden;">
         <div id="wk-stage" style="position:relative;flex:1 1 0;min-width:0;min-height:0;">
-          <div id="wk-hud" style="position:absolute;top:10px;left:10px;padding:4px 10px;border-radius:999px;background:rgba(20,23,28,0.82);border:1px solid rgba(255,255,255,0.12);font-size:11px;pointer-events:none;">Free Orbit</div>
-          <div id="wk-toast" style="display:none;position:absolute;bottom:12px;left:50%;transform:translateX(-50%);padding:5px 12px;border-radius:999px;background:rgba(20,23,28,0.92);border:1px solid #d4a14c;color:#f3ddb1;font-size:11px;pointer-events:none;"></div>
+          <svg id="wk-safeframe" style="display:none;position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:2;"></svg>
+          <div id="wk-hud" style="position:absolute;top:10px;left:10px;padding:4px 10px;border-radius:999px;background:rgba(20,23,28,0.82);border:1px solid rgba(255,255,255,0.12);font-size:11px;pointer-events:none;z-index:3;">Free Orbit</div>
+          <div id="wk-caption" style="display:none;position:absolute;bottom:14px;left:50%;transform:translateX(-50%);max-width:86%;padding:6px 12px;border-radius:6px;background:rgba(14,17,22,0.86);border:1px solid rgba(212,161,76,0.45);color:#f5efe2;font-size:13px;font-weight:600;text-align:center;white-space:pre-line;pointer-events:none;z-index:3;"></div>
+          <div id="wk-toast" style="display:none;position:absolute;bottom:12px;left:50%;transform:translateX(-50%);padding:5px 12px;border-radius:999px;background:rgba(20,23,28,0.92);border:1px solid #d4a14c;color:#f3ddb1;font-size:11px;pointer-events:none;z-index:4;"></div>
         </div>
         <div id="wk-drawer" style="display:none;width:270px;flex-shrink:0;border-left:1px solid #2b303c;background:#191c22;flex-direction:column;overflow:hidden;">
           <div style="display:flex;border-bottom:1px solid #2b303c;background:#1f232b;">
@@ -130,6 +134,7 @@ function mountStandalonePlayer(): void {
           <button id="wk-grid" title="Toggle floor matrix grid" style="padding:3px 7px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">▦</button>
           <input id="wk-bg-file" type="file" accept=".png,.jpg,.jpeg,.webp,.hdr" style="display:none;" />
           <button id="wk-bg-upload" title="Upload 360° equirectangular panorama (.png/.jpg/.webp/.hdr)" style="padding:3px 7px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">🖼 360°</button>
+          <button id="wk-safeframe-btn" title="Toggle 9:16 center-third Dual-Delivery safe-frame guides" style="padding:3px 7px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">📱 9:16</button>
           <button id="wk-check" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">Check</button>
           <button id="wk-rec" title="Instant 1× real-time GPU WebGL recording (.webm)" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">⚡ Rec</button>
           <button id="wk-export-dev" title="Toggle CPU (GPU-safe) vs hardware GPU export rendering" style="padding:3px 7px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">CPU</button>
@@ -141,6 +146,8 @@ function mountStandalonePlayer(): void {
           </select>
           <button id="wk-export" title="Export Director Cut MP4 (Blender EEVEE + Skydome + FFmpeg)" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">🎬 MP4</button>
           <a id="wk-export-dl" style="display:none;padding:3px 8px;border-radius:4px;border:1px solid #d4a14c;background:rgba(212,161,76,0.2);color:#d4a14c;text-decoration:none;font-size:11px;font-weight:600;">⬇ MP4</a>
+          <a id="wk-export-srt" style="display:none;padding:3px 7px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;text-decoration:none;font-size:11px;">⬇ .srt</a>
+          <a id="wk-export-json" style="display:none;padding:3px 7px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;text-decoration:none;font-size:11px;">⬇ .json</a>
           <button id="wk-reset" style="padding:3px 8px;border-radius:4px;border:1px solid #343946;background:transparent;color:#e8e2d5;cursor:pointer;font-size:11px;">Reset</button>
         </div>
       </div>
@@ -148,6 +155,9 @@ function mountStandalonePlayer(): void {
   `
 
   const stageEl = document.getElementById('wk-stage')!
+  const safeFrameSvg = document.getElementById('wk-safeframe') as unknown as SVGSVGElement
+  const safeFrameBtn = document.getElementById('wk-safeframe-btn') as HTMLButtonElement
+  const captionEl = document.getElementById('wk-caption')!
   const kindSprueBtn = document.getElementById('wk-kind-sprue') as HTMLButtonElement
   const kindReelBtn = document.getElementById('wk-kind-reel') as HTMLButtonElement
   const followBtn = document.getElementById('wk-follow') as HTMLButtonElement
@@ -191,6 +201,8 @@ function mountStandalonePlayer(): void {
   const exportProfSel = document.getElementById('wk-export-prof') as HTMLSelectElement
   const exportBtn = document.getElementById('wk-export') as HTMLButtonElement
   const exportDlLink = document.getElementById('wk-export-dl') as HTMLAnchorElement
+  const exportSrtLink = document.getElementById('wk-export-srt') as HTMLAnchorElement
+  const exportJsonLink = document.getElementById('wk-export-json') as HTMLAnchorElement
   const resetBtn = document.getElementById('wk-reset') as HTMLButtonElement
   const freeBtn = document.getElementById('wk-free') as HTMLButtonElement
   const dirBtn = document.getElementById('wk-director') as HTMLButtonElement
@@ -249,6 +261,59 @@ function mountStandalonePlayer(): void {
     dirBtn.style.cssText = `padding:3px 8px;border-radius:4px;cursor:pointer;font-size:11px;${m === 'director' ? activeStyle : idleStyle}`
   }
 
+  let safeFrameUserPref: boolean | null = null
+  try {
+    const savedSf = globalThis.localStorage?.getItem('wunderkammer.reel.player.safeFrame')
+    if (savedSf === '1') safeFrameUserPref = true
+    else if (savedSf === '0') safeFrameUserPref = false
+  } catch {
+    /* ignore */
+  }
+  const isSafeFrameActive = () =>
+    safeFrameUserPref !== null ? safeFrameUserPref : lastPayload?.reel?.safeFrame === '9:16'
+  const paintSafeFrame = () => {
+    const on = isSafeFrameActive()
+    safeFrameBtn.style.borderColor = on ? '#d4a14c' : '#343946'
+    safeFrameBtn.style.background = on ? 'rgba(212,161,76,0.2)' : 'transparent'
+    safeFrameBtn.style.color = on ? '#d4a14c' : '#e8e2d5'
+    if (!on) {
+      safeFrameSvg.style.display = 'none'
+      return
+    }
+    const w = stageEl.clientWidth
+    const h = stageEl.clientHeight
+    if (w <= 20 || h <= 20) return
+    const g = computeSafeFrameGuide(w, h)
+    const rightX = g.cropX + g.cropW
+    const rightW = Math.max(0, w - rightX)
+    safeFrameSvg.setAttribute('viewBox', `0 0 ${w} ${h}`)
+    safeFrameSvg.innerHTML =
+      (g.cropX > 0
+        ? `<rect x="0" y="0" width="${g.cropX}" height="${h}" fill="rgba(10,12,16,0.24)"/>` +
+          `<rect x="${rightX}" y="0" width="${rightW}" height="${h}" fill="rgba(10,12,16,0.24)"/>`
+        : '') +
+      `<line x1="${g.cropX}" y1="${g.cropY}" x2="${g.cropX}" y2="${g.cropY + g.cropH}" stroke="rgba(212,161,76,0.92)" stroke-width="1.5" stroke-dasharray="6 4"/>` +
+      `<line x1="${rightX}" y1="${g.cropY}" x2="${rightX}" y2="${g.cropY + g.cropH}" stroke="rgba(212,161,76,0.92)" stroke-width="1.5" stroke-dasharray="6 4"/>` +
+      `<line x1="${g.cropX + 4}" y1="${g.topSafeY}" x2="${rightX - 4}" y2="${g.topSafeY}" stroke="rgba(212,161,76,0.45)" stroke-width="1" stroke-dasharray="3 4"/>` +
+      `<line x1="${g.cropX + 4}" y1="${g.bottomSafeY}" x2="${rightX - 4}" y2="${g.bottomSafeY}" stroke="rgba(212,161,76,0.45)" stroke-width="1" stroke-dasharray="3 4"/>` +
+      `<rect x="${g.cropX + (g.cropW - 36) * 0.5}" y="${g.cropY + 8}" width="36" height="17" rx="3" fill="rgba(20,23,28,0.82)"/>` +
+      `<text x="${g.cropX + g.cropW * 0.5}" y="${g.cropY + 20}" text-anchor="middle" fill="#d4a14c" font-size="10" font-family="ui-monospace, monospace" font-weight="700">9:16</text>`
+    safeFrameSvg.style.display = 'block'
+  }
+  safeFrameBtn.onclick = () => {
+    safeFrameUserPref = !isSafeFrameActive()
+    try {
+      globalThis.localStorage?.setItem('wunderkammer.reel.player.safeFrame', safeFrameUserPref ? '1' : '0')
+    } catch {
+      /* ignore */
+    }
+    paintSafeFrame()
+  }
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(() => paintSafeFrame()).observe(stageEl)
+  }
+  paintSafeFrame()
+
   const stage = new ReelStage(stageEl, {
     onTimeUpdate: (t, shot) => {
       currentT = t
@@ -257,8 +322,16 @@ function mountStandalonePlayer(): void {
       timeEl.textContent = `${t.toFixed(1)}s / ${durationS.toFixed(1)}s`
       if (viewKind === 'sprue') {
         hudEl.textContent = `🧱 Sprue · ${lastPayload?.scene ?? 'current'}`
+        captionEl.style.display = 'none'
       } else {
         hudEl.textContent = mode === 'director' ? `🎬 ${shot ?? 'Director Cut'}` : `🌐 Free Orbit · t=${t.toFixed(1)}s`
+        const activeCards = lastPayload?.reel ? getActiveTextCardsAt(lastPayload.reel, t) : []
+        if (activeCards.length > 0) {
+          captionEl.textContent = activeCards.map((c) => c.text).join('\n')
+          captionEl.style.display = 'block'
+        } else {
+          captionEl.style.display = 'none'
+        }
       }
     },
     onCameraModeChange: paintMode,
@@ -720,6 +793,8 @@ function mountStandalonePlayer(): void {
       exportBtn.style.background = 'rgba(212,161,76,0.2)'
       exportBtn.style.color = '#d4a14c'
       exportDlLink.style.display = 'none'
+      exportSrtLink.style.display = 'none'
+      exportJsonLink.style.display = 'none'
     } else {
       exportBtn.textContent = '🎬 MP4'
       exportBtn.style.borderColor = '#343946'
@@ -729,6 +804,20 @@ function mountStandalonePlayer(): void {
         exportDlLink.href = job.downloadUrl
         exportDlLink.download = job.filename ?? 'director-cut.mp4'
         exportDlLink.style.display = 'inline-block'
+        if (job.sidecars?.srtDownloadUrl) {
+          exportSrtLink.href = job.sidecars.srtDownloadUrl
+          exportSrtLink.download = job.sidecars.srtFilename ?? 'text-cards.srt'
+          exportSrtLink.style.display = 'inline-block'
+        } else {
+          exportSrtLink.style.display = 'none'
+        }
+        if (job.sidecars?.jsonDownloadUrl) {
+          exportJsonLink.href = job.sidecars.jsonDownloadUrl
+          exportJsonLink.download = job.sidecars.jsonFilename ?? 'text-cards.json'
+          exportJsonLink.style.display = 'inline-block'
+        } else {
+          exportJsonLink.style.display = 'none'
+        }
       }
     }
   }
@@ -849,6 +938,7 @@ function mountStandalonePlayer(): void {
       const payload = (await reelRes.json()) as ReelStatePayload
       if (!payload.ok || seq !== pollSeq) return
       lastPayload = payload
+      paintSafeFrame()
 
       // Populate scene dropdown
       if (scenesRes && scenesRes.ok) {
