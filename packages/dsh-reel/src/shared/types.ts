@@ -24,7 +24,7 @@ export type SignedAxisName = AxisName | '+X' | '-X' | '+Y' | '-Y' | '+Z' | '-Z'
 
 export type AxisSpec = SignedAxisName | Vec3
 
-export type EaseKind = 'linear' | 'in' | 'out' | 'in_out'
+export type EaseKind = 'linear' | 'in' | 'out' | 'in_out' | 'anticipate' | 'overshoot' | 'snap_settle'
 
 export type InterpKind = 'catmull' | 'smoothstep' | 'linear'
 
@@ -104,6 +104,7 @@ export type ReelCueVerb =
   | 'look_at'
   | 'light_cue'
   | 'attach'
+  | 'breathe'
 
 /** Per-actor material / cage override style (P2: 4th-wall Wunderkammer hacks). */
 export type MaterialStyleName = 'solid' | 'wireframe' | 'bbox' | 'bbox_cage' | 'wireframe_bbox'
@@ -341,7 +342,7 @@ export interface ReelCue {
   /** Ordered list of sibling actor/sub-doll names to cycle or switch between. */
   variants?: string[]
   /** swap: 'exclusive'|'cumulative'; hand_lock: 'palm_to_palm'|'palm_to_target'|'midpoint'|'follow'|'position'. */
-  mode?: SwapMode | HandLockMode
+  mode?: SwapMode | HandLockMode | 'snap' | 'preserve'
   /** Flipbook rate in swaps/sec (defaults to reel.stepFps ?? 8 when swapKeys omitted). */
   fps?: number
   /** Seconds per variant step (alternative to fps). */
@@ -389,9 +390,31 @@ export interface ReelCue {
   color?: string | [string, string]
   flicker?: LightFlickerSpec
 
-  // attach
+  // attach (Pass 3d post-FK/IK parent-anchor binding: pickup -> carry -> release)
   parent?: string
   keepOffset?: boolean
+  /** Attach rotation offset [rx, ry, rz] in deg (used with mode: 'snap'). */
+  rotDeg?: Vec3
+  /** Optional world rest pose after tDrop for stateful pickup/carry/release attach cues. */
+  restAt?: { pos: Vec3; rz?: number }
+
+  // hand_lock / IK tabletop clearance
+  /** Optional horizontal plane Z (mm) that wrists and elbows must stay above (e.g. desk top at 760 mm). */
+  clearancePlaneZ?: number
+
+  // natural movement primitives (additive layering, breathe living idle, overlapS stagger, seated grounding)
+  /** Stack this cue additively on top of base stance/action cues (default true for joints). */
+  additive?: boolean
+  /** Living-idle mood for `verb: "breathe"` ('calm' | 'tense' | 'weary' | 'alert'). */
+  mood?: 'calm' | 'tense' | 'weary' | 'alert'
+  /** Enable deterministic 2-frame blinks on face eyelid joints during `verb: "breathe"` (default true). */
+  autoBlink?: boolean
+  /** Proximal -> distal joint follow-through stagger in seconds (e.g. 0.04..0.12 s) on pose_frame / hand_lock. */
+  overlapS?: number
+  /** Grounding mode: 'feet' (default standing), 'seat' (seat_anchor/pelvis Z lock), or 'off' (free/airborne). */
+  groundMode?: 'feet' | 'seat' | 'off'
+  /** Target seat height Z (mm) or [x, y, z] point for seated grounding (`groundMode: 'seat'`). */
+  seatAt?: number | Vec3
 
   // scale (uniform continuous observer/actor scale, propagated through 4x4 FK worldMatrix)
   /** Uniform scale target or [startScale, endScale] ramp (0.005..100). Also supports `from` + `toScale` or `keys: [[tS, s], ...]`. */
@@ -741,6 +764,14 @@ export interface MotionProbeReport {
   pairwise?: MotionProbePairwiseReport[]
 }
 
+export interface IkResidualEntry {
+  cueId: string
+  maxErrorMm: number
+  clamped: boolean
+  targetReachMm: number
+  maxReachMm: number
+}
+
 export interface ReelCheckReport {
   ok: boolean
   scene: string
@@ -754,6 +785,8 @@ export interface ReelCheckReport {
   findings: LintFinding[]
   /** Cues targeting 0 nodes or producing 0.0 mm / 0.0° delta across the entire reel. */
   deadCues?: DeadCueEntry[]
+  /** Per-cue Arm-IK residual error & reach clamping telemetry for `hand_lock` cues. */
+  ikResiduals?: IkResidualEntry[]
   /** Optional post-FK/IK numeric motion probe at requested `probeTimes` / `probeNodes`. */
   motionProbe?: MotionProbeReport
   /** Deterministic thin-lens Depth-of-Field (Tiefenschärfe) metrics for shots declaring `dof`. */

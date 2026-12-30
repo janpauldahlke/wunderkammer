@@ -19,6 +19,7 @@ import {
   type BboxMm,
   type DeadCueEntry,
   type ForwardAxis,
+  type IkResidualEntry,
   type LintFinding,
   type MotionProbeNodeReport,
   type MotionProbePairwiseReport,
@@ -831,10 +832,24 @@ export function lintReel(
   }
 
   // Identify top-level humanoid/biped actors resting on the floor at t=0 for foot-float checks
-  // (mechanical rigs like gears/clocks/orreries have no foot/leg nodes and are skipped!)
+  // (mechanical rigs like gears/clocks/orreries AND seated/groundMode:'off' actors are skipped!)
+  const nonStandingRoots = new Set<string>()
+  for (const c of spec.cues) {
+    if (c.muted) continue
+    if (c.groundMode === 'seat' || c.groundMode === 'off' || c.seatAt !== undefined || c.airborne === true) {
+      const k = c.target ?? c.actor ?? ''
+      const n = k ? (hierarchy.byName.get(k) ?? hierarchy.nodeByJointName.get(k)) : null
+      if (n) nonStandingRoots.add(n.rootPath)
+    }
+  }
   const groundedArticulatedRoots = new Set<string>()
   for (const top of hierarchy.topActors) {
-    if (top.joints.length > 0 && top.bboxMm.min[2] <= groundZ + 15 && hasHumanoidFeetOrLegs(top)) {
+    if (
+      !nonStandingRoots.has(top.path) &&
+      top.joints.length > 0 &&
+      top.bboxMm.min[2] <= groundZ + 15 &&
+      hasHumanoidFeetOrLegs(top)
+    ) {
       groundedArticulatedRoots.add(top.path)
     }
   }
@@ -919,11 +934,30 @@ export function lintReel(
   const optics: Array<{ shotId: string; tS: number } & ReelDofMetrics> = []
   const recordedOpticsShots = new Set<string>()
   const reportedThinDof = new Set<string>()
+  const ikResidualMap = new Map<string, IkResidualEntry>()
 
   // 2. Kinematic sampling at `hz`
   for (let s = 0; s < samples; s++) {
     const tS = samples === 1 ? 0 : (durationS * s) / (samples - 1)
     const frame = evaluateReelAt(spec, hierarchy, tS, { actionClips: opts?.actionClips })
+    if (frame.ikResiduals) {
+      for (const r of frame.ikResiduals) {
+        const prev = ikResidualMap.get(r.cueId)
+        if (!prev) {
+          ikResidualMap.set(r.cueId, {
+            cueId: r.cueId,
+            maxErrorMm: round1(r.errorMm),
+            clamped: r.clamped,
+            targetReachMm: round1(r.targetReachMm),
+            maxReachMm: round1(r.maxReachMm),
+          })
+        } else {
+          if (r.errorMm > prev.maxErrorMm) prev.maxErrorMm = round1(r.errorMm)
+          if (r.clamped) prev.clamped = true
+          if (r.targetReachMm > prev.targetReachMm) prev.targetReachMm = round1(r.targetReachMm)
+        }
+      }
+    }
     const poses = [...frame.actors.values()]
 
     // Build leaf/mesh collider set so articulated skeletons test true limb geometry
@@ -1368,7 +1402,7 @@ export function lintReel(
     if (cue.verb === 'pose') {
       const res = resolvePoseTarget(hierarchy, cueTarget, cue.joint)
       if (res) probePaths.push(res.node.path)
-    } else if (cue.verb === 'pose_frame' || cue.verb === 'action') {
+    } else if (cue.verb === 'pose_frame' || cue.verb === 'action' || cue.verb === 'breathe') {
       const actorNode = hierarchy.byName.get(cueTarget)
       if (actorNode) {
         const prefix = `${actorNode.path}/`
@@ -1540,6 +1574,8 @@ export function lintReel(
   const warnCount = findings.filter((f) => f.severity === 'warn').length
   const elapsedMs = round1(performance.now() - tStart)
 
+  const ikResiduals = [...ikResidualMap.values()]
+
   return {
     ok: errorCount === 0,
     scene,
@@ -1552,6 +1588,7 @@ export function lintReel(
     warnCount,
     findings,
     ...(deadCues.length > 0 ? { deadCues } : {}),
+    ...(ikResiduals.length > 0 ? { ikResiduals } : {}),
     ...(motionProbe ? { motionProbe } : {}),
     ...(optics.length > 0 ? { optics } : {}),
     ...(shotTelemetry.length > 0 ? { shotTelemetry } : {}),

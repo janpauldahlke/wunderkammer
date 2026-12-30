@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { EventEmitter } from 'node:events'
 import {
+  applyEase,
   buildCastSheet,
   buildReelExportPlan,
   buildReelRenderPlan,
@@ -3464,4 +3465,158 @@ test('Wave 9 Slice B: decoupled trackAnchor (root/hips/chest/core), aimOffsetMm,
   const dampCam = evaluateCameraAt(dampedSpec, h, frJump, 0.7)
   assert.ok(rawCam.targetMm[0] > 900)
   assert.ok(dampCam.targetMm[0] < rawCam.targetMm[0] - 100, `expected smoothS to damp targetX (${dampCam.targetMm[0]} vs ${rawCam.targetMm[0]})`)
+})
+
+test('Wave 9 Slice C: post-FK attach pickup/carry/drop (0mm drift), rotated-rig Arm-IK + clearancePlaneZ + ikResiduals, breathe, overlapS, stop-motion eases & seatAt', () => {
+  // Build a doll rotated by rz=35° (tilted world joint axes!) + teacup prop on desk
+  const c35 = Math.cos((35 * Math.PI) / 180)
+  const s35 = Math.sin((35 * Math.PI) / 180)
+  const q35 = [0, Math.sin((35 * Math.PI) / 360), 0, Math.cos((35 * Math.PI) / 360)] // glTF +Y rot = Sand3D +Z rot
+  const glb = makeGlb({
+    asset: { version: '2.0' },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    accessors: [{ min: [-0.04, -0.04, -0.04], max: [0.04, 0.04, 0.04] }],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+    nodes: [
+      { name: 'wunderkammer_scene', children: [1, 10] }, // 0
+      { name: 'doll_rot', translation: [0, 0, 0], rotation: q35, children: [2, 3, 9] }, // 1
+      { name: 'seat_anchor', translation: [0, 0.85, 0], extras: { s3d_anchor: { name: 'seat_anchor' } } }, // 2 (Sand3D z=850)
+      {
+        name: 'hum_waist_pitch',
+        mesh: 0,
+        translation: [0, 0.9, 0],
+        extras: { s3d_joint: { name: 'hum_waist_pitch', kind: 'hinge', axis: [1, 0, 0], range: [-35, 35] } },
+        children: [4, 8],
+      }, // 3
+      {
+        name: 'hum_sh_r_pitch',
+        mesh: 0,
+        translation: [0.2, 0.4, 0],
+        extras: { s3d_joint: { name: 'hum_sh_r_pitch', role: 'arm_r.shoulder', kind: 'hinge', axis: [1, 0, 0], range: [-150, 150] } },
+        children: [5],
+      }, // 4
+      {
+        name: 'hum_sh_r_roll',
+        translation: [0, 0, 0],
+        extras: { s3d_joint: { name: 'hum_sh_r_roll', role: 'arm_r.shoulder', kind: 'hinge', axis: [0, 0, -1], range: [-120, 120] } },
+        children: [6],
+      }, // 5
+      {
+        name: 'hum_elb_r',
+        mesh: 0,
+        translation: [0, -0.3, 0], // upper arm 300mm down
+        extras: { s3d_joint: { name: 'hum_elb_r', role: 'arm_r.elbow', kind: 'hinge', axis: [1, 0, 0], range: [0, 145] } },
+        children: [7],
+      }, // 6
+      {
+        name: 'hum_grip_r',
+        translation: [0, -0.28, 0], // forearm 280mm down
+        extras: { s3d_anchor: { name: 'hum_grip_r', role: 'hand_r.grip' } },
+      }, // 7
+      {
+        name: 'hum_eyelid_l',
+        mesh: 0,
+        translation: [-0.03, 0.6, 0],
+        extras: { s3d_joint: { name: 'hum_eyelid_l', kind: 'hinge', axis: [1, 0, 0], range: [0, 100] } },
+      }, // 8
+      { name: 'foot_l', mesh: 0, translation: [-0.1, 0.05, 0] }, // 9
+      { name: 'teacup', mesh: 0, translation: [0.3, 0.8, -0.3] }, // 10 (Sand3D [300, 300, 800])
+    ],
+  })
+  const h = parseGlbHierarchy(glb)
+
+  // Verify rotated rig joint has tilted axisVec (~[cos35, sin35, 0])
+  const shJ = h.jointByName.get('hum_sh_r_pitch')
+  assert.ok(shJ?.axisVec && Math.abs(shJ.axisVec[0] - c35) < 0.05 && Math.abs(shJ.axisVec[1] - s35) < 0.05)
+
+  // 1. Stop-motion eases: anticipate dips < 0 early; overshoot peaks > 1; snap_settle ends at 1
+  assert.ok(applyEase(0.2, 'anticipate') < 0)
+  assert.ok(applyEase(0.75, 'overshoot') > 1)
+  assert.ok(applyEase(0.7, 'snap_settle') > 1.05)
+  assert.equal(applyEase(1, 'snap_settle'), 1)
+
+  // 2. Rotated-rig Arm-IK + clearancePlaneZ + post-FK attach pickup/carry/drop + breathe + seatAt + overlapS
+  const spec = {
+    version: 1,
+    name: 'slice_c_test',
+    durationS: 6,
+    loop: false,
+    cues: [
+      // Seated grounding at z=500 (no foot-float warning!)
+      { id: 'seat_doll', verb: 'breathe', target: 'doll_rot', mood: 'calm', intensity: 1.0, groundMode: 'seat', seatAt: 500, t: [0, 6] },
+      // Proximal -> distal overlapS on pose_frame
+      {
+        id: 'pf_stagger',
+        verb: 'pose_frame',
+        target: 'doll_rot',
+        overlapS: 0.15,
+        frames: [
+          { t: 0, joints: { hum_waist_pitch: 0, hum_elb_r: 0 } },
+          { t: 1, joints: { hum_waist_pitch: 20, hum_elb_r: 60 } },
+        ],
+      },
+      // Rotated-rig hand_lock reaching forward & above desk clearancePlaneZ=760
+      {
+        id: 'reach_cup',
+        verb: 'hand_lock',
+        from: 'hum_grip_r',
+        to: [180, 320, 820],
+        mode: 'position',
+        clearancePlaneZ: 760,
+        blendS: 0.2,
+        t: [1.5, 4.5],
+      },
+      // Post-FK / post-IK attach: teacup sits on desk before t=2, rides hum_grip_r [2..4] with 0.0mm drift, parks at restAt after t=4!
+      {
+        id: 'carry_cup',
+        verb: 'attach',
+        target: 'teacup',
+        parent: 'hum_grip_r',
+        mode: 'snap',
+        offsetMm: [0, 0, 20],
+        t: [2.0, 4.0],
+        restAt: { pos: [450, 250, 760], rz: 45 },
+      },
+    ],
+    shots: [],
+    updatedAt: new Date().toISOString(),
+  }
+
+  // Check seated grounding: seat_anchor worldOriginMm[2] === 500
+  const fr05 = evaluateReelAt(spec, h, 0.5)
+  const seatPose = fr05.actors.get('doll_rot/seat_anchor')
+  assert.ok(Math.abs((seatPose?.worldOriginMm[2] ?? 0) - 500) < 0.5)
+
+  // Check overlapS: at t=0.3, proximal waist (tier 0) has progressed further % than distal elbow (tier 3, lag 0.45s -> still at 0!)
+  const fr03 = evaluateReelAt(spec, h, 0.3)
+  const elb03 = fr03.actors.get('doll_rot/hum_waist_pitch/hum_sh_r_pitch/hum_sh_r_roll/hum_elb_r')
+  assert.ok((elb03?.axisRotations?.[0]?.deg ?? 0) < 1, 'distal elbow should lag behind proximal waist via overlapS')
+
+  // Check post-FK/IK attach during carry [2..4]: teacup is at EXACTLY hum_grip_r + rotated [0,0,20] (0.0 mm drift!)
+  const fr3 = evaluateReelAt(spec, h, 3.0)
+  const grip3 = fr3.actors.get('doll_rot/hum_waist_pitch/hum_sh_r_pitch/hum_sh_r_roll/hum_elb_r/hum_grip_r')
+  const cup3 = fr3.actors.get('teacup')
+  const distGripCup = Math.hypot(
+    cup3.worldOriginMm[0] - grip3.worldOriginMm[0],
+    cup3.worldOriginMm[1] - grip3.worldOriginMm[1],
+    cup3.worldOriginMm[2] - grip3.worldOriginMm[2],
+  )
+  assert.ok(Math.abs(distGripCup - 20) < 0.5, `expected 0.0mm drift from 20mm offset, got dist=${distGripCup}`)
+
+  // Check rotated-rig Arm-IK wrote axisRotations and achieved low error + clearancePlaneZ respected
+  const sh3 = fr3.actors.get('doll_rot/hum_waist_pitch/hum_sh_r_pitch')
+  assert.ok((sh3?.axisRotations?.length ?? 0) > 0, 'rotated-rig Arm-IK should write axisRotations')
+  const elb3 = fr3.actors.get('doll_rot/hum_waist_pitch/hum_sh_r_pitch/hum_sh_r_roll/hum_elb_r')
+  assert.ok(elb3.worldOriginMm[2] >= 755, `elbow should respect clearancePlaneZ=760 (got ${elb3.worldOriginMm[2]})`)
+
+  // Check after tDrop (t=5.0): teacup parked cleanly at restAt [450, 250, 760]
+  const fr5 = evaluateReelAt(spec, h, 5.0)
+  const cup5 = fr5.actors.get('teacup')
+  assert.ok(Math.hypot(cup5.worldOriginMm[0] - 450, cup5.worldOriginMm[1] - 250, cup5.worldOriginMm[2] - 760) < 0.5)
+
+  // Check reel_check: ikResiduals[] populated AND 0 foot_contact warnings on seated doll!
+  const report = lintReel('slice_c', spec, h, 5)
+  assert.ok(report.ikResiduals?.some((r) => r.cueId === 'reach_cup'))
+  assert.equal(report.findings.filter((f) => f.kind === 'foot_contact').length, 0)
 })

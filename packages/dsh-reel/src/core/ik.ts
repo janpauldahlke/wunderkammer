@@ -296,6 +296,97 @@ export interface GimbalDof {
   jointMeta: CastJoint
   idx: 0 | 1 | 2
   sign: 1 | -1
+  /** Exact normalized Sand3D world-space rotation axis unit vector (supports rotated rigs at any rz). */
+  axisVec: Vec3
+  /** True when `axisVec` is tilted > 1° away from all cardinal X/Y/Z axes. */
+  isArbitraryAxis: boolean
+}
+
+function mat3AxisAngle(axis: Vec3, rad: number): Mat3 {
+  const len = Math.hypot(axis[0], axis[1], axis[2])
+  if (len < 1e-8 || Math.abs(rad) < 1e-10) {
+    return [1, 0, 0, 0, 1, 0, 0, 0, 1]
+  }
+  const x = axis[0] / len
+  const y = axis[1] / len
+  const z = axis[2] / len
+  const c = Math.cos(rad)
+  const s = Math.sin(rad)
+  const t = 1 - c
+  return [
+    t * x * x + c, t * x * y - s * z, t * x * z + s * y,
+    t * x * y + s * z, t * y * y + c, t * y * z - s * x,
+    t * x * z - s * y, t * y * z + s * x, t * z * z + c,
+  ]
+}
+
+/**
+ * Solve an arbitrary-axis gimbal (1..3 DOFs with tilted world axes on rotated rigs)
+ * via fast Rodrigues coordinate descent respecting jointMeta.range.
+ * Returns joint angles in degrees (signed around each DOF's true `axisVec`).
+ */
+function solveArbitraryAxisGimbal(
+  dofs: GimbalDof[],
+  fkDegs: number[],
+  primaryRest: Vec3,
+  primaryDes: Vec3,
+  secondaryRest?: Vec3,
+  secondaryDes?: Vec3,
+): number[] {
+  const n = dofs.length
+  const degs = dofs.map((d, i) => {
+    const r = d.jointMeta.range
+    const v = fkDegs[i] ?? 0
+    return r ? clamp(v, r[0], r[1]) : v
+  })
+
+  const compose = (angles: number[]): Mat3 => {
+    let acc: Mat3 = [1, 0, 0, 0, 1, 0, 0, 0, 1]
+    for (let i = 0; i < n; i++) {
+      acc = mat3Mul(acc, mat3AxisAngle(dofs[i]!.axisVec, angles[i]! * DEG2RAD))
+    }
+    return acc
+  }
+
+  const evalLoss = (angles: number[]): number => {
+    const R = compose(angles)
+    const pRec = mat3MulVec(R, primaryRest)
+    let loss = 1 - vDot(pRec, primaryDes)
+    if (secondaryRest && secondaryDes) {
+      const sRec = mat3MulVec(R, secondaryRest)
+      loss += (1 - vDot(sRec, secondaryDes)) * 0.25
+    }
+    return loss
+  }
+
+  // Coarse-to-fine coordinate search (fast, deterministic, zero gimbal-lock singularities)
+  const steps = [30, 12, 4, 1.2, 0.3]
+  for (const step of steps) {
+    for (let iter = 0; iter < 3; iter++) {
+      let improved = false
+      for (let i = 0; i < n; i++) {
+        const r = dofs[i]!.jointMeta.range
+        const lo = r ? r[0] : -180
+        const hi = r ? r[1] : 180
+        const cur = degs[i]!
+        let bestAngle = cur
+        let bestLoss = evalLoss(degs)
+        for (const delta of [-step, step, -step * 2, step * 2]) {
+          const cand = clamp(cur + delta, lo, hi)
+          degs[i] = cand
+          const l = evalLoss(degs)
+          if (l + 1e-9 < bestLoss) {
+            bestLoss = l
+            bestAngle = cand
+            improved = true
+          }
+        }
+        degs[i] = bestAngle
+      }
+      if (!improved) break
+    }
+  }
+  return degs.map((v) => nz(v))
 }
 
 function clampJointDeg(thetaRad: number, dof: GimbalDof): number {
@@ -452,6 +543,10 @@ function solveGimbalForRotation(
   secondaryDes?: Vec3,
 ): number[] {
   if (dofs.length === 0) return []
+  // Rotated-rig arbitrary-axis solver (e.g. doll staged at rz=35°/125° with tilted axisVec)
+  if (dofs.some((d) => d.isArbitraryAxis)) {
+    return solveArbitraryAxisGimbal(dofs, fkAxisDegs, primaryRest, primaryDes, secondaryRest, secondaryDes)
+  }
   // Deduplicate distinct axes while preserving top-down nesting order
   if (dofs.length >= 3) {
     const distinct: GimbalDof[] = []
@@ -540,24 +635,46 @@ function inferSideFromText(text: string): 'l' | 'r' | null {
   return null
 }
 
-function resolveAxisFromMeta(jointMeta: CastJoint): { idx: 0 | 1 | 2; sign: 1 | -1 } {
+function resolveAxisFromMeta(jointMeta: CastJoint): {
+  idx: 0 | 1 | 2
+  sign: 1 | -1
+  axisVec: Vec3
+  isArbitraryAxis: boolean
+} {
+  if (Array.isArray(jointMeta.axisVec) && jointMeta.axisVec.length === 3) {
+    const len = Math.hypot(jointMeta.axisVec[0], jointMeta.axisVec[1], jointMeta.axisVec[2])
+    if (len > 1e-6) {
+      const av: Vec3 = [jointMeta.axisVec[0] / len, jointMeta.axisVec[1] / len, jointMeta.axisVec[2] / len]
+      const abs = [Math.abs(av[0]), Math.abs(av[1]), Math.abs(av[2])]
+      let best: 0 | 1 | 2 = 2
+      if (abs[0]! >= abs[1]! && abs[0]! >= abs[2]!) best = 0
+      else if (abs[1]! >= abs[0]! && abs[1]! >= abs[2]!) best = 1
+      else best = 2
+      // Tilted > ~1° from cardinal axis -> use Rodrigues arbitrary-axis solver!
+      const isArbitraryAxis = abs[best]! < 0.9998
+      return { idx: best, sign: av[best]! < 0 ? -1 : 1, axisVec: av, isArbitraryAxis }
+    }
+  }
   const ax = jointMeta.axis
   if (typeof ax === 'string') {
     const clean = ax.trim().toUpperCase()
     const sign: 1 | -1 = clean.startsWith('-') ? -1 : 1
     const ch = clean.replace(/^[+-]/, '')
-    if (ch === 'X') return { idx: 0, sign }
-    if (ch === 'Y') return { idx: 1, sign }
-    if (ch === 'Z') return { idx: 2, sign }
+    if (ch === 'X') return { idx: 0, sign, axisVec: [sign, 0, 0], isArbitraryAxis: false }
+    if (ch === 'Y') return { idx: 1, sign, axisVec: [0, sign, 0], isArbitraryAxis: false }
+    if (ch === 'Z') return { idx: 2, sign, axisVec: [0, 0, sign], isArbitraryAxis: false }
   } else if (Array.isArray(ax) && ax.length >= 3) {
-    const abs = [Math.abs(ax[0]!), Math.abs(ax[1]!), Math.abs(ax[2]!)]
+    const len = Math.hypot(ax[0]!, ax[1]!, ax[2]!)
+    const av: Vec3 = len > 1e-6 ? [ax[0]! / len, ax[1]! / len, ax[2]! / len] : [1, 0, 0]
+    const abs = [Math.abs(av[0]), Math.abs(av[1]), Math.abs(av[2])]
     let best: 0 | 1 | 2 = 2
     if (abs[0]! >= abs[1]! && abs[0]! >= abs[2]!) best = 0
     else if (abs[1]! >= abs[0]! && abs[1]! >= abs[2]!) best = 1
     else best = 2
-    return { idx: best, sign: ax[best]! < 0 ? -1 : 1 }
+    const isArbitraryAxis = abs[best]! < 0.9998
+    return { idx: best, sign: av[best]! < 0 ? -1 : 1, axisVec: av, isArbitraryAxis }
   }
-  return { idx: 0, sign: 1 }
+  return { idx: 0, sign: 1, axisVec: [1, 0, 0], isArbitraryAxis: false }
 }
 
 function findDescendantGrip(node: ParsedActorNode): ParsedActorNode | null {
@@ -619,7 +736,14 @@ export function discoverArmChain(
     const sorted = nodeJoints
       .map((j) => {
         const ax = resolveAxisFromMeta(j)
-        return { node: anc, jointMeta: j, idx: ax.idx, sign: ax.sign }
+        return {
+          node: anc,
+          jointMeta: j,
+          idx: ax.idx,
+          sign: ax.sign,
+          axisVec: ax.axisVec,
+          isArbitraryAxis: ax.isArbitraryAxis,
+        }
       })
       .sort((a, b) => b.idx - a.idx)
 
@@ -688,7 +812,12 @@ export function discoverArmChain(
   const backDir = vNorm(vScale(vCross(elbowBendAxis0, u0Hat), -1), [0, -1, 0])
   const outXY: Vec3 = [S0[0] - rootActor.centerMm[0], S0[1] - rootActor.centerMm[1], 0]
   const outDir: Vec3 = vLen(outXY) > 10 ? vNorm(outXY) : [0, 0, 0]
-  const defaultPole0 = vNorm(vAdd(backDir, vScale(outDir, 0.35)), backDir)
+  // Natural anatomical elbow-out abduction pole: outward + slight downward + backward
+  const downDir: Vec3 = [0, 0, -1]
+  const defaultPole0 = vNorm(
+    vAdd(vAdd(vScale(backDir, 0.72), vScale(outDir, 0.52)), vScale(downDir, 0.28)),
+    backDir,
+  )
 
   return {
     rootActor,
@@ -725,6 +854,9 @@ export interface ArmIkPoseAccess {
   getWorldMatrix(nodePath: string | null): Mat4
   getAxisRotDeg(nodePath: string, idx: 0 | 1 | 2): number
   setAxisRotDeg(nodePath: string, pivotMm: Vec3, idx: 0 | 1 | 2, deg: number): void
+  /** Optional rotated-rig arbitrary-axis getter/setter (writes axisRotations for tilted joints). */
+  getJointAngleDeg?(dof: GimbalDof): number
+  setJointAngleDeg?(dof: GimbalDof, deg: number): void
   propagateActor(rootActor: ParsedActorNode): void
 }
 
@@ -735,10 +867,19 @@ export interface SolveSingleArmInput {
   desiredPalmNormalWorld?: Vec3 | null
   /** Optional world-space elbow pole override. */
   poleOverrideWorld?: Vec3 | null
+  /** Optional tabletop/surface clearance Z plane (mm): keeps wrist & elbow above this height. */
+  clearancePlaneZ?: number | null
   /** Smooth blend weight in [0, 1] from FK pose toward IK pose. */
   weight: number
   /** Optional hand curl preset blended by `weight`. */
   handPose?: HandPresetName
+}
+
+export interface SolveSingleArmResult {
+  clamped: boolean
+  targetReachMm: number
+  maxReachMm: number
+  elbowWorld: Vec3
 }
 
 function solveArmGeometryPass(
@@ -829,20 +970,30 @@ function buildDesiredHandWorldRot(
  * Solve 2-bone Arm-IK + optional 3-DOF wrist gimbal orientation lock + handPose curl
  * for one arm, smoothly blended by `weight` in [0, 1].
  */
-export function solveSingleArmIK(access: ArmIkPoseAccess, input: SolveSingleArmInput): void {
-  const { chain, targetGripMm, desiredPalmNormalWorld, poleOverrideWorld, weight, handPose } = input
+export function solveSingleArmIK(access: ArmIkPoseAccess, input: SolveSingleArmInput): SolveSingleArmResult | null {
+  const { chain, targetGripMm, desiredPalmNormalWorld, poleOverrideWorld, clearancePlaneZ, weight, handPose } = input
   const w = clamp(weight, 0, 1)
-  if (w <= 1e-5) return
+  if (w <= 1e-5) return null
+
+  const getDofDeg = (dof: GimbalDof): number =>
+    access.getJointAngleDeg ? access.getJointAngleDeg(dof) : access.getAxisRotDeg(dof.node.path, dof.idx)
+  const setDofDeg = (dof: GimbalDof, deg: number): void => {
+    if (access.setJointAngleDeg) {
+      access.setJointAngleDeg(dof, deg)
+    } else {
+      access.setAxisRotDeg(dof.node.path, dof.jointMeta.positionMm, dof.idx, deg)
+    }
+  }
 
   // Snapshot FK base angles for blending & branch tie-breaking
-  const fkShoulderDegs = chain.shoulderDofs.map((d) => access.getAxisRotDeg(d.node.path, d.idx))
-  const fkElbowDeg = access.getAxisRotDeg(chain.elbowDof.node.path, chain.elbowDof.idx)
-  const fkWristDegs = chain.wristDofs.map((d) => access.getAxisRotDeg(d.node.path, d.idx))
+  const fkShoulderDegs = chain.shoulderDofs.map(getDofDeg)
+  const fkElbowDeg = getDofDeg(chain.elbowDof)
+  const fkWristDegs = chain.wristDofs.map(getDofDeg)
 
   const parentMat = access.getWorldMatrix(chain.parentOfShoulderPath)
   const R_parent = mat4ToMat3(parentMat)
   const S = mat4TransformPoint(parentMat, chain.S0)
-  const poleWorld = poleOverrideWorld
+  let poleWorld = poleOverrideWorld
     ? vNorm(poleOverrideWorld)
     : vNorm(mat3MulVec(R_parent, chain.defaultPole0))
 
@@ -871,21 +1022,35 @@ export function solveSingleArmIK(access: ArmIkPoseAccess, input: SolveSingleArmI
     desiredHandWorldRot = buildDesiredHandWorldRot(chain, desiredPalmNormalWorld, fInit)
   }
 
-  const solved = solveArmGeometryPass(chain, parentMat, targetWristMm, poleWorld, fkShoulderDegs)
+  // Tabletop / surface clearance: keep wrist & elbow above `clearancePlaneZ`
+  const hasClearance = typeof clearancePlaneZ === 'number' && Number.isFinite(clearancePlaneZ)
+  if (hasClearance && targetWristMm[2] < clearancePlaneZ!) {
+    targetWristMm = [targetWristMm[0], targetWristMm[1], nz(clearancePlaneZ!)]
+  }
+
+  let solved = solveArmGeometryPass(chain, parentMat, targetWristMm, poleWorld, fkShoulderDegs)
+  if (hasClearance && solved.elbowWorld[2] < clearancePlaneZ!) {
+    for (let step = 1; step <= 3 && solved.elbowWorld[2] < clearancePlaneZ!; step++) {
+      poleWorld = vNorm([poleWorld[0], poleWorld[1], poleWorld[2] + 0.75 * step], [0, 0, 1])
+      solved = solveArmGeometryPass(chain, parentMat, targetWristMm, poleWorld, fkShoulderDegs)
+    }
+  }
+
+  const maxReachMm = nz(chain.L1 + chain.L2)
+  const targetReachMm = nz(vLen(vSub(targetWristMm, S)))
+  const clamped = targetReachMm > maxReachMm * 0.9995
 
   // Write blended shoulder & elbow angles
   for (let i = 0; i < chain.shoulderDofs.length; i++) {
     const dof = chain.shoulderDofs[i]!
     const fk = fkShoulderDegs[i]!
     const ik = solved.shoulderAxisDegs[i]!
-    access.setAxisRotDeg(dof.node.path, dof.jointMeta.positionMm, dof.idx, nz(fk + (ik - fk) * w))
+    setDofDeg(dof, nz(fk + (ik - fk) * w))
   }
-  access.setAxisRotDeg(
-    chain.elbowDof.node.path,
-    chain.elbowDof.jointMeta.positionMm,
-    chain.elbowDof.idx,
-    nz(fkElbowDeg + (solved.elbowAxisDeg - fkElbowDeg) * w),
-  )
+  const elbowTargetDeg = chain.elbowDof.isArbitraryAxis
+    ? nz(solved.elbowAxisDeg * chain.elbowDof.sign)
+    : solved.elbowAxisDeg
+  setDofDeg(chain.elbowDof, nz(fkElbowDeg + (elbowTargetDeg - fkElbowDeg) * w))
 
   // Re-propagate FK so we have the exact post-IK forearm world rotation for the 3-DOF wrist gimbal
   access.propagateActor(chain.rootActor)
@@ -913,7 +1078,7 @@ export function solveSingleArmIK(access: ArmIkPoseAccess, input: SolveSingleArmI
       const dof = chain.wristDofs[i]!
       const fk = fkWristDegs[i]!
       const ik = ikWristDegs[i]!
-      access.setAxisRotDeg(dof.node.path, dof.jointMeta.positionMm, dof.idx, nz(fk + (ik - fk) * w))
+      setDofDeg(dof, nz(fk + (ik - fk) * w))
     }
 
     // If wrist limits clamped the hand orientation away from R_handDes, compensate
@@ -930,14 +1095,12 @@ export function solveSingleArmIK(access: ArmIkPoseAccess, input: SolveSingleArmI
           const dof = chain.shoulderDofs[i]!
           const fk = fkShoulderDegs[i]!
           const ik = compSolved.shoulderAxisDegs[i]!
-          access.setAxisRotDeg(dof.node.path, dof.jointMeta.positionMm, dof.idx, nz(fk + (ik - fk) * w))
+          setDofDeg(dof, nz(fk + (ik - fk) * w))
         }
-        access.setAxisRotDeg(
-          chain.elbowDof.node.path,
-          chain.elbowDof.jointMeta.positionMm,
-          chain.elbowDof.idx,
-          nz(fkElbowDeg + (compSolved.elbowAxisDeg - fkElbowDeg) * w),
-        )
+        const compElbowDeg = chain.elbowDof.isArbitraryAxis
+          ? nz(compSolved.elbowAxisDeg * chain.elbowDof.sign)
+          : compSolved.elbowAxisDeg
+        setDofDeg(chain.elbowDof, nz(fkElbowDeg + (compElbowDeg - fkElbowDeg) * w))
       }
     }
   }
@@ -951,22 +1114,31 @@ export function solveSingleArmIK(access: ArmIkPoseAccess, input: SolveSingleArmI
     ) => {
       if (!entry) return
       const ax = resolveAxisFromMeta(entry.jointMeta)
+      const dof: GimbalDof = {
+        node: entry.node,
+        jointMeta: entry.jointMeta,
+        idx: ax.idx,
+        sign: ax.sign,
+        axisVec: ax.axisVec,
+        isArbitraryAxis: ax.isArbitraryAxis,
+      }
       const range = entry.jointMeta.range
       const clampedJoint = range ? clamp(targetJointDeg, range[0], range[1]) : targetJointDeg
-      const targetAxisDeg = clampedJoint * ax.sign
-      const fkDeg = access.getAxisRotDeg(entry.node.path, ax.idx)
-      access.setAxisRotDeg(
-        entry.node.path,
-        entry.jointMeta.positionMm,
-        ax.idx,
-        nz(fkDeg + (targetAxisDeg - fkDeg) * w),
-      )
+      const targetDeg = dof.isArbitraryAxis ? clampedJoint : clampedJoint * ax.sign
+      const fkDeg = getDofDeg(dof)
+      setDofDeg(dof, nz(fkDeg + (targetDeg - fkDeg) * w))
     }
     blendFinger(chain.fingersJoint, preset.fingersCurlDeg)
     blendFinger(chain.thumbJoint, preset.thumbCurlDeg)
   }
 
   access.propagateActor(chain.rootActor)
+  return {
+    clamped,
+    targetReachMm,
+    maxReachMm,
+    elbowWorld: solved.elbowWorld,
+  }
 }
 
 /**
@@ -1010,6 +1182,7 @@ export interface SolveHandLockInput {
   handPose?: HandPresetName
   partnerHandPose?: HandPresetName
   pole?: Vec3
+  clearancePlaneZ?: number | null
 }
 
 /**
@@ -1019,7 +1192,7 @@ export interface SolveHandLockInput {
  * - `follow` / hand-to-body / hand-to-prop (`palm_to_target` / `position`): moves
  *   `from`'s grip onto `to` (with optional offset) and aligns palm flat against `to`.
  */
-export function solveHandLock(access: ArmIkPoseAccess, input: SolveHandLockInput): void {
+export function solveHandLock(access: ArmIkPoseAccess, input: SolveHandLockInput): SolveSingleArmResult | null {
   const {
     fromChain,
     toChain,
@@ -1031,9 +1204,10 @@ export function solveHandLock(access: ArmIkPoseAccess, input: SolveHandLockInput
     handPose,
     partnerHandPose,
     pole,
+    clearancePlaneZ,
   } = input
   const w = clamp(weight, 0, 1)
-  if (w <= 1e-5) return
+  if (w <= 1e-5) return null
 
   const isDualPartner =
     toChain !== null &&
@@ -1070,11 +1244,12 @@ export function solveHandLock(access: ArmIkPoseAccess, input: SolveHandLockInput
       nDesB = vScale(nDesA, -1)
     }
 
-    solveSingleArmIK(access, {
+    const resA = solveSingleArmIK(access, {
       chain: fromChain,
       targetGripMm: targetMid,
       desiredPalmNormalWorld: nDesA,
       poleOverrideWorld: pole ?? null,
+      clearancePlaneZ,
       weight: w,
       handPose,
     })
@@ -1083,10 +1258,11 @@ export function solveHandLock(access: ArmIkPoseAccess, input: SolveHandLockInput
       targetGripMm: targetMid,
       desiredPalmNormalWorld: nDesB,
       poleOverrideWorld: null,
+      clearancePlaneZ,
       weight: w,
       handPose: partnerHandPose ?? handPose,
     })
-    return
+    return resA
   }
 
   // Single-arm lock: `follow`, `palm_to_target`, `position`, or `palm_to_palm` targeting a non-arm node
@@ -1111,11 +1287,12 @@ export function solveHandLock(access: ArmIkPoseAccess, input: SolveHandLockInput
     desiredPalmNormal = vScale(vNorm(nB, [0, -1, 0]), -1)
   }
 
-  solveSingleArmIK(access, {
+  return solveSingleArmIK(access, {
     chain: fromChain,
     targetGripMm: toWorldPointMm,
     desiredPalmNormalWorld: desiredPalmNormal,
     poleOverrideWorld: pole ?? null,
+    clearancePlaneZ,
     weight: w,
     handPose,
   })
@@ -1198,7 +1375,14 @@ export function discoverLegChain(
     const sorted = jlist
       .map((j) => {
         const ax = resolveAxisFromMeta(j)
-        return { node: anc, jointMeta: j, idx: ax.idx, sign: ax.sign }
+        return {
+          node: anc,
+          jointMeta: j,
+          idx: ax.idx,
+          sign: ax.sign,
+          axisVec: ax.axisVec,
+          isArbitraryAxis: ax.isArbitraryAxis,
+        }
       })
       .sort((a, b) => b.idx - a.idx)
 
