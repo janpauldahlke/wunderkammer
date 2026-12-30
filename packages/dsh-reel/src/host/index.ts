@@ -112,6 +112,7 @@ async function resolveNativeVisionGate(
   turnCounts: Map<string, number>,
   maxPerTurn: number,
   sessionTurns?: Map<string, number>,
+  allowedModels: readonly string[] = [],
 ): Promise<VisionGateResult> {
   const attachments = getOptionalCtxService(ctx, 'attachments')
   if (!attachments || typeof attachments.saveImage !== 'function') {
@@ -120,7 +121,15 @@ async function resolveNativeVisionGate(
   const routed = exec?.agent?.session?.requestHeader?.()?.config
   const provider: string | undefined = routed?.provider ?? exec?.agent?.options?.provider
   const model: string | undefined = routed?.model ?? exec?.agent?.options?.model
-  if (provider && !allowedProviders.includes(provider)) {
+  const modelAllowed =
+    Boolean(model) &&
+    allowedModels.some((entry) => {
+      const e = entry.trim().toLowerCase()
+      const m = model!.trim().toLowerCase()
+      const pm = provider ? `${provider.trim().toLowerCase()}/${m}` : m
+      return e === m || e === pm
+    })
+  if (provider && !allowedProviders.includes(provider) && !modelAllowed) {
     return {
       allowed: false,
       reason: `native vision disabled for provider "${provider}" (allowed: ${allowedProviders.join(', ')})`,
@@ -278,6 +287,7 @@ function buildToolDefs(
   ctx: any,
   visionProviders: readonly string[],
   maxVisualPerTurn: number,
+  visionModels: readonly string[] = [],
 ) {
   const wrap = async (run: () => Promise<unknown>) => {
     try {
@@ -637,6 +647,7 @@ function buildToolDefs(
             visualTurnCounts,
             maxVisualPerTurn,
             sessionTurns,
+            visionModels,
           )
           if (!wantPilot && (!preGate.allowed || !preGate.attachments)) {
             return {
@@ -865,6 +876,9 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
   const visionProviders: string[] = Array.isArray(rawConfig?.visionProviders)
     ? (rawConfig.visionProviders as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
     : [...DEFAULT_VISION_PROVIDERS]
+  const visionModels: string[] = Array.isArray(rawConfig?.visionModels)
+    ? (rawConfig.visionModels as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+    : []
   const maxVisualPerTurn =
     typeof rawConfig?.maxVisualPerTurn === 'number' && Number.isFinite(rawConfig.maxVisualPerTurn) && rawConfig.maxVisualPerTurn >= 1
       ? Math.trunc(rawConfig.maxVisualPerTurn)
@@ -876,7 +890,7 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
     'tools',
     (v): v is { register: (def: any) => () => void } => Boolean(v && typeof (v as any).register === 'function'),
     (innerCtx, tools) => {
-      const defs = buildToolDefs(service, innerCtx, visionProviders, maxVisualPerTurn)
+      const defs = buildToolDefs(service, innerCtx, visionProviders, maxVisualPerTurn, visionModels)
       const disposers = defs.map((def) => tools.register(def))
       if (typeof innerCtx.effect === 'function') {
         innerCtx.effect(() => () => {

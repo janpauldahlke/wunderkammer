@@ -170,6 +170,7 @@ var KNOWN_KEYS = /* @__PURE__ */ new Set([
   "maxUploadBytes",
   "studioMode",
   "visionProviders",
+  "visionModels",
   "maxVisualPerTurn",
   "renderDevice"
 ]);
@@ -314,6 +315,18 @@ function resolveSprueConfig(raw, env = process.env) {
       return src.visionProviders.map((x) => {
         if (typeof x !== "string" || x.trim().length === 0) {
           throw new Error("sprue config: visionProviders entries must be non-empty strings");
+        }
+        return x.trim();
+      });
+    })(),
+    visionModels: (() => {
+      if (src.visionModels === void 0) return [];
+      if (!Array.isArray(src.visionModels)) {
+        throw new Error("sprue config: visionModels must be an array of model ids");
+      }
+      return src.visionModels.map((x) => {
+        if (typeof x !== "string" || x.trim().length === 0) {
+          throw new Error("sprue config: visionModels entries must be non-empty strings");
         }
         return x.trim();
       });
@@ -5032,7 +5045,7 @@ function attachSessionTurnTracker(ctx, sessionTurns) {
   } catch {
   }
 }
-async function resolveNativeVisionGate(ctx, exec, allowedProviders, turnCounts, maxPerTurn, sessionTurns) {
+async function resolveNativeVisionGate(ctx, exec, allowedProviders, turnCounts, maxPerTurn, sessionTurns, allowedModels = []) {
   const attachments = getOptionalCtxService(ctx, "attachments");
   if (!attachments || typeof attachments.saveImage !== "function") {
     return { allowed: false, reason: "attachment service not mounted" };
@@ -5040,7 +5053,13 @@ async function resolveNativeVisionGate(ctx, exec, allowedProviders, turnCounts, 
   const routed = exec?.agent?.session?.requestHeader?.()?.config;
   const provider = routed?.provider ?? exec?.agent?.options?.provider;
   const model = routed?.model ?? exec?.agent?.options?.model;
-  if (provider && !allowedProviders.includes(provider)) {
+  const modelAllowed = Boolean(model) && allowedModels.some((entry) => {
+    const e = entry.trim().toLowerCase();
+    const m = model.trim().toLowerCase();
+    const pm = provider ? `${provider.trim().toLowerCase()}/${m}` : m;
+    return e === m || e === pm;
+  });
+  if (provider && !allowedProviders.includes(provider) && !modelAllowed) {
     return {
       allowed: false,
       reason: `native vision disabled for provider "${provider}" (allowed: ${allowedProviders.join(", ")})`
@@ -5135,7 +5154,7 @@ function strOpt(v) {
 function intOpt(v) {
   return typeof v === "number" && Number.isFinite(v) ? Math.trunc(v) : void 0;
 }
-function buildToolDefs(service, observer, ctx, visionProviders = DEFAULT_VISION_PROVIDERS2, maxVisualPerTurn = DEFAULT_MAX_VISUAL_PER_TURN2) {
+function buildToolDefs(service, observer, ctx, visionProviders = DEFAULT_VISION_PROVIDERS2, maxVisualPerTurn = DEFAULT_MAX_VISUAL_PER_TURN2, visionModels = []) {
   const guard = async (where, run) => {
     try {
       return await run();
@@ -5513,7 +5532,8 @@ function buildToolDefs(service, observer, ctx, visionProviders = DEFAULT_VISION_
           visionProviders,
           visualTurnCounts,
           maxVisualPerTurn,
-          sessionTurns
+          sessionTurns,
+          visionModels
         );
         if (!gate.allowed || !gate.attachments) {
           return {
@@ -5597,11 +5617,11 @@ function buildToolDefs(service, observer, ctx, visionProviders = DEFAULT_VISION_
     }
   ];
 }
-function registerSprueTools(ctx, tools, service, observer, visionProviders = DEFAULT_VISION_PROVIDERS2, maxVisualPerTurn = DEFAULT_MAX_VISUAL_PER_TURN2) {
+function registerSprueTools(ctx, tools, service, observer, visionProviders = DEFAULT_VISION_PROVIDERS2, maxVisualPerTurn = DEFAULT_MAX_VISUAL_PER_TURN2, visionModels = []) {
   const studioMode = service.cfg.studioMode === true;
   const draftEnabled = service.cfg.provider !== null;
   const pilotEnabled = service.cfg.pilot !== null;
-  for (const def of buildToolDefs(service, observer, ctx, visionProviders, maxVisualPerTurn)) {
+  for (const def of buildToolDefs(service, observer, ctx, visionProviders, maxVisualPerTurn, visionModels)) {
     if (studioMode && STUDIO_MODE_HIDDEN_TOOLS.has(def.name)) continue;
     if (studioMode && !draftEnabled && def.name === "sprue_generate") continue;
     if (studioMode && !pilotEnabled && def.name === "sprue_pilot") continue;
@@ -5908,6 +5928,7 @@ function apply(ctx, rawConfig) {
     }
   }
   const visionProviders = cfg.visionProviders;
+  const visionModels = cfg.visionModels;
   const maxVisualPerTurn = cfg.maxVisualPerTurn;
   withOptionalService(
     ctx,
@@ -5915,7 +5936,7 @@ function apply(ctx, rawConfig) {
     (v) => Boolean(v && typeof v.register === "function"),
     (toolCtx, tools) => {
       try {
-        registerSprueTools(toolCtx, tools, service, observer, visionProviders, maxVisualPerTurn);
+        registerSprueTools(toolCtx, tools, service, observer, visionProviders, maxVisualPerTurn, visionModels);
       } catch (err) {
         observer.record("tools", err);
         toolCtx.logger?.(PLUGIN_NAME)?.warn?.("tool registration failed: %s", msg2(err));

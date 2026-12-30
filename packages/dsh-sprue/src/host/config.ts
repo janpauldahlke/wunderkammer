@@ -67,6 +67,8 @@ export interface SprueConfig {
   studioMode?: boolean
   /** Provider IDs allowed to receive native tool-result images from sprue_preview (OpenRouter stays blocked). */
   visionProviders: string[]
+  /** Explicit per-model vision allowlist (e.g. "openrouter/deepseek/deepseek-v4.1-flash-1017") without unlocking the whole provider. */
+  visionModels: string[]
   /** Hard mechanical cap on attached visual previews per agent turn. */
   maxVisualPerTurn: number
   /** Headless Blender render isolation: 'cpu' (default, protects local LLM GPUs), 'gpu', or 'auto'. */
@@ -98,6 +100,7 @@ const KNOWN_KEYS = new Set([
   'maxUploadBytes',
   'studioMode',
   'visionProviders',
+  'visionModels',
   'maxVisualPerTurn',
   'renderDevice',
 ])
@@ -271,6 +274,18 @@ export function resolveSprueConfig(
           }
           return x.trim()
         })
+    })(),
+    visionModels: (() => {
+      if (src.visionModels === undefined) return []
+      if (!Array.isArray(src.visionModels)) {
+        throw new Error('sprue config: visionModels must be an array of model ids')
+      }
+      return src.visionModels.map((x) => {
+        if (typeof x !== 'string' || x.trim().length === 0) {
+          throw new Error('sprue config: visionModels entries must be non-empty strings')
+        }
+        return x.trim()
+      })
     })(),
     maxVisualPerTurn: intInRange(
       num(src.maxVisualPerTurn) ?? DEFAULT_MAX_VISUAL_PER_TURN,

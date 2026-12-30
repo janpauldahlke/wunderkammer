@@ -8931,7 +8931,7 @@ function attachSessionTurnTracker(ctx, sessionTurns) {
   } catch {
   }
 }
-async function resolveNativeVisionGate(ctx, exec, allowedProviders, turnCounts, maxPerTurn, sessionTurns) {
+async function resolveNativeVisionGate(ctx, exec, allowedProviders, turnCounts, maxPerTurn, sessionTurns, allowedModels = []) {
   const attachments = getOptionalCtxService(ctx, "attachments");
   if (!attachments || typeof attachments.saveImage !== "function") {
     return { allowed: false, reason: "attachment service not mounted" };
@@ -8939,7 +8939,13 @@ async function resolveNativeVisionGate(ctx, exec, allowedProviders, turnCounts, 
   const routed = exec?.agent?.session?.requestHeader?.()?.config;
   const provider = routed?.provider ?? exec?.agent?.options?.provider;
   const model = routed?.model ?? exec?.agent?.options?.model;
-  if (provider && !allowedProviders.includes(provider)) {
+  const modelAllowed = Boolean(model) && allowedModels.some((entry) => {
+    const e = entry.trim().toLowerCase();
+    const m = model.trim().toLowerCase();
+    const pm = provider ? `${provider.trim().toLowerCase()}/${m}` : m;
+    return e === m || e === pm;
+  });
+  if (provider && !allowedProviders.includes(provider) && !modelAllowed) {
     return {
       allowed: false,
       reason: `native vision disabled for provider "${provider}" (allowed: ${allowedProviders.join(", ")})`
@@ -9071,7 +9077,7 @@ var STANDALONE_PLAYER_HTML = `<!doctype html>
 </body>
 </html>
 `;
-function buildToolDefs(service, ctx, visionProviders, maxVisualPerTurn) {
+function buildToolDefs(service, ctx, visionProviders, maxVisualPerTurn, visionModels = []) {
   const wrap = async (run) => {
     try {
       return await run();
@@ -9405,7 +9411,8 @@ function buildToolDefs(service, ctx, visionProviders, maxVisualPerTurn) {
           visionProviders,
           visualTurnCounts,
           maxVisualPerTurn,
-          sessionTurns
+          sessionTurns,
+          visionModels
         );
         if (!wantPilot && (!preGate.allowed || !preGate.attachments)) {
           return {
@@ -9591,13 +9598,14 @@ function apply(ctx, rawConfig) {
     }
   );
   const visionProviders = Array.isArray(rawConfig?.visionProviders) ? rawConfig.visionProviders.filter((x) => typeof x === "string" && x.trim().length > 0) : [...DEFAULT_VISION_PROVIDERS];
+  const visionModels = Array.isArray(rawConfig?.visionModels) ? rawConfig.visionModels.filter((x) => typeof x === "string" && x.trim().length > 0) : [];
   const maxVisualPerTurn = typeof rawConfig?.maxVisualPerTurn === "number" && Number.isFinite(rawConfig.maxVisualPerTurn) && rawConfig.maxVisualPerTurn >= 1 ? Math.trunc(rawConfig.maxVisualPerTurn) : DEFAULT_MAX_VISUAL_PER_TURN;
   withOptionalService(
     ctx,
     "tools",
     (v) => Boolean(v && typeof v.register === "function"),
     (innerCtx, tools) => {
-      const defs = buildToolDefs(service, innerCtx, visionProviders, maxVisualPerTurn);
+      const defs = buildToolDefs(service, innerCtx, visionProviders, maxVisualPerTurn, visionModels);
       const disposers = defs.map((def) => tools.register(def));
       if (typeof innerCtx.effect === "function") {
         innerCtx.effect(() => () => {
