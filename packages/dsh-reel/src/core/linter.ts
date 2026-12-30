@@ -1201,6 +1201,84 @@ export function lintReel(
     )
     const visibleHeight = 2 * Math.max(1, distMm) * Math.tan((cam.fovDeg * Math.PI) / 360)
     const fillPct = Math.round(((2 * cam.subjectRadiusMm) / Math.max(1, visibleHeight)) * 100)
+
+    let cropWidth9x16Mm: number | undefined
+    let cropHeight9x16Mm: number | undefined
+    let inSafe9x16: boolean | undefined
+    let clippedNodes9x16: string[] | undefined
+
+    const want9x16 = spec.safeFrame === '9:16' || (Array.isArray(shot.keepInFrame) && shot.keepInFrame.length > 0)
+    if (want9x16) {
+      cropHeight9x16Mm = round1(visibleHeight)
+      cropWidth9x16Mm = round1(visibleHeight * (9 / 16))
+      const fx = cam.targetMm[0] - cam.eyeMm[0]
+      const fy = cam.targetMm[1] - cam.eyeMm[1]
+      const fz = cam.targetMm[2] - cam.eyeMm[2]
+      const fLen = Math.max(1e-3, Math.hypot(fx, fy, fz))
+      const fwd: Vec3 = [fx / fLen, fy / fLen, fz / fLen]
+      // Right = normalize(fwd x worldUp(0,0,1))
+      let rx = fwd[1]
+      let ry = -fwd[0]
+      let rLen = Math.hypot(rx, ry)
+      if (rLen < 1e-4) {
+        rx = 1
+        ry = 0
+        rLen = 1
+      }
+      const right: Vec3 = [rx / rLen, ry / rLen, 0]
+      const up: Vec3 = [
+        right[1] * fwd[2] - right[2] * fwd[1],
+        right[2] * fwd[0] - right[0] * fwd[2],
+        right[0] * fwd[1] - right[1] * fwd[0],
+      ]
+      const tanHalfV = Math.tan((cam.fovDeg * Math.PI) / 360)
+      const tanHalfH9x16 = tanHalfV * (9 / 16)
+
+      const checkList =
+        Array.isArray(shot.keepInFrame) && shot.keepInFrame.length > 0
+          ? shot.keepInFrame
+          : typeof shot.subject === 'string' && shot.subject !== '__scene__'
+            ? [shot.subject]
+            : []
+      const clipped: string[] = []
+      for (const name of checkList) {
+        const node = hierarchy.byName.get(name) ?? hierarchy.nodeByJointName.get(name)
+        if (!node) continue
+        const pose = midFrame.actors.get(node.path)
+        const box = pose ? pose.worldBboxMm : node.bboxMm
+        const cx = (box.min[0] + box.max[0]) * 0.5
+        const cy = (box.min[1] + box.max[1]) * 0.5
+        const cz = (box.min[2] + box.max[2]) * 0.5
+        const dx = cx - cam.eyeMm[0]
+        const dy = cy - cam.eyeMm[1]
+        const dz = cz - cam.eyeMm[2]
+        const depth = dx * fwd[0] + dy * fwd[1] + dz * fwd[2]
+        const px = dx * right[0] + dy * right[1] + dz * right[2]
+        const py = dx * up[0] + dy * up[1] + dz * up[2]
+        const halfW = 0.5 * Math.hypot(box.max[0] - box.min[0], box.max[1] - box.min[1])
+        const halfH = 0.5 * (box.max[2] - box.min[2])
+        const maxX = depth * tanHalfH9x16
+        const maxY = depth * tanHalfV
+        if (depth <= 10 || Math.abs(px) + halfW * 0.7 > maxX || Math.abs(py) + halfH * 0.7 > maxY) {
+          clipped.push(name)
+        }
+      }
+      inSafe9x16 = clipped.length === 0
+      if (clipped.length > 0) {
+        clippedNodes9x16 = clipped
+        if (Array.isArray(shot.keepInFrame) && shot.keepInFrame.length > 0) {
+          findings.push({
+            severity: 'warn',
+            kind: 'framing',
+            id: shot.id,
+            tS: round1(midT),
+            message: `shot "${shot.id}" clips keepInFrame node(s) [${clipped.join(', ')}] outside 9:16 vertical safe-frame (${cropWidth9x16Mm}x${cropHeight9x16Mm} mm) at t=${round1(midT)}s`,
+            fix: `pull camera back, widen lensMm, or adjust aimOffsetMm so [${clipped.join(', ')}] fit inside ${cropWidth9x16Mm} mm width`,
+          })
+        }
+      }
+    }
+
     shotTelemetry.push({
       id: shot.id,
       move: shot.move,
@@ -1209,6 +1287,8 @@ export function lintReel(
       distMm,
       lensMm: round1(cam.lensMm),
       fillPct,
+      ...(cropWidth9x16Mm !== undefined ? { cropWidth9x16Mm, cropHeight9x16Mm, inSafe9x16 } : {}),
+      ...(clippedNodes9x16 ? { clippedNodes9x16 } : {}),
     })
   }
 

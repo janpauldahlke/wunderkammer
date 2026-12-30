@@ -3347,3 +3347,121 @@ test('Wave 9 Slice A: wunderkammer_scene unwrap, per-actor rigFingerprint, hide/
     await rm(storeDir, { recursive: true, force: true })
   }
 })
+
+test('Wave 9 Slice B: decoupled trackAnchor (root/hips/chest/core), aimOffsetMm, smoothS, zero-surprise tripod & 9:16 safe-frame telemetry', () => {
+  const glb = makeGlb({
+    asset: { version: '2.0' },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    accessors: [
+      { min: [-0.15, -0.1, -0.15], max: [0.15, 0.1, 0.15] }, // 0: pelvis/chest mesh
+      { min: [-0.05, 0, -0.05], max: [0.05, 0.8, 0.05] },    // 1: long waving arm
+      { min: [-0.5, 0, -0.1], max: [0.5, 2.0, 0.1] },        // 2: foreground wall
+    ],
+    meshes: [
+      { primitives: [{ attributes: { POSITION: 0 } }] },
+      { primitives: [{ attributes: { POSITION: 1 } }] },
+      { primitives: [{ attributes: { POSITION: 2 } }] },
+    ],
+    nodes: [
+      { name: 'wunderkammer_scene', children: [1, 6, 7] }, // 0
+      { name: 'doll', translation: [0, 0, 0], children: [2, 3] }, // 1
+      { name: 'cam_lock_hips', translation: [0, 0.9, 0], extras: { s3d_anchor: { name: 'cam_lock_hips' } } }, // 2 (Sand3D z=900)
+      {
+        name: 'hum_pelvis',
+        mesh: 0,
+        translation: [0, 0.9, 0],
+        extras: { s3d_joint: { name: 'hum_pelvis', kind: 'hinge', axis: [1, 0, 0], range: [-30, 30] } },
+        children: [4],
+      }, // 3
+      {
+        name: 'hum_waist',
+        mesh: 0,
+        translation: [0, 0.3, 0],
+        extras: { s3d_joint: { name: 'hum_waist', kind: 'hinge', axis: [1, 0, 0], range: [-45, 45] } },
+        children: [5],
+      }, // 4
+      {
+        name: 'hum_arm',
+        mesh: 1,
+        translation: [0.2, 0.2, 0],
+        extras: { s3d_joint: { name: 'hum_arm', kind: 'hinge', axis: [1, 0, 0], range: [-120, 120] } },
+      }, // 5
+      { name: 'wall', mesh: 2, translation: [0, 0, -1.0] }, // 6 (Sand3D y=+1000 between doll and eye)
+      { name: 'far_prop', mesh: 0, translation: [1.8, 0.9, 0] }, // 7 (Sand3D x=1800, outside 9:16 crop)
+    ],
+  })
+  const h = parseGlbHierarchy(glb)
+
+  // Violent arm/waist gesture: decoupled 'core', 'hips', and 'root' must have ZERO target wiggle!
+  const gestureSpec = {
+    version: 1,
+    name: 'cam_decouple',
+    durationS: 4,
+    loop: false,
+    safeFrame: '9:16',
+    cues: [
+      { id: 'w1', verb: 'pose', target: 'doll', joint: 'hum_waist', from: -30, to: 30, t: [0, 2] },
+      { id: 'a1', verb: 'pose', target: 'doll', joint: 'hum_arm', from: -90, to: 90, t: [0, 2] },
+    ],
+    shots: [
+      { id: 's_hips', t: [0, 1], move: 'static', subject: 'doll', trackAnchor: 'hips', aimOffsetMm: [0, 0, 580], lensMm: 50 },
+      { id: 's_core', t: [1, 2], move: 'static', subject: 'doll', trackAnchor: 'core', lensMm: 50 },
+      { id: 's_tripod', t: [2, 3], move: 'static', subject: 'doll', eye: [0, 2400, 1100], target: [0, 0, 1100], lensMm: 50, keepInFrame: ['doll', 'far_prop'] },
+    ],
+    updatedAt: new Date().toISOString(),
+  }
+
+  // 1. trackAnchor: 'hips' + aimOffsetMm: [0, 0, 580] -> target Z is locked at 900 + 580 = 1480 with 0.0 mm wiggle!
+  const f0 = evaluateReelAt(gestureSpec, h, 0)
+  const f05 = evaluateReelAt(gestureSpec, h, 0.5)
+  const cam0 = evaluateCameraAt(gestureSpec, h, f0, 0)
+  const cam05 = evaluateCameraAt(gestureSpec, h, f05, 0.5)
+  assert.ok(Math.abs(cam0.targetMm[2] - 1480) < 0.5)
+  assert.ok(Math.abs(cam05.targetMm[2] - 1480) < 0.5)
+  assert.ok(Math.hypot(cam0.targetMm[0] - cam05.targetMm[0], cam0.targetMm[1] - cam05.targetMm[1], cam0.targetMm[2] - cam05.targetMm[2]) < 0.1)
+
+  // 2. trackAnchor: 'core' no longer inherits descendant arm-flail union bbox!
+  const f1 = evaluateReelAt(gestureSpec, h, 1.1)
+  const f18 = evaluateReelAt(gestureSpec, h, 1.8)
+  const c1 = evaluateCameraAt(gestureSpec, h, f1, 1.1)
+  const c18 = evaluateCameraAt(gestureSpec, h, f18, 1.8)
+  assert.ok(Math.hypot(c1.targetMm[0] - c18.targetMm[0], c1.targetMm[1] - c18.targetMm[1], c1.targetMm[2] - c18.targetMm[2]) < 0.1)
+
+  // 3. Zero-surprise tripod: explicit eye [0, 2400, 1100] is NOT pulled forward by foreground wall at y=1000!
+  const f25 = evaluateReelAt(gestureSpec, h, 2.5)
+  const cTripod = evaluateCameraAt(gestureSpec, h, f25, 2.5)
+  assert.equal(cTripod.nudged, false)
+  assert.deepEqual(cTripod.eyeMm, [0, 2400, 1100])
+
+  // 4. 9:16 safe-frame telemetry detects far_prop clipped outside 9:16 column
+  const report = lintReel('cam_test', gestureSpec, h, 5)
+  const tripodTel = report.shotTelemetry?.find((s) => s.id === 's_tripod')
+  assert.ok(tripodTel)
+  assert.ok((tripodTel.cropWidth9x16Mm ?? 0) > 0)
+  assert.ok((tripodTel.cropHeight9x16Mm ?? 0) > 0)
+  assert.equal(tripodTel.inSafe9x16, false)
+  assert.ok(tripodTel.clippedNodes9x16?.includes('far_prop'))
+  assert.ok(report.findings.some((f) => f.kind === 'framing' && f.id === 's_tripod'))
+
+  // 5. smoothS temporal damping lags smoothly behind a sudden root move
+  const smoothSpec = {
+    version: 1,
+    name: 'smooth_test',
+    durationS: 2,
+    loop: false,
+    cues: [
+      { id: 'jump', verb: 'move', target: 'doll', anchor: 'origin', waypoints: [[0, 0, 0, 0], [0.5, 0, 0, 0], [0.6, 1000, 0, 0], [2, 1000, 0, 0]] },
+    ],
+    shots: [
+      { id: 'raw', t: [0, 2], move: 'track', subject: 'doll', trackAnchor: 'root', sightlineClearance: 'off' },
+    ],
+    updatedAt: new Date().toISOString(),
+  }
+  const dampedSpec = { ...smoothSpec, shots: [{ ...smoothSpec.shots[0], smoothS: 0.4 }] }
+  const frJump = evaluateReelAt(smoothSpec, h, 0.7)
+  const rawCam = evaluateCameraAt(smoothSpec, h, frJump, 0.7)
+  const dampCam = evaluateCameraAt(dampedSpec, h, frJump, 0.7)
+  assert.ok(rawCam.targetMm[0] > 900)
+  assert.ok(dampCam.targetMm[0] < rawCam.targetMm[0] - 100, `expected smoothS to damp targetX (${dampCam.targetMm[0]} vs ${rawCam.targetMm[0]})`)
+})

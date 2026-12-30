@@ -434,6 +434,8 @@ export type ShotFramingKind = 'extreme_wide' | 'wide' | 'medium' | 'closeup' | '
 
 export type ShotAngleKind = 'eye_level' | 'low_hero' | 'high_34' | 'top_down' | 'over_shoulder'
 
+export type TrackAnchorMode = 'root' | 'hips' | 'chest' | 'core' | 'bbox'
+
 export interface ReelShot {
   id: string
   /** Time window [startS, endS] in seconds (optional when `beats` is provided with `reel.bpm`). */
@@ -458,12 +460,20 @@ export interface ReelShot {
   ease?: EaseKind
   waypoints?: Vec3[]
   /**
-   * Subject framing mode:
-   * - 'core' (default): tracks the stable core anchor (*_pelvis/*_floorpan/*_torso or root origin)
-   *   with locked rest-pose radius so waving arms, kicking legs, or popping car hoods NEVER bounce the camera.
+   * Decoupled subject framing mode (never uses descendant limb union except 'bbox'):
+   * - 'root': tracks actor root worldOriginMm only (zero joint/breath/limb bleed).
+   * - 'hips': tracks `cam_lock_hips` anchor or pelvis direct mesh/origin only.
+   * - 'chest': tracks `cam_lock_chest` anchor or chest/torso direct mesh/origin only.
+   * - 'core' (default): tracks stable core anchor direct mesh/origin + locked rest-pose radius.
    * - 'bbox': recomputes center & radius from the live animated subtree AABB every frame.
    */
-  trackAnchor?: 'core' | 'bbox'
+  trackAnchor?: TrackAnchorMode
+  /** Optional world-space [dx, dy, dz] mm offset added to the decoupled look-at target (e.g. [0, 0, 580] over hips to frame face cleanly). */
+  aimOffsetMm?: Vec3
+  /** Optional deterministic temporal damping constant in seconds (e.g. 0.25..0.5 s) for steadicam follow. */
+  smoothS?: number
+  /** Optional list of actor/prop names that must remain inside the active 9:16 safe-frame crop (checked by reel_check). */
+  keepInFrame?: string[]
   /** Explicit subject framing radius in mm (overrides auto bbox/point fallback so closeups on [x,y,z] points are predictable). */
   subjectRadiusMm?: number
   /** Explicit tripod camera eye position [x, y, z] in Sand3D world mm (bypasses spherical distance math). */
@@ -472,8 +482,8 @@ export interface ReelShot {
   target?: Vec3
   /** Explicit camera-to-target distance in mm (overrides framing/radius distance math). */
   distanceMm?: number
-  /** Auto sightline-pullback mode: 'smooth' (default) or 'off' (disables pullback & occlusion warning for this shot). */
-  sightlineClearance?: 'smooth' | 'off'
+  /** Auto sightline-pullback mode: 'smooth' (default for auto-solved cameras), 'on', or 'off' (default when explicit eye/waypoints are supplied). */
+  sightlineClearance?: 'smooth' | 'on' | 'off'
   muted?: boolean
   note?: string
 }
@@ -685,6 +695,14 @@ export interface ReelShotTelemetry {
   distMm: number
   lensMm: number
   fillPct: number
+  /** Vertical 9:16 center-third crop width at target depth in mm (when safeFrame === '9:16' or keepInFrame set). */
+  cropWidth9x16Mm?: number
+  /** Vertical 9:16 center-third crop height at target depth in mm (when safeFrame === '9:16' or keepInFrame set). */
+  cropHeight9x16Mm?: number
+  /** True when subject / all keepInFrame nodes fit inside the 9:16 vertical Short column at midpoint. */
+  inSafe9x16?: boolean
+  /** Names of keepInFrame / subject nodes clipped outside the 9:16 vertical Short column at midpoint. */
+  clippedNodes9x16?: string[]
 }
 
 export interface DeadCueEntry {

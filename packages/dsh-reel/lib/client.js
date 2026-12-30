@@ -3188,22 +3188,33 @@ function bboxCenter(b) {
     nz((b.min[2] + b.max[2]) / 2)
   ];
 }
+var HIPS_LOCK_RE = /(?:^|[_/-])cam_lock_hips(?:$|[_/-])/i;
+var CHEST_LOCK_RE = /(?:^|[_/-])cam_lock_chest(?:$|[_/-])/i;
 var CORE_ANCHOR_PRIMARY_RE = /(?:^|[_/-])(pelvis|hip_root|hips|floorpan|chassis|hull)(?:$|[_/-])/i;
-var CORE_ANCHOR_SECONDARY_RE = /(?:^|[_/-])(torso|chest|trunk|body|cabin)(?:$|[_/-])/i;
-function findCoreAnchorPath(actorPath, hierarchy) {
+var CORE_ANCHOR_SECONDARY_RE = /(?:^|[_/-])(chest|torso|ribcage|trunk|body|cabin)(?:$|[_/-])/i;
+function findSubtreeNodeByRegex(actorPath, hierarchy, re) {
   const actor = hierarchy.byName.get(actorPath);
-  if (!actor || actor.children.length === 0) return null;
+  if (!actor) return null;
   const prefix = `${actor.path}/`;
-  let secondary = null;
   const seen = /* @__PURE__ */ new Set();
   for (const node of hierarchy.byName.values()) {
     if (seen.has(node.path)) continue;
     seen.add(node.path);
-    if (!node.path.startsWith(prefix)) continue;
-    if (CORE_ANCHOR_PRIMARY_RE.test(node.nodeName)) return node.path;
-    if (!secondary && CORE_ANCHOR_SECONDARY_RE.test(node.nodeName)) secondary = node.path;
+    if (node.path !== actor.path && !node.path.startsWith(prefix)) continue;
+    if (re.test(node.nodeName)) return node.path;
   }
-  return secondary;
+  return null;
+}
+function findCoreAnchorPath(actorPath, hierarchy, mode = "core") {
+  const actor = hierarchy.byName.get(actorPath);
+  if (!actor || actor.children.length === 0) return null;
+  if (mode === "hips") {
+    return findSubtreeNodeByRegex(actorPath, hierarchy, HIPS_LOCK_RE) ?? findSubtreeNodeByRegex(actorPath, hierarchy, CORE_ANCHOR_PRIMARY_RE);
+  }
+  if (mode === "chest") {
+    return findSubtreeNodeByRegex(actorPath, hierarchy, CHEST_LOCK_RE) ?? findSubtreeNodeByRegex(actorPath, hierarchy, CORE_ANCHOR_SECONDARY_RE) ?? findSubtreeNodeByRegex(actorPath, hierarchy, HIPS_LOCK_RE) ?? findSubtreeNodeByRegex(actorPath, hierarchy, CORE_ANCHOR_PRIMARY_RE);
+  }
+  return findSubtreeNodeByRegex(actorPath, hierarchy, HIPS_LOCK_RE) ?? findSubtreeNodeByRegex(actorPath, hierarchy, CORE_ANCHOR_PRIMARY_RE) ?? findSubtreeNodeByRegex(actorPath, hierarchy, CORE_ANCHOR_SECONDARY_RE);
 }
 function isFiniteVec3(v) {
   return Array.isArray(v) && v.length === 3 && typeof v[0] === "number" && Number.isFinite(v[0]) && typeof v[1] === "number" && Number.isFinite(v[1]) && typeof v[2] === "number" && Number.isFinite(v[2]);
@@ -3237,19 +3248,38 @@ function resolveSubject(subject, hierarchy, frame, trackAnchor = "core") {
     const node = hierarchy.byName.get(subject);
     if (node) {
       const pose = frame.actors.get(node.path);
-      if (trackAnchor === "core" && pose) {
+      if (trackAnchor !== "bbox" && pose) {
         const restCenter = bboxCenter(node.bboxMm);
         const restRadius = bboxRadius(node.bboxMm);
-        const corePath = findCoreAnchorPath(node.path, hierarchy);
-        if (corePath) {
-          const coreNode = hierarchy.byName.get(corePath);
-          const corePose = frame.actors.get(corePath);
-          if (coreNode && corePose) {
-            const coreRestCenter = bboxCenter(coreNode.bboxMm);
+        if (trackAnchor === "root") {
+          const dx2 = pose.worldOriginMm[0] - node.originMm[0];
+          const dy2 = pose.worldOriginMm[1] - node.originMm[1];
+          const dz2 = pose.worldOriginMm[2] - node.originMm[2];
+          return {
+            center: [nz(restCenter[0] + dx2), nz(restCenter[1] + dy2), nz(restCenter[2] + dz2)],
+            radius: restRadius,
+            actorPath: node.path
+          };
+        }
+        const anchorPath = findCoreAnchorPath(node.path, hierarchy, trackAnchor);
+        if (anchorPath) {
+          const anchorNode = hierarchy.byName.get(anchorPath);
+          const anchorPose = frame.actors.get(anchorPath);
+          if (anchorNode && anchorPose) {
+            if (trackAnchor === "hips" || trackAnchor === "chest") {
+              const livePt = anchorPose.directWorldBboxMm ? bboxCenter(anchorPose.directWorldBboxMm) : anchorPose.worldOriginMm;
+              return {
+                center: [nz(livePt[0]), nz(livePt[1]), nz(livePt[2])],
+                radius: restRadius,
+                actorPath: node.path
+              };
+            }
+            const restAnchorPt = anchorNode.directMeshBboxMm ? bboxCenter(anchorNode.directMeshBboxMm) : anchorNode.originMm;
+            const liveAnchorPt = anchorPose.directWorldBboxMm ? bboxCenter(anchorPose.directWorldBboxMm) : anchorPose.worldOriginMm;
             const center2 = [
-              nz(corePose.worldCenterMm[0] + (restCenter[0] - coreRestCenter[0])),
-              nz(corePose.worldCenterMm[1] + (restCenter[1] - coreRestCenter[1])),
-              nz(corePose.worldCenterMm[2] + (restCenter[2] - coreRestCenter[2]))
+              nz(restCenter[0] + (liveAnchorPt[0] - restAnchorPt[0])),
+              nz(restCenter[1] + (liveAnchorPt[1] - restAnchorPt[1])),
+              nz(restCenter[2] + (liveAnchorPt[2] - restAnchorPt[2]))
             ];
             return { center: center2, radius: restRadius, actorPath: node.path };
           }
@@ -3401,26 +3431,8 @@ function findActiveShot(spec, rawTS) {
   }
   return fallback;
 }
-function evaluateCameraAt(spec, hierarchy, frame, rawTS) {
-  const { tS } = quantizeReelTime(spec, rawTS);
-  const shot = findActiveShot(spec, tS);
+function evaluateCameraPoseRaw(spec, hierarchy, frame, tS, shot, opts) {
   const groundZ = hierarchy.totalBboxMm?.min[2] ?? 0;
-  if (!shot) {
-    const sceneSub = resolveSubject("__scene__", hierarchy, frame);
-    const lensMm2 = 35;
-    const fovDeg2 = lensMmToFovDeg(lensMm2);
-    const dist = sceneSub.radius * 2.2 / Math.sin(fovDeg2 * Math.PI / 360);
-    const eye2 = sphericalEye(sceneSub.center, dist, 40, 26);
-    return {
-      shotId: null,
-      eyeMm: eye2,
-      targetMm: sceneSub.center,
-      fovDeg: fovDeg2,
-      lensMm: lensMm2,
-      subjectRadiusMm: sceneSub.radius,
-      nudged: false
-    };
-  }
   const [t0, t1] = resolveShotWindow(shot, spec);
   const rawU = Math.max(0, Math.min(1, (tS - t0) / (t1 - t0)));
   const u = applyEase(rawU, shot.ease ?? "in_out");
@@ -3429,7 +3441,14 @@ function evaluateCameraAt(spec, hierarchy, frame, rawTS) {
   const endSub = shot.endSubject !== void 0 ? resolveSubject(shot.endSubject, hierarchy, frame, trackAnchor) : startSub;
   const hasExplicitTarget = isFiniteVec3(shot.target);
   const hasExplicitEye = isFiniteVec3(shot.eye);
-  const liveTarget = hasExplicitTarget ? [nz(shot.target[0]), nz(shot.target[1]), nz(shot.target[2])] : lerp3(startSub.center, endSub.center, u);
+  const hasExplicitWaypoints = shot.move === "flythrough" && Array.isArray(shot.waypoints) && shot.waypoints.length >= 2;
+  const aimOff = isFiniteVec3(shot.aimOffsetMm) ? shot.aimOffsetMm : [0, 0, 0];
+  const baseTarget = hasExplicitTarget ? [nz(shot.target[0]), nz(shot.target[1]), nz(shot.target[2])] : lerp3(startSub.center, endSub.center, u);
+  const liveTarget = [
+    nz(baseTarget[0] + aimOff[0]),
+    nz(baseTarget[1] + aimOff[1]),
+    nz(baseTarget[2] + aimOff[2])
+  ];
   const autoRadius = startSub.radius + (endSub.radius - startSub.radius) * u;
   const radius = typeof shot.subjectRadiusMm === "number" && Number.isFinite(shot.subjectRadiusMm) && shot.subjectRadiusMm > 0 ? Math.max(10, shot.subjectRadiusMm) : autoRadius;
   const lensMm = Array.isArray(shot.lensMm) ? shot.lensMm[0] + (shot.lensMm[1] - shot.lensMm[0]) * u : shot.lensMm ?? 35;
@@ -3527,11 +3546,56 @@ function evaluateCameraAt(spec, hierarchy, frame, rawTS) {
       nz(mountLiveCenter[2] + rotatedOffset[2])
     ];
     if (!hasExplicitTarget && shot.subject === mountName) {
-      finalTarget = mountLiveCenter;
+      finalTarget = [
+        nz(mountLiveCenter[0] + aimOff[0]),
+        nz(mountLiveCenter[1] + aimOff[1]),
+        nz(mountLiveCenter[2] + aimOff[2])
+      ];
     }
   }
   const subjectRootPath = startSub.actorPath ? hierarchy.byName.get(startSub.actorPath)?.rootPath ?? startSub.actorPath : null;
-  const cleared = shot.sightlineClearance === "off" ? { eye, nudged: false } : applyAutoClearance(eye, finalTarget, frame, groundZ, subjectRootPath);
+  const effectiveClearance = shot.sightlineClearance ?? (hasExplicitEye || hasExplicitWaypoints ? "off" : "smooth");
+  let cleared;
+  if (effectiveClearance === "off") {
+    cleared = { eye, nudged: false };
+  } else if (effectiveClearance === "smooth" && !opts?.skipSmoothClearance) {
+    const rawCleared = applyAutoClearance(eye, finalTarget, frame, groundZ, subjectRootPath);
+    if (!rawCleared.nudged) {
+      cleared = rawCleared;
+    } else {
+      const offsets = [-0.16, -0.08, 0, 0.08, 0.16];
+      const weights = [0.12, 0.22, 0.32, 0.22, 0.12];
+      let sx = 0;
+      let sy = 0;
+      let sz = 0;
+      let wSum = 0;
+      for (let i = 0; i < offsets.length; i++) {
+        const tk = Math.max(t0, Math.min(t1, tS + offsets[i]));
+        const w = weights[i];
+        if (Math.abs(tk - tS) < 1e-5) {
+          sx += rawCleared.eye[0] * w;
+          sy += rawCleared.eye[1] * w;
+          sz += rawCleared.eye[2] * w;
+        } else {
+          const fk = evaluateReelAt(spec, hierarchy, tk, { actionClips: opts?.actionClips });
+          const pk = evaluateCameraPoseRaw(spec, hierarchy, fk, tk, shot, {
+            skipSmoothClearance: true,
+            actionClips: opts?.actionClips
+          });
+          sx += pk.eyeMm[0] * w;
+          sy += pk.eyeMm[1] * w;
+          sz += pk.eyeMm[2] * w;
+        }
+        wSum += w;
+      }
+      cleared = {
+        eye: [nz(sx / wSum), nz(sy / wSum), nz(sz / wSum)],
+        nudged: true
+      };
+    }
+  } else {
+    cleared = applyAutoClearance(eye, finalTarget, frame, groundZ, subjectRootPath);
+  }
   const dof = shot.dof ? computeDofMetrics(shot.dof, lensMm, cleared.eye, finalTarget, hierarchy, frame) : void 0;
   return {
     shotId: shot.id,
@@ -3541,6 +3605,69 @@ function evaluateCameraAt(spec, hierarchy, frame, rawTS) {
     lensMm,
     subjectRadiusMm: radius,
     nudged: cleared.nudged,
+    ...dof ? { dof } : {}
+  };
+}
+function evaluateCameraAt(spec, hierarchy, frame, rawTS, opts) {
+  const { tS } = quantizeReelTime(spec, rawTS);
+  const shot = findActiveShot(spec, tS);
+  if (!shot) {
+    const sceneSub = resolveSubject("__scene__", hierarchy, frame);
+    const lensMm = 35;
+    const fovDeg = lensMmToFovDeg(lensMm);
+    const dist = sceneSub.radius * 2.2 / Math.sin(fovDeg * Math.PI / 360);
+    const eye = sphericalEye(sceneSub.center, dist, 40, 26);
+    return {
+      shotId: null,
+      eyeMm: eye,
+      targetMm: sceneSub.center,
+      fovDeg,
+      lensMm,
+      subjectRadiusMm: sceneSub.radius,
+      nudged: false
+    };
+  }
+  const cur = evaluateCameraPoseRaw(spec, hierarchy, frame, tS, shot, { actionClips: opts?.actionClips });
+  const smoothS = typeof shot.smoothS === "number" && Number.isFinite(shot.smoothS) ? shot.smoothS : 0;
+  if (smoothS <= 1e-3) return cur;
+  const [t0] = resolveShotWindow(shot, spec);
+  const span = Math.min(tS - t0, smoothS * 3);
+  if (span <= 1e-4) return cur;
+  const sampleCount = Math.min(8, Math.max(3, Math.ceil(span * 12)));
+  let ex = 0;
+  let ey = 0;
+  let ez = 0;
+  let tx = 0;
+  let ty = 0;
+  let tz = 0;
+  let wSum = 0;
+  for (let i = 0; i < sampleCount; i++) {
+    const dt = span * i / (sampleCount - 1);
+    const tk = Math.max(t0, tS - dt);
+    const w = Math.exp(-dt / smoothS);
+    const p = i === 0 ? cur : evaluateCameraPoseRaw(
+      spec,
+      hierarchy,
+      evaluateReelAt(spec, hierarchy, tk, { actionClips: opts?.actionClips }),
+      tk,
+      shot,
+      { skipSmoothClearance: true, actionClips: opts?.actionClips }
+    );
+    ex += p.eyeMm[0] * w;
+    ey += p.eyeMm[1] * w;
+    ez += p.eyeMm[2] * w;
+    tx += p.targetMm[0] * w;
+    ty += p.targetMm[1] * w;
+    tz += p.targetMm[2] * w;
+    wSum += w;
+  }
+  const dampedEye = [nz(ex / wSum), nz(ey / wSum), nz(ez / wSum)];
+  const dampedTarget = [nz(tx / wSum), nz(ty / wSum), nz(tz / wSum)];
+  const dof = shot.dof ? computeDofMetrics(shot.dof, cur.lensMm, dampedEye, dampedTarget, hierarchy, frame) : void 0;
+  return {
+    ...cur,
+    eyeMm: dampedEye,
+    targetMm: dampedTarget,
     ...dof ? { dof } : {}
   };
 }
