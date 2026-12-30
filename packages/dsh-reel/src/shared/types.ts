@@ -105,20 +105,43 @@ export type ReelCueVerb =
   | 'light_cue'
   | 'attach'
   | 'breathe'
+  | 'express'
+  | 'glow'
 
-/** Per-actor material / cage override style (P2: 4th-wall Wunderkammer hacks). */
-export type MaterialStyleName = 'solid' | 'wireframe' | 'bbox' | 'bbox_cage' | 'wireframe_bbox'
+/** Semantic facial expression presets for `verb: "express"`. */
+export type ExpressionPresetName =
+  | 'deadpan'
+  | 'skeptical'
+  | 'weary'
+  | 'surprised'
+  | 'stern'
+  | 'smirk'
+  | 'blink'
+  | 'squint'
 
-export type NormalizedMaterialOverrideMode = 'wireframe' | 'bbox' | 'wireframe_bbox'
+/** Swappable Laika-style replacement mouth plate names for `verb: "express"`. */
+export type MouthPlateName =
+  | 'mouth_neutral'
+  | 'mouth_frown'
+  | 'mouth_smirk'
+  | 'mouth_open_o'
+  | 'mouth_clench'
+
+/** Per-actor material / cage / emissive override style (P2 + Wave 9 glow). */
+export type MaterialStyleName = 'solid' | 'wireframe' | 'bbox' | 'bbox_cage' | 'wireframe_bbox' | 'emissive'
+
+export type NormalizedMaterialOverrideMode = 'wireframe' | 'bbox' | 'wireframe_bbox' | 'emissive'
 
 export interface ActorMaterialOverride {
   mode: NormalizedMaterialOverrideMode
-  /** Hex color for wireframe / bbox-cage lines (default '#58e6d9'). */
+  /** Hex color for wireframe / bbox-cage / emissive glow (default '#58e6d9'). */
   color: string
   /** Line/material opacity (0.05..1, default 1). */
   opacity: number
   /** Optional strut / wireframe thickness in mm for Blender EEVEE export. */
   thicknessMm?: number
+  /** Emissive glow strength for mode === 'emissive' (default 3.5). */
+  intensity?: number
 }
 
 /** Dual-delivery safe-frame guide overlay mode (P1: 16:9 feature + 9:16 Short center-third crop). */
@@ -415,6 +438,25 @@ export interface ReelCue {
   groundMode?: 'feet' | 'seat' | 'off'
   /** Target seat height Z (mm) or [x, y, z] point for seated grounding (`groundMode: 'seat'`). */
   seatAt?: number | Vec3
+
+  // express (stop-motion facial acting: brows, eyelids, gazeAt eye-leads-head, Laika mouth plates)
+  /** Semantic expression preset ('deadpan'|'skeptical'|'weary'|'surprised'|'stern'|'smirk'|'blink'|'squint'). */
+  preset?: ExpressionPresetName
+  /** Alias for `preset` on `verb: "express"`. */
+  expression?: ExpressionPresetName
+  /** Explicit Laika replacement mouth plate ('mouth_neutral'|'mouth_frown'|'mouth_smirk'|'mouth_open_o'|'mouth_clench'). */
+  mouth?: MouthPlateName
+  /** Actor name or world [x,y,z] mm point for eye-leads-head gaze targeting. */
+  gazeAt?: string | Vec3
+  /** Eye-leads-head anticipation lead time in seconds (default 0.12 s). */
+  eyeLeadS?: number
+  /** Direct mechanical face joint overrides in degrees (merged on top of preset). */
+  browL?: number
+  browR?: number
+  eyelidL?: number
+  eyelidR?: number
+  eyeYaw?: number
+  eyePitch?: number
 
   // scale (uniform continuous observer/actor scale, propagated through 4x4 FK worldMatrix)
   /** Uniform scale target or [startScale, endScale] ramp (0.005..100). Also supports `from` + `toScale` or `keys: [[tS, s], ...]`. */

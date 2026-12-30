@@ -85,9 +85,17 @@ Author an entire 45 s dance in ~10 compact cues instead of 240 single-segment cu
 }
 \`\`\`
 - Format: [tS, xMm, yMm, zMm] or [tS, xMm, yMm, zMm, rzDeg].
-- anchor: 'bottom' (default: [centerX, centerY, minZ] \u2014 so z=0 sits squarely on floor!), 'origin' (node originMm), or 'center' (node centerMm).
+- anchor: 'bottom' (default: [centerX, centerY, minZ] \u2014 so z=0 sits squarely on floor!), 'origin' (unwraps single-child zero-translation wrappers to true baked originMm), 'center' (node centerMm), or 'world' (raw [0,0,0]-relative translation).
 - interp: 'catmull' (default for \u22653 points \u2014 smooth curved circles/arcs), 'smoothstep', or 'linear'.
+- ease: 'linear' | 'in' | 'out' | 'in_out' | 'anticipate' | 'overshoot' | 'snap_settle' (stop-motion curves!).
 - rzDeg interpolates continuously (0 \u2192 360 \u2192 720 spins cleanly without wrap-around snaps).
+
+Wave 9 Natural Acting & Emissive Verbs:
+- verb: "attach" (Pass 3d post-FK & post-IK): { target: "teacup", parent: "hum_grip_r", mode: "snap"|"preserve", offsetMm?: [dx,dy,dz], rotDeg?: [rx,ry,rz], t: [tPick, tDrop], restAt?: { pos: [x,y,z], rz? } } \u2014 0.0 mm drift pickup -> carry -> drop!
+- verb: "breathe" (Living Idle): { target, mood?: "calm"|"tense"|"weary"|"alert", intensity?: 1.0, autoBlink?: true, groundMode?: "feet"|"seat"|"off", seatAt?: zMm } \u2014 deterministic phase-offset chest/waist breath, head micro-drift, finger flutter & 2-frame blinks.
+- verb: "express" (Facial Acting): { target, preset?: "deadpan"|"skeptical"|"weary"|"surprised"|"stern"|"smirk"|"blink"|"squint", mouth?: "mouth_neutral"|"mouth_frown"|"mouth_smirk"|"mouth_open_o"|"mouth_clench", gazeAt?: actor|[x,y,z], eyeLeadS?: 0.12, browL/R, eyelidL/R, eyeYaw/Pitch } \u2014 drives mechanical face joints + Laika mouth plates (graceful no-op on doll_v1_2).
+- verb: "glow" (Emissive Beat): { target, targets?, color: "#ff2b2b"|[c0,c1], intensity: 4.5|[i0,i1], t: [t0,t1], flicker? } \u2014 1:1 emissive glow across Three.js WebGL & Blender EEVEE (also via verb: "material", style: "emissive").
+- overlapS on pose_frame: proximal -> distal stagger (torso -> shoulder -> elbow -> wrist -> fingers) for natural follow-through!
 
 2. pose with keys (1 cue per joint for the full reel) & wave (rhythmic 3/4 sway/breathing/footwork):
 \`\`\`json
@@ -211,7 +219,11 @@ Give any diorama tactile claymation / Laika / model-kit stop-motion feel with 10
   camera: `## reel_camera \u2014 Subject-Relative Cinematography
 Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" default, or "replace").
 - subject: actor name, "__scene__" (whole diorama), or world [x, y, z] mm. Optional endSubject pans/tracks from subject \u2192 endSubject.
-- trackAnchor: 'core' (DEFAULT \u2014 locks camera onto stable *_pelvis / *_floorpan / *_torso + rest-pose radius so waving arms, kicking legs, or opening hoods NEVER bounce or pump the camera!) | 'bbox' (live dynamic AABB).
+- trackAnchor: 'root' (actor root worldOriginMm only \u2014 ZERO breath/limb bleed!) | 'hips' (cam_lock_hips / pelvis direct mesh/origin) | 'chest' (cam_lock_chest / chest direct mesh/origin) | 'core' (DEFAULT \u2014 direct mesh/origin only, never descendant union bbox!) | 'bbox' (live dynamic AABB).
+- aimOffsetMm: [dx, dy, dz] offsets the look-at target from the decoupled anchor (e.g. trackAnchor: "hips", aimOffsetMm: [0, 0, 580] frames the face with 0.0 mm breath jiggle).
+- smoothS: optional deterministic temporal damping (e.g. 0.25..0.5 s) for human-like steadicam follow.
+- sightlineClearance: defaults to 'off' whenever explicit eye or flythrough waypoints are supplied (zero-surprise tripod!); defaults to 'smooth' (Gaussian-damped pullback, no 1-frame snap wiggles) on auto-solved moving cameras.
+- keepInFrame: optional [actorOrProp, ...] checked by reel_check against the 9:16 vertical safe-frame crop (cropWidth9x16Mm, cropHeight9x16Mm, inSafe9x16, clippedNodes9x16).
 - move: 'static' | 'establishing' | 'orbit' | 'dolly_in' | 'dolly_out' | 'crane_up' | 'crane_down' | 'track' | 'flythrough' (with waypoints: [[x,y,z], ...]).
 - framing: 'extreme_wide' (3.3\xD7) | 'wide' (2.35\xD7) | 'medium' (1.65\xD7) | 'closeup' (1.08\xD7) | 'detail' (0.68\xD7).
 - angle: 'eye_level' (+9\xB0) | 'low_hero' (-5\xB0) | 'high_34' (+32\xB0) | 'top_down' (+74\xB0) | 'over_shoulder' (+14\xB0).
@@ -235,7 +247,9 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
   - Presets: "workshop_grid" (matrix floor grid), "golden_hour" (warm Nishita sky + clouds), "daylight_sky" (crisp Nishita sky + clouds), "overcast_studio" (soft matte dome), "twilight" (indigo/amber dusk + stars + mountain horizon), "night_stars" (midnight starfield + Milky Way band), "void_dark" (clean dark cinema void).
   - Custom spec: { mode: "sky"|"gradient"|"solid"|"grid"|"hdri", showGrid?, sunElevationDeg?, sunAzimuthDeg?, turbidity?, topColor?, horizonColor?, bottomColor?, stars?, milkyWay?, starDensity?, clouds?, horizonSilhouette?: "none"|"mountains"|"hills"|"observatory", hdriPath?, rotationDeg?, strength? }.`,
   joints: `## Articulated Skeletons, FK Propagation & Foot Contact
-- Call reel_cast() first to see top-level actors, lights, the resolved Sand3D z-up jointTree (parent, pivot mm, axisLabel, unit axisVec, frameTiltDeg, range), and current active reel cues. Pass expand: "actorName" to inspect sub-dolls.
+- Call reel_cast() first to see top-level actors (with originMm, centerMm, per-actor rigFingerprint), lights, the resolved Sand3D z-up jointTree (parent, segmentLenMm, pivot mm, axisLabel, unit axisVec, frameTiltDeg, range), and current active reel cues. Pass expand: "actorName" to inspect sub-dolls.
+- Rotated-rig Arm-IK: hand_lock solves tilted world axes on staged dolls (rz=35\xB0/125\xB0/180\xB0) via exact axisVec + axisRotations, supports clearancePlaneZ (tabletop clearance for wrists & elbows), and reports ikResiduals[] in reel_check!
+- Seated Grounding: pass groundMode: "seat", seatAt: 500 (or groundMode: "off") to seat dolls via seat_anchor / pelvis cleanly with zero "feet float" warnings.
 - pose target can be EITHER the joint's GLB node name/path OR the s3d_joint name directly.
 - Axis & sign (100% Sand3D z-up): dsh-reel automatically converts glTF y-up s3d_joint.axis into Sand3D z-up world vectors and rotates around arbitrary inclined/tilted axes via exact axis-angle kinematics (so inclined joints like rx=15\xB0 work automatically!). You can also override axis on pose/spin with 'X'|'Y'|'Z'|'+X'|'-Z' or a Sand3D unit [x,y,z] vector. Joint range [minDeg, maxDeg] is enforced automatically.
 - Full Forward Kinematics (FK): parent move/spin/couple transforms propagate down the entire joint chain (torso \u2192 shoulder \u2192 elbow \u2192 hand, hip \u2192 knee \u2192 foot) in BOTH playback AND reel_check!
@@ -263,7 +277,7 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
    - Use ONE move cue with waypoints: [[t, x, y, z, rz?], ...] for absolute floor paths \u2014 zero manual delta math!
 3. Floor height & facing: default waypoint anchor is 'bottom' (z=0 = feet on floor); pass forwardAxis ('+Y' default) if a fish/vehicle was sculpted facing '+X' or '-Y'; use verb: "turn" for clean in-place rotations.
 4. Do NOT duplicate cues between "trailer" and "idle": author once, then call reel_clone({ from: "trailer", to: "idle", includeShots: false, loop: true }).
-5. Fast Workflow: reel_api() \u2192 reel_cast() \u2192 reel_direct() + reel_camera() \u2192 reel_check() (10 ms deterministic gate) \u2192 reel_preview() (native 2x2 contact sheet when visual confirmation helps) \u2192 present the live 60 FPS stage to the human operator!`
+5. Fast Workflow: reel_api() \u2192 reel_cast() \u2192 reel_direct() + reel_camera() \u2192 reel_check({ probeTimes?, probeNodes? }) (10 ms deterministic gate with deadCues[], ikResiduals[], shotTelemetry 9:16 crop & numeric motionProbe) \u2192 reel_preview() (native 2x2 contact sheet when visual confirmation helps) \u2192 present the live 60 FPS stage to the human operator!`
 };
 function getReelApiRef(topic) {
   const key = (topic ?? "all").trim().toLowerCase();
@@ -1566,8 +1580,26 @@ function normalizeMaterialStyle(raw) {
   if (k === "wireframe" || k === "wire") return "wireframe";
   if (k === "bbox" || k === "bbox_cage" || k === "cage" || k === "bounds") return "bbox";
   if (k === "wireframe_bbox" || k === "wire_bbox" || k === "both") return "wireframe_bbox";
+  if (k === "emissive" || k === "glow") return "emissive";
   return null;
 }
+var MOUTH_PLATE_NAMES = [
+  "mouth_neutral",
+  "mouth_frown",
+  "mouth_smirk",
+  "mouth_open_o",
+  "mouth_clench"
+];
+var EXPRESSION_PRESETS = {
+  deadpan: { browL: 0, browR: 0, eyelidL: 12, eyelidR: 12, mouth: "mouth_neutral" },
+  skeptical: { browL: -10, browR: 18, eyelidL: 28, eyelidR: 5, mouth: "mouth_smirk" },
+  weary: { browL: -14, browR: -14, eyelidL: 55, eyelidR: 55, mouth: "mouth_frown" },
+  surprised: { browL: 24, browR: 24, eyelidL: -10, eyelidR: -10, mouth: "mouth_open_o" },
+  stern: { browL: -20, browR: -20, eyelidL: 30, eyelidR: 30, mouth: "mouth_clench" },
+  smirk: { browL: 6, browR: 12, eyelidL: 15, eyelidR: 22, mouth: "mouth_smirk" },
+  blink: { browL: 0, browR: 0, eyelidL: 100, eyelidR: 100 },
+  squint: { browL: -12, browR: -12, eyelidL: 68, eyelidR: 68, mouth: "mouth_clench" }
+};
 function normalizeHexColor(raw, fallback = DEFAULT_WIREFRAME_COLOR) {
   if (typeof raw !== "string") return fallback;
   const s = raw.trim();
@@ -2433,6 +2465,143 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
       }
       continue;
     }
+    if (cue.verb === "express") {
+      const actorName = cue.actor ?? cue.target ?? "";
+      const actorRes = ensureActor(actorName);
+      if (!actorRes) continue;
+      const hasWindow = Array.isArray(cue.t) || Array.isArray(cue.beats);
+      if (hasWindow && (tS < t0 || tS > t1)) continue;
+      const actorNode = actorRes.node;
+      const presetKey = (cue.preset ?? cue.expression ?? "").trim().toLowerCase();
+      const preset = EXPRESSION_PRESETS[presetKey] ?? {};
+      const rawIntensity = typeof cue.intensity === "number" && Number.isFinite(cue.intensity) ? cue.intensity : 1;
+      const amp = Math.max(0, Math.min(2, rawIntensity));
+      const blendS = typeof cue.blendS === "number" && Number.isFinite(cue.blendS) && cue.blendS >= 0 ? cue.blendS : 0.08;
+      let env = 1;
+      if (hasWindow && blendS > 1e-4) {
+        if (tS < t0 + blendS) env = applyEase((tS - t0) / blendS, cue.ease ?? "out");
+        else if (tS > t1 - blendS) env = applyEase((t1 - tS) / blendS, cue.ease ?? "in");
+      }
+      const w = env * amp;
+      const applyFaceJoint = (keys, deg) => {
+        if (typeof deg !== "number" || !Number.isFinite(deg) || Math.abs(deg * w) < 1e-4) return;
+        for (const k of keys) {
+          const hit = resolveScopedJoint(hierarchy, actorNode, k);
+          if (hit) {
+            applyJointAngle(hit.node, hit.jointMeta, deg * w);
+            return;
+          }
+        }
+      };
+      applyFaceJoint(["hum_brow_l", "brow_l"], cue.browL ?? preset.browL);
+      applyFaceJoint(["hum_brow_r", "brow_r"], cue.browR ?? preset.browR);
+      applyFaceJoint(["hum_eyelid_l", "eyelid_l"], cue.eyelidL ?? preset.eyelidL);
+      applyFaceJoint(["hum_eyelid_r", "eyelid_r"], cue.eyelidR ?? preset.eyelidR);
+      let eyeYawDeg = cue.eyeYaw;
+      let eyePitchDeg = cue.eyePitch;
+      let headFollowYaw = 0;
+      let headFollowPitch = 0;
+      if (cue.gazeAt !== void 0) {
+        let aimPt = null;
+        if (Array.isArray(cue.gazeAt) && cue.gazeAt.length === 3) {
+          aimPt = [cue.gazeAt[0], cue.gazeAt[1], cue.gazeAt[2]];
+        } else if (typeof cue.gazeAt === "string") {
+          const tNode = hierarchy.byName.get(cue.gazeAt) ?? hierarchy.nodeByJointName.get(cue.gazeAt);
+          if (tNode) {
+            const tPose = actors.get(tNode.path);
+            aimPt = tPose ? tPose.worldCenterMm : tNode.centerMm;
+          }
+        }
+        if (aimPt) {
+          const headRef = resolveScopedJoint(hierarchy, actorNode, "hum_head_yaw")?.node ?? resolveScopedJoint(hierarchy, actorNode, "hum_eye_yaw")?.node ?? actorNode;
+          const headOrigin = [headRef.originMm[0], headRef.originMm[1], headRef.originMm[2]];
+          const dir = sub3(aimPt, headOrigin);
+          const horiz = Math.hypot(dir[0], dir[1]);
+          if (horiz > 1e-3 || Math.abs(dir[2]) > 1e-3) {
+            const restFwd = forwardAxisToYawDeg(cue.forwardAxis ?? "+Y");
+            const rawYaw = normalizeAngleDeltaDeg(Math.atan2(dir[1], dir[0]) * 180 / Math.PI - restFwd);
+            const rawPitch = Math.atan2(dir[2], Math.max(1e-3, horiz)) * 180 / Math.PI;
+            eyeYawDeg = Math.max(-35, Math.min(35, rawYaw));
+            eyePitchDeg = Math.max(-25, Math.min(25, rawPitch));
+            const eyeLeadS = typeof cue.eyeLeadS === "number" && Number.isFinite(cue.eyeLeadS) && cue.eyeLeadS >= 0 ? cue.eyeLeadS : 0.12;
+            const headElapsed = tS - (t0 + eyeLeadS);
+            if (headElapsed > 0) {
+              const headU = applyEase(Math.min(1, headElapsed / Math.max(0.08, blendS * 2)), "in_out");
+              headFollowYaw = Math.max(-45, Math.min(45, rawYaw * 0.45)) * headU;
+              headFollowPitch = Math.max(-25, Math.min(25, rawPitch * 0.35)) * headU;
+            }
+          }
+        }
+      }
+      applyFaceJoint(["hum_eye_yaw", "eye_yaw"], eyeYawDeg);
+      applyFaceJoint(["hum_eye_pitch", "eye_pitch"], eyePitchDeg);
+      if (Math.abs(headFollowYaw) > 0.1) applyFaceJoint(["hum_head_yaw", "head_yaw"], headFollowYaw);
+      if (Math.abs(headFollowPitch) > 0.1) applyFaceJoint(["hum_head_pitch", "head_pitch"], headFollowPitch);
+      const chosenMouth = cue.mouth ?? preset.mouth;
+      if (chosenMouth) {
+        const foundPlates = [];
+        const walkPlates = (n) => {
+          const low = n.nodeName.toLowerCase().replace(/(?:\.\d{3}|_\d+)$/, "");
+          for (const mp of MOUTH_PLATE_NAMES) {
+            if (low === mp || low.endsWith(`_${mp}`)) {
+              foundPlates.push({ name: mp, node: n });
+              break;
+            }
+          }
+          for (const c of n.children) walkPlates(c);
+        };
+        walkPlates(actorNode);
+        if (foundPlates.length > 0) {
+          for (const fp of foundPlates) {
+            const pRes = ensureActor(fp.node.path);
+            if (!pRes) continue;
+            ensureSubtree(pRes.node);
+            pRes.pose.visible = fp.name === chosenMouth;
+          }
+        }
+      }
+      continue;
+    }
+    if (cue.verb === "glow") {
+      const targetNames = [];
+      if (typeof cue.target === "string" && cue.target.trim()) targetNames.push(cue.target.trim());
+      if (Array.isArray(cue.targets)) {
+        for (const tn of cue.targets) {
+          if (typeof tn === "string" && tn.trim() && !targetNames.includes(tn.trim())) {
+            targetNames.push(tn.trim());
+          }
+        }
+      }
+      if (targetNames.length === 0) continue;
+      const durationS2 = Math.max(0.1, spec.durationS || 12);
+      const glowT0 = typeof cue.t === "number" && Number.isFinite(cue.t) ? Math.max(0, cue.t) : t0;
+      const glowT1 = typeof cue.t === "number" && Number.isFinite(cue.t) ? durationS2 : t1;
+      if (tS + 1e-6 < glowT0 || tS > glowT1 + 1e-6) continue;
+      const u = Math.max(0, Math.min(1, (tS - glowT0) / Math.max(1e-6, glowT1 - glowT0)));
+      const eu = applyEase(u, cue.ease ?? "linear");
+      let glowIntensity = 3.5;
+      if (typeof cue.intensity === "number" && Number.isFinite(cue.intensity)) {
+        glowIntensity = cue.intensity;
+      } else if (Array.isArray(cue.intensity) && cue.intensity.length >= 2) {
+        glowIntensity = cue.intensity[0] + (cue.intensity[1] - cue.intensity[0]) * eu;
+      }
+      if (cue.flicker) {
+        const flickPeriod = typeof cue.flicker.periodS === "number" && Number.isFinite(cue.flicker.periodS) && cue.flicker.periodS > 0 ? cue.flicker.periodS : resolvePeriodS(cue, spec, 0);
+        if (flickPeriod > 0) {
+          glowIntensity *= 1 + cue.flicker.amp * Math.sin(2 * Math.PI * (tS - glowT0) / flickPeriod);
+        }
+      }
+      glowIntensity = nz(Math.max(0, glowIntensity));
+      const glowColor = typeof cue.color === "string" ? normalizeHexColor(cue.color, "#ffaa33") : Array.isArray(cue.color) && cue.color.length >= 2 ? lerpHex(cue.color[0], cue.color[1], eu) : "#ffaa33";
+      const nextState = glowIntensity <= 1e-4 ? "solid" : { mode: "emissive", color: glowColor, opacity: 1, intensity: glowIntensity };
+      for (const tn of targetNames) {
+        const res = ensureActor(tn);
+        if (!res) continue;
+        ensureSubtree(res.node);
+        res.pose.ownMaterialState = nextState;
+      }
+      continue;
+    }
     if (cue.verb === "foot_lock") {
       const actorName = cue.target ?? cue.actor ?? "";
       const actorNode = hierarchy.byName.get(actorName);
@@ -2615,7 +2784,10 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
           mode: chosenStyle,
           color,
           opacity,
-          ...thicknessMm !== void 0 ? { thicknessMm } : {}
+          ...thicknessMm !== void 0 ? { thicknessMm } : {},
+          ...chosenStyle === "emissive" ? {
+            intensity: typeof cue.intensity === "number" && Number.isFinite(cue.intensity) ? Math.max(0.05, cue.intensity) : 3.5
+          } : {}
         };
         for (const tn of targetNames) {
           const res = ensureActor(tn);
@@ -6819,7 +6991,7 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10, opts) {
       }
       continue;
     }
-    if (cue.verb === "hide" || cue.verb === "material" || cue.verb === "wireframe") {
+    if (cue.verb === "hide" || cue.verb === "material" || cue.verb === "wireframe" || cue.verb === "glow") {
       const names = [];
       if (typeof cue.target === "string" && cue.target.trim()) names.push(cue.target.trim());
       if (Array.isArray(cue.targets)) {
@@ -6830,6 +7002,13 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10, opts) {
       const matched = names.filter((n) => hierarchy.byName.has(n));
       if (matched.length === 0) {
         deadCues.push({ id: cue.id, verb: cue.verb, target: cueTarget || names.join(","), reason: "target not found (0 nodes)" });
+      }
+      continue;
+    }
+    if (cue.verb === "express") {
+      const actorNode = hierarchy.byName.get(cueTarget);
+      if (!actorNode) {
+        deadCues.push({ id: cue.id, verb: cue.verb, target: cueTarget, reason: "target actor not found" });
       }
       continue;
     }

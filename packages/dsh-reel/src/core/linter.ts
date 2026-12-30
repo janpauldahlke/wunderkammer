@@ -1375,7 +1375,7 @@ export function lintReel(
       }
       continue
     }
-    if (cue.verb === 'hide' || cue.verb === 'material' || cue.verb === 'wireframe') {
+    if (cue.verb === 'hide' || cue.verb === 'material' || cue.verb === 'wireframe' || cue.verb === 'glow') {
       const names: string[] = []
       if (typeof cue.target === 'string' && cue.target.trim()) names.push(cue.target.trim())
       if (Array.isArray(cue.targets)) {
@@ -1386,6 +1386,13 @@ export function lintReel(
       const matched = names.filter((n) => hierarchy.byName.has(n))
       if (matched.length === 0) {
         deadCues.push({ id: cue.id, verb: cue.verb, target: cueTarget || names.join(','), reason: 'target not found (0 nodes)' })
+      }
+      continue
+    }
+    if (cue.verb === 'express') {
+      const actorNode = hierarchy.byName.get(cueTarget)
+      if (!actorNode) {
+        deadCues.push({ id: cue.id, verb: cue.verb, target: cueTarget, reason: 'target actor not found' })
       }
       continue
     }

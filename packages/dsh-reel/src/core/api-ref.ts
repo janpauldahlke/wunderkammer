@@ -86,9 +86,17 @@ Author an entire 45 s dance in ~10 compact cues instead of 240 single-segment cu
 }
 \`\`\`
 - Format: [tS, xMm, yMm, zMm] or [tS, xMm, yMm, zMm, rzDeg].
-- anchor: 'bottom' (default: [centerX, centerY, minZ] — so z=0 sits squarely on floor!), 'origin' (node originMm), or 'center' (node centerMm).
+- anchor: 'bottom' (default: [centerX, centerY, minZ] — so z=0 sits squarely on floor!), 'origin' (unwraps single-child zero-translation wrappers to true baked originMm), 'center' (node centerMm), or 'world' (raw [0,0,0]-relative translation).
 - interp: 'catmull' (default for ≥3 points — smooth curved circles/arcs), 'smoothstep', or 'linear'.
+- ease: 'linear' | 'in' | 'out' | 'in_out' | 'anticipate' | 'overshoot' | 'snap_settle' (stop-motion curves!).
 - rzDeg interpolates continuously (0 → 360 → 720 spins cleanly without wrap-around snaps).
+
+Wave 9 Natural Acting & Emissive Verbs:
+- verb: "attach" (Pass 3d post-FK & post-IK): { target: "teacup", parent: "hum_grip_r", mode: "snap"|"preserve", offsetMm?: [dx,dy,dz], rotDeg?: [rx,ry,rz], t: [tPick, tDrop], restAt?: { pos: [x,y,z], rz? } } — 0.0 mm drift pickup -> carry -> drop!
+- verb: "breathe" (Living Idle): { target, mood?: "calm"|"tense"|"weary"|"alert", intensity?: 1.0, autoBlink?: true, groundMode?: "feet"|"seat"|"off", seatAt?: zMm } — deterministic phase-offset chest/waist breath, head micro-drift, finger flutter & 2-frame blinks.
+- verb: "express" (Facial Acting): { target, preset?: "deadpan"|"skeptical"|"weary"|"surprised"|"stern"|"smirk"|"blink"|"squint", mouth?: "mouth_neutral"|"mouth_frown"|"mouth_smirk"|"mouth_open_o"|"mouth_clench", gazeAt?: actor|[x,y,z], eyeLeadS?: 0.12, browL/R, eyelidL/R, eyeYaw/Pitch } — drives mechanical face joints + Laika mouth plates (graceful no-op on doll_v1_2).
+- verb: "glow" (Emissive Beat): { target, targets?, color: "#ff2b2b"|[c0,c1], intensity: 4.5|[i0,i1], t: [t0,t1], flicker? } — 1:1 emissive glow across Three.js WebGL & Blender EEVEE (also via verb: "material", style: "emissive").
+- overlapS on pose_frame: proximal -> distal stagger (torso -> shoulder -> elbow -> wrist -> fingers) for natural follow-through!
 
 2. pose with keys (1 cue per joint for the full reel) & wave (rhythmic 3/4 sway/breathing/footwork):
 \`\`\`json
@@ -216,7 +224,11 @@ Give any diorama tactile claymation / Laika / model-kit stop-motion feel with 10
   camera: `## reel_camera — Subject-Relative Cinematography
 Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" default, or "replace").
 - subject: actor name, "__scene__" (whole diorama), or world [x, y, z] mm. Optional endSubject pans/tracks from subject → endSubject.
-- trackAnchor: 'core' (DEFAULT — locks camera onto stable *_pelvis / *_floorpan / *_torso + rest-pose radius so waving arms, kicking legs, or opening hoods NEVER bounce or pump the camera!) | 'bbox' (live dynamic AABB).
+- trackAnchor: 'root' (actor root worldOriginMm only — ZERO breath/limb bleed!) | 'hips' (cam_lock_hips / pelvis direct mesh/origin) | 'chest' (cam_lock_chest / chest direct mesh/origin) | 'core' (DEFAULT — direct mesh/origin only, never descendant union bbox!) | 'bbox' (live dynamic AABB).
+- aimOffsetMm: [dx, dy, dz] offsets the look-at target from the decoupled anchor (e.g. trackAnchor: "hips", aimOffsetMm: [0, 0, 580] frames the face with 0.0 mm breath jiggle).
+- smoothS: optional deterministic temporal damping (e.g. 0.25..0.5 s) for human-like steadicam follow.
+- sightlineClearance: defaults to 'off' whenever explicit eye or flythrough waypoints are supplied (zero-surprise tripod!); defaults to 'smooth' (Gaussian-damped pullback, no 1-frame snap wiggles) on auto-solved moving cameras.
+- keepInFrame: optional [actorOrProp, ...] checked by reel_check against the 9:16 vertical safe-frame crop (cropWidth9x16Mm, cropHeight9x16Mm, inSafe9x16, clippedNodes9x16).
 - move: 'static' | 'establishing' | 'orbit' | 'dolly_in' | 'dolly_out' | 'crane_up' | 'crane_down' | 'track' | 'flythrough' (with waypoints: [[x,y,z], ...]).
 - framing: 'extreme_wide' (3.3×) | 'wide' (2.35×) | 'medium' (1.65×) | 'closeup' (1.08×) | 'detail' (0.68×).
 - angle: 'eye_level' (+9°) | 'low_hero' (-5°) | 'high_34' (+32°) | 'top_down' (+74°) | 'over_shoulder' (+14°).
@@ -241,7 +253,9 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
   - Custom spec: { mode: "sky"|"gradient"|"solid"|"grid"|"hdri", showGrid?, sunElevationDeg?, sunAzimuthDeg?, turbidity?, topColor?, horizonColor?, bottomColor?, stars?, milkyWay?, starDensity?, clouds?, horizonSilhouette?: "none"|"mountains"|"hills"|"observatory", hdriPath?, rotationDeg?, strength? }.`,
 
   joints: `## Articulated Skeletons, FK Propagation & Foot Contact
-- Call reel_cast() first to see top-level actors, lights, the resolved Sand3D z-up jointTree (parent, pivot mm, axisLabel, unit axisVec, frameTiltDeg, range), and current active reel cues. Pass expand: "actorName" to inspect sub-dolls.
+- Call reel_cast() first to see top-level actors (with originMm, centerMm, per-actor rigFingerprint), lights, the resolved Sand3D z-up jointTree (parent, segmentLenMm, pivot mm, axisLabel, unit axisVec, frameTiltDeg, range), and current active reel cues. Pass expand: "actorName" to inspect sub-dolls.
+- Rotated-rig Arm-IK: hand_lock solves tilted world axes on staged dolls (rz=35°/125°/180°) via exact axisVec + axisRotations, supports clearancePlaneZ (tabletop clearance for wrists & elbows), and reports ikResiduals[] in reel_check!
+- Seated Grounding: pass groundMode: "seat", seatAt: 500 (or groundMode: "off") to seat dolls via seat_anchor / pelvis cleanly with zero "feet float" warnings.
 - pose target can be EITHER the joint's GLB node name/path OR the s3d_joint name directly.
 - Axis & sign (100% Sand3D z-up): dsh-reel automatically converts glTF y-up s3d_joint.axis into Sand3D z-up world vectors and rotates around arbitrary inclined/tilted axes via exact axis-angle kinematics (so inclined joints like rx=15° work automatically!). You can also override axis on pose/spin with 'X'|'Y'|'Z'|'+X'|'-Z' or a Sand3D unit [x,y,z] vector. Joint range [minDeg, maxDeg] is enforced automatically.
 - Full Forward Kinematics (FK): parent move/spin/couple transforms propagate down the entire joint chain (torso → shoulder → elbow → hand, hip → knee → foot) in BOTH playback AND reel_check!
@@ -271,7 +285,7 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
    - Use ONE move cue with waypoints: [[t, x, y, z, rz?], ...] for absolute floor paths — zero manual delta math!
 3. Floor height & facing: default waypoint anchor is 'bottom' (z=0 = feet on floor); pass forwardAxis ('+Y' default) if a fish/vehicle was sculpted facing '+X' or '-Y'; use verb: "turn" for clean in-place rotations.
 4. Do NOT duplicate cues between "trailer" and "idle": author once, then call reel_clone({ from: "trailer", to: "idle", includeShots: false, loop: true }).
-5. Fast Workflow: reel_api() → reel_cast() → reel_direct() + reel_camera() → reel_check() (10 ms deterministic gate) → reel_preview() (native 2x2 contact sheet when visual confirmation helps) → present the live 60 FPS stage to the human operator!`,
+5. Fast Workflow: reel_api() → reel_cast() → reel_direct() + reel_camera() → reel_check({ probeTimes?, probeNodes? }) (10 ms deterministic gate with deadCues[], ikResiduals[], shotTelemetry 9:16 crop & numeric motionProbe) → reel_preview() (native 2x2 contact sheet when visual confirmation helps) → present the live 60 FPS stage to the human operator!`,
 }
 
 export function getReelApiRef(topic?: string): ReelApiRef {

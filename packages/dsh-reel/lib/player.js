@@ -1235,8 +1235,26 @@
     if (k === "wireframe" || k === "wire") return "wireframe";
     if (k === "bbox" || k === "bbox_cage" || k === "cage" || k === "bounds") return "bbox";
     if (k === "wireframe_bbox" || k === "wire_bbox" || k === "both") return "wireframe_bbox";
+    if (k === "emissive" || k === "glow") return "emissive";
     return null;
   }
+  var MOUTH_PLATE_NAMES = [
+    "mouth_neutral",
+    "mouth_frown",
+    "mouth_smirk",
+    "mouth_open_o",
+    "mouth_clench"
+  ];
+  var EXPRESSION_PRESETS = {
+    deadpan: { browL: 0, browR: 0, eyelidL: 12, eyelidR: 12, mouth: "mouth_neutral" },
+    skeptical: { browL: -10, browR: 18, eyelidL: 28, eyelidR: 5, mouth: "mouth_smirk" },
+    weary: { browL: -14, browR: -14, eyelidL: 55, eyelidR: 55, mouth: "mouth_frown" },
+    surprised: { browL: 24, browR: 24, eyelidL: -10, eyelidR: -10, mouth: "mouth_open_o" },
+    stern: { browL: -20, browR: -20, eyelidL: 30, eyelidR: 30, mouth: "mouth_clench" },
+    smirk: { browL: 6, browR: 12, eyelidL: 15, eyelidR: 22, mouth: "mouth_smirk" },
+    blink: { browL: 0, browR: 0, eyelidL: 100, eyelidR: 100 },
+    squint: { browL: -12, browR: -12, eyelidL: 68, eyelidR: 68, mouth: "mouth_clench" }
+  };
   function normalizeHexColor(raw, fallback = DEFAULT_WIREFRAME_COLOR) {
     if (typeof raw !== "string") return fallback;
     const s = raw.trim();
@@ -2088,6 +2106,143 @@
         }
         continue;
       }
+      if (cue.verb === "express") {
+        const actorName = cue.actor ?? cue.target ?? "";
+        const actorRes = ensureActor(actorName);
+        if (!actorRes) continue;
+        const hasWindow = Array.isArray(cue.t) || Array.isArray(cue.beats);
+        if (hasWindow && (tS < t0 || tS > t1)) continue;
+        const actorNode = actorRes.node;
+        const presetKey = (cue.preset ?? cue.expression ?? "").trim().toLowerCase();
+        const preset = EXPRESSION_PRESETS[presetKey] ?? {};
+        const rawIntensity = typeof cue.intensity === "number" && Number.isFinite(cue.intensity) ? cue.intensity : 1;
+        const amp = Math.max(0, Math.min(2, rawIntensity));
+        const blendS = typeof cue.blendS === "number" && Number.isFinite(cue.blendS) && cue.blendS >= 0 ? cue.blendS : 0.08;
+        let env = 1;
+        if (hasWindow && blendS > 1e-4) {
+          if (tS < t0 + blendS) env = applyEase((tS - t0) / blendS, cue.ease ?? "out");
+          else if (tS > t1 - blendS) env = applyEase((t1 - tS) / blendS, cue.ease ?? "in");
+        }
+        const w = env * amp;
+        const applyFaceJoint = (keys, deg) => {
+          if (typeof deg !== "number" || !Number.isFinite(deg) || Math.abs(deg * w) < 1e-4) return;
+          for (const k of keys) {
+            const hit = resolveScopedJoint(hierarchy, actorNode, k);
+            if (hit) {
+              applyJointAngle(hit.node, hit.jointMeta, deg * w);
+              return;
+            }
+          }
+        };
+        applyFaceJoint(["hum_brow_l", "brow_l"], cue.browL ?? preset.browL);
+        applyFaceJoint(["hum_brow_r", "brow_r"], cue.browR ?? preset.browR);
+        applyFaceJoint(["hum_eyelid_l", "eyelid_l"], cue.eyelidL ?? preset.eyelidL);
+        applyFaceJoint(["hum_eyelid_r", "eyelid_r"], cue.eyelidR ?? preset.eyelidR);
+        let eyeYawDeg = cue.eyeYaw;
+        let eyePitchDeg = cue.eyePitch;
+        let headFollowYaw = 0;
+        let headFollowPitch = 0;
+        if (cue.gazeAt !== void 0) {
+          let aimPt = null;
+          if (Array.isArray(cue.gazeAt) && cue.gazeAt.length === 3) {
+            aimPt = [cue.gazeAt[0], cue.gazeAt[1], cue.gazeAt[2]];
+          } else if (typeof cue.gazeAt === "string") {
+            const tNode = hierarchy.byName.get(cue.gazeAt) ?? hierarchy.nodeByJointName.get(cue.gazeAt);
+            if (tNode) {
+              const tPose = actors.get(tNode.path);
+              aimPt = tPose ? tPose.worldCenterMm : tNode.centerMm;
+            }
+          }
+          if (aimPt) {
+            const headRef = resolveScopedJoint(hierarchy, actorNode, "hum_head_yaw")?.node ?? resolveScopedJoint(hierarchy, actorNode, "hum_eye_yaw")?.node ?? actorNode;
+            const headOrigin = [headRef.originMm[0], headRef.originMm[1], headRef.originMm[2]];
+            const dir = sub3(aimPt, headOrigin);
+            const horiz = Math.hypot(dir[0], dir[1]);
+            if (horiz > 1e-3 || Math.abs(dir[2]) > 1e-3) {
+              const restFwd = forwardAxisToYawDeg(cue.forwardAxis ?? "+Y");
+              const rawYaw = normalizeAngleDeltaDeg(Math.atan2(dir[1], dir[0]) * 180 / Math.PI - restFwd);
+              const rawPitch = Math.atan2(dir[2], Math.max(1e-3, horiz)) * 180 / Math.PI;
+              eyeYawDeg = Math.max(-35, Math.min(35, rawYaw));
+              eyePitchDeg = Math.max(-25, Math.min(25, rawPitch));
+              const eyeLeadS = typeof cue.eyeLeadS === "number" && Number.isFinite(cue.eyeLeadS) && cue.eyeLeadS >= 0 ? cue.eyeLeadS : 0.12;
+              const headElapsed = tS - (t0 + eyeLeadS);
+              if (headElapsed > 0) {
+                const headU = applyEase(Math.min(1, headElapsed / Math.max(0.08, blendS * 2)), "in_out");
+                headFollowYaw = Math.max(-45, Math.min(45, rawYaw * 0.45)) * headU;
+                headFollowPitch = Math.max(-25, Math.min(25, rawPitch * 0.35)) * headU;
+              }
+            }
+          }
+        }
+        applyFaceJoint(["hum_eye_yaw", "eye_yaw"], eyeYawDeg);
+        applyFaceJoint(["hum_eye_pitch", "eye_pitch"], eyePitchDeg);
+        if (Math.abs(headFollowYaw) > 0.1) applyFaceJoint(["hum_head_yaw", "head_yaw"], headFollowYaw);
+        if (Math.abs(headFollowPitch) > 0.1) applyFaceJoint(["hum_head_pitch", "head_pitch"], headFollowPitch);
+        const chosenMouth = cue.mouth ?? preset.mouth;
+        if (chosenMouth) {
+          const foundPlates = [];
+          const walkPlates = (n) => {
+            const low = n.nodeName.toLowerCase().replace(/(?:\.\d{3}|_\d+)$/, "");
+            for (const mp of MOUTH_PLATE_NAMES) {
+              if (low === mp || low.endsWith(`_${mp}`)) {
+                foundPlates.push({ name: mp, node: n });
+                break;
+              }
+            }
+            for (const c of n.children) walkPlates(c);
+          };
+          walkPlates(actorNode);
+          if (foundPlates.length > 0) {
+            for (const fp of foundPlates) {
+              const pRes = ensureActor(fp.node.path);
+              if (!pRes) continue;
+              ensureSubtree(pRes.node);
+              pRes.pose.visible = fp.name === chosenMouth;
+            }
+          }
+        }
+        continue;
+      }
+      if (cue.verb === "glow") {
+        const targetNames = [];
+        if (typeof cue.target === "string" && cue.target.trim()) targetNames.push(cue.target.trim());
+        if (Array.isArray(cue.targets)) {
+          for (const tn of cue.targets) {
+            if (typeof tn === "string" && tn.trim() && !targetNames.includes(tn.trim())) {
+              targetNames.push(tn.trim());
+            }
+          }
+        }
+        if (targetNames.length === 0) continue;
+        const durationS2 = Math.max(0.1, spec.durationS || 12);
+        const glowT0 = typeof cue.t === "number" && Number.isFinite(cue.t) ? Math.max(0, cue.t) : t0;
+        const glowT1 = typeof cue.t === "number" && Number.isFinite(cue.t) ? durationS2 : t1;
+        if (tS + 1e-6 < glowT0 || tS > glowT1 + 1e-6) continue;
+        const u = Math.max(0, Math.min(1, (tS - glowT0) / Math.max(1e-6, glowT1 - glowT0)));
+        const eu = applyEase(u, cue.ease ?? "linear");
+        let glowIntensity = 3.5;
+        if (typeof cue.intensity === "number" && Number.isFinite(cue.intensity)) {
+          glowIntensity = cue.intensity;
+        } else if (Array.isArray(cue.intensity) && cue.intensity.length >= 2) {
+          glowIntensity = cue.intensity[0] + (cue.intensity[1] - cue.intensity[0]) * eu;
+        }
+        if (cue.flicker) {
+          const flickPeriod = typeof cue.flicker.periodS === "number" && Number.isFinite(cue.flicker.periodS) && cue.flicker.periodS > 0 ? cue.flicker.periodS : resolvePeriodS(cue, spec, 0);
+          if (flickPeriod > 0) {
+            glowIntensity *= 1 + cue.flicker.amp * Math.sin(2 * Math.PI * (tS - glowT0) / flickPeriod);
+          }
+        }
+        glowIntensity = nz(Math.max(0, glowIntensity));
+        const glowColor = typeof cue.color === "string" ? normalizeHexColor(cue.color, "#ffaa33") : Array.isArray(cue.color) && cue.color.length >= 2 ? lerpHex(cue.color[0], cue.color[1], eu) : "#ffaa33";
+        const nextState = glowIntensity <= 1e-4 ? "solid" : { mode: "emissive", color: glowColor, opacity: 1, intensity: glowIntensity };
+        for (const tn of targetNames) {
+          const res = ensureActor(tn);
+          if (!res) continue;
+          ensureSubtree(res.node);
+          res.pose.ownMaterialState = nextState;
+        }
+        continue;
+      }
       if (cue.verb === "foot_lock") {
         const actorName = cue.target ?? cue.actor ?? "";
         const actorNode = hierarchy.byName.get(actorName);
@@ -2270,7 +2425,10 @@
             mode: chosenStyle,
             color,
             opacity,
-            ...thicknessMm !== void 0 ? { thicknessMm } : {}
+            ...thicknessMm !== void 0 ? { thicknessMm } : {},
+            ...chosenStyle === "emissive" ? {
+              intensity: typeof cue.intensity === "number" && Number.isFinite(cue.intensity) ? Math.max(0.05, cue.intensity) : 3.5
+            } : {}
           };
           for (const tn of targetNames) {
             const res = ensureActor(tn);
@@ -42026,6 +42184,9 @@ void main() {
               if (mo.mode === "bbox") {
                 m.visible = false;
                 this.bboxHiddenMeshes.add(m);
+              } else if (mo.mode === "emissive") {
+                m.material = this.getEmissiveMaterial(mo.color, mo.intensity ?? 3.5);
+                this.overriddenMeshes.add(m);
               } else {
                 m.material = this.getWireframeMaterial(mo.color, mo.opacity);
                 this.overriddenMeshes.add(m);
@@ -42243,6 +42404,24 @@ void main() {
       }
       return mat;
     }
+    emissiveMatCache = /* @__PURE__ */ new Map();
+    getEmissiveMaterial(color, intensity) {
+      const clamped = Math.max(0.05, Math.min(50, Number.isFinite(intensity) ? intensity : 3.5));
+      const key = `${color.toLowerCase()}:${clamped.toFixed(2)}`;
+      let mat = this.emissiveMatCache.get(key);
+      if (!mat) {
+        const c = new Color(color);
+        mat = new MeshStandardMaterial({
+          color: c,
+          emissive: c,
+          emissiveIntensity: clamped,
+          roughness: 0.25,
+          metalness: 0.05
+        });
+        this.emissiveMatCache.set(key, mat);
+      }
+      return mat;
+    }
     clearBboxCages() {
       while (this.bboxCageGroup.children.length > 0) {
         this.bboxCageGroup.remove(this.bboxCageGroup.children[0]);
@@ -42420,6 +42599,12 @@ void main() {
                 mesh.material = this.getWireframeMaterial(
                   String(matchedOv.color ?? "#58e6d9"),
                   typeof matchedOv.opacity === "number" ? matchedOv.opacity : 1
+                );
+                this.overriddenMeshes.add(mesh);
+              } else if (!isHidden && matMode === "emissive") {
+                mesh.material = this.getEmissiveMaterial(
+                  String(matchedOv.color ?? "#ffaa33"),
+                  typeof matchedOv.intensity === "number" ? matchedOv.intensity : 3.5
                 );
                 this.overriddenMeshes.add(mesh);
               } else {

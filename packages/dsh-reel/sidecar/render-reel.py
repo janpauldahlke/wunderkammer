@@ -481,12 +481,13 @@ def _compose_contact_sheet(frame_paths, out_path, tile_w, tile_h=None, safe_fram
     return str(out_path)
 
 
-def _get_or_create_emission_mat(cache, color_hex, opacity=1.0):
-    """Return a cached unlit Emission material for crisp wireframe / bbox-cage EEVEE rendering."""
+def _get_or_create_emission_mat(cache, color_hex, opacity=1.0, strength=2.4):
+    """Return a cached unlit Emission material for crisp wireframe / bbox-cage / glow EEVEE rendering."""
     import bpy
 
     op = max(0.05, min(1.0, float(opacity if opacity is not None else 1.0)))
-    key = (str(color_hex or "#58e6d9").lower(), round(op, 2))
+    st = max(0.05, min(50.0, float(strength if strength is not None else 2.4)))
+    key = (str(color_hex or "#58e6d9").lower(), round(op, 2), round(st, 2))
     if key in cache:
         return cache[key]
     rgb = _hex_to_linear_rgb(key[0]) or (0.10, 0.80, 0.72)
@@ -499,7 +500,7 @@ def _get_or_create_emission_mat(cache, color_hex, opacity=1.0):
     out_node = nodes.new("ShaderNodeOutputMaterial")
     em = nodes.new("ShaderNodeEmission")
     em.inputs["Color"].default_value = (rgb[0], rgb[1], rgb[2], 1.0)
-    em.inputs["Strength"].default_value = 2.4
+    em.inputs["Strength"].default_value = st
     if op < 0.99:
         tr = nodes.new("ShaderNodeBsdfTransparent")
         mix = nodes.new("ShaderNodeMixShader")
@@ -641,20 +642,36 @@ def main(argv):
         ob.parent = None
         ob.matrix_world = w
 
-    # Lighting parity with render-views.py
+    # Lighting parity with render-views.py + Wave 9 dark-interior punctual light calibration
     has_scene_sun = any(ob.data.type == "SUN" for ob in light_objs)
     has_scene_lights = len(light_objs) > 0
     for ob in light_objs:
         if ob.data.type == "SUN" and ob.data.energy > 6.0:
             ob.data.energy = min(5.0, 3.0 + math.log10(ob.data.energy / 6.0 + 1.0) * 0.6)
             base_lights[ob.name] = (ob.data.energy, tuple(ob.data.color))
+        elif ob.data.type in ("POINT", "SPOT") and ob.data.energy > 0.0 and ob.data.energy < 25.0:
+            # Tiny glTF lumen imports (e.g. 10 lm -> ~0.8 W) are invisible in Blender EEVEE; lift to readable studio wattage
+            ob.data.energy = max(25.0, ob.data.energy * 18.0)
+            base_lights[ob.name] = (ob.data.energy, tuple(ob.data.color))
 
     bg_spec = plan.get("background") if isinstance(plan.get("background"), dict) else None
     _apply_world_background(scene, bg_spec, has_scene_lights)
 
+    bg_preset = str(bg_spec.get("preset") or "").lower() if bg_spec else ""
+    bg_mode = str(bg_spec.get("mode") or "").lower() if bg_spec else ""
+    is_dark_backdrop = bg_preset in ("night_stars", "twilight", "void_dark") or (
+        bg_mode == "solid" and str(bg_spec.get("topColor") or "").lower() in ("#000000", "#050608", "#0a0c10", "#111318")
+    )
+
     if not has_scene_sun:
         sun_data = bpy.data.lights.new("StudioSun", type="SUN")
-        sun_data.energy = 1.2 if has_scene_lights else 2.5
+        # Suppress StudioSun on dark interiors when scene provides punctual lights so light_cue snaps read cleanly!
+        if has_scene_lights and is_dark_backdrop:
+            sun_data.energy = 0.12
+        elif has_scene_lights:
+            sun_data.energy = 0.55
+        else:
+            sun_data.energy = 2.5
         sun = bpy.data.objects.new("StudioSun", sun_data)
         scene.collection.objects.link(sun)
         if bg_spec and str(bg_spec.get("mode") or "").lower() == "sky":
@@ -771,6 +788,18 @@ def main(argv):
                     wf_mod.show_viewport = True
                     em = _get_or_create_emission_mat(
                         em_mat_cache, matched_mat.get("color") or "#58e6d9", matched_mat.get("opacity", 1.0)
+                    )
+                    ob.data.materials.clear()
+                    ob.data.materials.append(em)
+                elif not is_hidden and mat_mode == "emissive":
+                    if wf_mod is not None:
+                        wf_mod.show_render = False
+                        wf_mod.show_viewport = False
+                    em = _get_or_create_emission_mat(
+                        em_mat_cache,
+                        matched_mat.get("color") or "#ffaa33",
+                        1.0,
+                        strength=float(matched_mat.get("intensity") if matched_mat.get("intensity") is not None else 3.5),
                     )
                     ob.data.materials.clear()
                     ob.data.materials.append(em)

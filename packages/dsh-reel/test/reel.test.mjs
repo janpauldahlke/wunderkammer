@@ -3620,3 +3620,79 @@ test('Wave 9 Slice C: post-FK attach pickup/carry/drop (0mm drift), rotated-rig 
   assert.ok(report.ikResiduals?.some((r) => r.cueId === 'reach_cup'))
   assert.equal(report.findings.filter((f) => f.kind === 'foot_contact').length, 0)
 })
+
+test('Wave 9 Slice D: verb express (presets, gazeAt eye-leads-head, Laika mouth plates), verb glow & emissive material parity', () => {
+  const glb = makeGlb({
+    asset: { version: '2.0' },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    accessors: [{ min: [-0.05, -0.05, -0.05], max: [0.05, 0.05, 0.05] }],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+    nodes: [
+      { name: 'wunderkammer_scene', children: [1, 12] }, // 0
+      { name: 'doll_v2', translation: [0, 0, 0], children: [2] }, // 1
+      {
+        name: 'hum_head_yaw',
+        mesh: 0,
+        translation: [0, 1.5, 0],
+        extras: { s3d_joint: { name: 'hum_head_yaw', kind: 'hinge', axis: [0, 1, 0], range: [-60, 60] } },
+        children: [3, 4, 5, 6, 7, 8, 9, 10, 11],
+      }, // 2
+      { name: 'hum_brow_l', mesh: 0, translation: [-0.03, 0.05, 0], extras: { s3d_joint: { name: 'hum_brow_l', kind: 'hinge', axis: [1, 0, 0], range: [-30, 30] } } }, // 3
+      { name: 'hum_brow_r', mesh: 0, translation: [0.03, 0.05, 0], extras: { s3d_joint: { name: 'hum_brow_r', kind: 'hinge', axis: [1, 0, 0], range: [-30, 30] } } }, // 4
+      { name: 'hum_eyelid_l', mesh: 0, translation: [-0.03, 0.03, 0], extras: { s3d_joint: { name: 'hum_eyelid_l', kind: 'hinge', axis: [1, 0, 0], range: [-20, 100] } } }, // 5
+      { name: 'hum_eyelid_r', mesh: 0, translation: [0.03, 0.03, 0], extras: { s3d_joint: { name: 'hum_eyelid_r', kind: 'hinge', axis: [1, 0, 0], range: [-20, 100] } } }, // 6
+      { name: 'hum_eye_yaw', mesh: 0, translation: [0, 0.03, 0], extras: { s3d_joint: { name: 'hum_eye_yaw', kind: 'hinge', axis: [0, 1, 0], range: [-35, 35] } } }, // 7
+      { name: 'hum_eye_pitch', mesh: 0, translation: [0, 0.03, 0], extras: { s3d_joint: { name: 'hum_eye_pitch', kind: 'hinge', axis: [1, 0, 0], range: [-25, 25] } } }, // 8
+      { name: 'mouth_neutral', mesh: 0, translation: [0, -0.04, 0] }, // 9
+      { name: 'mouth_smirk', mesh: 0, translation: [0, -0.04, 0] }, // 10
+      { name: 'mouth_open_o', mesh: 0, translation: [0, -0.04, 0] }, // 11
+      { name: 'halo_led', mesh: 0, translation: [0.8, 1.5, -0.8] }, // 12 (Sand3D [800, 800, 1500])
+    ],
+  })
+  const h = parseGlbHierarchy(glb)
+
+  const spec = {
+    version: 1,
+    name: 'slice_d_test',
+    durationS: 4,
+    loop: false,
+    cues: [
+      { id: 'exp_skeptical', verb: 'express', target: 'doll_v2', preset: 'skeptical', gazeAt: 'halo_led', eyeLeadS: 0.2, blendS: 0.05, t: [0, 2] },
+      { id: 'exp_surprised', verb: 'express', target: 'doll_v2', preset: 'surprised', blendS: 0.05, t: [2.1, 4] },
+      { id: 'halo_glow', verb: 'glow', target: 'halo_led', color: '#ff2b2b', intensity: [1.0, 5.0], t: [0, 4] },
+    ],
+    shots: [],
+    updatedAt: new Date().toISOString(),
+  }
+
+  // At t=0.1 (before eyeLeadS=0.2): eyes have already shifted toward halo_led while head hasn't started following yet!
+  const frEarly = evaluateReelAt(spec, h, 0.1)
+  const eyeEarly = frEarly.actors.get('doll_v2/hum_head_yaw/hum_eye_yaw')
+  const headEarly = frEarly.actors.get('doll_v2/hum_head_yaw')
+  const browR = frEarly.actors.get('doll_v2/hum_head_yaw/hum_brow_r')
+  assert.ok(Math.abs(eyeEarly.rotationDeg[2]) > 10, 'eyes should turn immediately toward gazeAt')
+  assert.equal(headEarly.rotationDeg[2], 0, 'head should not turn before eyeLeadS')
+  assert.ok(browR.rotationDeg[0] > 15, 'skeptical preset should raise right brow')
+  // Laika mouth plate swap: mouth_smirk visible, mouth_neutral & mouth_open_o hidden!
+  assert.equal(frEarly.actors.get('doll_v2/hum_head_yaw/mouth_smirk')?.visible, true)
+  assert.equal(frEarly.actors.get('doll_v2/hum_head_yaw/mouth_neutral')?.visible, false)
+  assert.equal(frEarly.actors.get('doll_v2/hum_head_yaw/mouth_open_o')?.visible, false)
+
+  // At t=0.5 (after eyeLeadS=0.2): head has followed!
+  const frFollow = evaluateReelAt(spec, h, 0.5)
+  assert.ok(Math.abs(frFollow.actors.get('doll_v2/hum_head_yaw').rotationDeg[2]) > 5)
+
+  // At t=3.0: surprised preset switches mouth to mouth_open_o & glow intensity ramped cleanly
+  const planned3 = buildReelRenderPlan('slice_d', spec, h, { times: [3.0] }).frames[0]
+  assert.ok(planned3.hidden.includes('mouth_neutral'))
+  assert.ok(planned3.hidden.includes('mouth_smirk'))
+  assert.ok(!planned3.hidden.includes('mouth_open_o'))
+  assert.equal(planned3.materials?.['halo_led']?.mode, 'emissive')
+  assert.equal(planned3.materials?.['halo_led']?.color, '#ff2b2b')
+  assert.ok(Math.abs((planned3.materials?.['halo_led']?.intensity ?? 0) - 4.0) < 0.2)
+
+  // reel_api docs include Wave 9 verbs
+  const apiAll = JSON.stringify(getReelApiRef('all'))
+  assert.ok(apiAll.includes('breathe') && apiAll.includes('express') && apiAll.includes('glow'))
+})

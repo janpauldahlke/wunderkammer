@@ -1072,6 +1072,9 @@ export class ReelStage {
             if (mo.mode === 'bbox') {
               m.visible = false
               this.bboxHiddenMeshes.add(m)
+            } else if (mo.mode === 'emissive') {
+              m.material = this.getEmissiveMaterial(mo.color, mo.intensity ?? 3.5)
+              this.overriddenMeshes.add(m)
             } else {
               m.material = this.getWireframeMaterial(mo.color, mo.opacity)
               this.overriddenMeshes.add(m)
@@ -1318,6 +1321,26 @@ export class ReelStage {
     return mat
   }
 
+  private emissiveMatCache = new Map<string, THREE.MeshStandardMaterial>()
+
+  private getEmissiveMaterial(color: string, intensity: number): THREE.MeshStandardMaterial {
+    const clamped = Math.max(0.05, Math.min(50, Number.isFinite(intensity) ? intensity : 3.5))
+    const key = `${color.toLowerCase()}:${clamped.toFixed(2)}`
+    let mat = this.emissiveMatCache.get(key)
+    if (!mat) {
+      const c = new THREE.Color(color)
+      mat = new THREE.MeshStandardMaterial({
+        color: c,
+        emissive: c,
+        emissiveIntensity: clamped,
+        roughness: 0.25,
+        metalness: 0.05,
+      })
+      this.emissiveMatCache.set(key, mat)
+    }
+    return mat
+  }
+
   private clearBboxCages(): void {
     while (this.bboxCageGroup.children.length > 0) {
       this.bboxCageGroup.remove(this.bboxCageGroup.children[0]!)
@@ -1535,6 +1558,12 @@ export class ReelStage {
               mesh.material = this.getWireframeMaterial(
                 String(matchedOv.color ?? '#58e6d9'),
                 typeof matchedOv.opacity === 'number' ? matchedOv.opacity : 1,
+              )
+              this.overriddenMeshes.add(mesh)
+            } else if (!isHidden && matMode === 'emissive') {
+              mesh.material = this.getEmissiveMaterial(
+                String(matchedOv.color ?? '#ffaa33'),
+                typeof matchedOv.intensity === 'number' ? matchedOv.intensity : 3.5,
               )
               this.overriddenMeshes.add(mesh)
             } else {
