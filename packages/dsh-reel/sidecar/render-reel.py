@@ -406,7 +406,7 @@ def _build_ancestor_paths(ob):
     return keys
 
 
-def _compose_contact_sheet(frame_paths, out_path, tile_size):
+def _compose_contact_sheet(frame_paths, out_path, tile_w, tile_h=None, safe_frame=None):
     """Stitch rendered PNGs into a grid contact sheet using bpy.data.images + numpy."""
     import bpy
     import numpy as np
@@ -414,11 +414,13 @@ def _compose_contact_sheet(frame_paths, out_path, tile_size):
     n = len(frame_paths)
     if n == 0:
         return None
+    if tile_h is None:
+        tile_h = tile_w
     cols = 1 if n == 1 else (2 if n <= 4 else 3)
     rows = int(math.ceil(n / cols))
     gap = 6
-    out_w = cols * tile_size + (cols - 1) * gap
-    out_h = rows * tile_size + (rows - 1) * gap
+    out_w = cols * tile_w + (cols - 1) * gap
+    out_h = rows * tile_h + (rows - 1) * gap
 
     canvas = np.zeros((out_h, out_w, 4), dtype=np.float32)
     canvas[:, :, 0] = 0.08
@@ -426,19 +428,45 @@ def _compose_contact_sheet(frame_paths, out_path, tile_size):
     canvas[:, :, 2] = 0.11
     canvas[:, :, 3] = 1.0
 
+    draw_9_16 = str(safe_frame or "").lower() in ("9:16", "9x16", "dual", "shorts")
+    gold = np.array([0.83, 0.63, 0.30, 1.0], dtype=np.float32)
+    tick_col = np.array([0.83, 0.63, 0.30, 0.65], dtype=np.float32)
+
     for idx, fp in enumerate(frame_paths):
         img = bpy.data.images.load(str(fp))
         try:
             w, h = img.size[0], img.size[1]
             arr = np.array(img.pixels[:], dtype=np.float32).reshape((h, w, 4))
+            h_copy = min(h, tile_h)
+            w_copy = min(w, tile_w)
+            tile = arr[:h_copy, :w_copy, :].copy()
+            if draw_9_16 and w_copy >= 32 and h_copy >= 32:
+                crop_w = min(w_copy, int(round(h_copy * (9.0 / 16.0))))
+                left = max(0, (w_copy - crop_w) // 2)
+                right = min(w_copy - 1, left + crop_w - 1)
+                # Subtle outer wing dimming so the 9:16 Short center column pops immediately
+                if left > 0:
+                    tile[:, :left, :3] *= 0.72
+                if right + 1 < w_copy:
+                    tile[:, right + 1 :, :3] *= 0.72
+                # Dashed 2px vertical crop borders (bottom-to-top rows in Blender pixels)
+                for y in range(h_copy):
+                    if (y // 8) % 2 == 0:
+                        tile[y, max(0, left - 1) : min(w_copy, left + 1), :] = gold
+                        tile[y, max(0, right) : min(w_copy, right + 2), :] = gold
+                # Top 10% & bottom 20% Shorts UI safe-zone ticks inside 9:16 column
+                top_y = max(0, min(h_copy - 1, int(round(h_copy * 0.90))))
+                bot_y = max(0, min(h_copy - 1, int(round(h_copy * 0.20))))
+                for y_tick in (top_y, bot_y):
+                    for x in range(left + 4, right - 3):
+                        if ((x - left) // 6) % 2 == 0:
+                            tile[y_tick, x, :3] = tile[y_tick, x, :3] * 0.35 + tick_col[:3] * 0.65
             r = idx // cols
             c = idx % cols
             # Blender image origin is bottom-left: row 0 sits at the top of the sheet
-            y0 = (rows - 1 - r) * (tile_size + gap)
-            x0 = c * (tile_size + gap)
-            h_copy = min(h, tile_size)
-            w_copy = min(w, tile_size)
-            canvas[y0 : y0 + h_copy, x0 : x0 + w_copy, :] = arr[:h_copy, :w_copy, :]
+            y0 = (rows - 1 - r) * (tile_h + gap)
+            x0 = c * (tile_w + gap)
+            canvas[y0 : y0 + h_copy, x0 : x0 + w_copy, :] = tile
         finally:
             bpy.data.images.remove(img)
 
@@ -451,6 +479,105 @@ def _compose_contact_sheet(frame_paths, out_path, tile_size):
     finally:
         bpy.data.images.remove(sheet)
     return str(out_path)
+
+
+def _get_or_create_emission_mat(cache, color_hex, opacity=1.0):
+    """Return a cached unlit Emission material for crisp wireframe / bbox-cage EEVEE rendering."""
+    import bpy
+
+    op = max(0.05, min(1.0, float(opacity if opacity is not None else 1.0)))
+    key = (str(color_hex or "#58e6d9").lower(), round(op, 2))
+    if key in cache:
+        return cache[key]
+    rgb = _hex_to_linear_rgb(key[0]) or (0.10, 0.80, 0.72)
+    mat = bpy.data.materials.new(name=f"__wk_mat_{len(cache)}")
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nodes = nt.nodes
+    links = nt.links
+    nodes.clear()
+    out_node = nodes.new("ShaderNodeOutputMaterial")
+    em = nodes.new("ShaderNodeEmission")
+    em.inputs["Color"].default_value = (rgb[0], rgb[1], rgb[2], 1.0)
+    em.inputs["Strength"].default_value = 2.4
+    if op < 0.99:
+        tr = nodes.new("ShaderNodeBsdfTransparent")
+        mix = nodes.new("ShaderNodeMixShader")
+        mix.inputs["Fac"].default_value = op
+        links.new(tr.outputs["BSDF"], mix.inputs[1])
+        links.new(em.outputs["Emission"], mix.inputs[2])
+        links.new(mix.outputs["Shader"], out_node.inputs["Surface"])
+        if hasattr(mat, "blend_method"):
+            try:
+                mat.blend_method = "BLEND"
+            except Exception:
+                pass
+    else:
+        links.new(em.outputs["Emission"], out_node.inputs["Surface"])
+    cache[key] = mat
+    return mat
+
+
+def _build_bbox_cage_mesh(name, bbox_mm, thickness_mm=None):
+    """Build a 12-strut uniform-thickness wireframe box mesh around bbox_mm (in Blender z-up metres)."""
+    import bpy
+    import mathutils
+
+    bmin = bbox_mm.get("min") or [0, 0, 0]
+    bmax = bbox_mm.get("max") or [0, 0, 0]
+    x0, y0, z0 = float(bmin[0]) / 1000.0, float(bmin[1]) / 1000.0, float(bmin[2]) / 1000.0
+    x1, y1, z1 = float(bmax[0]) / 1000.0, float(bmax[1]) / 1000.0, float(bmax[2]) / 1000.0
+    diag = math.sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2 + (z1 - z0) ** 2)
+    if thickness_mm is not None and float(thickness_mm) > 0:
+        r = max(0.0005, min(0.04, float(thickness_mm) / 2000.0))
+    else:
+        r = max(0.002, min(0.015, diag * 0.005))
+
+    corners = [
+        mathutils.Vector((x0, y0, z0)),
+        mathutils.Vector((x1, y0, z0)),
+        mathutils.Vector((x1, y1, z0)),
+        mathutils.Vector((x0, y1, z0)),
+        mathutils.Vector((x0, y0, z1)),
+        mathutils.Vector((x1, y0, z1)),
+        mathutils.Vector((x1, y1, z1)),
+        mathutils.Vector((x0, y1, z1)),
+    ]
+    edges = [
+        (0, 1), (1, 2), (2, 3), (3, 0),
+        (4, 5), (5, 6), (6, 7), (7, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ]
+    verts = []
+    faces = []
+    for a_idx, b_idx in edges:
+        p0 = corners[a_idx]
+        p1 = corners[b_idx]
+        dv = p1 - p0
+        if dv.length < 1e-6:
+            continue
+        ax = dv.normalized()
+        up = mathutils.Vector((0.0, 0.0, 1.0)) if abs(ax.z) < 0.9 else mathutils.Vector((1.0, 0.0, 0.0))
+        u = ax.cross(up).normalized() * r
+        v = ax.cross(u).normalized() * r
+        base = len(verts)
+        ring0 = [p0 - u - v, p0 + u - v, p0 + u + v, p0 - u + v]
+        ring1 = [p1 - u - v, p1 + u - v, p1 + u + v, p1 - u + v]
+        for pt in ring0 + ring1:
+            verts.append((pt.x, pt.y, pt.z))
+        faces.extend([
+            (base + 0, base + 1, base + 5, base + 4),
+            (base + 1, base + 2, base + 6, base + 5),
+            (base + 2, base + 3, base + 7, base + 6),
+            (base + 3, base + 0, base + 4, base + 7),
+            (base + 0, base + 3, base + 2, base + 1),
+            (base + 4, base + 5, base + 6, base + 7),
+        ])
+
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(verts, [], faces)
+    mesh.update()
+    return mesh
 
 
 def main(argv):
@@ -487,6 +614,8 @@ def main(argv):
     rest_world = {}
     lookup_keys = {}
     base_lights = {}
+    base_materials = {}
+    mesh_diag = {}
     mesh_objs = []
     light_objs = []
 
@@ -496,6 +625,9 @@ def main(argv):
             lookup_keys[ob.name] = _build_ancestor_paths(ob)
             if ob.type == "MESH":
                 mesh_objs.append(ob)
+                base_materials[ob.name] = list(ob.data.materials)
+                dims = ob.dimensions
+                mesh_diag[ob.name] = max(0.05, math.sqrt(dims.x ** 2 + dims.y ** 2 + dims.z ** 2))
             elif ob.type == "LIGHT":
                 light_objs.append(ob)
                 base_lights[ob.name] = (ob.data.energy, tuple(ob.data.color))
@@ -579,30 +711,101 @@ def main(argv):
     args.out_dir.mkdir(parents=True, exist_ok=True)
     rendered_paths = []
     renderer_name = None
+    em_mat_cache = {}
+    active_cage_objs = []
+    safe_frame = plan.get("safeFrame")
 
     for fspec in frames_spec:
         idx = int(fspec.get("index", len(rendered_paths)))
         transforms = fspec.get("transforms") or {}
         hidden = set(fspec.get("hidden") or [])
+        materials_ov = fspec.get("materials") or {}
+        bbox_cages = fspec.get("bboxCages") or []
         lights_ov = fspec.get("lights") or {}
 
-        # Apply exact FK world delta matrix & swap visibility to every mesh & light
+        # Tear down previous frame's temporary bbox-cage meshes cleanly
+        for old_ob in active_cage_objs:
+            old_mesh = old_ob.data
+            try:
+                scene.collection.objects.unlink(old_ob)
+            except Exception:
+                pass
+            bpy.data.objects.remove(old_ob, do_unlink=True)
+            if old_mesh is not None and old_mesh.users == 0:
+                bpy.data.meshes.remove(old_mesh, do_unlink=True)
+        active_cage_objs.clear()
+
+        # Apply exact FK world delta matrix, visibility & per-actor wireframe/bbox material overrides
         for ob in mesh_objs + light_objs:
             rw = rest_world[ob.name]
             matched_m = None
+            matched_mat = None
             is_hidden = False
             for k in lookup_keys[ob.name]:
                 if k in hidden:
                     is_hidden = True
                 if matched_m is None and k in transforms:
                     matched_m = transforms[k]
-            ob.hide_render = is_hidden
-            ob.hide_viewport = is_hidden
+                if matched_mat is None and k in materials_ov:
+                    matched_mat = materials_ov[k]
+
+            mat_mode = str(matched_mat.get("mode") or "") if isinstance(matched_mat, dict) else ""
+            hide_for_bbox = (ob.type == "MESH" and mat_mode == "bbox")
+            eff_hidden = is_hidden or hide_for_bbox
+            ob.hide_render = eff_hidden
+            ob.hide_viewport = eff_hidden
+
+            if ob.type == "MESH":
+                wf_mod = ob.modifiers.get("__wk_wireframe")
+                if not is_hidden and mat_mode in ("wireframe", "wireframe_bbox"):
+                    if wf_mod is None:
+                        wf_mod = ob.modifiers.new(name="__wk_wireframe", type="WIREFRAME")
+                        wf_mod.use_replace = True
+                        wf_mod.use_even_offset = False
+                    th_mm = matched_mat.get("thicknessMm")
+                    if th_mm is not None and float(th_mm) > 0:
+                        wf_mod.thickness = max(0.0008, min(0.05, float(th_mm) / 1000.0))
+                    else:
+                        wf_mod.thickness = max(0.002, min(0.014, mesh_diag.get(ob.name, 0.5) * 0.006))
+                    wf_mod.show_render = True
+                    wf_mod.show_viewport = True
+                    em = _get_or_create_emission_mat(
+                        em_mat_cache, matched_mat.get("color") or "#58e6d9", matched_mat.get("opacity", 1.0)
+                    )
+                    ob.data.materials.clear()
+                    ob.data.materials.append(em)
+                else:
+                    if wf_mod is not None:
+                        wf_mod.show_render = False
+                        wf_mod.show_viewport = False
+                    orig = base_materials.get(ob.name)
+                    if orig is not None and list(ob.data.materials) != orig:
+                        ob.data.materials.clear()
+                        for m in orig:
+                            ob.data.materials.append(m)
+
             if matched_m is not None:
                 delta = _col_major_mm_to_blender_mat(matched_m)
                 ob.matrix_world = delta @ rw
             else:
                 ob.matrix_world = rw
+
+        # Build crisp 12-strut bbox-cage meshes for actors targeted with style="bbox" or "wireframe_bbox"
+        for c_idx, cage in enumerate(bbox_cages):
+            if not isinstance(cage, dict) or not isinstance(cage.get("bboxMm"), dict):
+                continue
+            cage_mesh = _build_bbox_cage_mesh(
+                f"__wk_cage_{idx}_{c_idx}",
+                cage["bboxMm"],
+                cage.get("thicknessMm"),
+            )
+            em = _get_or_create_emission_mat(
+                em_mat_cache, cage.get("color") or "#58e6d9", cage.get("opacity", 1.0)
+            )
+            cage_mesh.materials.append(em)
+            cage_ob = bpy.data.objects.new(f"__wk_cage_{idx}_{c_idx}", cage_mesh)
+            scene.collection.objects.link(cage_ob)
+            active_cage_objs.append(cage_ob)
 
         for ob in light_objs:
             base_e, base_c = base_lights[ob.name]
@@ -667,9 +870,9 @@ def main(argv):
 
     sheet_path = None
     if not skip_sheet:
-        if len(rendered_paths) >= 2:
+        if len(rendered_paths) >= 2 or (len(rendered_paths) == 1 and safe_frame == "9:16"):
             sheet_path = _compose_contact_sheet(
-                rendered_paths, args.out_dir / "contact-sheet.png", tile_size
+                rendered_paths, args.out_dir / "contact-sheet.png", res_x, res_y, safe_frame=safe_frame
             )
         elif len(rendered_paths) == 1:
             sheet_path = rendered_paths[0]

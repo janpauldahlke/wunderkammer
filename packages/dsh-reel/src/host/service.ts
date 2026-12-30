@@ -13,7 +13,9 @@ import {
   buildCastSheet,
   buildReelExportPlan,
   buildReelRenderPlan,
+  buildTextCardSidecarJson,
   computeJointsRigFingerprint,
+  formatTextCardsSrt,
   getReelApiRef,
   lintReel,
   parseGlbHierarchy,
@@ -36,11 +38,13 @@ import {
   type ReelExportJob,
   type ReelExportPreset,
   type ReelExportQuality,
+  type ReelExportSidecars,
   type ReelPilotProviderConfig,
   type ReelPreviewLayout,
   type ReelPreviewReport,
   type ReelRenderDevice,
   type ReelRenderPlan,
+  type ReelSafeFrameMode,
   type ReelSpec,
   type ReelStatePayload,
   type ReelSummary,
@@ -83,6 +87,8 @@ export interface SavedReelExport {
   bytes: number
   updatedAt: string
   downloadUrl: string
+  jsonDownloadUrl?: string
+  srtDownloadUrl?: string
 }
 
 /**
@@ -175,6 +181,8 @@ export interface PreviewInput {
   layout?: ReelPreviewLayout
   camera?: PreviewCameraOption
   size?: number
+  /** Optional dual-delivery safe-frame guide overlay ('9:16' | true | 'off'). Defaults to reel.safeFrame. */
+  safeFrame?: ReelSafeFrameMode | boolean
   pilot?: boolean
   focus?: string
   /** 'auto' (live browser WebGL canvas if open, else headless Blender) | 'browser' | 'blender'. */
@@ -763,12 +771,14 @@ export class ReelService {
       layout: input.layout,
       camera: input.camera,
       size: input.size,
+      safeFrame: input.safeFrame,
       background: sceneBg,
       actionClips,
     })
     const times = plan.frames.map((f) => f.tS)
     const bgStamp = plan.background ? `${plan.background.mode}:${plan.background.preset ?? ''}:${plan.background.showGrid ? 1 : 0}` : ''
-    const previewKey = `${scene}:${spec.name}:${spec.updatedAt ?? ''}:${bgStamp}:${loaded.stamp}:${plan.layout ?? '2x2'}:${times.join(',')}`
+    const sfStamp = plan.safeFrame ?? 'off'
+    const previewKey = `${scene}:${spec.name}:${spec.updatedAt ?? ''}:${bgStamp}:${sfStamp}:${loaded.stamp}:${plan.layout ?? '2x2'}:${times.join(',')}`
     const operatorGateHint =
       'reel_check (10 ms) is the deterministic gate; this 2x2 contact sheet gives 1-shot visual confirmation per reel mutation.'
 
@@ -882,6 +892,7 @@ export class ReelService {
         scene,
         reel: spec.name,
         times,
+        safeFrame: plan.safeFrame ?? 'off',
         source: sourceUsed,
         advisoryOnly: true,
         diskBytesAdded,
@@ -917,6 +928,7 @@ export class ReelService {
         scene,
         reel: spec.name,
         times,
+        safeFrame: plan.safeFrame ?? 'off',
         source: sourceUsed,
         advisoryOnly: true,
         diskBytesAdded,
@@ -933,6 +945,7 @@ export class ReelService {
         scene,
         reel: spec.name,
         times,
+        safeFrame: plan.safeFrame ?? 'off',
         source: sourceUsed,
         advisoryOnly: true,
         diskBytesAdded,
@@ -1325,18 +1338,46 @@ export class ReelService {
 
           await rename(tmpOutPath, outPath)
           await rm(tmpFramesDir, { recursive: true, force: true }).catch(() => undefined)
+
+          // Export text-card timing sidecars (.json always, .srt whenever >= 1 card) alongside MP4
+          const jsonFilename = filename.replace(/\.mp4$/i, '.json')
+          const srtFilename = filename.replace(/\.mp4$/i, '.srt')
+          const jsonPath = join(exportsDir, jsonFilename)
+          const srtPath = join(exportsDir, srtFilename)
+          const sidecarJson = buildTextCardSidecarJson(scene, spec, {
+            fps: built.fps,
+            width: built.width,
+            height: built.height,
+            mp4Filename: filename,
+            srtFilename,
+          })
+          await writeFile(jsonPath, JSON.stringify(sidecarJson, null, 2), 'utf8')
+          const sidecars: ReelExportSidecars = {
+            cardCount: sidecarJson.cardCount,
+            jsonFilename,
+            jsonPath,
+            jsonDownloadUrl: `/api/reel/export/download?scene=${encodeURIComponent(scene)}&file=${encodeURIComponent(jsonFilename)}`,
+          }
+          if (sidecarJson.cards.length > 0) {
+            await writeFile(srtPath, formatTextCardsSrt(sidecarJson.cards), 'utf8')
+            sidecars.srtFilename = srtFilename
+            sidecars.srtPath = srtPath
+            sidecars.srtDownloadUrl = `/api/reel/export/download?scene=${encodeURIComponent(scene)}&file=${encodeURIComponent(srtFilename)}`
+          }
+
           job.status = 'done'
           job.framesEncoded = job.totalFrames
           job.progressPct = 100
           job.etaMs = 0
           job.bytes = encRes.bytes
+          job.sidecars = sidecars
           job.elapsedMs = Date.now() - startedAtMs
           job.updatedAt = new Date().toISOString()
           this.recordActivity(
             'export',
             scene,
             spec.name,
-            `exported ${filename} (${Math.round((encRes.bytes ?? 0) / 1024)} KB)`,
+            `exported ${filename} (${Math.round((encRes.bytes ?? 0) / 1024)} KB${sidecarJson.cardCount > 0 ? ` + ${sidecarJson.cardCount} cards` : ''})`,
           )
         } catch (err) {
           await rm(tmpOutPath, { force: true }).catch(() => undefined)
@@ -1420,6 +1461,7 @@ export class ReelService {
     } catch {
       return { ok: true, scene, exports: [] }
     }
+    const entrySet = new Set(entries)
     const items: SavedReelExport[] = []
     for (const filename of entries) {
       if (!filename.endsWith('.mp4') && !filename.endsWith('.webm')) continue
@@ -1427,12 +1469,21 @@ export class ReelService {
       try {
         const st = await stat(join(exportsDir, filename))
         if (!st.isFile() || st.size <= 0) continue
+        const stem = filename.replace(/\.(mp4|webm)$/i, '')
+        const jsonName = `${stem}.json`
+        const srtName = `${stem}.srt`
         items.push({
           scene,
           filename,
           bytes: st.size,
           updatedAt: st.mtime.toISOString(),
           downloadUrl: `/api/reel/export/download?scene=${encodeURIComponent(scene)}&file=${encodeURIComponent(filename)}`,
+          ...(entrySet.has(jsonName)
+            ? { jsonDownloadUrl: `/api/reel/export/download?scene=${encodeURIComponent(scene)}&file=${encodeURIComponent(jsonName)}` }
+            : {}),
+          ...(entrySet.has(srtName)
+            ? { srtDownloadUrl: `/api/reel/export/download?scene=${encodeURIComponent(scene)}&file=${encodeURIComponent(srtName)}` }
+            : {}),
         })
       } catch {
         /* skip unreadable */
@@ -1448,7 +1499,7 @@ export class ReelService {
   ): Promise<{ filename: string; bytes: Uint8Array } | null> {
     const clean = filename.trim()
     if (!clean || clean.includes('/') || clean.includes('\\') || clean.startsWith('.')) return null
-    if (!clean.endsWith('.mp4') && !clean.endsWith('.webm')) return null
+    if (!/\.(mp4|webm|srt|json)$/i.test(clean)) return null
     const scene = await this.resolveSceneName(explicitScene)
     const fullPath = join(this.sceneDir(scene), 'reels', 'exports', clean)
     try {
@@ -1456,6 +1507,47 @@ export class ReelService {
       return { filename: clean, bytes }
     } catch {
       return null
+    }
+  }
+
+  async getTextCardSidecar(
+    explicitScene?: string,
+    explicitReel?: string,
+    format: 'srt' | 'json' = 'json',
+    fps?: number,
+  ): Promise<{
+    scene: string
+    reel: string
+    filename: string
+    contentType: string
+    body: string
+    cardCount: number
+  }> {
+    const scene = await this.resolveSceneName(explicitScene)
+    const spec = await this.reels.load(this.sceneDir(scene), explicitReel)
+    const srtFilename = `${scene}-${spec.name}.srt`
+    const jsonFilename = `${scene}-${spec.name}.json`
+    const data = buildTextCardSidecarJson(scene, spec, {
+      ...(typeof fps === 'number' && Number.isFinite(fps) ? { fps } : {}),
+      srtFilename,
+    })
+    if (format === 'srt') {
+      return {
+        scene,
+        reel: spec.name,
+        filename: srtFilename,
+        contentType: 'application/x-subrip; charset=utf-8',
+        body: formatTextCardsSrt(data.cards),
+        cardCount: data.cardCount,
+      }
+    }
+    return {
+      scene,
+      reel: spec.name,
+      filename: jsonFilename,
+      contentType: 'application/json; charset=utf-8',
+      body: JSON.stringify(data, null, 2),
+      cardCount: data.cardCount,
     }
   }
 }

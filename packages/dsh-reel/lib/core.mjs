@@ -55,6 +55,10 @@ Clone shortcut: pass cloneFrom: "trailer" on reel_direct (or call reel_clone) to
   - Default (no visible/visKeys): hides target(s) during [t0, t1] (whole reel if t omitted; scalar t hides from t onward).
   - visible: true with t: [t0, t1] shows target(s) ONLY during [t0, t1] (appear on cue).
   - visKeys: [[0, false], [10, true], [25, false]] for stepped visibility timelines.
+- material (alias: wireframe \u2014 per-actor wireframe / bbox-cage material toggle across Three.js & Blender EEVEE): { target?, targets?: ["a","b"], verb: "material"|"wireframe", style?: "wireframe"|"bbox"|"wireframe_bbox"|"solid", color?: "#58e6d9", opacity?: 0.05..1, thicknessMm?, t?: [t0,t1]|tStartS, beats?, matKeys?: [[tS, "solid"|"wireframe"|"bbox"|"wireframe_bbox"], ...] }.
+  - Ideal for 4th-wall Wunderkammer hacks alongside background: "workshop_grid" + verb: "hide".
+  - style: "bbox" (alias "bbox_cage") replaces the solid mesh with a crisp 12-edge live bounding-box cage; "wireframe_bbox" shows both.
+- text_card (or top-level textCards[] on reel_direct): { id, verb: "text_card", t?: [t0,t1], beats?, text, role?, speaker?, position?: "top"|"center"|"bottom"|"lower_third"|"safe_9x16", style? }. Automatically exported to .srt + wk.textcards.v1 .json sidecars alongside every MP4!
 - look_at: { aimAt: actor|[x,y,z] } \u2014 continuously aims target toward aimAt's live evaluated world center.
 - light_cue: { target: lightName, intensity?: number|[start,end], color?: '#rrggbb'|['#a','#b'], flicker?: { amp, periodS }, ease? }
 - attach: { target: childActor, parent: parentActor, t?: [t0, t1] } \u2014 full rigid parent-child lock (inherits parent translation AND rotation around parent pivot).`,
@@ -243,13 +247,14 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
   - verb: "foot_lock" runs analytical 2-bone Leg-IK (hip\u2192knee\u2192ankle\u2192sole) to lock left/right/both soles onto world floor targets during kneels, squats, and grooves!
   - verb: "turn" rotates any doll in place around its bottom-bbox center toward face: "+Y"|"-Y"|"+X"|"-X"|actor|[x,y,z] while snapping feet to z=groundZ.`,
   preview: `## Native Vision Preview (reel_preview), Cloning (reel_clone) & Director Cut MP4 Export (reel_export)
-1. reel_preview({ reel?, times?, camera?, size?, source?, force? }):
+1. reel_preview({ reel?, times?, camera?, size?, safeFrame?, source?, force? }):
    - Fast Live-Canvas Path (default when browser stage is open): grabs up to 4 timestamps directly from Three.js WebGL (<300 ms, 1:1 visual parity with the operator's screen, ZERO disk growth), stitches them into ONE 2x2 JPEG contact sheet, and attaches it natively for vision-capable local models (falls back to headless Blender when no browser tab is open).
+   - Dual-Delivery 9:16 Safe-Frame Guides: pass safeFrame: "9:16" (or set safeFrame: "9:16" on reel_camera / reel_direct) to render 16:9 preview tiles with exact 9:16 center-third vertical crop guide lines + Shorts UI top/bottom safe ticks (also toggleable live in the viewport toolbar).
    - Mechanically capped at 1 visual shot per unchanged reel state (and blocked on external paid routes like OpenRouter).
 2. reel_clone({ from, to, includeCues?, includeShots?, loop?, overwrite? }):
-   - Clones choreography (cues, durationS, optionally shots) from one named reel to another in 1 tool call (e.g. from: "trailer", to: "idle", includeShots: false, loop: true).
+   - Clones choreography (cues, textCards, durationS, optionally shots) from one named reel to another in 1 tool call (e.g. from: "trailer", to: "idle", includeShots: false, loop: true).
 3. reel_export({ action?: "start"|"status"|"cancel", reel?, preset?: "360p"|"480p"|"720p"|"1080p"|"square", quality?: "draft"|"standard"|"cinema", renderDevice?: "cpu"|"gpu"|"auto", fps?, camera?: "director"|"auto", crf?, jobId? }):
-   - Exports a full Director Cut MP4 via headless Blender EEVEE (including World Skydome) + FFmpeg H.264 asynchronously, returning jobId, progressPct, renderDevice, renderer, outPath, and downloadUrl.
+   - Exports a full Director Cut MP4 via headless Blender EEVEE (including World Skydome & per-actor wireframe/bbox-cage overrides) + FFmpeg H.264 asynchronously, returning jobId, progressPct, renderDevice, renderer, outPath, downloadUrl, AND automatic text-card timing sidecars (sidecars.jsonPath wk.textcards.v1 + sidecars.srtPath SubRip when textCards / verb:"text_card" cues exist).
    - Default renderDevice="cpu" protects local LLM GPUs; pass renderDevice="gpu" for 20-50x faster hardware GPU rendering (recommended for 720p/1080p/cinema when no local LLM is occupying VRAM, e.g. with remote models).`,
   gotchas: `## High-Frequency Gotchas (Read Once, Save 10 Minutes!)
 1. Coordinate space: ALL units and joint axes in dsh-sprue and dsh-reel are Sand3D z-up millimetres (X right, Y depth, Z up), angles in degrees, times in seconds.
@@ -436,576 +441,72 @@ function resolveBackgroundSpec(reelBg, sceneBg) {
   return normalizeBackgroundSpec(reelBg) ?? normalizeBackgroundSpec(sceneBg) ?? { ...REEL_BACKGROUND_PRESETS.workshop_grid };
 }
 
-// src/core/cast.ts
-var ANCHOR_NODE_NAME_RE = /(?:^|[_/-])(grip|sole|anchor|socket|palm_anchor)(?:$|[_/-]|[lr0-9])/i;
-var EXPLICIT_RIG_ANCHOR_RE = /(?:^|[_/-])(grip|sole)_[lr]$/i;
-function round4(v) {
-  const r = Math.round(v * 1e4) / 1e4;
-  return r === 0 ? 0 : r;
-}
-function gltfLocalAxisToSand3dWorld(world, localAxis) {
-  const [lx, ly, lz] = localAxis;
-  const wx = world[0] * lx + world[4] * ly + world[8] * lz;
-  const wy = world[1] * lx + world[5] * ly + world[9] * lz;
-  const wz = world[2] * lx + world[6] * ly + world[10] * lz;
-  const len = Math.hypot(wx, wy, wz);
-  if (!Number.isFinite(len) || len < 1e-8) return [0, 0, 1];
-  return [round4(wx / len), round4(-wz / len), round4(wy / len)];
-}
-function axisStringToVec3(s) {
-  const clean = s.trim().toUpperCase();
-  const sign = clean.startsWith("-") ? -1 : 1;
-  const ch = clean.replace(/^[+-]/, "");
-  if (ch === "X") return [sign, 0, 0];
-  if (ch === "Y") return [0, sign, 0];
-  return [0, 0, sign];
-}
-function formatAxisLabel(axis, axisVec) {
-  if (typeof axis === "string") {
-    const clean = axis.trim().toUpperCase();
-    if (!clean) return null;
-    return /^[+-]/.test(clean) ? clean : `+${clean}`;
+// src/core/safe-frame.ts
+var ASPECT_16_9 = 16 / 9;
+var ASPECT_9_16 = 9 / 16;
+var SAFE_9_16_IN_16_9_RATIO = ASPECT_9_16 / ASPECT_16_9;
+function normalizeSafeFrameMode(raw) {
+  if (raw === true || raw === "9:16" || raw === "9x16" || raw === "dual" || raw === "shorts") {
+    return "9:16";
   }
-  const [x, y, z] = axisVec;
-  const ax = Math.abs(x);
-  const ay = Math.abs(y);
-  const az = Math.abs(z);
-  const best = ax >= ay && ax >= az ? 0 : ay >= ax && ay >= az ? 1 : 2;
-  const dom = best === 0 ? x : best === 1 ? y : z;
-  const name = best === 0 ? "X" : best === 1 ? "Y" : "Z";
-  const sign = dom < 0 ? "-" : "+";
-  const tiltDeg = round1(Math.acos(Math.min(1, Math.abs(dom))) * 180 / Math.PI);
-  return tiltDeg <= 0.2 ? `${sign}${name}` : `${tiltDeg}\xB0 from ${sign}${name}`;
-}
-function nodeLocalTiltDeg(node) {
-  const r = node.rotation;
-  if (Array.isArray(r) && r.length >= 4) {
-    const qw = Math.min(1, Math.abs(Number(r[3]) || 1));
-    const deg = 2 * Math.acos(qw) * 180 / Math.PI;
-    return deg >= 0.5 ? round1(deg) : 0;
+  if (raw === false || raw === "off" || raw === "none") {
+    return "off";
   }
-  return 0;
+  return void 0;
 }
-function parseNormalVec3(raw) {
-  if (Array.isArray(raw) && raw.length >= 3) {
-    const x = Number(raw[0]);
-    const y = Number(raw[1]);
-    const z = Number(raw[2]);
-    const len = Math.hypot(x, y, z);
-    if (Number.isFinite(len) && len > 1e-6) {
-      return [nz(x / len), nz(y / len), nz(z / len)];
-    }
-  }
-  if (typeof raw === "string") {
-    const clean = raw.trim().toUpperCase();
-    const sign = clean.startsWith("-") ? -1 : 1;
-    const ch = clean.replace(/^[+-]/, "");
-    if (ch === "X") return [sign, 0, 0];
-    if (ch === "Y") return [0, sign, 0];
-    if (ch === "Z") return [0, 0, sign];
-  }
-  return null;
-}
-function inferAnchorRoleFromName(nodeName) {
-  const mGrip = nodeName.match(/(?:^|[_/-])grip_([lr])$/i);
-  if (mGrip) return `hand_${mGrip[1].toLowerCase()}.grip`;
-  const mSole = nodeName.match(/(?:^|[_/-])sole_([lr])$/i);
-  if (mSole) return `foot_${mSole[1].toLowerCase()}.sole`;
-  return null;
-}
-function identity() {
-  return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
-}
-function mul(a, b) {
-  const out = new Array(16);
-  for (let c = 0; c < 4; c++) {
-    for (let r = 0; r < 4; r++) {
-      let sum = 0;
-      for (let k = 0; k < 4; k++) sum += a[k * 4 + r] * b[c * 4 + k];
-      out[c * 4 + r] = sum;
-    }
-  }
-  return out;
-}
-function fromTRS(t, q, s) {
-  const tx = t?.[0] ?? 0;
-  const ty = t?.[1] ?? 0;
-  const tz = t?.[2] ?? 0;
-  const sx = s?.[0] ?? 1;
-  const sy = s?.[1] ?? 1;
-  const sz = s?.[2] ?? 1;
-  const [qx = 0, qy = 0, qz = 0, qw = 1] = q ?? [];
-  const x2 = qx + qx;
-  const y2 = qy + qy;
-  const z2 = qz + qz;
-  const wx = qw * x2;
-  const wy = qw * y2;
-  const wz = qw * z2;
-  const xx = qx * x2;
-  const xy = qx * y2;
-  const xz = qx * z2;
-  const yy = qy * y2;
-  const yz = qy * z2;
-  const zz = qz * z2;
-  return [
-    (1 - (yy + zz)) * sx,
-    (xy + wz) * sx,
-    (xz - wy) * sx,
-    0,
-    (xy - wz) * sy,
-    (1 - (xx + zz)) * sy,
-    (yz + wx) * sy,
-    0,
-    (xz + wy) * sz,
-    (yz - wx) * sz,
-    (1 - (xx + yy)) * sz,
-    0,
-    tx,
-    ty,
-    tz,
-    1
-  ];
-}
-function nodeMatrix(node) {
-  if (node.matrix && node.matrix.length === 16) return node.matrix.slice();
-  return fromTRS(node.translation, node.rotation, node.scale);
-}
-function transformPoint(m, p) {
-  const [x, y, z] = p;
-  return [
-    m[0] * x + m[4] * y + m[8] * z + m[12],
-    m[1] * x + m[5] * y + m[9] * z + m[13],
-    m[2] * x + m[6] * y + m[10] * z + m[14]
-  ];
-}
-function unionBbox(a, b) {
-  return {
-    min: [
-      Math.min(a.min[0], b.min[0]),
-      Math.min(a.min[1], b.min[1]),
-      Math.min(a.min[2], b.min[2])
-    ],
-    max: [
-      Math.max(a.max[0], b.max[0]),
-      Math.max(a.max[1], b.max[1]),
-      Math.max(a.max[2], b.max[2])
-    ]
-  };
-}
-function gltfPointToSand3dMm(p) {
-  return [round1(p[0] * 1e3), round1(-p[2] * 1e3), round1(p[1] * 1e3)];
-}
-function gltfBoxToSand3dMm(box) {
-  return {
-    min: [round1(box.min[0] * 1e3), round1(-box.max[2] * 1e3), round1(box.min[1] * 1e3)],
-    max: [round1(box.max[0] * 1e3), round1(-box.min[2] * 1e3), round1(box.max[1] * 1e3)]
-  };
-}
-function bboxCenter(b) {
-  return [
-    round1((b.min[0] + b.max[0]) / 2),
-    round1((b.min[1] + b.max[1]) / 2),
-    round1((b.min[2] + b.max[2]) / 2)
-  ];
-}
-function bboxSize(b) {
-  return [
-    round1(b.max[0] - b.min[0]),
-    round1(b.max[1] - b.min[1]),
-    round1(b.max[2] - b.min[2])
-  ];
-}
-function pointInsideBox(p, b) {
-  const eps = 1e-3;
-  return p[0] > b.min[0] + eps && p[0] < b.max[0] - eps && p[1] > b.min[1] + eps && p[1] < b.max[1] - eps && p[2] > b.min[2] + eps && p[2] < b.max[2] - eps;
-}
-function meshWorldBboxGltf(json, meshIndex, world) {
-  const mesh = json.meshes?.[meshIndex];
-  if (!mesh?.primitives?.length) return null;
-  let acc = null;
-  for (const prim of mesh.primitives) {
-    const posIdx = prim.attributes?.POSITION;
-    if (posIdx === void 0) continue;
-    const accessor = json.accessors?.[posIdx];
-    if (!accessor?.min || !accessor?.max || accessor.min.length < 3 || accessor.max.length < 3) continue;
-    const xs = [accessor.min[0], accessor.max[0]];
-    const ys = [accessor.min[1], accessor.max[1]];
-    const zs = [accessor.min[2], accessor.max[2]];
-    for (const x of xs) {
-      for (const y of ys) {
-        for (const z of zs) {
-          const tp = transformPoint(world, [x, y, z]);
-          const ptBox = { min: tp, max: tp };
-          acc = acc ? unionBbox(acc, ptBox) : ptBox;
-        }
-      }
-    }
-  }
-  return acc;
-}
-function parseGltfJsonFromGlb(input) {
-  const buf = input instanceof Uint8Array ? input : new Uint8Array(input);
-  if (buf.length < 12) throw new Error("glb: buffer shorter than 12-byte header");
-  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  if (dv.getUint32(0, true) !== 1179937895) throw new Error("glb: bad magic (not glTF)");
-  const version = dv.getUint32(4, true);
-  if (version !== 2) throw new Error(`glb: unsupported version ${version}`);
-  const totalLength = dv.getUint32(8, true);
-  if (totalLength > buf.length) throw new Error("glb: declared length exceeds buffer");
-  let offset = 12;
-  while (offset + 8 <= totalLength) {
-    const chunkLength = dv.getUint32(offset, true);
-    const chunkType = dv.getUint32(offset + 4, true);
-    const dataStart = offset + 8;
-    if (dataStart + chunkLength > buf.length) throw new Error("glb: chunk exceeds buffer");
-    if (chunkType === 1313821514) {
-      const raw = new TextDecoder().decode(buf.subarray(dataStart, dataStart + chunkLength));
-      return JSON.parse(raw);
-    }
-    offset = dataStart + chunkLength;
-  }
-  throw new Error("glb: missing JSON chunk");
-}
-function rgbToHex(rgb) {
-  if (!rgb || rgb.length < 3) return null;
-  const ch = (v) => Math.max(0, Math.min(255, Math.round(Math.pow(Math.max(0, v), 1 / 2.2) * 255))).toString(16).padStart(2, "0");
-  return `#${ch(rgb[0])}${ch(rgb[1])}${ch(rgb[2])}`;
-}
-function parseGlbHierarchy(input) {
-  const json = parseGltfJsonFromGlb(input);
-  const nodes = json.nodes ?? [];
-  const sceneIdx = json.scene ?? 0;
-  let rootIndices = json.scenes?.[sceneIdx]?.nodes ?? [];
-  while (rootIndices.length === 1) {
-    const only = nodes[rootIndices[0]];
-    if (!only || only.mesh !== void 0 || !only.children?.length) break;
-    const lname = (only.name ?? "").toLowerCase();
-    const isGeneric = !lname || lname === "scene" || lname === "root" || lname === "world" || lname === "stage";
-    if (!isGeneric && only.children.length <= 1) break;
-    if (isGeneric || only.children.length >= 2) {
-      break;
-    }
-  }
-  const lightDefs = json.extensions?.KHR_lights_punctual?.lights ?? json.lights ?? [];
-  const lights = [];
-  const joints = [];
-  const meshPartsForOcclusion = [];
-  let totalMeshCount = 0;
-  const buildSubtree = (nodeIdx, parentWorld) => {
-    const node = nodes[nodeIdx];
-    if (!node) return null;
-    const world = mul(parentWorld, nodeMatrix(node));
-    const nodeName = node.name && node.name.trim() || `node_${nodeIdx}`;
-    const originMm = gltfPointToSand3dMm(transformPoint(world, [0, 0, 0]));
-    const tiltDeg = nodeLocalTiltDeg(node);
-    const lightIdx = node.extensions?.KHR_lights_punctual?.light;
-    if (typeof lightIdx === "number") {
-      const def = lightDefs[lightIdx];
-      if (def) {
-        const meta = def.extras?.s3d_light;
-        const intensityCd = typeof def.intensity === "number" ? round1(def.intensity) : null;
-        const powerLm = typeof meta?.power === "number" ? round1(meta.power) : intensityCd !== null ? round1(intensityCd * 4 * Math.PI) : null;
-        lights.push({
-          name: def.name?.trim() || nodeName,
-          type: def.type ?? meta?.kind ?? null,
-          powerLm,
-          intensityCd,
-          colorHex: meta?.color ?? rgbToHex(def.color),
-          positionMm: originMm,
-          occludedBy: null
-        });
-      }
-    }
-    const nodeJointNames = [];
-    const ownJoints = [];
-    const rawJoints = node.extras?.s3d_joint;
-    const jointArr = Array.isArray(rawJoints) ? rawJoints : rawJoints ? [rawJoints] : [];
-    for (const j of jointArr) {
-      const jName = j.name && j.name.trim() || `${nodeName}_joint`;
-      const kind = j.kind ?? j.type ?? null;
-      const rangeRaw = j.range ?? j.limits;
-      let range = Array.isArray(rangeRaw) && rangeRaw.length >= 2 ? [nz(Number(rangeRaw[0])), nz(Number(rangeRaw[1]))] : null;
-      if (range === null && typeof j.lower === "number" && typeof j.upper === "number" && Number.isFinite(j.lower) && Number.isFinite(j.upper)) {
-        const scale = kind === "prismatic" ? 1e3 : 180 / Math.PI;
-        range = [round1(j.lower * scale), round1(j.upper * scale)];
-      }
-      const axis = Array.isArray(j.axis) && j.axis.length >= 3 ? gltfLocalAxisToSand3dWorld(world, [Number(j.axis[0]), Number(j.axis[1]), Number(j.axis[2])]) : typeof j.axis === "string" ? j.axis : null;
-      const axisVec = Array.isArray(axis) ? axis : typeof axis === "string" ? axisStringToVec3(axis) : [0, 0, 1];
-      const axisLabel = formatAxisLabel(axis, axisVec);
-      const role2 = typeof j.role === "string" && j.role.trim() ? j.role.trim() : null;
-      const follows = typeof j.follows === "string" ? j.follows : typeof j.mimic?.joint === "string" ? j.mimic.joint : null;
-      const ratio = typeof j.ratio === "number" && Number.isFinite(j.ratio) ? nz(j.ratio) : typeof j.mimic?.multiplier === "number" && Number.isFinite(j.mimic.multiplier) ? nz(j.mimic.multiplier) : null;
-      nodeJointNames.push(jName);
-      const cj = {
-        name: jName,
-        node: nodeName,
-        ...role2 ? { role: role2 } : {},
-        kind,
-        axis,
-        axisVec,
-        ...axisLabel ? { axisLabel } : {},
-        ...tiltDeg >= 0.5 ? { frameTiltDeg: tiltDeg } : {},
-        range,
-        follows,
-        ratio,
-        positionMm: originMm
-      };
-      ownJoints.push(cj);
-      joints.push(cj);
-    }
-    const rawAnchor = node.extras?.s3d_anchor;
-    const firstAnchor = Array.isArray(rawAnchor) ? rawAnchor[0] : rawAnchor;
-    const extraRole = typeof firstAnchor?.role === "string" && firstAnchor.role.trim() || typeof node.extras?.role === "string" && node.extras.role.trim() || null;
-    const anchorName = typeof firstAnchor?.name === "string" && firstAnchor.name.trim() ? firstAnchor.name.trim() : null;
-    const anchorNormal = parseNormalVec3(firstAnchor?.normal);
-    let bboxMm = null;
-    let directMeshBboxMm = null;
-    let meshCount = 0;
-    if (typeof node.mesh === "number") {
-      const gltfBox = meshWorldBboxGltf(json, node.mesh, world);
-      if (gltfBox) {
-        const s3dBox = gltfBoxToSand3dMm(gltfBox);
-        bboxMm = s3dBox;
-        directMeshBboxMm = s3dBox;
-        meshCount = 1;
-        totalMeshCount += 1;
-        meshPartsForOcclusion.push({ name: nodeName, bboxMm: s3dBox });
-      }
-    }
-    const builtChildren = [];
-    let hasStructuralDescendant = false;
-    for (const childIdx of node.children ?? []) {
-      const built = buildSubtree(childIdx, world);
-      if (built) {
-        builtChildren.push(built);
-        meshCount += built.meshCount;
-        if (built.bboxMm) bboxMm = bboxMm ? unionBbox(bboxMm, built.bboxMm) : built.bboxMm;
-        if (built.isAnchor || built.ownJoints.length > 0 || built.hasStructuralDescendant) {
-          hasStructuralDescendant = true;
-        }
-        for (const jn of built.joints) {
-          if (!nodeJointNames.includes(jn)) nodeJointNames.push(jn);
-        }
-      }
-    }
-    const isTinyHelperMesh = directMeshBboxMm !== null && Math.max(
-      directMeshBboxMm.max[0] - directMeshBboxMm.min[0],
-      directMeshBboxMm.max[1] - directMeshBboxMm.min[1],
-      directMeshBboxMm.max[2] - directMeshBboxMm.min[2]
-    ) <= 18;
-    const isAnchor = Boolean(firstAnchor) || bboxMm === null && (extraRole !== null || ANCHOR_NODE_NAME_RE.test(nodeName)) || EXPLICIT_RIG_ANCHOR_RE.test(nodeName) && (bboxMm === null || isTinyHelperMesh);
-    const role = extraRole ?? (isAnchor ? inferAnchorRoleFromName(nodeName) : null);
-    return {
-      nodeIdx,
-      nodeName,
-      world,
-      originMm,
-      meshCount,
-      bboxMm,
-      directMeshBboxMm,
-      joints: nodeJointNames,
-      ownJoints,
-      role,
-      isAnchor,
-      anchorName,
-      anchorNormal,
-      localTiltDeg: tiltDeg,
-      hasStructuralDescendant,
-      children: builtChildren
-    };
-  };
-  let builtRoots = [];
-  for (const idx of rootIndices) {
-    const b = buildSubtree(idx, identity());
-    if (b) builtRoots.push(b);
-  }
-  while (builtRoots.length === 1) {
-    const only = builtRoots[0];
-    const meshChildren = only.children.filter((c) => c.bboxMm !== null);
-    const lname = only.nodeName.toLowerCase();
-    const isGeneric = lname === "scene" || lname === "root" || lname === "world" || lname === "stage" || lname.startsWith("node_");
-    if (only.children.length >= 2 && meshChildren.length >= 2 && (isGeneric || !only.nodeName)) {
-      builtRoots = meshChildren;
-    } else {
-      break;
-    }
-  }
-  for (const light of lights) {
-    if (light.type === "directional") continue;
-    for (const part of meshPartsForOcclusion) {
-      if (pointInsideBox(light.positionMm, part.bboxMm)) {
-        light.occludedBy = part.name;
-        break;
-      }
-    }
-  }
-  const byName = /* @__PURE__ */ new Map();
-  const jointByName = /* @__PURE__ */ new Map();
-  const nodeByJointName = /* @__PURE__ */ new Map();
-  const anchors = [];
-  const leafCounts = /* @__PURE__ */ new Map();
-  const countLeaves = (bn) => {
-    if (bn.bboxMm || bn.isAnchor || bn.ownJoints.length > 0 || bn.hasStructuralDescendant) {
-      leafCounts.set(bn.nodeName, (leafCounts.get(bn.nodeName) ?? 0) + 1);
-    }
-    for (const c of bn.children) countLeaves(c);
-  };
-  for (const r of builtRoots) countLeaves(r);
-  const finalize = (bn, parentPath, rootPath, depth) => {
-    if (!bn.bboxMm && !bn.isAnchor && bn.ownJoints.length === 0 && !bn.hasStructuralDescendant) return null;
-    const path = parentPath ? `${parentPath}/${bn.nodeName}` : bn.nodeName;
-    const topRoot = rootPath ?? path;
-    const childActors = [];
-    for (const c of bn.children) {
-      const fin = finalize(c, path, topRoot, depth + 1);
-      if (fin) childActors.push(fin);
-    }
-    const effectiveBbox = bn.bboxMm ?? { min: [...bn.originMm], max: [...bn.originMm] };
-    const actor = {
-      path,
-      rootPath: topRoot,
-      nodeName: bn.nodeName,
-      parentPath,
-      depth,
-      meshCount: bn.meshCount,
-      children: childActors,
-      bboxMm: effectiveBbox,
-      directMeshBboxMm: bn.isAnchor ? null : bn.directMeshBboxMm,
-      centerMm: bn.isAnchor ? [...bn.originMm] : bboxCenter(effectiveBbox),
-      sizeMm: bn.isAnchor ? [0, 0, 0] : bboxSize(effectiveBbox),
-      originMm: bn.originMm,
-      joints: bn.joints,
-      ...bn.role ? { role: bn.role } : {},
-      ...bn.isAnchor ? { isAnchor: true } : {},
-      ...bn.anchorNormal ? { anchorNormal: bn.anchorNormal } : {},
-      ...bn.localTiltDeg >= 0.5 ? { localTiltDeg: bn.localTiltDeg } : {}
-    };
-    byName.set(path, actor);
-    if (!byName.has(bn.nodeName)) {
-      byName.set(bn.nodeName, actor);
-    }
-    if (bn.anchorName && !byName.has(bn.anchorName)) {
-      byName.set(bn.anchorName, actor);
-    }
-    for (const cj of bn.ownJoints) {
-      cj.nodePath = path;
-      cj.parentPath = parentPath;
-      jointByName.set(cj.name, cj);
-      nodeByJointName.set(cj.name, actor);
-    }
-    if (bn.isAnchor) {
-      anchors.push({
-        name: bn.anchorName ?? bn.nodeName,
-        nodePath: path,
-        rootPath: topRoot,
-        role: bn.role,
-        positionMm: bn.originMm,
-        ...bn.anchorNormal ? { normal: bn.anchorNormal } : {}
-      });
-    }
-    return actor;
-  };
-  const topActors = [];
-  let totalBboxMm = null;
-  for (const r of builtRoots) {
-    const fin = finalize(r, null, null, 0);
-    if (fin && fin.meshCount > 0) {
-      topActors.push(fin);
-      totalBboxMm = totalBboxMm ? unionBbox(totalBboxMm, fin.bboxMm) : fin.bboxMm;
-    }
-  }
-  return {
-    totalBboxMm,
-    totalMeshCount,
-    topActors,
-    byName,
-    jointByName,
-    nodeByJointName,
-    anchors,
-    lights,
-    joints
-  };
-}
-
-// src/core/cast-sheet.ts
-import { createHash } from "node:crypto";
-var MAX_CAST_ACTORS = 40;
-function toCastActor(node) {
-  return {
-    name: node.path,
-    nodeName: node.nodeName,
-    meshCount: node.meshCount,
-    childCount: node.children.length,
-    bboxMm: node.bboxMm,
-    centerMm: node.centerMm,
-    sizeMm: node.sizeMm,
-    originMm: node.originMm,
-    joints: node.joints
-  };
-}
-function computeJointsRigFingerprint(joints) {
-  if (!joints || joints.length === 0) return null;
-  const quantAxis = (v) => {
-    if (!v || v.length !== 3) return null;
-    const len = Math.hypot(v[0], v[1], v[2]);
-    if (!Number.isFinite(len) || len < 1e-6) return null;
-    return [
-      Math.round(v[0] / len * 100) / 100,
-      Math.round(v[1] / len * 100) / 100,
-      Math.round(v[2] / len * 100) / 100
-    ];
-  };
-  const canonical = [...joints].filter((j) => typeof j.name === "string" && j.name.trim().length > 0).map((j) => ({
-    name: j.name.trim(),
-    parent: j.parentPath ? j.parentPath.trim() : null,
-    axis: quantAxis(j.axisVec),
-    range: j.range && j.range.length === 2 && Number.isFinite(j.range[0]) && Number.isFinite(j.range[1]) ? [round1(j.range[0]), round1(j.range[1])] : null
-  })).sort((a, b) => a.name.localeCompare(b.name));
-  return createHash("sha256").update(JSON.stringify(canonical), "utf8").digest("hex");
-}
-function buildCastSheet(scene, hierarchy, expand) {
-  let list;
-  let expanded;
-  if (expand && expand.trim()) {
-    const needle = expand.trim();
-    const target = hierarchy.byName.get(needle);
-    if (!target) {
-      throw new Error(`reel_cast: actor ${JSON.stringify(needle)} not found in scene ${JSON.stringify(scene)}`);
-    }
-    expanded = target.path;
-    list = target.children.length > 0 ? target.children : [target];
+function computeSafeFrameGuide(width, height) {
+  const w = Math.max(1, Number.isFinite(width) ? width : 1);
+  const h = Math.max(1, Number.isFinite(height) ? height : 1);
+  const aspect = w / h;
+  let cropW;
+  let cropH;
+  if (aspect >= ASPECT_9_16) {
+    cropH = h;
+    cropW = h * ASPECT_9_16;
   } else {
-    list = hierarchy.topActors;
+    cropW = w;
+    cropH = w / ASPECT_9_16;
   }
-  const volume = (a) => Math.max(1, a.sizeMm[0]) * Math.max(1, a.sizeMm[1]) * Math.max(1, a.sizeMm[2]);
-  const capped = list.length <= MAX_CAST_ACTORS ? list : [...list].sort((a, b) => volume(b) - volume(a)).slice(0, MAX_CAST_ACTORS);
-  const jointTree = hierarchy.joints.map((j) => {
-    const parent = j.parentPath ?? "(root)";
-    const pos = `[${j.positionMm.map((v) => round1(v)).join(", ")}]`;
-    const axStr = j.axisLabel ?? (Array.isArray(j.axis) ? `[${j.axis.join(", ")}]` : String(j.axis ?? "+Z"));
-    const vecStr = j.axisVec ? ` [${j.axisVec.join(", ")}]` : "";
-    const tiltStr = j.frameTiltDeg ? ` frameTilt=${j.frameTiltDeg}\xB0` : "";
-    const rangeStr = j.range ? ` range=[${j.range[0]}\xB0, ${j.range[1]}\xB0]` : ` ${j.kind ?? "continuous"}`;
-    return `${j.name} (parent: ${parent}) @ ${pos}mm \xB7 axis=${axStr}${vecStr}${tiltStr} \xB7${rangeStr}`;
-  });
-  const rigFingerprint = computeJointsRigFingerprint(hierarchy.joints);
+  const cropX = (w - cropW) * 0.5;
+  const cropY = (h - cropH) * 0.5;
+  const leftPct = nz(cropX / w * 100);
+  const widthPct = nz(cropW / w * 100);
+  const rightPct = nz((cropX + cropW) / w * 100);
+  const topSafeY = nz(cropY + cropH * 0.1);
+  const bottomSafeY = nz(cropY + cropH * 0.8);
+  const actionInset = cropW * 0.05;
+  const actionSafeX = nz(cropX + actionInset);
+  const actionSafeW = nz(cropW - actionInset * 2);
+  let frame16x9 = null;
+  if (aspect > ASPECT_16_9 + 0.02) {
+    const fw = h * ASPECT_16_9;
+    frame16x9 = { x: nz((w - fw) * 0.5), y: 0, w: nz(fw), h: nz(h) };
+  }
   return {
-    scene,
-    totalBboxMm: hierarchy.totalBboxMm,
-    totalMeshCount: hierarchy.totalMeshCount,
-    ...expanded ? { expanded } : {},
-    actors: capped.map(toCastActor),
-    lights: hierarchy.lights,
-    joints: hierarchy.joints,
-    ...jointTree.length > 0 ? { jointTree } : {},
-    ...rigFingerprint ? { rigFingerprint } : {},
-    ...hierarchy.anchors.length > 0 ? { anchors: hierarchy.anchors } : {}
+    mode: "9:16",
+    viewportWidth: nz(w),
+    viewportHeight: nz(h),
+    cropX: nz(cropX),
+    cropY: nz(cropY),
+    cropW: nz(cropW),
+    cropH: nz(cropH),
+    leftPct,
+    rightPct,
+    widthPct,
+    topSafeY,
+    bottomSafeY,
+    actionSafeX,
+    actionSafeW,
+    frame16x9
   };
 }
-
-// src/core/store.ts
-import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+function computeSafeFramePreviewTileDims(size) {
+  const clamped = Math.max(256, Math.min(1024, Math.trunc(Number.isFinite(size) ? size : 448)));
+  const rawW = Math.min(768, Math.max(384, Math.round(clamped * 16 / 9 / 2) * 2));
+  const height = Math.max(216, Math.round(rawW * 9 / 16 / 2) * 2);
+  const width = Math.round(height * 16 / 9 / 2) * 2;
+  return { width, height };
+}
 
 // src/core/ik.ts
 var HAND_PRESETS = {
@@ -1919,6 +1420,25 @@ function solveFootLock(access, input) {
 }
 
 // src/core/kinematics.ts
+var DEFAULT_WIREFRAME_COLOR = "#58e6d9";
+function normalizeMaterialStyle(raw) {
+  if (typeof raw !== "string") return null;
+  const k = raw.trim().toLowerCase().replace(/-/g, "_");
+  if (k === "solid" || k === "normal" || k === "default") return "solid";
+  if (k === "wireframe" || k === "wire") return "wireframe";
+  if (k === "bbox" || k === "bbox_cage" || k === "cage" || k === "bounds") return "bbox";
+  if (k === "wireframe_bbox" || k === "wire_bbox" || k === "both") return "wireframe_bbox";
+  return null;
+}
+function normalizeHexColor(raw, fallback = DEFAULT_WIREFRAME_COLOR) {
+  if (typeof raw !== "string") return fallback;
+  const s = raw.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(s)) return s.toLowerCase();
+  if (/^#[0-9a-fA-F]{3}$/.test(s)) {
+    return `#${s[1]}${s[1]}${s[2]}${s[2]}${s[3]}${s[3]}`.toLowerCase();
+  }
+  return fallback;
+}
 function beatToSeconds(beat, bpm) {
   return nz(beat * 60 / Math.max(1, bpm));
 }
@@ -2106,7 +1626,7 @@ function matTransformBbox(bbox, m) {
     max: [nz(maxX), nz(maxY), nz(maxZ)]
   };
 }
-function unionBbox2(a, b) {
+function unionBbox(a, b) {
   return {
     min: [nz(Math.min(a.min[0], b.min[0])), nz(Math.min(a.min[1], b.min[1])), nz(Math.min(a.min[2], b.min[2]))],
     max: [nz(Math.max(a.max[0], b.max[0])), nz(Math.max(a.max[1], b.max[1])), nz(Math.max(a.max[2], b.max[2]))]
@@ -2794,6 +2314,57 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
       }
       continue;
     }
+    if (cue.verb === "material" || cue.verb === "wireframe") {
+      const targetNames = [];
+      if (typeof cue.target === "string" && cue.target.trim()) targetNames.push(cue.target.trim());
+      if (Array.isArray(cue.targets)) {
+        for (const tn of cue.targets) {
+          if (typeof tn === "string" && tn.trim() && !targetNames.includes(tn.trim())) {
+            targetNames.push(tn.trim());
+          }
+        }
+      }
+      if (targetNames.length === 0) continue;
+      const durationS2 = Math.max(0.1, spec.durationS || 12);
+      const matT0 = typeof cue.t === "number" && Number.isFinite(cue.t) ? Math.max(0, cue.t) : t0;
+      const matT1 = typeof cue.t === "number" && Number.isFinite(cue.t) ? durationS2 : t1;
+      const inWindow = tS + 1e-6 >= matT0 && tS <= matT1 + 1e-6;
+      let chosenStyle = null;
+      if (Array.isArray(cue.matKeys) && cue.matKeys.length > 0) {
+        const sortedKeys = [...cue.matKeys].filter((k) => Array.isArray(k) && k.length >= 2 && Number.isFinite(k[0])).sort((a, b) => a[0] - b[0]);
+        if (sortedKeys.length > 0) {
+          let chosen = sortedKeys[0][1];
+          for (const [kt, val] of sortedKeys) {
+            if (tS + 1e-6 >= kt) chosen = val;
+            else break;
+          }
+          chosenStyle = normalizeMaterialStyle(chosen);
+        }
+      } else if (inWindow) {
+        chosenStyle = normalizeMaterialStyle(cue.style ?? "wireframe") ?? "wireframe";
+      }
+      if (chosenStyle !== null) {
+        const rawColor = Array.isArray(cue.color) ? cue.color[0] : cue.color;
+        const color = normalizeHexColor(rawColor, DEFAULT_WIREFRAME_COLOR);
+        const opacity = typeof cue.opacity === "number" && Number.isFinite(cue.opacity) ? Math.max(0.05, Math.min(1, cue.opacity)) : 1;
+        const thicknessMm = typeof cue.thicknessMm === "number" && Number.isFinite(cue.thicknessMm) && cue.thicknessMm > 0 ? Math.max(0.5, Math.min(50, cue.thicknessMm)) : void 0;
+        const nextState = chosenStyle === "solid" ? "solid" : {
+          mode: chosenStyle,
+          color,
+          opacity,
+          ...thicknessMm !== void 0 ? { thicknessMm } : {}
+        };
+        for (const tn of targetNames) {
+          const res = ensureActor(tn);
+          if (!res) continue;
+          res.pose.ownMaterialState = nextState;
+        }
+      }
+      continue;
+    }
+    if (cue.verb === "text_card") {
+      continue;
+    }
     if (cue.verb === "light_cue") {
       if (tS < t0 || tS > t1) continue;
       const lightTarget = cue.target ?? "";
@@ -3398,34 +2969,47 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
   }
   for (const top of hierarchy.topActors) {
     const topPose = actors.get(top.path);
-    const hasMovedDescendant = topPose?.moved || topPose?.visible === false || [...actors.values()].some((p) => p.rootPath === top.path && (p.moved || !p.visible));
+    const hasMovedDescendant = topPose?.moved || topPose?.visible === false || topPose?.ownMaterialState !== void 0 || [...actors.values()].some(
+      (p) => p.rootPath === top.path && (p.moved || !p.visible || p.ownMaterialState !== void 0)
+    );
     if (hasMovedDescendant) {
       ensureSubtree(top);
     }
   }
-  const propagateSubtree = (node, parentMatrix, parentMoved, parentVisible) => {
+  const propagateSubtree = (node, parentMatrix, parentMoved, parentVisible, parentMaterial = null) => {
     const pose = actors.get(node.path);
     const localMat = makeLocalTransformMatrix(pose.pivotMm, pose.rotationDeg, pose.offsetMm, pose.axisRotations, pose.scale);
     const worldMat = matMul(parentMatrix, localMat);
     const moved = pose.moved || parentMoved;
     const visible = pose.visible && parentVisible;
+    let effectiveMaterial = parentMaterial;
+    let isCageRoot = false;
+    if (pose.ownMaterialState === "solid") {
+      effectiveMaterial = null;
+      isCageRoot = false;
+    } else if (pose.ownMaterialState) {
+      effectiveMaterial = pose.ownMaterialState;
+      isCageRoot = effectiveMaterial.mode === "bbox" || effectiveMaterial.mode === "wireframe_bbox";
+    }
     pose.worldMatrix = worldMat;
     pose.moved = moved;
     pose.visible = visible;
+    pose.materialOverride = effectiveMaterial;
+    pose.materialCageRoot = isCageRoot;
     pose.worldOriginMm = matTransformPoint(worldMat, node.originMm);
     const ownBox = node.directMeshBboxMm ? matTransformBbox(node.directMeshBboxMm, worldMat) : null;
     pose.directWorldBboxMm = ownBox;
     let accBox = ownBox;
     for (const child of node.children) {
       if (actors.has(child.path)) {
-        const cb = propagateSubtree(child, worldMat, moved, visible);
+        const cb = propagateSubtree(child, worldMat, moved, visible, effectiveMaterial);
         const childVisible = actors.get(child.path).visible;
         if (childVisible && !child.isAnchor) {
-          accBox = accBox ? unionBbox2(accBox, cb) : cb;
+          accBox = accBox ? unionBbox(accBox, cb) : cb;
         }
       } else if (!child.isAnchor) {
         const cb = matTransformBbox(child.bboxMm, worldMat);
-        accBox = accBox ? unionBbox2(accBox, cb) : cb;
+        accBox = accBox ? unionBbox(accBox, cb) : cb;
       }
     }
     if (!accBox) {
@@ -3854,7 +3438,7 @@ function bboxRadius(b) {
   const dz = b.max[2] - b.min[2];
   return Math.max(10, 0.5 * Math.hypot(dx, dy, dz));
 }
-function bboxCenter2(b) {
+function bboxCenter(b) {
   return [
     nz((b.min[0] + b.max[0]) / 2),
     nz((b.min[1] + b.max[1]) / 2),
@@ -3911,14 +3495,14 @@ function resolveSubject(subject, hierarchy, frame, trackAnchor = "core") {
     if (node) {
       const pose = frame.actors.get(node.path);
       if (trackAnchor === "core" && pose) {
-        const restCenter = bboxCenter2(node.bboxMm);
+        const restCenter = bboxCenter(node.bboxMm);
         const restRadius = bboxRadius(node.bboxMm);
         const corePath = findCoreAnchorPath(node.path, hierarchy);
         if (corePath) {
           const coreNode = hierarchy.byName.get(corePath);
           const corePose = frame.actors.get(corePath);
           if (coreNode && corePose) {
-            const coreRestCenter = bboxCenter2(coreNode.bboxMm);
+            const coreRestCenter = bboxCenter(coreNode.bboxMm);
             const center2 = [
               nz(corePose.worldCenterMm[0] + (restCenter[0] - coreRestCenter[0])),
               nz(corePose.worldCenterMm[1] + (restCenter[1] - coreRestCenter[1])),
@@ -3938,12 +3522,12 @@ function resolveSubject(subject, hierarchy, frame, trackAnchor = "core") {
         return { center, radius: restRadius, actorPath: node.path };
       }
       const box = pose ? pose.worldBboxMm : node.bboxMm;
-      return { center: bboxCenter2(box), radius: bboxRadius(box), actorPath: node.path };
+      return { center: bboxCenter(box), radius: bboxRadius(box), actorPath: node.path };
     }
   }
   if (hierarchy.totalBboxMm) {
     return {
-      center: bboxCenter2(hierarchy.totalBboxMm),
+      center: bboxCenter(hierarchy.totalBboxMm),
       radius: bboxRadius(hierarchy.totalBboxMm),
       actorPath: null
     };
@@ -4115,7 +3699,7 @@ function evaluateCameraAt(spec, hierarchy, frame, rawTS) {
   const mountName = typeof shot.attachTo === "string" && shot.attachTo.trim() ? shot.attachTo.trim() : null;
   const mountNode = mountName ? hierarchy.byName.get(mountName) ?? null : null;
   const mountPose = mountNode ? frame.actors.get(mountNode.path) ?? null : null;
-  const mountRestCenter = mountNode ? bboxCenter2(mountNode.bboxMm) : null;
+  const mountRestCenter = mountNode ? bboxCenter(mountNode.bboxMm) : null;
   const eyeAnchor = mountRestCenter && mountPose ? mountRestCenter : liveTarget;
   let eye;
   if (hasExplicitEye) {
@@ -4218,7 +3802,707 @@ function evaluateCameraAt(spec, hierarchy, frame, rawTS) {
   };
 }
 
+// src/core/text-cards.ts
+function formatSrtTimecode(seconds) {
+  const clamped = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
+  const totalMs = Math.round(clamped * 1e3);
+  const ms = totalMs % 1e3;
+  const totalS = Math.floor(totalMs / 1e3);
+  const sec = totalS % 60;
+  const totalM = Math.floor(totalS / 60);
+  const min = totalM % 60;
+  const hr = Math.floor(totalM / 60);
+  return `${String(hr).padStart(2, "0")}:${String(min).padStart(2, "0")}:${String(sec).padStart(2, "0")},${String(ms).padStart(3, "0")}`;
+}
+function resolveTextCardWindow(card, spec) {
+  const dur = Math.max(0.1, spec.durationS || 12);
+  if (Array.isArray(card.t) && card.t.length >= 2) {
+    const t0 = Number.isFinite(card.t[0]) ? Math.max(0, Math.min(dur, card.t[0])) : 0;
+    const t1 = Number.isFinite(card.t[1]) ? Math.max(t0, Math.min(dur, card.t[1])) : dur;
+    return [nz(t0), nz(t1)];
+  }
+  if (Array.isArray(card.beats) && card.beats.length >= 2 && typeof spec.bpm === "number" && Number.isFinite(spec.bpm) && spec.bpm > 0) {
+    const b0 = Number.isFinite(card.beats[0]) ? Math.max(0, beatToSeconds(card.beats[0], spec.bpm)) : 0;
+    const b1 = Number.isFinite(card.beats[1]) ? Math.max(b0, beatToSeconds(card.beats[1], spec.bpm)) : dur;
+    return [nz(Math.min(dur, b0)), nz(Math.min(dur, b1))];
+  }
+  return [0, nz(dur)];
+}
+function resolveReelTextCards(spec, opts) {
+  const fps = Math.max(1, Math.min(120, Math.round(opts?.fps ?? (spec.stepFps && spec.stepFps > 0 ? spec.stepFps : 24))));
+  const rawMap = /* @__PURE__ */ new Map();
+  for (const cue of spec.cues ?? []) {
+    if (cue.muted || cue.verb !== "text_card") continue;
+    const text = typeof cue.text === "string" ? cue.text.trim() : "";
+    if (!text) continue;
+    const tWin = Array.isArray(cue.t) && cue.t.length >= 2 ? [cue.t[0], cue.t[1]] : void 0;
+    const bWin = Array.isArray(cue.beats) && cue.beats.length >= 2 ? [cue.beats[0], cue.beats[1]] : void 0;
+    rawMap.set(cue.id, {
+      id: cue.id,
+      ...tWin ? { t: tWin } : {},
+      ...bWin ? { beats: bWin } : {},
+      text,
+      ...typeof cue.role === "string" && cue.role.trim() ? { role: cue.role.trim() } : {},
+      ...typeof cue.speaker === "string" && cue.speaker.trim() ? { speaker: cue.speaker.trim() } : {},
+      ...cue.position ? { position: cue.position } : {},
+      ...typeof cue.style === "string" && cue.style.trim() ? { style: cue.style.trim() } : {},
+      ...typeof cue.note === "string" && cue.note.trim() ? { note: cue.note.trim() } : {}
+    });
+  }
+  for (const card of spec.textCards ?? []) {
+    if (!card || card.muted) continue;
+    const text = typeof card.text === "string" ? card.text.trim() : "";
+    if (!text) continue;
+    rawMap.set(card.id, { ...card, text });
+  }
+  const resolved = [];
+  for (const card of rawMap.values()) {
+    const [rawStart, rawEnd] = resolveTextCardWindow(card, spec);
+    const startS = round3(rawStart);
+    const endS = round3(Math.max(rawStart, rawEnd));
+    if (endS <= startS + 1e-4) continue;
+    const startFrame = Math.max(0, Math.round(startS * fps));
+    const endFrame = Math.max(startFrame + 1, Math.round(endS * fps));
+    resolved.push({
+      id: card.id,
+      startS,
+      endS,
+      durationS: round3(endS - startS),
+      startFrame,
+      endFrame,
+      startTimecode: formatSrtTimecode(startS),
+      endTimecode: formatSrtTimecode(endS),
+      text: card.text.replace(/\r\n/g, "\n"),
+      role: typeof card.role === "string" && card.role.trim() ? card.role.trim() : null,
+      speaker: typeof card.speaker === "string" && card.speaker.trim() ? card.speaker.trim() : null,
+      position: card.position ?? null,
+      style: typeof card.style === "string" && card.style.trim() ? card.style.trim() : null,
+      note: typeof card.note === "string" && card.note.trim() ? card.note.trim() : null
+    });
+  }
+  resolved.sort((a, b) => a.startS - b.startS || a.endS - b.endS || a.id.localeCompare(b.id));
+  return resolved.map((c, i) => ({ index: i + 1, ...c }));
+}
+function formatTextCardsSrt(cards) {
+  if (cards.length === 0) return "";
+  return cards.map(
+    (c, i) => `${i + 1}
+${c.startTimecode} --> ${c.endTimecode}
+${c.text}`
+  ).join("\n\n") + "\n";
+}
+function buildTextCardSidecarJson(scene, spec, opts) {
+  const fps = Math.max(1, Math.min(120, Math.round(opts?.fps ?? (spec.stepFps && spec.stepFps > 0 ? spec.stepFps : 24))));
+  const cards = resolveReelTextCards(spec, { fps });
+  const shots = (spec.shots ?? []).filter((sh) => !sh.muted).map((sh) => {
+    const [s0, s1] = resolveShotWindow(sh, spec);
+    const startS = round3(s0);
+    const endS = round3(Math.max(s0, s1));
+    return {
+      id: sh.id,
+      move: sh.move,
+      subject: sh.subject,
+      startS,
+      endS,
+      startFrame: Math.max(0, Math.round(startS * fps)),
+      endFrame: Math.max(0, Math.round(endS * fps)),
+      lensMm: sh.lensMm ?? null,
+      note: typeof sh.note === "string" && sh.note.trim() ? sh.note.trim() : null
+    };
+  }).sort((a, b) => a.startS - b.startS || a.id.localeCompare(b.id));
+  return {
+    schema: "wk.textcards.v1",
+    scene,
+    reel: spec.name,
+    mp4: opts?.mp4Filename ?? null,
+    srt: cards.length > 0 ? opts?.srtFilename ?? null : null,
+    fps,
+    width: typeof opts?.width === "number" ? opts.width : null,
+    height: typeof opts?.height === "number" ? opts.height : null,
+    durationS: round3(Math.max(0.1, spec.durationS || 12)),
+    bpm: typeof spec.bpm === "number" && spec.bpm > 0 ? spec.bpm : null,
+    safeFrame: spec.safeFrame === "9:16" ? "9:16" : "off",
+    exportedAt: opts?.exportedAt ?? (/* @__PURE__ */ new Date()).toISOString(),
+    cardCount: cards.length,
+    cards,
+    shots
+  };
+}
+function getActiveTextCardsAt(spec, tS) {
+  const cards = resolveReelTextCards(spec);
+  return cards.filter((c) => tS + 1e-4 >= c.startS && tS < c.endS - 1e-4);
+}
+
+// src/core/cast.ts
+var ANCHOR_NODE_NAME_RE = /(?:^|[_/-])(grip|sole|anchor|socket|palm_anchor)(?:$|[_/-]|[lr0-9])/i;
+var EXPLICIT_RIG_ANCHOR_RE = /(?:^|[_/-])(grip|sole)_[lr]$/i;
+function round4(v) {
+  const r = Math.round(v * 1e4) / 1e4;
+  return r === 0 ? 0 : r;
+}
+function gltfLocalAxisToSand3dWorld(world, localAxis) {
+  const [lx, ly, lz] = localAxis;
+  const wx = world[0] * lx + world[4] * ly + world[8] * lz;
+  const wy = world[1] * lx + world[5] * ly + world[9] * lz;
+  const wz = world[2] * lx + world[6] * ly + world[10] * lz;
+  const len = Math.hypot(wx, wy, wz);
+  if (!Number.isFinite(len) || len < 1e-8) return [0, 0, 1];
+  return [round4(wx / len), round4(-wz / len), round4(wy / len)];
+}
+function axisStringToVec3(s) {
+  const clean = s.trim().toUpperCase();
+  const sign = clean.startsWith("-") ? -1 : 1;
+  const ch = clean.replace(/^[+-]/, "");
+  if (ch === "X") return [sign, 0, 0];
+  if (ch === "Y") return [0, sign, 0];
+  return [0, 0, sign];
+}
+function formatAxisLabel(axis, axisVec) {
+  if (typeof axis === "string") {
+    const clean = axis.trim().toUpperCase();
+    if (!clean) return null;
+    return /^[+-]/.test(clean) ? clean : `+${clean}`;
+  }
+  const [x, y, z] = axisVec;
+  const ax = Math.abs(x);
+  const ay = Math.abs(y);
+  const az = Math.abs(z);
+  const best = ax >= ay && ax >= az ? 0 : ay >= ax && ay >= az ? 1 : 2;
+  const dom = best === 0 ? x : best === 1 ? y : z;
+  const name = best === 0 ? "X" : best === 1 ? "Y" : "Z";
+  const sign = dom < 0 ? "-" : "+";
+  const tiltDeg = round1(Math.acos(Math.min(1, Math.abs(dom))) * 180 / Math.PI);
+  return tiltDeg <= 0.2 ? `${sign}${name}` : `${tiltDeg}\xB0 from ${sign}${name}`;
+}
+function nodeLocalTiltDeg(node) {
+  const r = node.rotation;
+  if (Array.isArray(r) && r.length >= 4) {
+    const qw = Math.min(1, Math.abs(Number(r[3]) || 1));
+    const deg = 2 * Math.acos(qw) * 180 / Math.PI;
+    return deg >= 0.5 ? round1(deg) : 0;
+  }
+  return 0;
+}
+function parseNormalVec3(raw) {
+  if (Array.isArray(raw) && raw.length >= 3) {
+    const x = Number(raw[0]);
+    const y = Number(raw[1]);
+    const z = Number(raw[2]);
+    const len = Math.hypot(x, y, z);
+    if (Number.isFinite(len) && len > 1e-6) {
+      return [nz(x / len), nz(y / len), nz(z / len)];
+    }
+  }
+  if (typeof raw === "string") {
+    const clean = raw.trim().toUpperCase();
+    const sign = clean.startsWith("-") ? -1 : 1;
+    const ch = clean.replace(/^[+-]/, "");
+    if (ch === "X") return [sign, 0, 0];
+    if (ch === "Y") return [0, sign, 0];
+    if (ch === "Z") return [0, 0, sign];
+  }
+  return null;
+}
+function inferAnchorRoleFromName(nodeName) {
+  const mGrip = nodeName.match(/(?:^|[_/-])grip_([lr])$/i);
+  if (mGrip) return `hand_${mGrip[1].toLowerCase()}.grip`;
+  const mSole = nodeName.match(/(?:^|[_/-])sole_([lr])$/i);
+  if (mSole) return `foot_${mSole[1].toLowerCase()}.sole`;
+  return null;
+}
+function identity() {
+  return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+}
+function mul(a, b) {
+  const out = new Array(16);
+  for (let c = 0; c < 4; c++) {
+    for (let r = 0; r < 4; r++) {
+      let sum = 0;
+      for (let k = 0; k < 4; k++) sum += a[k * 4 + r] * b[c * 4 + k];
+      out[c * 4 + r] = sum;
+    }
+  }
+  return out;
+}
+function fromTRS(t, q, s) {
+  const tx = t?.[0] ?? 0;
+  const ty = t?.[1] ?? 0;
+  const tz = t?.[2] ?? 0;
+  const sx = s?.[0] ?? 1;
+  const sy = s?.[1] ?? 1;
+  const sz = s?.[2] ?? 1;
+  const [qx = 0, qy = 0, qz = 0, qw = 1] = q ?? [];
+  const x2 = qx + qx;
+  const y2 = qy + qy;
+  const z2 = qz + qz;
+  const wx = qw * x2;
+  const wy = qw * y2;
+  const wz = qw * z2;
+  const xx = qx * x2;
+  const xy = qx * y2;
+  const xz = qx * z2;
+  const yy = qy * y2;
+  const yz = qy * z2;
+  const zz = qz * z2;
+  return [
+    (1 - (yy + zz)) * sx,
+    (xy + wz) * sx,
+    (xz - wy) * sx,
+    0,
+    (xy - wz) * sy,
+    (1 - (xx + zz)) * sy,
+    (yz + wx) * sy,
+    0,
+    (xz + wy) * sz,
+    (yz - wx) * sz,
+    (1 - (xx + yy)) * sz,
+    0,
+    tx,
+    ty,
+    tz,
+    1
+  ];
+}
+function nodeMatrix(node) {
+  if (node.matrix && node.matrix.length === 16) return node.matrix.slice();
+  return fromTRS(node.translation, node.rotation, node.scale);
+}
+function transformPoint(m, p) {
+  const [x, y, z] = p;
+  return [
+    m[0] * x + m[4] * y + m[8] * z + m[12],
+    m[1] * x + m[5] * y + m[9] * z + m[13],
+    m[2] * x + m[6] * y + m[10] * z + m[14]
+  ];
+}
+function unionBbox2(a, b) {
+  return {
+    min: [
+      Math.min(a.min[0], b.min[0]),
+      Math.min(a.min[1], b.min[1]),
+      Math.min(a.min[2], b.min[2])
+    ],
+    max: [
+      Math.max(a.max[0], b.max[0]),
+      Math.max(a.max[1], b.max[1]),
+      Math.max(a.max[2], b.max[2])
+    ]
+  };
+}
+function gltfPointToSand3dMm(p) {
+  return [round1(p[0] * 1e3), round1(-p[2] * 1e3), round1(p[1] * 1e3)];
+}
+function gltfBoxToSand3dMm(box) {
+  return {
+    min: [round1(box.min[0] * 1e3), round1(-box.max[2] * 1e3), round1(box.min[1] * 1e3)],
+    max: [round1(box.max[0] * 1e3), round1(-box.min[2] * 1e3), round1(box.max[1] * 1e3)]
+  };
+}
+function bboxCenter2(b) {
+  return [
+    round1((b.min[0] + b.max[0]) / 2),
+    round1((b.min[1] + b.max[1]) / 2),
+    round1((b.min[2] + b.max[2]) / 2)
+  ];
+}
+function bboxSize(b) {
+  return [
+    round1(b.max[0] - b.min[0]),
+    round1(b.max[1] - b.min[1]),
+    round1(b.max[2] - b.min[2])
+  ];
+}
+function pointInsideBox(p, b) {
+  const eps = 1e-3;
+  return p[0] > b.min[0] + eps && p[0] < b.max[0] - eps && p[1] > b.min[1] + eps && p[1] < b.max[1] - eps && p[2] > b.min[2] + eps && p[2] < b.max[2] - eps;
+}
+function meshWorldBboxGltf(json, meshIndex, world) {
+  const mesh = json.meshes?.[meshIndex];
+  if (!mesh?.primitives?.length) return null;
+  let acc = null;
+  for (const prim of mesh.primitives) {
+    const posIdx = prim.attributes?.POSITION;
+    if (posIdx === void 0) continue;
+    const accessor = json.accessors?.[posIdx];
+    if (!accessor?.min || !accessor?.max || accessor.min.length < 3 || accessor.max.length < 3) continue;
+    const xs = [accessor.min[0], accessor.max[0]];
+    const ys = [accessor.min[1], accessor.max[1]];
+    const zs = [accessor.min[2], accessor.max[2]];
+    for (const x of xs) {
+      for (const y of ys) {
+        for (const z of zs) {
+          const tp = transformPoint(world, [x, y, z]);
+          const ptBox = { min: tp, max: tp };
+          acc = acc ? unionBbox2(acc, ptBox) : ptBox;
+        }
+      }
+    }
+  }
+  return acc;
+}
+function parseGltfJsonFromGlb(input) {
+  const buf = input instanceof Uint8Array ? input : new Uint8Array(input);
+  if (buf.length < 12) throw new Error("glb: buffer shorter than 12-byte header");
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  if (dv.getUint32(0, true) !== 1179937895) throw new Error("glb: bad magic (not glTF)");
+  const version = dv.getUint32(4, true);
+  if (version !== 2) throw new Error(`glb: unsupported version ${version}`);
+  const totalLength = dv.getUint32(8, true);
+  if (totalLength > buf.length) throw new Error("glb: declared length exceeds buffer");
+  let offset = 12;
+  while (offset + 8 <= totalLength) {
+    const chunkLength = dv.getUint32(offset, true);
+    const chunkType = dv.getUint32(offset + 4, true);
+    const dataStart = offset + 8;
+    if (dataStart + chunkLength > buf.length) throw new Error("glb: chunk exceeds buffer");
+    if (chunkType === 1313821514) {
+      const raw = new TextDecoder().decode(buf.subarray(dataStart, dataStart + chunkLength));
+      return JSON.parse(raw);
+    }
+    offset = dataStart + chunkLength;
+  }
+  throw new Error("glb: missing JSON chunk");
+}
+function rgbToHex(rgb) {
+  if (!rgb || rgb.length < 3) return null;
+  const ch = (v) => Math.max(0, Math.min(255, Math.round(Math.pow(Math.max(0, v), 1 / 2.2) * 255))).toString(16).padStart(2, "0");
+  return `#${ch(rgb[0])}${ch(rgb[1])}${ch(rgb[2])}`;
+}
+function parseGlbHierarchy(input) {
+  const json = parseGltfJsonFromGlb(input);
+  const nodes = json.nodes ?? [];
+  const sceneIdx = json.scene ?? 0;
+  let rootIndices = json.scenes?.[sceneIdx]?.nodes ?? [];
+  while (rootIndices.length === 1) {
+    const only = nodes[rootIndices[0]];
+    if (!only || only.mesh !== void 0 || !only.children?.length) break;
+    const lname = (only.name ?? "").toLowerCase();
+    const isGeneric = !lname || lname === "scene" || lname === "root" || lname === "world" || lname === "stage";
+    if (!isGeneric && only.children.length <= 1) break;
+    if (isGeneric || only.children.length >= 2) {
+      break;
+    }
+  }
+  const lightDefs = json.extensions?.KHR_lights_punctual?.lights ?? json.lights ?? [];
+  const lights = [];
+  const joints = [];
+  const meshPartsForOcclusion = [];
+  let totalMeshCount = 0;
+  const buildSubtree = (nodeIdx, parentWorld) => {
+    const node = nodes[nodeIdx];
+    if (!node) return null;
+    const world = mul(parentWorld, nodeMatrix(node));
+    const nodeName = node.name && node.name.trim() || `node_${nodeIdx}`;
+    const originMm = gltfPointToSand3dMm(transformPoint(world, [0, 0, 0]));
+    const tiltDeg = nodeLocalTiltDeg(node);
+    const lightIdx = node.extensions?.KHR_lights_punctual?.light;
+    if (typeof lightIdx === "number") {
+      const def = lightDefs[lightIdx];
+      if (def) {
+        const meta = def.extras?.s3d_light;
+        const intensityCd = typeof def.intensity === "number" ? round1(def.intensity) : null;
+        const powerLm = typeof meta?.power === "number" ? round1(meta.power) : intensityCd !== null ? round1(intensityCd * 4 * Math.PI) : null;
+        lights.push({
+          name: def.name?.trim() || nodeName,
+          type: def.type ?? meta?.kind ?? null,
+          powerLm,
+          intensityCd,
+          colorHex: meta?.color ?? rgbToHex(def.color),
+          positionMm: originMm,
+          occludedBy: null
+        });
+      }
+    }
+    const nodeJointNames = [];
+    const ownJoints = [];
+    const rawJoints = node.extras?.s3d_joint;
+    const jointArr = Array.isArray(rawJoints) ? rawJoints : rawJoints ? [rawJoints] : [];
+    for (const j of jointArr) {
+      const jName = j.name && j.name.trim() || `${nodeName}_joint`;
+      const kind = j.kind ?? j.type ?? null;
+      const rangeRaw = j.range ?? j.limits;
+      let range = Array.isArray(rangeRaw) && rangeRaw.length >= 2 ? [nz(Number(rangeRaw[0])), nz(Number(rangeRaw[1]))] : null;
+      if (range === null && typeof j.lower === "number" && typeof j.upper === "number" && Number.isFinite(j.lower) && Number.isFinite(j.upper)) {
+        const scale = kind === "prismatic" ? 1e3 : 180 / Math.PI;
+        range = [round1(j.lower * scale), round1(j.upper * scale)];
+      }
+      const axis = Array.isArray(j.axis) && j.axis.length >= 3 ? gltfLocalAxisToSand3dWorld(world, [Number(j.axis[0]), Number(j.axis[1]), Number(j.axis[2])]) : typeof j.axis === "string" ? j.axis : null;
+      const axisVec = Array.isArray(axis) ? axis : typeof axis === "string" ? axisStringToVec3(axis) : [0, 0, 1];
+      const axisLabel = formatAxisLabel(axis, axisVec);
+      const role2 = typeof j.role === "string" && j.role.trim() ? j.role.trim() : null;
+      const follows = typeof j.follows === "string" ? j.follows : typeof j.mimic?.joint === "string" ? j.mimic.joint : null;
+      const ratio = typeof j.ratio === "number" && Number.isFinite(j.ratio) ? nz(j.ratio) : typeof j.mimic?.multiplier === "number" && Number.isFinite(j.mimic.multiplier) ? nz(j.mimic.multiplier) : null;
+      nodeJointNames.push(jName);
+      const cj = {
+        name: jName,
+        node: nodeName,
+        ...role2 ? { role: role2 } : {},
+        kind,
+        axis,
+        axisVec,
+        ...axisLabel ? { axisLabel } : {},
+        ...tiltDeg >= 0.5 ? { frameTiltDeg: tiltDeg } : {},
+        range,
+        follows,
+        ratio,
+        positionMm: originMm
+      };
+      ownJoints.push(cj);
+      joints.push(cj);
+    }
+    const rawAnchor = node.extras?.s3d_anchor;
+    const firstAnchor = Array.isArray(rawAnchor) ? rawAnchor[0] : rawAnchor;
+    const extraRole = typeof firstAnchor?.role === "string" && firstAnchor.role.trim() || typeof node.extras?.role === "string" && node.extras.role.trim() || null;
+    const anchorName = typeof firstAnchor?.name === "string" && firstAnchor.name.trim() ? firstAnchor.name.trim() : null;
+    const anchorNormal = parseNormalVec3(firstAnchor?.normal);
+    let bboxMm = null;
+    let directMeshBboxMm = null;
+    let meshCount = 0;
+    if (typeof node.mesh === "number") {
+      const gltfBox = meshWorldBboxGltf(json, node.mesh, world);
+      if (gltfBox) {
+        const s3dBox = gltfBoxToSand3dMm(gltfBox);
+        bboxMm = s3dBox;
+        directMeshBboxMm = s3dBox;
+        meshCount = 1;
+        totalMeshCount += 1;
+        meshPartsForOcclusion.push({ name: nodeName, bboxMm: s3dBox });
+      }
+    }
+    const builtChildren = [];
+    let hasStructuralDescendant = false;
+    for (const childIdx of node.children ?? []) {
+      const built = buildSubtree(childIdx, world);
+      if (built) {
+        builtChildren.push(built);
+        meshCount += built.meshCount;
+        if (built.bboxMm) bboxMm = bboxMm ? unionBbox2(bboxMm, built.bboxMm) : built.bboxMm;
+        if (built.isAnchor || built.ownJoints.length > 0 || built.hasStructuralDescendant) {
+          hasStructuralDescendant = true;
+        }
+        for (const jn of built.joints) {
+          if (!nodeJointNames.includes(jn)) nodeJointNames.push(jn);
+        }
+      }
+    }
+    const isTinyHelperMesh = directMeshBboxMm !== null && Math.max(
+      directMeshBboxMm.max[0] - directMeshBboxMm.min[0],
+      directMeshBboxMm.max[1] - directMeshBboxMm.min[1],
+      directMeshBboxMm.max[2] - directMeshBboxMm.min[2]
+    ) <= 18;
+    const isAnchor = Boolean(firstAnchor) || bboxMm === null && (extraRole !== null || ANCHOR_NODE_NAME_RE.test(nodeName)) || EXPLICIT_RIG_ANCHOR_RE.test(nodeName) && (bboxMm === null || isTinyHelperMesh);
+    const role = extraRole ?? (isAnchor ? inferAnchorRoleFromName(nodeName) : null);
+    return {
+      nodeIdx,
+      nodeName,
+      world,
+      originMm,
+      meshCount,
+      bboxMm,
+      directMeshBboxMm,
+      joints: nodeJointNames,
+      ownJoints,
+      role,
+      isAnchor,
+      anchorName,
+      anchorNormal,
+      localTiltDeg: tiltDeg,
+      hasStructuralDescendant,
+      children: builtChildren
+    };
+  };
+  let builtRoots = [];
+  for (const idx of rootIndices) {
+    const b = buildSubtree(idx, identity());
+    if (b) builtRoots.push(b);
+  }
+  while (builtRoots.length === 1) {
+    const only = builtRoots[0];
+    const meshChildren = only.children.filter((c) => c.bboxMm !== null);
+    const lname = only.nodeName.toLowerCase();
+    const isGeneric = lname === "scene" || lname === "root" || lname === "world" || lname === "stage" || lname.startsWith("node_");
+    if (only.children.length >= 2 && meshChildren.length >= 2 && (isGeneric || !only.nodeName)) {
+      builtRoots = meshChildren;
+    } else {
+      break;
+    }
+  }
+  for (const light of lights) {
+    if (light.type === "directional") continue;
+    for (const part of meshPartsForOcclusion) {
+      if (pointInsideBox(light.positionMm, part.bboxMm)) {
+        light.occludedBy = part.name;
+        break;
+      }
+    }
+  }
+  const byName = /* @__PURE__ */ new Map();
+  const jointByName = /* @__PURE__ */ new Map();
+  const nodeByJointName = /* @__PURE__ */ new Map();
+  const anchors = [];
+  const leafCounts = /* @__PURE__ */ new Map();
+  const countLeaves = (bn) => {
+    if (bn.bboxMm || bn.isAnchor || bn.ownJoints.length > 0 || bn.hasStructuralDescendant) {
+      leafCounts.set(bn.nodeName, (leafCounts.get(bn.nodeName) ?? 0) + 1);
+    }
+    for (const c of bn.children) countLeaves(c);
+  };
+  for (const r of builtRoots) countLeaves(r);
+  const finalize = (bn, parentPath, rootPath, depth) => {
+    if (!bn.bboxMm && !bn.isAnchor && bn.ownJoints.length === 0 && !bn.hasStructuralDescendant) return null;
+    const path = parentPath ? `${parentPath}/${bn.nodeName}` : bn.nodeName;
+    const topRoot = rootPath ?? path;
+    const childActors = [];
+    for (const c of bn.children) {
+      const fin = finalize(c, path, topRoot, depth + 1);
+      if (fin) childActors.push(fin);
+    }
+    const effectiveBbox = bn.bboxMm ?? { min: [...bn.originMm], max: [...bn.originMm] };
+    const actor = {
+      path,
+      rootPath: topRoot,
+      nodeName: bn.nodeName,
+      parentPath,
+      depth,
+      meshCount: bn.meshCount,
+      children: childActors,
+      bboxMm: effectiveBbox,
+      directMeshBboxMm: bn.isAnchor ? null : bn.directMeshBboxMm,
+      centerMm: bn.isAnchor ? [...bn.originMm] : bboxCenter2(effectiveBbox),
+      sizeMm: bn.isAnchor ? [0, 0, 0] : bboxSize(effectiveBbox),
+      originMm: bn.originMm,
+      joints: bn.joints,
+      ...bn.role ? { role: bn.role } : {},
+      ...bn.isAnchor ? { isAnchor: true } : {},
+      ...bn.anchorNormal ? { anchorNormal: bn.anchorNormal } : {},
+      ...bn.localTiltDeg >= 0.5 ? { localTiltDeg: bn.localTiltDeg } : {}
+    };
+    byName.set(path, actor);
+    if (!byName.has(bn.nodeName)) {
+      byName.set(bn.nodeName, actor);
+    }
+    if (bn.anchorName && !byName.has(bn.anchorName)) {
+      byName.set(bn.anchorName, actor);
+    }
+    for (const cj of bn.ownJoints) {
+      cj.nodePath = path;
+      cj.parentPath = parentPath;
+      jointByName.set(cj.name, cj);
+      nodeByJointName.set(cj.name, actor);
+    }
+    if (bn.isAnchor) {
+      anchors.push({
+        name: bn.anchorName ?? bn.nodeName,
+        nodePath: path,
+        rootPath: topRoot,
+        role: bn.role,
+        positionMm: bn.originMm,
+        ...bn.anchorNormal ? { normal: bn.anchorNormal } : {}
+      });
+    }
+    return actor;
+  };
+  const topActors = [];
+  let totalBboxMm = null;
+  for (const r of builtRoots) {
+    const fin = finalize(r, null, null, 0);
+    if (fin && fin.meshCount > 0) {
+      topActors.push(fin);
+      totalBboxMm = totalBboxMm ? unionBbox2(totalBboxMm, fin.bboxMm) : fin.bboxMm;
+    }
+  }
+  return {
+    totalBboxMm,
+    totalMeshCount,
+    topActors,
+    byName,
+    jointByName,
+    nodeByJointName,
+    anchors,
+    lights,
+    joints
+  };
+}
+
+// src/core/cast-sheet.ts
+import { createHash } from "node:crypto";
+var MAX_CAST_ACTORS = 40;
+function toCastActor(node) {
+  return {
+    name: node.path,
+    nodeName: node.nodeName,
+    meshCount: node.meshCount,
+    childCount: node.children.length,
+    bboxMm: node.bboxMm,
+    centerMm: node.centerMm,
+    sizeMm: node.sizeMm,
+    originMm: node.originMm,
+    joints: node.joints
+  };
+}
+function computeJointsRigFingerprint(joints) {
+  if (!joints || joints.length === 0) return null;
+  const quantAxis = (v) => {
+    if (!v || v.length !== 3) return null;
+    const len = Math.hypot(v[0], v[1], v[2]);
+    if (!Number.isFinite(len) || len < 1e-6) return null;
+    return [
+      Math.round(v[0] / len * 100) / 100,
+      Math.round(v[1] / len * 100) / 100,
+      Math.round(v[2] / len * 100) / 100
+    ];
+  };
+  const canonical = [...joints].filter((j) => typeof j.name === "string" && j.name.trim().length > 0).map((j) => ({
+    name: j.name.trim(),
+    parent: j.parentPath ? j.parentPath.trim() : null,
+    axis: quantAxis(j.axisVec),
+    range: j.range && j.range.length === 2 && Number.isFinite(j.range[0]) && Number.isFinite(j.range[1]) ? [round1(j.range[0]), round1(j.range[1])] : null
+  })).sort((a, b) => a.name.localeCompare(b.name));
+  return createHash("sha256").update(JSON.stringify(canonical), "utf8").digest("hex");
+}
+function buildCastSheet(scene, hierarchy, expand) {
+  let list;
+  let expanded;
+  if (expand && expand.trim()) {
+    const needle = expand.trim();
+    const target = hierarchy.byName.get(needle);
+    if (!target) {
+      throw new Error(`reel_cast: actor ${JSON.stringify(needle)} not found in scene ${JSON.stringify(scene)}`);
+    }
+    expanded = target.path;
+    list = target.children.length > 0 ? target.children : [target];
+  } else {
+    list = hierarchy.topActors;
+  }
+  const volume = (a) => Math.max(1, a.sizeMm[0]) * Math.max(1, a.sizeMm[1]) * Math.max(1, a.sizeMm[2]);
+  const capped = list.length <= MAX_CAST_ACTORS ? list : [...list].sort((a, b) => volume(b) - volume(a)).slice(0, MAX_CAST_ACTORS);
+  const jointTree = hierarchy.joints.map((j) => {
+    const parent = j.parentPath ?? "(root)";
+    const pos = `[${j.positionMm.map((v) => round1(v)).join(", ")}]`;
+    const axStr = j.axisLabel ?? (Array.isArray(j.axis) ? `[${j.axis.join(", ")}]` : String(j.axis ?? "+Z"));
+    const vecStr = j.axisVec ? ` [${j.axisVec.join(", ")}]` : "";
+    const tiltStr = j.frameTiltDeg ? ` frameTilt=${j.frameTiltDeg}\xB0` : "";
+    const rangeStr = j.range ? ` range=[${j.range[0]}\xB0, ${j.range[1]}\xB0]` : ` ${j.kind ?? "continuous"}`;
+    return `${j.name} (parent: ${parent}) @ ${pos}mm \xB7 axis=${axStr}${vecStr}${tiltStr} \xB7${rangeStr}`;
+  });
+  const rigFingerprint = computeJointsRigFingerprint(hierarchy.joints);
+  return {
+    scene,
+    totalBboxMm: hierarchy.totalBboxMm,
+    totalMeshCount: hierarchy.totalMeshCount,
+    ...expanded ? { expanded } : {},
+    actors: capped.map(toCastActor),
+    lights: hierarchy.lights,
+    joints: hierarchy.joints,
+    ...jointTree.length > 0 ? { jointTree } : {},
+    ...rigFingerprint ? { rigFingerprint } : {},
+    ...hierarchy.anchors.length > 0 ? { anchors: hierarchy.anchors } : {}
+  };
+}
+
 // src/core/store.ts
+import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 var REEL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 var RESERVED_REEL_NAMES = /* @__PURE__ */ new Set(["active", "background"]);
 var tmpSeq = 0;
@@ -4412,6 +4696,8 @@ var ReelStore = class {
       ...typeof parsed.jitterMm === "number" && parsed.jitterMm > 0 ? { jitterMm: parsed.jitterMm } : {},
       ...typeof parsed.jitterDeg === "number" && parsed.jitterDeg > 0 ? { jitterDeg: parsed.jitterDeg } : {},
       ...normalizeBackgroundSpec(parsed.background) ? { background: normalizeBackgroundSpec(parsed.background) } : {},
+      ...normalizeSafeFrameMode(parsed.safeFrame) === "9:16" ? { safeFrame: "9:16" } : {},
+      ...Array.isArray(parsed.textCards) && parsed.textCards.length > 0 ? { textCards: parsed.textCards } : {},
       cues: Array.isArray(parsed.cues) ? parsed.cues : [],
       shots: Array.isArray(parsed.shots) ? parsed.shots : [],
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : (/* @__PURE__ */ new Date()).toISOString()
@@ -4489,6 +4775,8 @@ var ReelStore = class {
       ...typeof spec.jitterMm === "number" && Number.isFinite(spec.jitterMm) && spec.jitterMm > 0 ? { jitterMm: Math.min(50, spec.jitterMm) } : {},
       ...typeof spec.jitterDeg === "number" && Number.isFinite(spec.jitterDeg) && spec.jitterDeg > 0 ? { jitterDeg: Math.min(15, spec.jitterDeg) } : {},
       ...normalizeBackgroundSpec(spec.background) ? { background: normalizeBackgroundSpec(spec.background) } : {},
+      ...normalizeSafeFrameMode(spec.safeFrame) === "9:16" ? { safeFrame: "9:16" } : {},
+      ...Array.isArray(spec.textCards) && spec.textCards.length > 0 ? { textCards: spec.textCards } : {},
       cues: Array.isArray(spec.cues) ? spec.cues : [],
       shots: Array.isArray(spec.shots) ? spec.shots : [],
       updatedAt: (/* @__PURE__ */ new Date()).toISOString()
@@ -4521,6 +4809,8 @@ var ReelStore = class {
           beatsPerBar: src.beatsPerBar,
           jitterMm: src.jitterMm,
           jitterDeg: src.jitterDeg,
+          ...src.safeFrame ? { safeFrame: src.safeFrame } : {},
+          ...src.textCards && src.textCards.length > 0 ? { textCards: src.textCards.map((tc) => structuredClone(tc)) } : {},
           cues: src.cues.map((c) => structuredClone(c))
         };
       }
@@ -4559,9 +4849,23 @@ var ReelStore = class {
         const normBg = normalizeBackgroundSpec(input.background);
         if (normBg) current.background = normBg;
       }
+      if (input.safeFrame === null) {
+        delete current.safeFrame;
+      } else if (input.safeFrame !== void 0) {
+        const sf = normalizeSafeFrameMode(input.safeFrame);
+        if (sf === "9:16") current.safeFrame = "9:16";
+        else if (sf === "off") delete current.safeFrame;
+      }
       const mode = input.mode ?? "merge";
       if (mode === "replace") {
-        current.cues = Array.isArray(input.cues) ? [...input.cues] : [];
+        if (Array.isArray(input.cues)) {
+          current.cues = [...input.cues];
+        } else if (!Array.isArray(input.textCards)) {
+          current.cues = [];
+        }
+        if (Array.isArray(input.textCards)) {
+          current.textCards = [...input.textCards];
+        }
       } else {
         const removeSet = new Set(input.removeIds ?? []);
         const next = current.cues.filter((c) => !removeSet.has(c.id));
@@ -4576,6 +4880,21 @@ var ReelStore = class {
           }
         }
         current.cues = next;
+        if (Array.isArray(input.textCards) || Array.isArray(input.removeTextCardIds) || removeSet.size > 0) {
+          const rmTc = /* @__PURE__ */ new Set([...input.removeTextCardIds ?? [], ...removeSet]);
+          const nextTc = (current.textCards ?? []).filter((tc) => !rmTc.has(tc.id));
+          const tcById = new Map(nextTc.map((tc, idx) => [tc.id, idx]));
+          for (const tc of input.textCards ?? []) {
+            const idx = tcById.get(tc.id);
+            if (idx !== void 0) nextTc[idx] = tc;
+            else {
+              tcById.set(tc.id, nextTc.length);
+              nextTc.push(tc);
+            }
+          }
+          if (nextTc.length > 0) current.textCards = nextTc;
+          else delete current.textCards;
+        }
       }
       const saved = await this.saveUnlocked(sceneDir, current);
       await this.setActiveUnlocked(sceneDir, saved.name);
@@ -4608,6 +4927,8 @@ var ReelStore = class {
         ...src.jitterMm ? { jitterMm: src.jitterMm } : {},
         ...src.jitterDeg ? { jitterDeg: src.jitterDeg } : {},
         ...src.background ? { background: structuredClone(src.background) } : {},
+        ...src.safeFrame ? { safeFrame: src.safeFrame } : {},
+        ...includeCues && src.textCards && src.textCards.length > 0 ? { textCards: src.textCards.map((tc) => structuredClone(tc)) } : !includeCues && dstExisting.textCards && dstExisting.textCards.length > 0 ? { textCards: dstExisting.textCards } : {},
         cues: includeCues ? src.cues.map((c) => structuredClone(c)) : dstExisting.cues,
         shots: includeShots ? src.shots.map((s) => structuredClone(s)) : dstExisting.shots,
         updatedAt: (/* @__PURE__ */ new Date()).toISOString()
@@ -4634,6 +4955,13 @@ var ReelStore = class {
           const normBg = normalizeBackgroundSpec(input.background);
           if (normBg) current.background = normBg;
         }
+      }
+      if (input.safeFrame === null) {
+        delete current.safeFrame;
+      } else if (input.safeFrame !== void 0) {
+        const sf = normalizeSafeFrameMode(input.safeFrame);
+        if (sf === "9:16") current.safeFrame = "9:16";
+        else if (sf === "off") delete current.safeFrame;
       }
       const mode = input.mode ?? "merge";
       if (mode === "replace") {
@@ -5106,6 +5434,76 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10, opts) {
           }
         }
       }
+    } else if (cue.verb === "material" || cue.verb === "wireframe") {
+      const matTargets = [];
+      if (cueTarget) matTargets.push(cueTarget);
+      if (Array.isArray(cue.targets)) {
+        for (const tn of cue.targets) {
+          if (typeof tn === "string" && tn.trim() && !matTargets.includes(tn.trim())) {
+            matTargets.push(tn.trim());
+          }
+        }
+      }
+      if (matTargets.length === 0) {
+        findings.push({
+          severity: "error",
+          kind: "missing_target",
+          id: cue.id,
+          tS: startT,
+          message: `${cue.verb} "${cue.id}" has no target or targets[]`,
+          fix: 'set target: "<actor>" or targets: ["<actor1>", "<actor2>"]'
+        });
+      } else {
+        for (const mt of matTargets) {
+          if (!hierarchy.byName.has(mt) && !hierarchy.nodeByJointName.has(mt)) {
+            const hint = closestName(mt, actorNames);
+            findings.push({
+              severity: "error",
+              kind: "missing_target",
+              id: cue.id,
+              tS: startT,
+              message: `${cue.verb} "${cue.id}" targets unknown actor/part "${mt}"`,
+              fix: hint ? `replace "${mt}" with "${hint}" or call reel_cast()` : "call reel_cast() to list valid actor/part names"
+            });
+          }
+        }
+      }
+      if (cue.style !== void 0 && normalizeMaterialStyle(cue.style) === null) {
+        findings.push({
+          severity: "error",
+          kind: "unknown_field",
+          id: cue.id,
+          tS: startT,
+          message: `${cue.verb} "${cue.id}" has invalid style ${JSON.stringify(cue.style)}`,
+          fix: 'use style: "wireframe" | "bbox" | "wireframe_bbox" | "solid"'
+        });
+      }
+      if (Array.isArray(cue.matKeys)) {
+        for (const mk of cue.matKeys) {
+          if (!Array.isArray(mk) || mk.length < 2 || normalizeMaterialStyle(mk[1]) === null) {
+            findings.push({
+              severity: "error",
+              kind: "unknown_field",
+              id: cue.id,
+              tS: startT,
+              message: `${cue.verb} "${cue.id}" has invalid matKeys entry ${JSON.stringify(mk)}`,
+              fix: 'each matKeys entry must be [tS, "solid"|"wireframe"|"bbox"|"wireframe_bbox"]'
+            });
+            break;
+          }
+        }
+      }
+    } else if (cue.verb === "text_card") {
+      if (typeof cue.text !== "string" || cue.text.trim().length === 0) {
+        findings.push({
+          severity: "warn",
+          kind: "unknown_field",
+          id: cue.id,
+          tS: startT,
+          message: `text_card "${cue.id}" has empty text`,
+          fix: 'set non-empty text: "..." on the text_card cue'
+        });
+      }
     } else if (!hierarchy.byName.has(cueTarget) && !hierarchy.nodeByJointName.has(cueTarget)) {
       const hint = closestName(cueTarget, actorNames);
       findings.push({
@@ -5173,6 +5571,38 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10, opts) {
           });
         }
       }
+    }
+  }
+  for (const tc of spec.textCards ?? []) {
+    if (!tc || tc.muted) continue;
+    if (typeof tc.text !== "string" || tc.text.trim().length === 0) {
+      findings.push({
+        severity: "warn",
+        kind: "unknown_field",
+        id: tc.id,
+        tS: Array.isArray(tc.t) ? tc.t[0] : 0,
+        message: `textCard "${tc.id}" has empty text`,
+        fix: 'set non-empty text: "..." on the textCard entry'
+      });
+    }
+    if (Array.isArray(tc.t) && (tc.t[1] <= tc.t[0] || tc.t[0] < 0 || tc.t[1] > durationS + 1e-3)) {
+      findings.push({
+        severity: "warn",
+        kind: "timing",
+        id: tc.id,
+        tS: tc.t[0],
+        message: `textCard "${tc.id}" window [${tc.t[0]}, ${tc.t[1]}] is outside [0, ${durationS}]`,
+        fix: `set t within [0, ${durationS}] with end > start`
+      });
+    } else if (tc.t === void 0 && Array.isArray(tc.beats) && !hasBpm) {
+      findings.push({
+        severity: "warn",
+        kind: "timing",
+        id: tc.id,
+        tS: 0,
+        message: `textCard "${tc.id}" uses beats without reel.bpm set`,
+        fix: "set bpm on reel_direct or pass explicit t: [startS, endS]"
+      });
     }
   }
   for (const shot of spec.shots) {
@@ -5638,15 +6068,33 @@ function planFrame(spec, hierarchy, tS, opts) {
   const frame = evaluateReelAt(spec, hierarchy, tS, { actionClips: opts?.actionClips });
   const transforms = {};
   const hiddenSet = /* @__PURE__ */ new Set();
+  const materials = {};
+  const bboxCages = [];
   for (const [path, pose] of frame.actors) {
+    const node = hierarchy.byName.get(path);
     if (!pose.visible) {
       hiddenSet.add(path);
-      const node2 = hierarchy.byName.get(path);
-      if (node2) hiddenSet.add(node2.nodeName);
+      if (node) hiddenSet.add(node.nodeName);
+    } else if (pose.materialOverride) {
+      materials[path] = { ...pose.materialOverride };
+      if (node && !(node.nodeName in materials)) {
+        materials[node.nodeName] = { ...pose.materialOverride };
+      }
+      if (pose.materialCageRoot && (pose.materialOverride.mode === "bbox" || pose.materialOverride.mode === "wireframe_bbox")) {
+        bboxCages.push({
+          path,
+          bboxMm: {
+            min: [...pose.worldBboxMm.min],
+            max: [...pose.worldBboxMm.max]
+          },
+          color: pose.materialOverride.color,
+          opacity: pose.materialOverride.opacity,
+          ...pose.materialOverride.thicknessMm !== void 0 ? { thicknessMm: pose.materialOverride.thicknessMm } : {}
+        });
+      }
     }
     if (!pose.moved) continue;
     transforms[path] = pose.worldMatrix;
-    const node = hierarchy.byName.get(path);
     if (node && !(node.nodeName in transforms)) {
       transforms[node.nodeName] = pose.worldMatrix;
     }
@@ -5725,6 +6173,8 @@ function planFrame(spec, hierarchy, tS, opts) {
     label: opts?.label ?? (frame.tickIndex !== null ? `f${frame.tickIndex} (t=${frame.tS.toFixed(2)}s)` : `t=${frame.tS.toFixed(1)}s`),
     transforms,
     hidden: [...hiddenSet],
+    ...Object.keys(materials).length > 0 ? { materials } : {},
+    ...bboxCages.length > 0 ? { bboxCages } : {},
     lights,
     camera: cam
   };
@@ -5735,6 +6185,8 @@ function buildReelRenderPlan(scene, spec, hierarchy, opts) {
   const defaultTile = layout === "2x2" ? 512 : 320;
   const size = Math.max(256, Math.min(1024, Math.trunc(opts?.size ?? defaultTile)));
   const cameraMode = opts?.camera ?? (spec.shots.some((s) => !s.muted) ? "director" : "auto");
+  const safeFrame = normalizeSafeFrameMode(opts?.safeFrame) ?? normalizeSafeFrameMode(spec.safeFrame) ?? "off";
+  const tileDims = safeFrame === "9:16" ? computeSafeFramePreviewTileDims(size) : null;
   const frames = times.map(
     (tS, index) => planFrame(spec, hierarchy, tS, {
       index,
@@ -5748,6 +6200,8 @@ function buildReelRenderPlan(scene, spec, hierarchy, opts) {
     reel: spec.name,
     durationS: spec.durationS,
     size,
+    ...tileDims ? { width: tileDims.width, height: tileDims.height } : {},
+    ...safeFrame === "9:16" ? { safeFrame } : {},
     layout,
     background,
     frames
@@ -5928,8 +6382,11 @@ async function requestReelPilotVerdict(cfg, req, fetchImpl = fetch) {
   };
 }
 export {
+  ASPECT_16_9,
+  ASPECT_9_16,
   DEFAULT_DURATION_S,
   DEFAULT_REEL_NAME,
+  DEFAULT_WIREFRAME_COLOR,
   HAND_PRESETS,
   HAND_PRESET_NAMES,
   MAX_EXPORT_FRAMES,
@@ -5943,6 +6400,7 @@ export {
   REEL_EXPORT_QUALITIES,
   REEL_PILOT_SYSTEM_MESSAGE,
   ReelStore,
+  SAFE_9_16_IN_16_9_RATIO,
   applyEase,
   assertValidReelName,
   beatToSeconds,
@@ -5950,8 +6408,11 @@ export {
   buildReelExportPlan,
   buildReelPilotMessages,
   buildReelRenderPlan,
+  buildTextCardSidecarJson,
   computeDofMetrics,
   computeJointsRigFingerprint,
+  computeSafeFrameGuide,
+  computeSafeFramePreviewTileDims,
   createEmptyReel,
   decomposeThreeAxisGimbal,
   discoverArmChain,
@@ -5961,6 +6422,9 @@ export {
   expandPoseFrameJoints,
   extractReelPilotVerdict,
   findActiveShot,
+  formatSrtTimecode,
+  formatTextCardsSrt,
+  getActiveTextCardsAt,
   getReelApiRef,
   isBackgroundPreset,
   isFootNodeName,
@@ -5973,6 +6437,8 @@ export {
   matScale,
   matTransformPoint,
   normalizeBackgroundSpec,
+  normalizeMaterialStyle,
+  normalizeSafeFrameMode,
   nz,
   parseGlbHierarchy,
   planFrame,
@@ -5985,10 +6451,12 @@ export {
   resolveJointAxis,
   resolvePoseTarget,
   resolvePreviewTimes,
+  resolveReelTextCards,
   resolveScopedJoint,
   resolveShotWindow,
   resolveStrictScopedJoint,
   resolveSwapVariant,
+  resolveTextCardWindow,
   round1,
   round3,
   sand3dAxisToGltf,

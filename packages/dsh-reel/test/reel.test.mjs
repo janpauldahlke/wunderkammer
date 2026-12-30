@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { EventEmitter } from 'node:events'
@@ -8,15 +8,22 @@ import {
   buildCastSheet,
   buildReelExportPlan,
   buildReelRenderPlan,
+  buildTextCardSidecarJson,
+  computeSafeFrameGuide,
+  computeSafeFramePreviewTileDims,
   decomposeThreeAxisGimbal,
   discoverArmChain,
   evaluateCameraAt,
   evaluateReelAt,
+  formatSrtTimecode,
+  formatTextCardsSrt,
+  getActiveTextCardsAt,
   getReelApiRef,
   HAND_PRESETS,
   lensMmToFovDeg,
   lintReel,
   normalizeBackgroundSpec,
+  normalizeSafeFrameMode,
   parseGlbHierarchy,
   quantizeReelTime,
   REEL_API_TOPICS,
@@ -25,7 +32,9 @@ import {
   requestReelPilotVerdict,
   resolveBackgroundSpec,
   resolveCueWindow,
+  resolveReelTextCards,
   resolveShotWindow,
+  SAFE_9_16_IN_16_9_RATIO,
 } from '../lib/core.mjs'
 import { apply, buildBlenderSpawnEnv, ReelService } from '../lib/index.js'
 
@@ -2796,4 +2805,375 @@ test('verb hide: whole-reel, window, scalar start, show-only window, targets[], 
   const badLint = lintReel('demo', badSpec, h, 4)
   assert.ok(badLint.findings.some((f) => f.id === 'h_unknown' && f.kind === 'missing_target' && f.severity === 'error'))
   assert.ok(badLint.findings.some((f) => f.id === 'h_empty' && f.kind === 'missing_target' && f.severity === 'error'))
+})
+
+test('Golden Apple P1: 9:16 center-third safe-frame guide math, render plan 16:9 tiles, store & preview key', async () => {
+  // 1. Exact vertical-FOV-true 9:16 center-third geometry inside 16:9 (1280x720)
+  const g16 = computeSafeFrameGuide(1280, 720)
+  assert.equal(g16.mode, '9:16')
+  assert.equal(g16.cropH, 720)
+  assert.equal(g16.cropW, 405)
+  assert.ok(Math.abs(g16.widthPct - SAFE_9_16_IN_16_9_RATIO * 100) < 1e-6)
+  assert.ok(Math.abs(g16.leftPct - 34.1796875) < 1e-4)
+  assert.ok(Math.abs(g16.rightPct - 65.8203125) < 1e-4)
+  assert.equal(g16.topSafeY, 72)
+  assert.equal(g16.bottomSafeY, 576)
+  assert.equal(g16.frame16x9, null)
+
+  // 2. Narrow sidebar viewport (400x500) still yields exact vertical-FOV 9:16 crop
+  const gSide = computeSafeFrameGuide(400, 500)
+  assert.equal(gSide.cropH, 500)
+  assert.equal(gSide.cropW, 281.25)
+
+  // 3. Ultrawide viewport exposes outer 16:9 frame guide
+  const gWide = computeSafeFrameGuide(2560, 1080)
+  assert.ok(gWide.frame16x9 !== null)
+  assert.equal(gWide.frame16x9.w, 1920)
+
+  // 4. normalizeSafeFrameMode + preview tile dimensions are even 16:9
+  assert.equal(normalizeSafeFrameMode(true), '9:16')
+  assert.equal(normalizeSafeFrameMode('9:16'), '9:16')
+  assert.equal(normalizeSafeFrameMode('off'), 'off')
+  assert.equal(normalizeSafeFrameMode(false), 'off')
+  const dims = computeSafeFramePreviewTileDims(448)
+  assert.equal(dims.width % 2, 0)
+  assert.equal(dims.height % 2, 0)
+  assert.ok(Math.abs(dims.width / dims.height - 16 / 9) < 0.02)
+
+  // 5. buildReelRenderPlan respects explicit safeFrame and reel.safeFrame inheritance
+  const glb = makeDioramaGlb()
+  const h = parseGlbHierarchy(glb)
+  const spec = {
+    version: 1,
+    name: 'ga_dual',
+    durationS: 8,
+    loop: false,
+    safeFrame: '9:16',
+    cues: [],
+    shots: [],
+    updatedAt: '',
+  }
+  const inheritedPlan = buildReelRenderPlan('demo', spec, h, { times: [1, 4] })
+  assert.equal(inheritedPlan.safeFrame, '9:16')
+  assert.ok(inheritedPlan.width > inheritedPlan.height, 'safeFrame 9:16 emits 16:9 preview tiles')
+  const disabledPlan = buildReelRenderPlan('demo', spec, h, { times: [1, 4], safeFrame: 'off' })
+  assert.equal(disabledPlan.safeFrame, undefined)
+  assert.equal(disabledPlan.width, undefined)
+
+  // 6. ReelStore persists & clones safeFrame, and clears on 'off' / null
+  const dir = await mkdtemp(join(tmpdir(), 'wk-ga-p1-'))
+  try {
+    const store = new ReelStore()
+    const saved = await store.patchCamera(dir, { reel: 'ep01', safeFrame: '9:16', shots: [] })
+    assert.equal(saved.safeFrame, '9:16')
+    const cloned = await store.clone(dir, { from: 'ep01', to: 'ep01_copy' })
+    assert.equal(cloned.safeFrame, '9:16')
+    const cleared = await store.patchDirect(dir, { reel: 'ep01', safeFrame: null })
+    assert.equal(cleared.safeFrame, undefined)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('Golden Apple P2: per-actor material/wireframe/bbox-cage verb, inheritance, matKeys, Blender plan & linter', () => {
+  const glb = makeDioramaGlb()
+  const h = parseGlbHierarchy(glb)
+
+  // 1. Whole-reel wireframe on parent `orrery` propagates to descendants; child override 'solid' restores child
+  const wfSpec = {
+    version: 1,
+    name: 'hack_wf',
+    durationS: 10,
+    loop: true,
+    cues: [
+      { id: 'wf_orr', target: 'orrery', verb: 'wireframe', color: '#00ffcc', opacity: 0.8 },
+      { id: 'solid_ring', target: 'orrery/ring', verb: 'material', style: 'solid' },
+    ],
+    shots: [],
+    updatedAt: '',
+  }
+  const fWf = evaluateReelAt(wfSpec, h, 2)
+  assert.equal(fWf.actors.get('orrery').materialOverride.mode, 'wireframe')
+  assert.equal(fWf.actors.get('orrery').materialOverride.color, '#00ffcc')
+  assert.equal(fWf.actors.get('orrery').materialOverride.opacity, 0.8)
+  assert.equal(fWf.actors.get('orrery/gear_main').materialOverride.mode, 'wireframe')
+  assert.equal(fWf.actors.get('orrery/ring').materialOverride, null, 'child explicit solid overrides parent wireframe')
+
+  // 2. style: 'bbox' / 'bbox_cage' sets materialCageRoot ONLY on target root and emits 1 bboxCage in Blender plan
+  const cageSpec = {
+    version: 1,
+    name: 'hack_cage',
+    durationS: 10,
+    loop: true,
+    cues: [
+      { id: 'move_orr', target: 'orrery', verb: 'move', by: [200, 0, 0], t: [0, 10], ease: 'linear' },
+      { id: 'cage_orr', target: 'orrery', verb: 'material', style: 'bbox_cage', color: '#ffaa00', thicknessMm: 4, t: [2, 8] },
+    ],
+    shots: [],
+    updatedAt: '',
+  }
+  assert.equal(evaluateReelAt(cageSpec, h, 1).actors.get('orrery').materialOverride, null)
+  const fCage = evaluateReelAt(cageSpec, h, 5)
+  assert.equal(fCage.actors.get('orrery').materialOverride.mode, 'bbox')
+  assert.equal(fCage.actors.get('orrery').materialCageRoot, true)
+  assert.equal(fCage.actors.get('orrery/gear_main').materialOverride.mode, 'bbox')
+  assert.equal(fCage.actors.get('orrery/gear_main').materialCageRoot, false)
+  const plan = buildReelRenderPlan('demo', cageSpec, h, { times: [5] })
+  assert.equal(plan.frames[0].materials.orrery.mode, 'bbox')
+  assert.equal(plan.frames[0].materials['orrery/gear_main'].mode, 'bbox')
+  assert.equal(plan.frames[0].bboxCages.length, 1, 'exactly one outer bbox-cage for target root')
+  assert.equal(plan.frames[0].bboxCages[0].path, 'orrery')
+  assert.equal(plan.frames[0].bboxCages[0].color, '#ffaa00')
+  assert.equal(plan.frames[0].bboxCages[0].thicknessMm, 4)
+  // Moved +100mm at t=5s -> cage tracks live worldBboxMm
+  assert.ok(plan.frames[0].bboxCages[0].bboxMm.min[0] > h.byName.get('orrery').bboxMm.min[0] + 90)
+
+  // 3. Stepped matKeys timeline + targets[]
+  const keysSpec = {
+    version: 1,
+    name: 'hack_keys',
+    durationS: 10,
+    loop: true,
+    cues: [
+      {
+        id: 'glitch',
+        targets: ['skiff', 'pillar'],
+        verb: 'material',
+        matKeys: [
+          [0, 'solid'],
+          [3, 'wireframe'],
+          [6, 'bbox'],
+          [8, 'wireframe_bbox'],
+        ],
+      },
+    ],
+    shots: [],
+    updatedAt: '',
+  }
+  assert.equal(evaluateReelAt(keysSpec, h, 1).actors.get('skiff').materialOverride, null)
+  assert.equal(evaluateReelAt(keysSpec, h, 4).actors.get('skiff').materialOverride.mode, 'wireframe')
+  assert.equal(evaluateReelAt(keysSpec, h, 7).actors.get('pillar').materialOverride.mode, 'bbox')
+  assert.equal(evaluateReelAt(keysSpec, h, 9).actors.get('skiff').materialOverride.mode, 'wireframe_bbox')
+
+  // 4. Linter accepts valid material cues and flags unknown target, missing target, and bad style/matKeys
+  assert.equal(lintReel('demo', keysSpec, h, 4).errorCount, 0)
+  const badSpec = {
+    version: 1,
+    name: 'hack_bad',
+    durationS: 10,
+    loop: true,
+    cues: [
+      { id: 'm_unknown', target: 'missing_actor', verb: 'wireframe' },
+      { id: 'm_empty', verb: 'material' },
+      { id: 'm_badstyle', target: 'skiff', verb: 'material', style: 'hologram_invalid' },
+      { id: 'm_badkeys', target: 'skiff', verb: 'material', matKeys: [[0, 'nope']] },
+    ],
+    shots: [],
+    updatedAt: '',
+  }
+  const badLint = lintReel('demo', badSpec, h, 4)
+  assert.ok(badLint.findings.some((f) => f.id === 'm_unknown' && f.kind === 'missing_target' && f.severity === 'error'))
+  assert.ok(badLint.findings.some((f) => f.id === 'm_empty' && f.kind === 'missing_target' && f.severity === 'error'))
+  assert.ok(badLint.findings.some((f) => f.id === 'm_badstyle' && f.kind === 'unknown_field' && f.severity === 'error'))
+  assert.ok(badLint.findings.some((f) => f.id === 'm_badkeys' && f.kind === 'unknown_field' && f.severity === 'error'))
+})
+
+test('Golden Apple P3: text-card .srt/.json sidecars exported alongside MP4 + live /api/reel/sidecar route', async () => {
+  // 1. Pure SRT formatting & mixed textCards[] + verb: "text_card" + beat-locked timing
+  assert.equal(formatSrtTimecode(0), '00:00:00,000')
+  assert.equal(formatSrtTimecode(65.432), '00:01:05,432')
+  const spec = {
+    version: 1,
+    name: 'ep01',
+    durationS: 12,
+    loop: false,
+    bpm: 120,
+    safeFrame: '9:16',
+    textCards: [
+      { id: 'tc_open', t: [0, 2.5], text: 'THE GOLDEN APPLE\nEPISODE 01', role: 'title', position: 'center', style: 'title_card' },
+      { id: 'tc_beat', beats: [12, 18], text: 'Hack the stage.', role: 'dialogue', speaker: 'Hagbard', position: 'safe_9x16' },
+      { id: 'tc_muted', t: [1, 2], text: 'Should not appear', muted: true },
+    ],
+    cues: [
+      { id: 'tc_cue', verb: 'text_card', t: [3, 5.5], text: 'Act I — The Workshop', role: 'chapter', position: 'lower_third' },
+    ],
+    shots: [
+      { id: 'sh1', t: [0, 6], move: 'establishing', subject: '__scene__', lensMm: 35, note: 'Wide dual-delivery open' },
+      { id: 'sh2', t: [6, 12], move: 'dolly_in', subject: 'orrery', lensMm: 50 },
+    ],
+    updatedAt: '',
+  }
+  const cards = resolveReelTextCards(spec, { fps: 24 })
+  assert.equal(cards.length, 3)
+  assert.deepEqual(
+    cards.map((c) => c.id),
+    ['tc_open', 'tc_cue', 'tc_beat'],
+    'chronologically ordered across textCards[] and verb:text_card',
+  )
+  assert.equal(cards[0].startFrame, 0)
+  assert.equal(cards[0].endFrame, 60)
+  assert.equal(cards[2].startS, 6, 'beat 12 @ 120bpm = 6s')
+  assert.equal(cards[2].endS, 9, 'beat 18 @ 120bpm = 9s')
+  assert.equal(cards[2].speaker, 'Hagbard')
+
+  const activeAt4 = getActiveTextCardsAt(spec, 4.0)
+  assert.deepEqual(activeAt4.map((c) => c.id), ['tc_cue'])
+
+  const srt = formatTextCardsSrt(cards)
+  assert.ok(srt.includes('1\n00:00:00,000 --> 00:00:02,500\nTHE GOLDEN APPLE\nEPISODE 01'))
+  assert.ok(srt.includes('2\n00:00:03,000 --> 00:00:05,500\nAct I — The Workshop'))
+  assert.ok(srt.includes('3\n00:00:06,000 --> 00:00:09,000\nHack the stage.'))
+
+  const jsonSidecar = buildTextCardSidecarJson('ga_set', spec, {
+    fps: 24,
+    width: 1280,
+    height: 720,
+    mp4Filename: 'ga_set-ep01.mp4',
+    srtFilename: 'ga_set-ep01.srt',
+  })
+  assert.equal(jsonSidecar.schema, 'wk.textcards.v1')
+  assert.equal(jsonSidecar.cardCount, 3)
+  assert.equal(jsonSidecar.shots.length, 2)
+  assert.equal(jsonSidecar.safeFrame, '9:16')
+  assert.equal(jsonSidecar.bpm, 120)
+
+  // 2. End-to-end export writes .mp4 + .json + .srt sidecars, surfaces in job.sidecars, listExports & HTTP routes
+  const storeDir = await mkdtemp(join(tmpdir(), 'wk-ga-p3-'))
+  try {
+    const buildDir = join(storeDir, 'ga_set', 'build')
+    await mkdir(buildDir, { recursive: true })
+    await writeFile(join(buildDir, 'asset.glb'), makeDioramaGlb())
+
+    const fakeRenderFn = async ({ plan, outDir }) => {
+      await mkdir(outDir, { recursive: true })
+      const frames = []
+      for (const f of plan.frames) {
+        const fp = join(outDir, `frame-${String(f.index).padStart(5, '0')}.png`)
+        await writeFile(fp, Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+        frames.push(fp)
+      }
+      return { ok: true, frames, frameCount: frames.length, renderer: 'TestRenderer' }
+    }
+    const fakeEncoder = {
+      probe: async () => ({ available: true, bin: 'ffmpeg', version: 'test' }),
+      encodeFrames: async ({ outPath }) => {
+        const payload = Buffer.from('FAKE-MP4-BYTES')
+        await writeFile(outPath, payload)
+        return { ok: true, outPath, bytes: payload.byteLength, elapsedMs: 5 }
+      },
+    }
+
+    const routes = new Map()
+    const tools = new Map()
+    let svc = null
+    apply(
+      {
+        provide: (_k, s) => {
+          svc = s
+        },
+        effect: (fn) => fn(),
+        tools: {
+          register: (t) => {
+            tools.set(t.name, t)
+            return () => {}
+          },
+        },
+        webServer: {
+          register: (r) => {
+            routes.set(r.path, r.handler)
+            return () => {}
+          },
+        },
+      },
+      { storeDir, renderFramesFn: fakeRenderFn, videoEncoder: fakeEncoder },
+    )
+
+    // Author via reel_direct tool (with textCards + safeFrame)
+    const dirRes = await tools.get('reel_direct').execute({
+      scene: 'ga_set',
+      reel: 'ep01',
+      durationS: 4,
+      bpm: 120,
+      safeFrame: '9:16',
+      textCards: [
+        { id: 'c1', t: [0, 2], text: 'Opening Slate', role: 'title', position: 'center' },
+        { id: 'c2', beats: [4, 8], text: 'Second Beat', role: 'caption' },
+      ],
+      cues: [{ id: 'w1', target: 'orrery', verb: 'wireframe', t: [1, 3] }],
+    })
+    assert.equal(dirRes.ok, true)
+    assert.equal(dirRes.spec.safeFrame, '9:16')
+    assert.equal(dirRes.spec.textCards.length, 2)
+
+    // Start export and wait for completion
+    const started = await svc.startExport({ scene: 'ga_set', reel: 'ep01', preset: '480p', quality: 'draft', fps: 12 })
+    assert.equal(started.ok, true)
+    let job = null
+    for (let i = 0; i < 60; i++) {
+      const st = await svc.getExportStatus(started.job.id)
+      job = st.job
+      if (job.status === 'done' || job.status === 'error') break
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    assert.equal(job.status, 'done')
+    assert.ok(job.sidecars, 'export job includes sidecars metadata')
+    assert.equal(job.sidecars.cardCount, 2)
+    const srtDisk = await readFile(job.sidecars.srtPath, 'utf8')
+    assert.ok(srtDisk.includes('Opening Slate'))
+    assert.ok(srtDisk.includes('00:00:02,000 --> 00:00:04,000\nSecond Beat'))
+    const jsonDisk = JSON.parse(await readFile(job.sidecars.jsonPath, 'utf8'))
+    assert.equal(jsonDisk.schema, 'wk.textcards.v1')
+    assert.equal(jsonDisk.mp4, job.filename)
+    assert.equal(jsonDisk.srt, job.sidecars.srtFilename)
+    assert.equal(jsonDisk.cards.length, 2)
+
+    // listExports surfaces sibling jsonDownloadUrl & srtDownloadUrl
+    const listed = await svc.listExports('ga_set')
+    assert.equal(listed.exports.length, 1)
+    assert.ok(listed.exports[0].jsonDownloadUrl.includes(job.sidecars.jsonFilename))
+    assert.ok(listed.exports[0].srtDownloadUrl.includes(job.sidecars.srtFilename))
+
+    // HTTP /api/reel/export/download serves .srt and .json with proper content types
+    const mockRes = () => {
+      const headers = {}
+      let body = null
+      return {
+        statusCode: 200,
+        headers,
+        setHeader(k, v) {
+          headers[k.toLowerCase()] = v
+        },
+        end(b) {
+          body = b
+        },
+        getBody() {
+          return body
+        },
+      }
+    }
+    const srtRes = mockRes()
+    await routes.get('/api/reel/export/download')(
+      { url: `/api/reel/export/download?scene=ga_set&file=${encodeURIComponent(job.sidecars.srtFilename)}`, headers: {} },
+      srtRes,
+    )
+    assert.equal(srtRes.statusCode, 200)
+    assert.ok(srtRes.headers['content-type'].includes('application/x-subrip'))
+    assert.ok(Buffer.from(srtRes.getBody()).toString('utf8').includes('Opening Slate'))
+
+    // HTTP /api/reel/sidecar serves live on-demand .srt and .json
+    const liveSrtRes = mockRes()
+    await routes.get('/api/reel/sidecar')({ url: '/api/reel/sidecar?scene=ga_set&reel=ep01&format=srt' }, liveSrtRes)
+    assert.equal(liveSrtRes.statusCode, 200)
+    assert.ok(Buffer.from(liveSrtRes.getBody()).toString('utf8').includes('Second Beat'))
+
+    const liveJsonRes = mockRes()
+    await routes.get('/api/reel/sidecar')({ url: '/api/reel/sidecar?scene=ga_set&reel=ep01&format=json&fps=30' }, liveJsonRes)
+    assert.equal(liveJsonRes.statusCode, 200)
+    const parsedLive = JSON.parse(Buffer.from(liveJsonRes.getBody()).toString('utf8'))
+    assert.equal(parsedLive.schema, 'wk.textcards.v1')
+    assert.equal(parsedLive.fps, 30)
+    assert.equal(parsedLive.cards.length, 2)
+  } finally {
+    await rm(storeDir, { recursive: true, force: true })
+  }
 })

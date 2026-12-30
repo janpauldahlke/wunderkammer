@@ -32,6 +32,7 @@ import {
   beatToSeconds,
   evaluateReelAt,
   isFootNodeName,
+  normalizeMaterialStyle,
   resolveCueWindow,
   resolvePoseTarget,
   resolveScopedJoint,
@@ -508,6 +509,76 @@ export function lintReel(
           }
         }
       }
+    } else if (cue.verb === 'material' || cue.verb === 'wireframe') {
+      const matTargets: string[] = []
+      if (cueTarget) matTargets.push(cueTarget)
+      if (Array.isArray(cue.targets)) {
+        for (const tn of cue.targets) {
+          if (typeof tn === 'string' && tn.trim() && !matTargets.includes(tn.trim())) {
+            matTargets.push(tn.trim())
+          }
+        }
+      }
+      if (matTargets.length === 0) {
+        findings.push({
+          severity: 'error',
+          kind: 'missing_target',
+          id: cue.id,
+          tS: startT,
+          message: `${cue.verb} "${cue.id}" has no target or targets[]`,
+          fix: 'set target: "<actor>" or targets: ["<actor1>", "<actor2>"]',
+        })
+      } else {
+        for (const mt of matTargets) {
+          if (!hierarchy.byName.has(mt) && !hierarchy.nodeByJointName.has(mt)) {
+            const hint = closestName(mt, actorNames)
+            findings.push({
+              severity: 'error',
+              kind: 'missing_target',
+              id: cue.id,
+              tS: startT,
+              message: `${cue.verb} "${cue.id}" targets unknown actor/part "${mt}"`,
+              fix: hint ? `replace "${mt}" with "${hint}" or call reel_cast()` : 'call reel_cast() to list valid actor/part names',
+            })
+          }
+        }
+      }
+      if (cue.style !== undefined && normalizeMaterialStyle(cue.style) === null) {
+        findings.push({
+          severity: 'error',
+          kind: 'unknown_field',
+          id: cue.id,
+          tS: startT,
+          message: `${cue.verb} "${cue.id}" has invalid style ${JSON.stringify(cue.style)}`,
+          fix: 'use style: "wireframe" | "bbox" | "wireframe_bbox" | "solid"',
+        })
+      }
+      if (Array.isArray(cue.matKeys)) {
+        for (const mk of cue.matKeys) {
+          if (!Array.isArray(mk) || mk.length < 2 || normalizeMaterialStyle(mk[1]) === null) {
+            findings.push({
+              severity: 'error',
+              kind: 'unknown_field',
+              id: cue.id,
+              tS: startT,
+              message: `${cue.verb} "${cue.id}" has invalid matKeys entry ${JSON.stringify(mk)}`,
+              fix: 'each matKeys entry must be [tS, "solid"|"wireframe"|"bbox"|"wireframe_bbox"]',
+            })
+            break
+          }
+        }
+      }
+    } else if (cue.verb === 'text_card') {
+      if (typeof cue.text !== 'string' || cue.text.trim().length === 0) {
+        findings.push({
+          severity: 'warn',
+          kind: 'unknown_field',
+          id: cue.id,
+          tS: startT,
+          message: `text_card "${cue.id}" has empty text`,
+          fix: 'set non-empty text: "..." on the text_card cue',
+        })
+      }
     } else if (!hierarchy.byName.has(cueTarget) && !hierarchy.nodeByJointName.has(cueTarget)) {
       const hint = closestName(cueTarget, actorNames)
       findings.push({
@@ -576,6 +647,39 @@ export function lintReel(
           })
         }
       }
+    }
+  }
+
+  for (const tc of spec.textCards ?? []) {
+    if (!tc || tc.muted) continue
+    if (typeof tc.text !== 'string' || tc.text.trim().length === 0) {
+      findings.push({
+        severity: 'warn',
+        kind: 'unknown_field',
+        id: tc.id,
+        tS: Array.isArray(tc.t) ? tc.t[0] : 0,
+        message: `textCard "${tc.id}" has empty text`,
+        fix: 'set non-empty text: "..." on the textCard entry',
+      })
+    }
+    if (Array.isArray(tc.t) && (tc.t[1] <= tc.t[0] || tc.t[0] < 0 || tc.t[1] > durationS + 1e-3)) {
+      findings.push({
+        severity: 'warn',
+        kind: 'timing',
+        id: tc.id,
+        tS: tc.t[0],
+        message: `textCard "${tc.id}" window [${tc.t[0]}, ${tc.t[1]}] is outside [0, ${durationS}]`,
+        fix: `set t within [0, ${durationS}] with end > start`,
+      })
+    } else if (tc.t === undefined && Array.isArray(tc.beats) && !hasBpm) {
+      findings.push({
+        severity: 'warn',
+        kind: 'timing',
+        id: tc.id,
+        tS: 0,
+        message: `textCard "${tc.id}" uses beats without reel.bpm set`,
+        fix: 'set bpm on reel_direct or pass explicit t: [startS, endS]',
+      })
     }
   }
 

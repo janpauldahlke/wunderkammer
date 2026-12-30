@@ -11,12 +11,14 @@ import {
   nz,
   round1,
   type ActionClipData,
+  type ActorMaterialOverride,
   type BboxMm,
   type ReelBackgroundSpec,
   type ReelExportPreset,
   type ReelExportQuality,
   type ReelPilotVerdict,
   type ReelPreviewLayout,
+  type ReelSafeFrameMode,
   type ReelSpec,
   type Vec3,
 } from '../shared/types.ts'
@@ -24,6 +26,7 @@ import { resolveBackgroundSpec } from './background.ts'
 import type { ParsedGlbHierarchy } from './cast.ts'
 import { evaluateCameraAt, lensMmToFovDeg } from './camera.ts'
 import { evaluateReelAt, type Mat4 } from './kinematics.ts'
+import { computeSafeFramePreviewTileDims, normalizeSafeFrameMode } from './safe-frame.ts'
 
 export interface PreviewCameraOverride {
   azimuthDeg?: number
@@ -35,6 +38,14 @@ export interface PreviewCameraOverride {
 
 export type PreviewCameraOption = 'director' | 'auto' | PreviewCameraOverride
 
+export interface PlannedBboxCage {
+  path: string
+  bboxMm: BboxMm
+  color: string
+  opacity: number
+  thicknessMm?: number
+}
+
 export interface PlannedFrame {
   index: number
   tS: number
@@ -42,8 +53,12 @@ export interface PlannedFrame {
   label: string
   /** Map of actor/node path (and unique leaf nodeName) -> 4x4 column-major Sand3D mm delta matrix. */
   transforms: Record<string, Mat4>
-  /** Paths / node names hidden at this frame by `swap` replacement-animation cues. */
+  /** Paths / node names hidden at this frame by `swap` or `hide` cues. */
   hidden: string[]
+  /** Per-actor material overrides (wireframe / bbox / wireframe_bbox) for Blender + WebGL parity. */
+  materials?: Record<string, ActorMaterialOverride>
+  /** Live world-space bbox cages for actors targeted with style: 'bbox' or 'wireframe_bbox'. */
+  bboxCages?: PlannedBboxCage[]
   /** Map of light name -> { intensityScale, colorHex }. */
   lights: Record<string, { intensityScale: number; colorHex: string | null }>
   camera: {
@@ -62,6 +77,8 @@ export interface ReelRenderPlan {
   durationS: number
   size: number
   layout?: ReelPreviewLayout
+  /** Optional 9:16 center-third dual-delivery safe-frame guide overlay for preview contact sheets. */
+  safeFrame?: ReelSafeFrameMode
   width?: number
   height?: number
   zeroPad?: boolean
@@ -160,15 +177,38 @@ export function planFrame(
 
   const transforms: Record<string, Mat4> = {}
   const hiddenSet = new Set<string>()
+  const materials: Record<string, ActorMaterialOverride> = {}
+  const bboxCages: PlannedBboxCage[] = []
   for (const [path, pose] of frame.actors) {
+    const node = hierarchy.byName.get(path)
     if (!pose.visible) {
       hiddenSet.add(path)
-      const node = hierarchy.byName.get(path)
       if (node) hiddenSet.add(node.nodeName)
+    } else if (pose.materialOverride) {
+      materials[path] = { ...pose.materialOverride }
+      if (node && !(node.nodeName in materials)) {
+        materials[node.nodeName] = { ...pose.materialOverride }
+      }
+      if (
+        pose.materialCageRoot &&
+        (pose.materialOverride.mode === 'bbox' || pose.materialOverride.mode === 'wireframe_bbox')
+      ) {
+        bboxCages.push({
+          path,
+          bboxMm: {
+            min: [...pose.worldBboxMm.min],
+            max: [...pose.worldBboxMm.max],
+          },
+          color: pose.materialOverride.color,
+          opacity: pose.materialOverride.opacity,
+          ...(pose.materialOverride.thicknessMm !== undefined
+            ? { thicknessMm: pose.materialOverride.thicknessMm }
+            : {}),
+        })
+      }
     }
     if (!pose.moved) continue
     transforms[path] = pose.worldMatrix
-    const node = hierarchy.byName.get(path)
     if (node && !(node.nodeName in transforms)) {
       transforms[node.nodeName] = pose.worldMatrix
     }
@@ -256,6 +296,8 @@ export function planFrame(
       (frame.tickIndex !== null ? `f${frame.tickIndex} (t=${frame.tS.toFixed(2)}s)` : `t=${frame.tS.toFixed(1)}s`),
     transforms,
     hidden: [...hiddenSet],
+    ...(Object.keys(materials).length > 0 ? { materials } : {}),
+    ...(bboxCages.length > 0 ? { bboxCages } : {}),
     lights,
     camera: cam,
   }
@@ -273,6 +315,7 @@ export function buildReelRenderPlan(
     layout?: ReelPreviewLayout
     camera?: PreviewCameraOption
     size?: number
+    safeFrame?: ReelSafeFrameMode | boolean
     background?: ReelBackgroundSpec | null
     actionClips?: Record<string, ActionClipData>
   },
@@ -282,6 +325,9 @@ export function buildReelRenderPlan(
   const defaultTile = layout === '2x2' ? 512 : 320
   const size = Math.max(256, Math.min(1024, Math.trunc(opts?.size ?? defaultTile)))
   const cameraMode = opts?.camera ?? (spec.shots.some((s) => !s.muted) ? 'director' : 'auto')
+  const safeFrame: ReelSafeFrameMode =
+    normalizeSafeFrameMode(opts?.safeFrame) ?? normalizeSafeFrameMode(spec.safeFrame) ?? 'off'
+  const tileDims = safeFrame === '9:16' ? computeSafeFramePreviewTileDims(size) : null
 
   const frames: PlannedFrame[] = times.map((tS, index) =>
     planFrame(spec, hierarchy, tS, {
@@ -298,6 +344,8 @@ export function buildReelRenderPlan(
     reel: spec.name,
     durationS: spec.durationS,
     size,
+    ...(tileDims ? { width: tileDims.width, height: tileDims.height } : {}),
+    ...(safeFrame === '9:16' ? { safeFrame } : {}),
     layout,
     background,
     frames,

@@ -23,6 +23,8 @@ import {
 } from '../shared/types.ts'
 import { REEL_BACKGROUND_PRESETS, REEL_BACKGROUND_PRESET_LIST, resolveBackgroundSpec } from '../core/background.ts'
 import { resolveShotWindow } from '../core/camera.ts'
+import { computeSafeFrameGuide } from '../core/safe-frame.ts'
+import { getActiveTextCardsAt } from '../core/text-cards.ts'
 import { ReelStage } from './stage.ts'
 
 function insertReelNoteIntoComposer(text: string): boolean {
@@ -223,6 +225,7 @@ interface ReelUiPrefs {
   speedIdx?: number
   exportDevice?: 'cpu' | 'gpu'
   exportProfile?: ExportProfileId
+  safeFrame?: boolean
 }
 
 function loadReelUiPrefs(): ReelUiPrefs {
@@ -269,6 +272,11 @@ export function ReelPane(): React.JSX.Element {
   const [timeS, setTimeS] = React.useState(0)
   const [activeShotId, setActiveShotId] = React.useState<string | null>(null)
   const [drawerOpen, setDrawerOpen] = React.useState(Boolean(initialPrefsRef.current.drawerOpen))
+  const [safeFrameOn, setSafeFrameOn] = React.useState<boolean>(Boolean(initialPrefsRef.current.safeFrame))
+  const [safeFrameUserTouched, setSafeFrameUserTouched] = React.useState<boolean>(
+    initialPrefsRef.current.safeFrame !== undefined,
+  )
+  const [stageSize, setStageSize] = React.useState<{ w: number; h: number }>({ w: 0, h: 0 })
   const [checkReport, setCheckReport] = React.useState<ReelCheckReport | null>(null)
   const [exportJob, setExportJob] = React.useState<ReelExportJob | null>(null)
   const [exportDevice, setExportDevice] = React.useState<'cpu' | 'gpu'>(
@@ -280,14 +288,33 @@ export function ReelPane(): React.JSX.Element {
   })
   const [liveRecPct, setLiveRecPct] = React.useState<number | null>(null)
   const [savedExports, setSavedExports] = React.useState<
-    Array<{ filename: string; bytes: number; updatedAt: string; downloadUrl: string }>
+    Array<{ filename: string; bytes: number; updatedAt: string; downloadUrl: string; jsonDownloadUrl?: string; srtDownloadUrl?: string }>
   >([])
   const bgUploadInputRef = React.useRef<HTMLInputElement | null>(null)
   const [statusMsg, setStatusMsg] = React.useState<string>('')
 
   React.useEffect(() => {
-    saveReelUiPrefs({ cameraMode, drawerOpen, speedIdx, exportDevice, exportProfile })
-  }, [cameraMode, drawerOpen, speedIdx, exportDevice, exportProfile])
+    saveReelUiPrefs({
+      cameraMode,
+      drawerOpen,
+      speedIdx,
+      exportDevice,
+      exportProfile,
+      ...(safeFrameUserTouched ? { safeFrame: safeFrameOn } : {}),
+    })
+  }, [cameraMode, drawerOpen, speedIdx, exportDevice, exportProfile, safeFrameOn, safeFrameUserTouched])
+
+  // Track stage container size for pixel-accurate 9:16 center-third safe-frame overlay
+  React.useEffect(() => {
+    const el = stageContainerRef.current
+    if (!el) return
+    const update = () => setStageSize({ w: el.clientWidth, h: el.clientHeight })
+    update()
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(update)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
 
   // Mount Three.js ReelStage once
   React.useEffect(() => {
@@ -349,7 +376,7 @@ export function ReelPane(): React.JSX.Element {
       const bgKey = JSON.stringify(effBg)
       stage.setBackground(effBg, { imageUrl: bgImgUrl })
       const clipsKey = payload.actionClips ? Object.keys(payload.actionClips).sort().join(',') : ''
-      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.stepFps ?? ''}:${r.bpm ?? ''}:${r.jitterMm ?? ''}:${r.jitterDeg ?? ''}:${bgKey}:${clipsKey}`
+      const reelKey = `${payload.scene}:${r.name}:${r.updatedAt}:${r.durationS}:${r.loop}:${r.cues.length}:${r.shots.length}:${r.textCards?.length ?? 0}:${r.safeFrame ?? ''}:${r.stepFps ?? ''}:${r.bpm ?? ''}:${r.jitterMm ?? ''}:${r.jitterDeg ?? ''}:${bgKey}:${clipsKey}`
       if (reelKey !== loadedReelKeyRef.current) {
         stage.setReel(r, payload.sceneBackground, { backgroundImageUrl: bgImgUrl, actionClips: payload.actionClips })
         setLoop(r.loop)
@@ -626,6 +653,15 @@ export function ReelPane(): React.JSX.Element {
 
   const reel = state?.reel
   const durationS = reel?.durationS ?? 12
+  const effectiveSafeFrame = safeFrameUserTouched ? safeFrameOn : reel?.safeFrame === '9:16'
+  const activeTextCards = React.useMemo(
+    () => (reel ? getActiveTextCardsAt(reel, timeS) : []),
+    [reel, timeS],
+  )
+  const safeRect = React.useMemo(
+    () => (effectiveSafeFrame && stageSize.w > 20 && stageSize.h > 20 ? computeSafeFrameGuide(stageSize.w, stageSize.h) : null),
+    [effectiveSafeFrame, stageSize.w, stageSize.h],
+  )
   const effectiveStepFps =
     tickOverride !== undefined
       ? tickOverride
@@ -688,12 +724,112 @@ export function ReelPane(): React.JSX.Element {
       {/* Live 3D Stage */}
       <div style={s.stageWrap}>
         <div ref={stageContainerRef} style={{ width: '100%', height: '100%' }} />
+        {safeRect && (
+          <svg
+            width={safeRect.viewportWidth}
+            height={safeRect.viewportHeight}
+            viewBox={`0 0 ${safeRect.viewportWidth} ${safeRect.viewportHeight}`}
+            style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none' }}
+            aria-hidden
+          >
+            {safeRect.cropX > 0 && (
+              <>
+                <rect x={0} y={0} width={safeRect.cropX} height={safeRect.viewportHeight} fill="rgba(10,12,16,0.24)" />
+                <rect
+                  x={safeRect.cropX + safeRect.cropW}
+                  y={0}
+                  width={Math.max(0, safeRect.viewportWidth - (safeRect.cropX + safeRect.cropW))}
+                  height={safeRect.viewportHeight}
+                  fill="rgba(10,12,16,0.24)"
+                />
+              </>
+            )}
+            <line
+              x1={safeRect.cropX}
+              y1={safeRect.cropY}
+              x2={safeRect.cropX}
+              y2={safeRect.cropY + safeRect.cropH}
+              stroke="rgba(212,161,76,0.92)"
+              strokeWidth={1.5}
+              strokeDasharray="6 4"
+            />
+            <line
+              x1={safeRect.cropX + safeRect.cropW}
+              y1={safeRect.cropY}
+              x2={safeRect.cropX + safeRect.cropW}
+              y2={safeRect.cropY + safeRect.cropH}
+              stroke="rgba(212,161,76,0.92)"
+              strokeWidth={1.5}
+              strokeDasharray="6 4"
+            />
+            <line
+              x1={safeRect.cropX + 4}
+              y1={safeRect.topSafeY}
+              x2={safeRect.cropX + safeRect.cropW - 4}
+              y2={safeRect.topSafeY}
+              stroke="rgba(212,161,76,0.45)"
+              strokeWidth={1}
+              strokeDasharray="3 4"
+            />
+            <line
+              x1={safeRect.cropX + 4}
+              y1={safeRect.bottomSafeY}
+              x2={safeRect.cropX + safeRect.cropW - 4}
+              y2={safeRect.bottomSafeY}
+              stroke="rgba(212,161,76,0.45)"
+              strokeWidth={1}
+              strokeDasharray="3 4"
+            />
+            <rect
+              x={safeRect.cropX + (safeRect.cropW - 34) * 0.5}
+              y={safeRect.cropY + 6}
+              width={34}
+              height={16}
+              rx={3}
+              fill="rgba(20,23,28,0.8)"
+            />
+            <text
+              x={safeRect.cropX + safeRect.cropW * 0.5}
+              y={safeRect.cropY + 17}
+              textAnchor="middle"
+              fill="#d4a14c"
+              fontSize={10}
+              fontFamily="ui-monospace, monospace"
+              fontWeight={700}
+            >
+              9:16
+            </text>
+          </svg>
+        )}
         <div style={s.hudPill}>
           {cameraMode === 'director' ? `🎬 ${activeShotId ?? 'Director Cut'}` : '🌐 Free Orbit'}
           {effectiveStepFps ? ` · 🎞 ${effectiveStepFps} fps` : ''}
           {reel?.bpm ? ` · ♩ ${reel.bpm} bpm` : ''}
           {reel ? ` · ${reel.cues.length} cues · ${reel.shots.length} shots` : ''}
         </div>
+        {activeTextCards.length > 0 && (
+          <div
+            style={{
+              position: 'absolute',
+              left: '50%',
+              bottom: 12,
+              transform: 'translateX(-50%)',
+              maxWidth: '88%',
+              padding: '5px 10px',
+              borderRadius: 6,
+              background: 'rgba(14, 17, 22, 0.84)',
+              border: '1px solid rgba(212, 161, 76, 0.45)',
+              color: '#f5efe2',
+              fontSize: 12,
+              fontWeight: 600,
+              textAlign: 'center',
+              whiteSpace: 'pre-line',
+              pointerEvents: 'none',
+            }}
+          >
+            {activeTextCards.map((c) => c.text).join('\n')}
+          </div>
+        )}
         {!state?.hasGlb && (
           <div style={s.emptyOverlay}>
             <div style={{ fontWeight: 600, color: '#e8e2d5' }}>The Reel — Cinema Stage</div>
@@ -834,6 +970,18 @@ export function ReelPane(): React.JSX.Element {
               </>
             )
           })()}
+          <button
+            type="button"
+            style={effectiveSafeFrame ? s.btnActive : s.btn}
+            onClick={() => {
+              const next = !effectiveSafeFrame
+              setSafeFrameUserTouched(true)
+              setSafeFrameOn(next)
+            }}
+            title="Toggle 9:16 center-third Dual-Delivery safe-frame guides (16:9 feature + 9:16 vertical Short crop)"
+          >
+            📱 9:16
+          </button>
           <button type="button" style={s.btn} onClick={() => stageRef.current?.resetView()}>
             Reset
           </button>
@@ -900,14 +1048,36 @@ export function ReelPane(): React.JSX.Element {
             </button>
           )}
           {exportJob?.status === 'done' && exportJob.downloadUrl && (
-            <a
-              href={exportJob.downloadUrl}
-              download={exportJob.filename ?? 'director-cut.mp4'}
-              style={{ ...s.btnActive, textDecoration: 'none' }}
-              title={`Download ${exportJob.filename ?? 'MP4'}`}
-            >
-              ⬇ MP4
-            </a>
+            <>
+              <a
+                href={exportJob.downloadUrl}
+                download={exportJob.filename ?? 'director-cut.mp4'}
+                style={{ ...s.btnActive, textDecoration: 'none' }}
+                title={`Download ${exportJob.filename ?? 'MP4'}`}
+              >
+                ⬇ MP4
+              </a>
+              {exportJob.sidecars?.srtDownloadUrl && (
+                <a
+                  href={exportJob.sidecars.srtDownloadUrl}
+                  download={exportJob.sidecars.srtFilename ?? 'text-cards.srt'}
+                  style={{ ...s.btn, textDecoration: 'none' }}
+                  title={`Download ${exportJob.sidecars.srtFilename ?? 'SRT'} (${exportJob.sidecars.cardCount} cards)`}
+                >
+                  ⬇ .srt
+                </a>
+              )}
+              {exportJob.sidecars?.jsonDownloadUrl && (
+                <a
+                  href={exportJob.sidecars.jsonDownloadUrl}
+                  download={exportJob.sidecars.jsonFilename ?? 'text-cards.json'}
+                  style={{ ...s.btn, textDecoration: 'none' }}
+                  title={`Download ${exportJob.sidecars.jsonFilename ?? 'JSON'} timing sidecar for Flimmerkiste`}
+                >
+                  ⬇ .json
+                </a>
+              )}
+            </>
           )}
           {savedExports.length > 0 && (
             <select

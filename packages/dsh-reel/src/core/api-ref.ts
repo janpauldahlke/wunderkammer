@@ -55,6 +55,10 @@ Clone shortcut: pass cloneFrom: "trailer" on reel_direct (or call reel_clone) to
   - Default (no visible/visKeys): hides target(s) during [t0, t1] (whole reel if t omitted; scalar t hides from t onward).
   - visible: true with t: [t0, t1] shows target(s) ONLY during [t0, t1] (appear on cue).
   - visKeys: [[0, false], [10, true], [25, false]] for stepped visibility timelines.
+- material (alias: wireframe — per-actor wireframe / bbox-cage material toggle across Three.js & Blender EEVEE): { target?, targets?: ["a","b"], verb: "material"|"wireframe", style?: "wireframe"|"bbox"|"wireframe_bbox"|"solid", color?: "#58e6d9", opacity?: 0.05..1, thicknessMm?, t?: [t0,t1]|tStartS, beats?, matKeys?: [[tS, "solid"|"wireframe"|"bbox"|"wireframe_bbox"], ...] }.
+  - Ideal for 4th-wall Wunderkammer hacks alongside background: "workshop_grid" + verb: "hide".
+  - style: "bbox" (alias "bbox_cage") replaces the solid mesh with a crisp 12-edge live bounding-box cage; "wireframe_bbox" shows both.
+- text_card (or top-level textCards[] on reel_direct): { id, verb: "text_card", t?: [t0,t1], beats?, text, role?, speaker?, position?: "top"|"center"|"bottom"|"lower_third"|"safe_9x16", style? }. Automatically exported to .srt + wk.textcards.v1 .json sidecars alongside every MP4!
 - look_at: { aimAt: actor|[x,y,z] } — continuously aims target toward aimAt's live evaluated world center.
 - light_cue: { target: lightName, intensity?: number|[start,end], color?: '#rrggbb'|['#a','#b'], flicker?: { amp, periodS }, ease? }
 - attach: { target: childActor, parent: parentActor, t?: [t0, t1] } — full rigid parent-child lock (inherits parent translation AND rotation around parent pivot).`,
@@ -250,13 +254,14 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
   - verb: "turn" rotates any doll in place around its bottom-bbox center toward face: "+Y"|"-Y"|"+X"|"-X"|actor|[x,y,z] while snapping feet to z=groundZ.`,
 
   preview: `## Native Vision Preview (reel_preview), Cloning (reel_clone) & Director Cut MP4 Export (reel_export)
-1. reel_preview({ reel?, times?, camera?, size?, source?, force? }):
+1. reel_preview({ reel?, times?, camera?, size?, safeFrame?, source?, force? }):
    - Fast Live-Canvas Path (default when browser stage is open): grabs up to 4 timestamps directly from Three.js WebGL (<300 ms, 1:1 visual parity with the operator's screen, ZERO disk growth), stitches them into ONE 2x2 JPEG contact sheet, and attaches it natively for vision-capable local models (falls back to headless Blender when no browser tab is open).
+   - Dual-Delivery 9:16 Safe-Frame Guides: pass safeFrame: "9:16" (or set safeFrame: "9:16" on reel_camera / reel_direct) to render 16:9 preview tiles with exact 9:16 center-third vertical crop guide lines + Shorts UI top/bottom safe ticks (also toggleable live in the viewport toolbar).
    - Mechanically capped at 1 visual shot per unchanged reel state (and blocked on external paid routes like OpenRouter).
 2. reel_clone({ from, to, includeCues?, includeShots?, loop?, overwrite? }):
-   - Clones choreography (cues, durationS, optionally shots) from one named reel to another in 1 tool call (e.g. from: "trailer", to: "idle", includeShots: false, loop: true).
+   - Clones choreography (cues, textCards, durationS, optionally shots) from one named reel to another in 1 tool call (e.g. from: "trailer", to: "idle", includeShots: false, loop: true).
 3. reel_export({ action?: "start"|"status"|"cancel", reel?, preset?: "360p"|"480p"|"720p"|"1080p"|"square", quality?: "draft"|"standard"|"cinema", renderDevice?: "cpu"|"gpu"|"auto", fps?, camera?: "director"|"auto", crf?, jobId? }):
-   - Exports a full Director Cut MP4 via headless Blender EEVEE (including World Skydome) + FFmpeg H.264 asynchronously, returning jobId, progressPct, renderDevice, renderer, outPath, and downloadUrl.
+   - Exports a full Director Cut MP4 via headless Blender EEVEE (including World Skydome & per-actor wireframe/bbox-cage overrides) + FFmpeg H.264 asynchronously, returning jobId, progressPct, renderDevice, renderer, outPath, downloadUrl, AND automatic text-card timing sidecars (sidecars.jsonPath wk.textcards.v1 + sidecars.srtPath SubRip when textCards / verb:"text_card" cues exist).
    - Default renderDevice="cpu" protects local LLM GPUs; pass renderDevice="gpu" for 20-50x faster hardware GPU rendering (recommended for 720p/1080p/cinema when no local LLM is occupying VRAM, e.g. with remote models).`,
 
   gotchas: `## High-Frequency Gotchas (Read Once, Save 10 Minutes!)
