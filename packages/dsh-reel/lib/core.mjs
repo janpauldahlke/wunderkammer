@@ -1665,11 +1665,26 @@ function resolvePivot(actor, pivot) {
   }
   return [...actor.centerMm];
 }
+function unwrapEffectiveOrigin(actor) {
+  let cur = actor;
+  let depth = 0;
+  while (depth < 6 && cur.children.length === 1 && Math.hypot(cur.originMm[0], cur.originMm[1], cur.originMm[2]) < 1e-3) {
+    const only = cur.children[0];
+    if (Math.hypot(only.originMm[0], only.originMm[1], only.originMm[2]) > 1e-3) {
+      return [...only.originMm];
+    }
+    cur = only;
+    depth++;
+  }
+  return [...cur.originMm];
+}
 function resolveAnchor(actor, anchor = "bottom") {
-  if (anchor === "origin") return [...actor.originMm];
+  if (anchor === "world") return [0, 0, 0];
+  if (anchor === "origin") return unwrapEffectiveOrigin(actor);
   if (anchor === "center") return [...actor.centerMm];
-  const ox = actor.originMm[0];
-  const oy = actor.originMm[1];
+  const effOrigin = unwrapEffectiveOrigin(actor);
+  const ox = effOrigin[0];
+  const oy = effOrigin[1];
   const originInXY = ox >= actor.bboxMm.min[0] && ox <= actor.bboxMm.max[0] && oy >= actor.bboxMm.min[1] && oy <= actor.bboxMm.max[1];
   if (originInXY) {
     return [ox, oy, actor.bboxMm.min[2]];
@@ -1919,11 +1934,17 @@ function resolveStrictScopedJoint(hierarchy, actorNode, key) {
   const prefixed = `${actorNode.nodeName}_${cleanKey}`;
   const scopedPath = `${actorNode.path}/${cleanKey}`;
   const suffix = `_${cleanKey}`;
+  const stripDup = (s) => s.trim().replace(/(?:\.\d{3}|_\d+)$/, "");
+  const cleanStripped = stripDup(cleanKey);
+  const strippedSuffix = `_${cleanStripped}`;
   const tiers = [
     (c) => c.jointMeta.name === cleanKey,
     (c) => c.jointMeta.name === prefixed,
     (c) => c.node.path === scopedPath || c.node.path === cleanKey || c.node.nodeName === cleanKey || c.jointMeta.node === cleanKey,
-    (c) => c.jointMeta.name.endsWith(suffix) || c.node.nodeName.endsWith(suffix)
+    (c) => c.jointMeta.name.endsWith(suffix) || c.node.nodeName.endsWith(suffix),
+    // Duplicate-suffix normalized match (e.g. "hum_sh_r_pitch" -> "hum_sh_r_pitch_2" or "hum_sh_r_pitch.001")
+    (c) => stripDup(c.jointMeta.name) === cleanStripped || stripDup(c.node.nodeName) === cleanStripped,
+    (c) => stripDup(c.jointMeta.name).endsWith(strippedSuffix) || stripDup(c.node.nodeName).endsWith(strippedSuffix)
   ];
   for (const match of tiers) {
     const hits = candidates.filter(match);
@@ -1980,6 +2001,9 @@ function resolveScopedJoint(hierarchy, actorNode, key) {
   }
   const prefixPath = `${actorNode.path}/`;
   const suffix = `_${key}`;
+  const stripDup = (s) => s.trim().replace(/(?:\.\d{3}|_\d+)$/, "");
+  const keyStripped = stripDup(key);
+  const strippedSuffix = `_${keyStripped}`;
   for (const j of hierarchy.joints) {
     if (j.nodePath !== actorNode.path && !(j.nodePath && j.nodePath.startsWith(prefixPath))) continue;
     if (j.name === key || j.name === prefixed || j.name.endsWith(suffix) || j.node === key || j.node.endsWith(suffix)) {
@@ -1987,8 +2011,20 @@ function resolveScopedJoint(hierarchy, actorNode, key) {
       if (jNode) return { node: jNode, jointMeta: j };
     }
   }
+  for (const j of hierarchy.joints) {
+    if (j.nodePath !== actorNode.path && !(j.nodePath && j.nodePath.startsWith(prefixPath))) continue;
+    const jStripped = stripDup(j.name);
+    const nStripped = stripDup(j.node);
+    if (jStripped === keyStripped || nStripped === keyStripped || jStripped.endsWith(strippedSuffix) || nStripped.endsWith(strippedSuffix)) {
+      const jNode = (j.nodePath ? hierarchy.byName.get(j.nodePath) : null) ?? hierarchy.nodeByJointName.get(j.name);
+      if (jNode) return { node: jNode, jointMeta: j };
+    }
+  }
   const walkFind = (n) => {
-    if (n.nodeName === key || n.nodeName === prefixed || n.nodeName.endsWith(suffix)) return n;
+    const ns = stripDup(n.nodeName);
+    if (n.nodeName === key || n.nodeName === prefixed || n.nodeName.endsWith(suffix) || ns === keyStripped || ns.endsWith(strippedSuffix)) {
+      return n;
+    }
     for (const c of n.children) {
       const hit = walkFind(c);
       if (hit) return hit;
@@ -1999,6 +2035,9 @@ function resolveScopedJoint(hierarchy, actorNode, key) {
   if (desc) {
     const jm = hierarchy.joints.find((j) => j.nodePath === desc.path) ?? null;
     return { node: desc, jointMeta: jm };
+  }
+  if (actorNode.joints.length > 0) {
+    return null;
   }
   if (exactJoint) {
     const jNode = hierarchy.nodeByJointName.get(key);
@@ -2309,6 +2348,7 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
         for (const tn of targetNames) {
           const res = ensureActor(tn);
           if (!res) continue;
+          ensureSubtree(res.node);
           res.pose.visible = nextVisible;
         }
       }
@@ -2357,6 +2397,7 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
         for (const tn of targetNames) {
           const res = ensureActor(tn);
           if (!res) continue;
+          ensureSubtree(res.node);
           res.pose.ownMaterialState = nextState;
         }
       }
@@ -3111,7 +3152,12 @@ function evaluateReelAt(spec, hierarchy, rawTS, opts) {
   for (const top of hierarchy.topActors) {
     propagateSubtree(top, matIdentity(), false, true);
     const rootPose = actors.get(top.path);
-    const footMinZRest = findLowestFootZ(top);
+    const lowTop = top.nodeName.toLowerCase();
+    const isSetContainer = lowTop === "wunderkammer_scene" || lowTop === "scene" || /(?:^|_)set(?:_|$)/.test(lowTop);
+    const hasHumanoidJoints = top.joints.some(
+      (jn) => /(?:hip|knee|ankle|thigh|pelvis|waist|hum_|foot|sole)/i.test(jn)
+    );
+    const footMinZRest = !isSetContainer && hasHumanoidJoints ? findLowestFootZ(top) : null;
     const isGroundArticulatedDoll = footMinZRest !== null && top.joints.length >= 2 && Math.abs(top.bboxMm.min[2] - groundZ) <= 80 && !airborneActors.has(top.path) && !rootPose.hasVerticalLift && rootPose.attachedTo === null && (rootPose.moved || [...actors.values()].some((p) => p.rootPath === top.path && p.moved));
     const effectiveFootContact = rootPose.footContact || isGroundArticulatedDoll;
     if (rootPose.groundClamped || effectiveFootContact) {
@@ -4320,7 +4366,7 @@ function parseGlbHierarchy(input) {
     const only = builtRoots[0];
     const meshChildren = only.children.filter((c) => c.bboxMm !== null);
     const lname = only.nodeName.toLowerCase();
-    const isGeneric = lname === "scene" || lname === "root" || lname === "world" || lname === "stage" || lname.startsWith("node_");
+    const isGeneric = lname === "scene" || lname === "root" || lname === "world" || lname === "stage" || lname === "wunderkammer_scene" || lname.startsWith("node_");
     if (only.children.length >= 2 && meshChildren.length >= 2 && (isGeneric || !only.nodeName)) {
       builtRoots = meshChildren;
     } else {
@@ -4411,6 +4457,34 @@ function parseGlbHierarchy(input) {
       totalBboxMm = totalBboxMm ? unionBbox2(totalBboxMm, fin.bboxMm) : fin.bboxMm;
     }
   }
+  const jointByNodePath = /* @__PURE__ */ new Map();
+  for (const j of joints) {
+    if (j.nodePath && !jointByNodePath.has(j.nodePath)) {
+      jointByNodePath.set(j.nodePath, j);
+    }
+  }
+  for (const j of joints) {
+    let curPath = j.parentPath ?? null;
+    let parentJoint = null;
+    while (curPath) {
+      const hit = jointByNodePath.get(curPath);
+      if (hit) {
+        parentJoint = hit;
+        break;
+      }
+      const curNode = byName.get(curPath);
+      curPath = curNode?.parentPath ?? null;
+    }
+    if (parentJoint) {
+      j.parent = parentJoint.name;
+      const dx = j.positionMm[0] - parentJoint.positionMm[0];
+      const dy = j.positionMm[1] - parentJoint.positionMm[1];
+      const dz = j.positionMm[2] - parentJoint.positionMm[2];
+      j.segmentLenMm = round1(Math.hypot(dx, dy, dz));
+    } else {
+      j.parent = j.parentPath ? byName.get(j.parentPath)?.nodeName ?? j.parentPath : null;
+    }
+  }
   return {
     totalBboxMm,
     totalMeshCount,
@@ -4427,7 +4501,8 @@ function parseGlbHierarchy(input) {
 // src/core/cast-sheet.ts
 import { createHash } from "node:crypto";
 var MAX_CAST_ACTORS = 40;
-function toCastActor(node) {
+function toCastActor(node, hierarchy) {
+  const actorFp = node.joints.length > 0 ? computeActorRigFingerprint(hierarchy, node) : null;
   return {
     name: node.path,
     nodeName: node.nodeName,
@@ -4437,8 +4512,24 @@ function toCastActor(node) {
     centerMm: node.centerMm,
     sizeMm: node.sizeMm,
     originMm: node.originMm,
-    joints: node.joints
+    joints: node.joints,
+    ...actorFp ? { rigFingerprint: actorFp } : {}
   };
+}
+function stripDuplicateSuffix(name) {
+  return name.trim().replace(/(?:\.\d{3}|_\d+)$/, "");
+}
+function normalizePathForFingerprint(path, actorRootPath) {
+  if (!path || !path.trim()) return null;
+  let p = path.trim();
+  if (actorRootPath) {
+    if (p === actorRootPath) return null;
+    if (p.startsWith(`${actorRootPath}/`)) {
+      p = p.slice(actorRootPath.length + 1);
+    }
+  }
+  const segs = p.split("/").map((s) => stripDuplicateSuffix(s));
+  return segs.join("/") || null;
 }
 function computeJointsRigFingerprint(joints) {
   if (!joints || joints.length === 0) return null;
@@ -4460,6 +4551,37 @@ function computeJointsRigFingerprint(joints) {
   })).sort((a, b) => a.name.localeCompare(b.name));
   return createHash("sha256").update(JSON.stringify(canonical), "utf8").digest("hex");
 }
+function computeNormalizedJointsRigFingerprint(joints, actorRootPath) {
+  if (!joints || joints.length === 0) return null;
+  const quantAxis = (v) => {
+    if (!v || v.length !== 3) return null;
+    const len = Math.hypot(v[0], v[1], v[2]);
+    if (!Number.isFinite(len) || len < 1e-6) return null;
+    return [
+      Math.round(v[0] / len * 100) / 100,
+      Math.round(v[1] / len * 100) / 100,
+      Math.round(v[2] / len * 100) / 100
+    ];
+  };
+  const canonical = [...joints].filter((j) => typeof j.name === "string" && j.name.trim().length > 0).map((j) => ({
+    name: stripDuplicateSuffix(j.name),
+    parent: normalizePathForFingerprint(j.parentPath, actorRootPath),
+    axis: quantAxis(j.axisVec),
+    range: j.range && j.range.length === 2 && Number.isFinite(j.range[0]) && Number.isFinite(j.range[1]) ? [round1(j.range[0]), round1(j.range[1])] : null
+  })).sort((a, b) => a.name.localeCompare(b.name));
+  return createHash("sha256").update(JSON.stringify(canonical), "utf8").digest("hex");
+}
+function getActorSubtreeJoints(hierarchy, actorNode) {
+  const prefix = `${actorNode.path}/`;
+  return hierarchy.joints.filter(
+    (j) => j.nodePath === actorNode.path || typeof j.nodePath === "string" && j.nodePath.startsWith(prefix)
+  );
+}
+function computeActorRigFingerprint(hierarchy, actorNode) {
+  const sub = getActorSubtreeJoints(hierarchy, actorNode);
+  if (sub.length === 0) return null;
+  return computeNormalizedJointsRigFingerprint(sub, actorNode.path);
+}
 function buildCastSheet(scene, hierarchy, expand) {
   let list;
   let expanded;
@@ -4477,13 +4599,14 @@ function buildCastSheet(scene, hierarchy, expand) {
   const volume = (a) => Math.max(1, a.sizeMm[0]) * Math.max(1, a.sizeMm[1]) * Math.max(1, a.sizeMm[2]);
   const capped = list.length <= MAX_CAST_ACTORS ? list : [...list].sort((a, b) => volume(b) - volume(a)).slice(0, MAX_CAST_ACTORS);
   const jointTree = hierarchy.joints.map((j) => {
-    const parent = j.parentPath ?? "(root)";
+    const parent = j.parent ?? j.parentPath ?? "(root)";
+    const segStr = typeof j.segmentLenMm === "number" ? ` len=${j.segmentLenMm}mm` : "";
     const pos = `[${j.positionMm.map((v) => round1(v)).join(", ")}]`;
     const axStr = j.axisLabel ?? (Array.isArray(j.axis) ? `[${j.axis.join(", ")}]` : String(j.axis ?? "+Z"));
     const vecStr = j.axisVec ? ` [${j.axisVec.join(", ")}]` : "";
     const tiltStr = j.frameTiltDeg ? ` frameTilt=${j.frameTiltDeg}\xB0` : "";
     const rangeStr = j.range ? ` range=[${j.range[0]}\xB0, ${j.range[1]}\xB0]` : ` ${j.kind ?? "continuous"}`;
-    return `${j.name} (parent: ${parent}) @ ${pos}mm \xB7 axis=${axStr}${vecStr}${tiltStr} \xB7${rangeStr}`;
+    return `${j.name} (parent: ${parent}${segStr}) @ ${pos}mm \xB7 axis=${axStr}${vecStr}${tiltStr} \xB7${rangeStr}`;
   });
   const rigFingerprint = computeJointsRigFingerprint(hierarchy.joints);
   return {
@@ -4491,7 +4614,7 @@ function buildCastSheet(scene, hierarchy, expand) {
     totalBboxMm: hierarchy.totalBboxMm,
     totalMeshCount: hierarchy.totalMeshCount,
     ...expanded ? { expanded } : {},
-    actors: capped.map(toCastActor),
+    actors: capped.map((a) => toCastActor(a, hierarchy)),
     lights: hierarchy.lights,
     joints: hierarchy.joints,
     ...jointTree.length > 0 ? { jointTree } : {},
@@ -5124,21 +5247,15 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10, opts) {
               fix: `update clipSha256 to "${clip.clipSha256}" or import the expected immutable clip version`
             });
           }
-          if (clip.rigFingerprint && opts?.rigFingerprint && clip.rigFingerprint !== opts.rigFingerprint) {
-            findings.push({
-              severity: "warn",
-              kind: "action_rig",
-              id: cue.id,
-              tS: startT,
-              message: `action cue "${cue.id}" clip "${clipSlug}" rigFingerprint (${clip.rigFingerprint.slice(0, 10)}\u2026) differs from scene rig (${opts.rigFingerprint.slice(0, 10)}\u2026)`,
-              fix: "verify jointMap bindings or re-import clip against the current rig fingerprint"
-            });
-          }
-          if (actorNode && clip.channels) {
-            for (const chName of Object.keys(clip.channels)) {
+          let allChannelsBound = true;
+          const boundJoints = [];
+          const channelKeys = clip.channels ? Object.keys(clip.channels) : [];
+          if (actorNode && channelKeys.length > 0) {
+            for (const chName of channelKeys) {
               const mapped = cue.jointMap?.[chName] ?? chName;
               const bound = resolveStrictScopedJoint(hierarchy, actorNode, mapped);
               if (!bound.ok) {
+                allChannelsBound = false;
                 const hint = closestName(mapped, actorNode.joints.length > 0 ? actorNode.joints : jointNames);
                 findings.push({
                   severity: "error",
@@ -5148,7 +5265,27 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10, opts) {
                   message: bound.reason === "ambiguous" ? `action cue "${cue.id}" channel "${chName}" (mapped "${mapped}") is ambiguous on "${actorName}" (matches: ${(bound.matches ?? []).join(", ")})` : `action cue "${cue.id}" channel "${chName}" (mapped "${mapped}") does not bind to any joint on "${actorName}"`,
                   fix: bound.reason === "ambiguous" ? `disambiguate "${chName}" in cue.jointMap using a full joint name on "${actorName}"` : hint ? `map "${chName}" -> "${hint}" in cue.jointMap or call reel_cast()` : `ensure "${actorName}" has matching joints or set cue.jointMap`
                 });
+              } else {
+                boundJoints.push(bound.jointMeta);
               }
+            }
+          }
+          if (clip.rigFingerprint && actorNode) {
+            const subJoints = getActorSubtreeJoints(hierarchy, actorNode);
+            const actorExactFp = computeJointsRigFingerprint(subJoints);
+            const actorNormFp = computeActorRigFingerprint(hierarchy, actorNode);
+            const subsetExactFp = boundJoints.length > 0 ? computeJointsRigFingerprint(boundJoints) : null;
+            const subsetNormFp = boundJoints.length > 0 ? computeNormalizedJointsRigFingerprint(boundJoints, actorNode.path) : null;
+            const fpMatches = clip.rigFingerprint === actorExactFp || clip.rigFingerprint === actorNormFp || clip.rigFingerprint === subsetExactFp || clip.rigFingerprint === subsetNormFp || opts?.rigFingerprint != null && clip.rigFingerprint === opts.rigFingerprint;
+            if (!fpMatches) {
+              findings.push({
+                severity: "warn",
+                kind: "action_rig",
+                id: cue.id,
+                tS: startT,
+                message: `action cue "${cue.id}" clip "${clipSlug}" rigFingerprint (${clip.rigFingerprint.slice(0, 10)}\u2026) differs from actor "${actorName}" rig (${(actorNormFp ?? actorExactFp ?? opts?.rigFingerprint ?? "none").slice(0, 10)}\u2026)`,
+                fix: allChannelsBound ? "all clip channels bound cleanly \u2014 re-import clip against the current actor rig to clear fingerprint warning" : "verify jointMap bindings or re-import clip against the current rig fingerprint"
+              });
             }
           }
         }
@@ -6008,6 +6145,219 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10, opts) {
       fillPct
     });
   }
+  if (typeof spec.stepFps === "number" && Number.isFinite(spec.stepFps) && spec.stepFps > 0) {
+    const dt = 1 / spec.stepFps;
+    for (const cue of spec.cues) {
+      if (cue.muted) continue;
+      const candidatePeriods = [];
+      if (typeof cue.periodS === "number" && Number.isFinite(cue.periodS) && cue.periodS > 0) {
+        candidatePeriods.push(cue.periodS);
+      }
+      if (cue.flicker && typeof cue.flicker.periodS === "number" && Number.isFinite(cue.flicker.periodS) && cue.flicker.periodS > 0) {
+        candidatePeriods.push(cue.flicker.periodS);
+      }
+      if (hasBpm && typeof cue.periodBeats === "number" && cue.periodBeats > 0) {
+        candidatePeriods.push(beatToSeconds(cue.periodBeats, spec.bpm));
+      }
+      for (const pS of candidatePeriods) {
+        const ticksPerCycle = pS * spec.stepFps;
+        const nearAliased = ticksPerCycle < 2 - 1e-4;
+        const phaseRatio = dt / pS;
+        const phaseLock = phaseRatio >= 0.95 && Math.abs(phaseRatio - Math.round(phaseRatio)) < 0.05;
+        if (nearAliased || phaseLock) {
+          const [w0] = resolveCueWindow(cue, spec);
+          findings.push({
+            severity: "warn",
+            kind: "timing",
+            id: cue.id,
+            tS: round1(w0),
+            message: `cue "${cue.id}" periodS=${round1(pS)}s aliases against stepFps=${spec.stepFps} (${round1(ticksPerCycle)} ticks/cycle \u2014 wave may freeze or strobe)`,
+            fix: `increase periodS to >= ${round1(2.5 * dt)}s (e.g. non-integer multiple of ${round1(dt)}s) or raise stepFps`
+          });
+          break;
+        }
+      }
+    }
+  }
+  const deadCues = [];
+  const auditTimes = [0, durationS * 0.25, durationS * 0.5, durationS * 0.75, durationS];
+  const auditFrames = auditTimes.map((t) => evaluateReelAt(spec, hierarchy, t, { actionClips: opts?.actionClips }));
+  for (const cue of spec.cues) {
+    if (cue.muted || cue.verb === "text_card") continue;
+    const cueTarget = cue.target ?? cue.actor ?? "";
+    if (cue.verb === "light_cue") {
+      if (!lightNames.includes(cueTarget)) {
+        deadCues.push({ id: cue.id, verb: cue.verb, target: cueTarget, reason: "light target not found in scene" });
+      }
+      continue;
+    }
+    if (cue.verb === "hide" || cue.verb === "material" || cue.verb === "wireframe") {
+      const names = [];
+      if (typeof cue.target === "string" && cue.target.trim()) names.push(cue.target.trim());
+      if (Array.isArray(cue.targets)) {
+        for (const tn of cue.targets) {
+          if (typeof tn === "string" && tn.trim()) names.push(tn.trim());
+        }
+      }
+      const matched = names.filter((n) => hierarchy.byName.has(n));
+      if (matched.length === 0) {
+        deadCues.push({ id: cue.id, verb: cue.verb, target: cueTarget || names.join(","), reason: "target not found (0 nodes)" });
+      }
+      continue;
+    }
+    if (cue.verb === "swap") {
+      const variants = Array.isArray(cue.variants) ? cue.variants : [];
+      const anyFound = variants.some((v) => hierarchy.byName.has(v) || cueTarget && hierarchy.byName.has(`${cueTarget}/${v}`));
+      if (!anyFound) {
+        deadCues.push({ id: cue.id, verb: cue.verb, target: cueTarget, reason: "no swap variants resolved (0 nodes)" });
+      }
+      continue;
+    }
+    const probePaths = [];
+    if (cue.verb === "pose") {
+      const res = resolvePoseTarget(hierarchy, cueTarget, cue.joint);
+      if (res) probePaths.push(res.node.path);
+    } else if (cue.verb === "pose_frame" || cue.verb === "action") {
+      const actorNode = hierarchy.byName.get(cueTarget);
+      if (actorNode) {
+        const prefix = `${actorNode.path}/`;
+        for (const j of hierarchy.joints) {
+          if (j.nodePath === actorNode.path || j.nodePath && j.nodePath.startsWith(prefix)) {
+            probePaths.push(j.nodePath);
+          }
+        }
+        if (probePaths.length === 0) probePaths.push(actorNode.path);
+      }
+    } else if (cue.verb === "hand_lock") {
+      const fromName = typeof cue.from === "string" && cue.from.trim() ? cue.from.trim() : cueTarget;
+      const fromNode = hierarchy.byName.get(fromName) ?? hierarchy.nodeByJointName.get(fromName);
+      if (fromNode) probePaths.push(fromNode.path);
+    } else if (cue.verb === "couple" || cue.verb === "couple_orbit") {
+      const a0 = cue.actors?.[0] ?? cueTarget;
+      const a1 = cue.actors?.[1] ?? cue.partner ?? "";
+      const n0 = hierarchy.byName.get(a0);
+      const n1 = hierarchy.byName.get(a1);
+      if (n0) probePaths.push(n0.path);
+      if (n1) probePaths.push(n1.path);
+    } else {
+      const n = hierarchy.byName.get(cueTarget) ?? hierarchy.nodeByJointName.get(cueTarget);
+      if (n) probePaths.push(n.path);
+    }
+    if (probePaths.length === 0) {
+      deadCues.push({ id: cue.id, verb: cue.verb, target: cueTarget, reason: "target not found (0 nodes)" });
+      continue;
+    }
+    const [cw0, cw1] = resolveCueWindow(cue, spec);
+    const cueFrames = [
+      ...auditFrames,
+      evaluateReelAt(spec, hierarchy, Math.max(0, Math.min(durationS, cw0)), { actionClips: opts?.actionClips }),
+      evaluateReelAt(spec, hierarchy, Math.max(0, Math.min(durationS, (cw0 + cw1) / 2)), { actionClips: opts?.actionClips }),
+      evaluateReelAt(spec, hierarchy, Math.max(0, Math.min(durationS, cw1)), { actionClips: opts?.actionClips })
+    ];
+    let maxPosMm = 0;
+    let maxRotDeg = 0;
+    let maxScaleDelta = 0;
+    for (const p of probePaths) {
+      for (const fr of cueFrames) {
+        const pose = fr.actors.get(p);
+        if (!pose) continue;
+        const dOff = Math.hypot(pose.offsetMm[0], pose.offsetMm[1], pose.offsetMm[2]);
+        if (dOff > maxPosMm) maxPosMm = dOff;
+        const dRot = Math.abs(pose.rotationDeg[0]) + Math.abs(pose.rotationDeg[1]) + Math.abs(pose.rotationDeg[2]) + (pose.axisRotations?.reduce((acc, ar) => acc + Math.abs(ar.deg), 0) ?? 0);
+        if (dRot > maxRotDeg) maxRotDeg = dRot;
+        const dSc = Math.abs(pose.scale - 1);
+        if (dSc > maxScaleDelta) maxScaleDelta = dSc;
+      }
+      if (maxPosMm > 0.05 || maxRotDeg > 0.05 || maxScaleDelta > 1e-4) break;
+    }
+    if (maxPosMm <= 0.05 && maxRotDeg <= 0.05 && maxScaleDelta <= 1e-4) {
+      deadCues.push({
+        id: cue.id,
+        verb: cue.verb,
+        target: cueTarget,
+        reason: "0.0 mm / 0.0\xB0 delta across reel"
+      });
+    }
+  }
+  let motionProbe;
+  const wantProbe = Array.isArray(opts?.probeTimes) && opts.probeTimes.length > 0 || Array.isArray(opts?.probeNodes) && opts.probeNodes.length > 0;
+  if (wantProbe) {
+    const rawTimes = Array.isArray(opts?.probeTimes) && opts.probeTimes.length > 0 ? opts.probeTimes.slice(0, 20).map((t) => round1(Math.max(0, Math.min(durationS, t)))) : [0, round1(durationS * 0.5), round1(durationS)];
+    const probedFrames = rawTimes.map((t) => ({
+      tS: t,
+      frame: evaluateReelAt(spec, hierarchy, t, { actionClips: opts?.actionClips })
+    }));
+    const requestedNodes = Array.isArray(opts?.probeNodes) && opts.probeNodes.length > 0 ? opts.probeNodes : hierarchy.topActors.map((a) => a.path);
+    const nodeReports = [];
+    for (const reqName of requestedNodes) {
+      const node = hierarchy.byName.get(reqName) ?? hierarchy.nodeByJointName.get(reqName);
+      if (!node) continue;
+      const nodeSamples = [];
+      let maxDeltaMm = 0;
+      let firstOrigin = null;
+      for (const { tS, frame } of probedFrames) {
+        const pose = frame.actors.get(node.path);
+        const wo = pose ? [round1(pose.worldOriginMm[0]), round1(pose.worldOriginMm[1]), round1(pose.worldOriginMm[2])] : [round1(node.originMm[0]), round1(node.originMm[1]), round1(node.originMm[2])];
+        const wc = pose ? [round1(pose.worldCenterMm[0]), round1(pose.worldCenterMm[1]), round1(pose.worldCenterMm[2])] : [round1(node.centerMm[0]), round1(node.centerMm[1]), round1(node.centerMm[2])];
+        if (!firstOrigin) firstOrigin = wo;
+        else {
+          const d = Math.hypot(wo[0] - firstOrigin[0], wo[1] - firstOrigin[1], wo[2] - firstOrigin[2]);
+          if (d > maxDeltaMm) maxDeltaMm = d;
+        }
+        nodeSamples.push({
+          tS,
+          worldOriginMm: wo,
+          worldCenterMm: wc,
+          visible: pose ? pose.visible : true,
+          rotationDeg: pose ? [round1(pose.rotationDeg[0]), round1(pose.rotationDeg[1]), round1(pose.rotationDeg[2])] : [0, 0, 0]
+        });
+      }
+      nodeReports.push({
+        node: reqName,
+        path: node.path,
+        samples: nodeSamples,
+        motionDeltaMm: round1(maxDeltaMm)
+      });
+    }
+    const pairwise = [];
+    if (nodeReports.length >= 2) {
+      for (let i = 0; i < nodeReports.length; i++) {
+        for (let j = i + 1; j < nodeReports.length; j++) {
+          const a = nodeReports[i];
+          const b = nodeReports[j];
+          const distancesMm = [];
+          let minD = Infinity;
+          let maxD = 0;
+          for (let k = 0; k < rawTimes.length; k++) {
+            const sa = a.samples[k];
+            const sb = b.samples[k];
+            const d = round1(
+              Math.hypot(
+                sa.worldOriginMm[0] - sb.worldOriginMm[0],
+                sa.worldOriginMm[1] - sb.worldOriginMm[1],
+                sa.worldOriginMm[2] - sb.worldOriginMm[2]
+              )
+            );
+            distancesMm.push({ tS: rawTimes[k], distMm: d });
+            if (d < minD) minD = d;
+            if (d > maxD) maxD = d;
+          }
+          pairwise.push({
+            from: a.node,
+            to: b.node,
+            minDistMm: Number.isFinite(minD) ? minD : 0,
+            maxDistMm: maxD,
+            distancesMm
+          });
+        }
+      }
+    }
+    motionProbe = {
+      times: rawTimes,
+      nodes: nodeReports,
+      ...pairwise.length > 0 ? { pairwise } : {}
+    };
+  }
   const errorCount = findings.filter((f) => f.severity === "error").length;
   const warnCount = findings.filter((f) => f.severity === "warn").length;
   const elapsedMs = round1(performance.now() - tStart);
@@ -6022,6 +6372,8 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10, opts) {
     errorCount,
     warnCount,
     findings,
+    ...deadCues.length > 0 ? { deadCues } : {},
+    ...motionProbe ? { motionProbe } : {},
     ...optics.length > 0 ? { optics } : {},
     ...shotTelemetry.length > 0 ? { shotTelemetry } : {}
   };
@@ -6075,6 +6427,11 @@ function planFrame(spec, hierarchy, tS, opts) {
     if (!pose.visible) {
       hiddenSet.add(path);
       if (node) hiddenSet.add(node.nodeName);
+    } else if (pose.ownMaterialState === "solid") {
+      materials[path] = { mode: "solid" };
+      if (node && !(node.nodeName in materials)) {
+        materials[node.nodeName] = { mode: "solid" };
+      }
     } else if (pose.materialOverride) {
       materials[path] = { ...pose.materialOverride };
       if (node && !(node.nodeName in materials)) {
@@ -6409,8 +6766,10 @@ export {
   buildReelPilotMessages,
   buildReelRenderPlan,
   buildTextCardSidecarJson,
+  computeActorRigFingerprint,
   computeDofMetrics,
   computeJointsRigFingerprint,
+  computeNormalizedJointsRigFingerprint,
   computeSafeFrameGuide,
   computeSafeFramePreviewTileDims,
   createEmptyReel,
@@ -6425,6 +6784,7 @@ export {
   formatSrtTimecode,
   formatTextCardsSrt,
   getActiveTextCardsAt,
+  getActorSubtreeJoints,
   getReelApiRef,
   isBackgroundPreset,
   isFootNodeName,
@@ -6463,6 +6823,7 @@ export {
   sand3dToGltfVec3,
   solveFootLock,
   solveHandLock,
-  solveSingleArmIK
+  solveSingleArmIK,
+  stripDuplicateSuffix
 };
 //# sourceMappingURL=core.mjs.map

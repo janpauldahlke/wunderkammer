@@ -3177,3 +3177,173 @@ test('Golden Apple P3: text-card .srt/.json sidecars exported alongside MP4 + li
     await rm(storeDir, { recursive: true, force: true })
   }
 })
+
+test('Wave 9 Slice A: wunderkammer_scene unwrap, per-actor rigFingerprint, hide/move/solid parity, deadCues, wave-aliasing, motionProbe & wrong-scene reel hint', async () => {
+  // Build a composed Plinth-style GLB rooted at `wunderkammer_scene` with:
+  // - ga_set_library_0 (room, mesh at z=0)
+  // - ga_cast_arcade_1 (humanoid doll with hum_waist, hum_sh_r_pitch, foot_l)
+  // - ga_cast_george_2 (duplicate doll with hum_waist_2, hum_sh_r_pitch_2, foot_l_2)
+  // - ga_prop_bent_halo_8 (zero-translation wrapper around ga_prop_bent_halo at [-230, 180, 765])
+  const glb = makeGlb({
+    asset: { version: '2.0' },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    accessors: [{ min: [-0.05, -0.05, -0.05], max: [0.05, 0.05, 0.05] }],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+    nodes: [
+      { name: 'wunderkammer_scene', children: [1, 2, 6, 10] }, // 0
+      { name: 'ga_set_library_0', mesh: 0, translation: [0, 0, 0] }, // 1
+      { name: 'ga_cast_arcade_1', translation: [0, 0, 0], children: [3, 5] }, // 2
+      {
+        name: 'hum_waist',
+        mesh: 0,
+        translation: [0, 0.9, 0], // glTF y=0.9 -> Sand3D z=900
+        extras: { s3d_joint: { name: 'hum_waist', kind: 'hinge', axis: [1, 0, 0], range: [-30, 30] } },
+        children: [4],
+      }, // 3
+      {
+        name: 'hum_sh_r_pitch',
+        mesh: 0,
+        translation: [0.2, 0.4, 0], // Sand3D [200, 0, 1300], segmentLen = sqrt(200^2+400^2) = 447.2
+        extras: { s3d_joint: { name: 'hum_sh_r_pitch', kind: 'hinge', axis: [1, 0, 0], range: [-120, 120] } },
+      }, // 4
+      { name: 'foot_l', mesh: 0, translation: [-0.1, 0.05, 0] }, // 5
+      { name: 'ga_cast_george_2', translation: [1.5, 0, 0], children: [7, 9] }, // 6
+      {
+        name: 'hum_waist_2',
+        mesh: 0,
+        translation: [0, 0.9, 0],
+        extras: { s3d_joint: { name: 'hum_waist_2', kind: 'hinge', axis: [1, 0, 0], range: [-30, 30] } },
+        children: [8],
+      }, // 7
+      {
+        name: 'hum_sh_r_pitch_2',
+        mesh: 0,
+        translation: [0.2, 0.4, 0],
+        extras: { s3d_joint: { name: 'hum_sh_r_pitch_2', kind: 'hinge', axis: [1, 0, 0], range: [-120, 120] } },
+      }, // 8
+      { name: 'foot_l_2', mesh: 0, translation: [-0.1, 0.05, 0] }, // 9
+      { name: 'ga_prop_bent_halo_8', translation: [0, 0, 0], children: [11] }, // 10
+      // glTF [-0.23, 0.765, -0.18] -> Sand3D [-230, 180, 765]
+      { name: 'ga_prop_bent_halo', mesh: 0, translation: [-0.23, 0.765, -0.18] }, // 11
+    ],
+  })
+
+  const h = parseGlbHierarchy(glb)
+  // 1. wunderkammer_scene unwrapped into 4 independent topActors!
+  const topNames = h.topActors.map((a) => a.nodeName)
+  assert.deepEqual(topNames, ['ga_set_library_0', 'ga_cast_arcade_1', 'ga_cast_george_2', 'ga_prop_bent_halo_8'])
+
+  // 2. CastSheet: per-actor rigFingerprint matches between Arcade and George _2 + joints have parent & segmentLenMm
+  const cast = buildCastSheet('ga_ep09', h)
+  const arcadeActor = cast.actors.find((a) => a.nodeName === 'ga_cast_arcade_1')
+  const georgeActor = cast.actors.find((a) => a.nodeName === 'ga_cast_george_2')
+  assert.ok(arcadeActor?.rigFingerprint)
+  assert.equal(arcadeActor.rigFingerprint, georgeActor.rigFingerprint)
+  const shJoint = cast.joints.find((j) => j.name === 'hum_sh_r_pitch')
+  assert.equal(shJoint?.parent, 'hum_waist')
+  assert.ok(Math.abs((shJoint?.segmentLenMm ?? 0) - 447.2) < 1.0)
+
+  // 3. verb: "action" with Arcade's single-actor rigFingerprint plays on George _2 with ZERO action_rig warnings!
+  const clip = {
+    slug: 'ga_act_salute',
+    version: 1,
+    durationS: 2,
+    rigFingerprint: arcadeActor.rigFingerprint,
+    clipSha256: 'a'.repeat(64),
+    channels: {
+      hum_sh_r_pitch: [[0, 0], [1, 45], [2, 0]],
+    },
+  }
+  const spec = {
+    version: 1,
+    name: 'slice_a_test',
+    durationS: 4,
+    loop: false,
+    stepFps: 12,
+    cues: [
+      { id: 'act_george', verb: 'action', target: 'ga_cast_george_2', clip: 'ga_act_salute', t: [0, 2] },
+      // pose_frame on George with un-suffixed joint name must mutate George _2, NOT Arcade!
+      { id: 'pf_george', verb: 'pose_frame', target: 'ga_cast_george_2', t: [2, 4], joints: { hum_waist: 15 } },
+      // hide group wrapper propagates to child mesh ga_prop_bent_halo
+      { id: 'hide_halo', verb: 'hide', target: 'ga_prop_bent_halo_8', t: [2, 4] },
+      // move on baked zero-translation wrapper unwraps to child's origin [-230, 180, 765]
+      { id: 'move_halo', verb: 'move', target: 'ga_prop_bent_halo_8', anchor: 'origin', waypoints: [[0, -230, 180, 765], [1, -230, 180, 965]] },
+      // parent wireframe + child style: "solid" override
+      { id: 'wf_arcade', verb: 'material', target: 'ga_cast_arcade_1', style: 'wireframe', t: [0, 4] },
+      { id: 'solid_sh', verb: 'material', target: 'ga_cast_arcade_1/hum_waist/hum_sh_r_pitch', style: 'solid', t: [0, 4] },
+      // dead cue (0 delta) + wave aliasing against stepFps=12 (dt=0.0833s, periodS=0.0833s)
+      { id: 'dead_pose', verb: 'pose', target: 'ga_cast_arcade_1', joint: 'hum_waist', from: 0, to: 0, t: [0, 1] },
+      { id: 'alias_bob', verb: 'bob', target: 'ga_set_library_0', ampMm: 5, periodS: 0.083, t: [0, 2] },
+    ],
+    shots: [],
+    updatedAt: new Date().toISOString(),
+  }
+
+  // Verify George's shoulder rotated at t=1 while Arcade's shoulder stayed 0
+  const fr1 = evaluateReelAt(spec, h, 1, { actionClips: { ga_act_salute: clip } })
+  const georgeSh = fr1.actors.get('ga_cast_george_2/hum_waist_2/hum_sh_r_pitch_2')
+  const arcadeSh = fr1.actors.get('ga_cast_arcade_1/hum_waist/hum_sh_r_pitch')
+  assert.ok(Math.abs((georgeSh?.rotationDeg[0] ?? 0) - 45) < 1)
+  assert.equal(arcadeSh?.rotationDeg[0] ?? 0, 0)
+
+  // Verify move anchor: "origin" unwrapped child [-230,180,765] -> offsetMm at t=1 is [0,0,+200], NOT [-230,180,+965]!
+  const haloWrap1 = fr1.actors.get('ga_prop_bent_halo_8')
+  assert.ok(Math.abs(haloWrap1.offsetMm[0]) < 0.5)
+  assert.ok(Math.abs(haloWrap1.offsetMm[1]) < 0.5)
+  assert.ok(Math.abs(haloWrap1.offsetMm[2] - 200) < 0.5)
+
+  // Verify hide on group wrapper hides child mesh in planFrame.hidden & child style: "solid" emits solid sentinel
+  const planned25 = buildReelRenderPlan('ga_ep09', spec, h, { times: [2.5], actionClips: { ga_act_salute: clip } }).frames[0]
+  assert.ok(planned25.hidden.includes('ga_prop_bent_halo_8'))
+  assert.ok(planned25.hidden.includes('ga_prop_bent_halo'))
+  assert.equal(planned25.materials?.['ga_cast_arcade_1/hum_waist/hum_sh_r_pitch']?.mode, 'solid')
+
+  // Verify lintReel: 0 action_rig warnings, deadCues catches dead_pose, timing catches alias_bob, motionProbe returns pairwise distances!
+  const report = lintReel('ga_ep09', spec, h, 10, {
+    actionClips: { ga_act_salute: clip },
+    probeTimes: [0, 1, 3],
+    probeNodes: ['ga_prop_bent_halo_8', 'ga_cast_george_2/hum_waist_2/hum_sh_r_pitch_2'],
+  })
+  assert.equal(report.findings.filter((f) => f.kind === 'action_rig').length, 0)
+  assert.ok(report.findings.some((f) => f.kind === 'timing' && f.id === 'alias_bob'))
+  assert.ok(report.deadCues?.some((d) => d.id === 'dead_pose'))
+  assert.ok(report.motionProbe)
+  assert.equal(report.motionProbe.nodes.length, 2)
+  assert.equal(report.motionProbe.pairwise?.length, 1)
+  assert.ok(report.motionProbe.nodes[0].motionDeltaMm >= 199)
+
+  // Verify ReelService wrong-scene explicit reel error lists scene hints & previewKey includes source
+  const storeDir = await mkdtemp(join(tmpdir(), 'dsh-reel-slicea-'))
+  try {
+    await mkdir(join(storeDir, 'scene_a', 'build'), { recursive: true })
+    await mkdir(join(storeDir, 'scene_b', 'build'), { recursive: true })
+    await writeFile(join(storeDir, 'scene_a', 'build', 'asset.glb'), glb)
+    await writeFile(join(storeDir, 'scene_b', 'build', 'asset.glb'), glb)
+    let renderCalls = 0
+    const svc = new ReelService({
+      storeDir,
+      renderFramesFn: async ({ outDir, plan }) => {
+        renderCalls++
+        await mkdir(outDir, { recursive: true })
+        const sheet = join(outDir, 'sheet.png')
+        await writeFile(sheet, Buffer.from([137, 80, 78, 71]))
+        return { ok: true, frames: plan.frames.map(() => sheet), contactSheet: sheet }
+      },
+    })
+    await svc.direct({ scene: 'scene_a', reel: 'ep09_take2', durationS: 4, cues: [] })
+    await assert.rejects(
+      () => svc.check('scene_b', 'ep09_take2'),
+      /does not exist in scene "scene_b".*scene_a/i,
+    )
+    const p1 = await svc.preview({ scene: 'scene_a', reel: 'ep09_take2', source: 'auto' })
+    assert.equal(p1.ok, true)
+    assert.equal(p1.skipped, undefined)
+    const p2 = await svc.preview({ scene: 'scene_a', reel: 'ep09_take2', source: 'blender' })
+    assert.equal(p2.ok, true)
+    assert.equal(p2.skipped, undefined)
+    assert.equal(renderCalls, 2)
+  } finally {
+    await rm(storeDir, { recursive: true, force: true })
+  }
+})

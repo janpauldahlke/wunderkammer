@@ -903,9 +903,12 @@ function mountStandalonePlayer(): void {
       const res = await fetch('/api/reel/snapshot/pending', { cache: 'no-store' })
       if (!res.ok) return
       const data = (await res.json()) as {
-        pending?: { id: string; scene: string; reel: string; plan: any } | null
+        pending?: { id: string; scene: string; reel: string; updatedAt?: string; rev?: number; plan: any } | null
       }
       if (!data.pending || data.pending.scene !== lastPayload.scene) return
+      if (data.pending.updatedAt && lastPayload.reel?.updatedAt !== data.pending.updatedAt) {
+        void poll()
+      }
       snapBusy = true
       const images = stage.renderSnapshotPlan(data.pending.plan)
       if (images.length > 0) {

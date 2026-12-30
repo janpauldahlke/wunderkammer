@@ -12,7 +12,7 @@ import pathlib
 import sys
 
 
-GENERIC_ROOTS = {"scene", "root", "world", "stage"}
+GENERIC_ROOTS = {"scene", "root", "world", "stage", "wunderkammer_scene"}
 
 
 def _col_major_mm_to_blender_mat(m16):

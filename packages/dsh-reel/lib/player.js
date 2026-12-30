@@ -1329,11 +1329,26 @@
     }
     return [...actor.centerMm];
   }
+  function unwrapEffectiveOrigin(actor) {
+    let cur = actor;
+    let depth = 0;
+    while (depth < 6 && cur.children.length === 1 && Math.hypot(cur.originMm[0], cur.originMm[1], cur.originMm[2]) < 1e-3) {
+      const only = cur.children[0];
+      if (Math.hypot(only.originMm[0], only.originMm[1], only.originMm[2]) > 1e-3) {
+        return [...only.originMm];
+      }
+      cur = only;
+      depth++;
+    }
+    return [...cur.originMm];
+  }
   function resolveAnchor(actor, anchor = "bottom") {
-    if (anchor === "origin") return [...actor.originMm];
+    if (anchor === "world") return [0, 0, 0];
+    if (anchor === "origin") return unwrapEffectiveOrigin(actor);
     if (anchor === "center") return [...actor.centerMm];
-    const ox = actor.originMm[0];
-    const oy = actor.originMm[1];
+    const effOrigin = unwrapEffectiveOrigin(actor);
+    const ox = effOrigin[0];
+    const oy = effOrigin[1];
     const originInXY = ox >= actor.bboxMm.min[0] && ox <= actor.bboxMm.max[0] && oy >= actor.bboxMm.min[1] && oy <= actor.bboxMm.max[1];
     if (originInXY) {
       return [ox, oy, actor.bboxMm.min[2]];
@@ -1574,11 +1589,17 @@
     const prefixed = `${actorNode.nodeName}_${cleanKey}`;
     const scopedPath = `${actorNode.path}/${cleanKey}`;
     const suffix = `_${cleanKey}`;
+    const stripDup = (s) => s.trim().replace(/(?:\.\d{3}|_\d+)$/, "");
+    const cleanStripped = stripDup(cleanKey);
+    const strippedSuffix = `_${cleanStripped}`;
     const tiers = [
       (c) => c.jointMeta.name === cleanKey,
       (c) => c.jointMeta.name === prefixed,
       (c) => c.node.path === scopedPath || c.node.path === cleanKey || c.node.nodeName === cleanKey || c.jointMeta.node === cleanKey,
-      (c) => c.jointMeta.name.endsWith(suffix) || c.node.nodeName.endsWith(suffix)
+      (c) => c.jointMeta.name.endsWith(suffix) || c.node.nodeName.endsWith(suffix),
+      // Duplicate-suffix normalized match (e.g. "hum_sh_r_pitch" -> "hum_sh_r_pitch_2" or "hum_sh_r_pitch.001")
+      (c) => stripDup(c.jointMeta.name) === cleanStripped || stripDup(c.node.nodeName) === cleanStripped,
+      (c) => stripDup(c.jointMeta.name).endsWith(strippedSuffix) || stripDup(c.node.nodeName).endsWith(strippedSuffix)
     ];
     for (const match of tiers) {
       const hits = candidates.filter(match);
@@ -1635,6 +1656,9 @@
     }
     const prefixPath = `${actorNode.path}/`;
     const suffix = `_${key}`;
+    const stripDup = (s) => s.trim().replace(/(?:\.\d{3}|_\d+)$/, "");
+    const keyStripped = stripDup(key);
+    const strippedSuffix = `_${keyStripped}`;
     for (const j of hierarchy.joints) {
       if (j.nodePath !== actorNode.path && !(j.nodePath && j.nodePath.startsWith(prefixPath))) continue;
       if (j.name === key || j.name === prefixed || j.name.endsWith(suffix) || j.node === key || j.node.endsWith(suffix)) {
@@ -1642,8 +1666,20 @@
         if (jNode) return { node: jNode, jointMeta: j };
       }
     }
+    for (const j of hierarchy.joints) {
+      if (j.nodePath !== actorNode.path && !(j.nodePath && j.nodePath.startsWith(prefixPath))) continue;
+      const jStripped = stripDup(j.name);
+      const nStripped = stripDup(j.node);
+      if (jStripped === keyStripped || nStripped === keyStripped || jStripped.endsWith(strippedSuffix) || nStripped.endsWith(strippedSuffix)) {
+        const jNode = (j.nodePath ? hierarchy.byName.get(j.nodePath) : null) ?? hierarchy.nodeByJointName.get(j.name);
+        if (jNode) return { node: jNode, jointMeta: j };
+      }
+    }
     const walkFind = (n) => {
-      if (n.nodeName === key || n.nodeName === prefixed || n.nodeName.endsWith(suffix)) return n;
+      const ns = stripDup(n.nodeName);
+      if (n.nodeName === key || n.nodeName === prefixed || n.nodeName.endsWith(suffix) || ns === keyStripped || ns.endsWith(strippedSuffix)) {
+        return n;
+      }
       for (const c of n.children) {
         const hit = walkFind(c);
         if (hit) return hit;
@@ -1654,6 +1690,9 @@
     if (desc) {
       const jm = hierarchy.joints.find((j) => j.nodePath === desc.path) ?? null;
       return { node: desc, jointMeta: jm };
+    }
+    if (actorNode.joints.length > 0) {
+      return null;
     }
     if (exactJoint) {
       const jNode = hierarchy.nodeByJointName.get(key);
@@ -1964,6 +2003,7 @@
           for (const tn of targetNames) {
             const res = ensureActor(tn);
             if (!res) continue;
+            ensureSubtree(res.node);
             res.pose.visible = nextVisible;
           }
         }
@@ -2012,6 +2052,7 @@
           for (const tn of targetNames) {
             const res = ensureActor(tn);
             if (!res) continue;
+            ensureSubtree(res.node);
             res.pose.ownMaterialState = nextState;
           }
         }
@@ -2766,7 +2807,12 @@
     for (const top of hierarchy.topActors) {
       propagateSubtree(top, matIdentity(), false, true);
       const rootPose = actors.get(top.path);
-      const footMinZRest = findLowestFootZ(top);
+      const lowTop = top.nodeName.toLowerCase();
+      const isSetContainer = lowTop === "wunderkammer_scene" || lowTop === "scene" || /(?:^|_)set(?:_|$)/.test(lowTop);
+      const hasHumanoidJoints = top.joints.some(
+        (jn) => /(?:hip|knee|ankle|thigh|pelvis|waist|hum_|foot|sole)/i.test(jn)
+      );
+      const footMinZRest = !isSetContainer && hasHumanoidJoints ? findLowestFootZ(top) : null;
       const isGroundArticulatedDoll = footMinZRest !== null && top.joints.length >= 2 && Math.abs(top.bboxMm.min[2] - groundZ) <= 80 && !airborneActors.has(top.path) && !rootPose.hasVerticalLift && rootPose.attachedTo === null && (rootPose.moved || [...actors.values()].some((p) => p.rootPath === top.path && p.moved));
       const effectiveFootContact = rootPose.footContact || isGroundArticulatedDoll;
       if (rootPose.groundClamped || effectiveFootContact) {
@@ -40416,7 +40462,7 @@ void main() {
       const only = builtRoots[0];
       const meshChildren = only.children.filter((c) => c.bboxMm !== null);
       const lname = only.nodeName.toLowerCase();
-      const isGeneric = lname === "scene" || lname === "root" || lname === "world" || lname === "stage" || lname.startsWith("node_");
+      const isGeneric = lname === "scene" || lname === "root" || lname === "world" || lname === "stage" || lname === "wunderkammer_scene" || lname.startsWith("node_");
       if (only.children.length >= 2 && meshChildren.length >= 2 && (isGeneric || !only.nodeName)) {
         builtRoots = meshChildren;
       } else {
@@ -40505,6 +40551,34 @@ void main() {
       if (fin && fin.meshCount > 0) {
         topActors.push(fin);
         totalBboxMm = totalBboxMm ? unionBbox2(totalBboxMm, fin.bboxMm) : fin.bboxMm;
+      }
+    }
+    const jointByNodePath = /* @__PURE__ */ new Map();
+    for (const j of joints) {
+      if (j.nodePath && !jointByNodePath.has(j.nodePath)) {
+        jointByNodePath.set(j.nodePath, j);
+      }
+    }
+    for (const j of joints) {
+      let curPath = j.parentPath ?? null;
+      let parentJoint = null;
+      while (curPath) {
+        const hit = jointByNodePath.get(curPath);
+        if (hit) {
+          parentJoint = hit;
+          break;
+        }
+        const curNode = byName.get(curPath);
+        curPath = curNode?.parentPath ?? null;
+      }
+      if (parentJoint) {
+        j.parent = parentJoint.name;
+        const dx = j.positionMm[0] - parentJoint.positionMm[0];
+        const dy = j.positionMm[1] - parentJoint.positionMm[1];
+        const dz = j.positionMm[2] - parentJoint.positionMm[2];
+        j.segmentLenMm = round1(Math.hypot(dx, dy, dz));
+      } else {
+        j.parent = j.parentPath ? byName.get(j.parentPath)?.nodeName ?? j.parentPath : null;
       }
     }
     return {
@@ -40755,20 +40829,26 @@ void main() {
       this.modelRoot.add(root);
       this.modelRoot.updateMatrixWorld(true);
       let hasSceneLights = false;
-      const genericRoots = /* @__PURE__ */ new Set(["scene", "root", "world", "stage"]);
+      const genericRoots = /* @__PURE__ */ new Set(["scene", "root", "world", "stage", "wunderkammer_scene"]);
+      const indexNode = (key, obj) => {
+        if (!key) return;
+        if (!this.nodeByName.has(key)) this.nodeByName.set(key, obj);
+        if (key.includes(".")) {
+          const sanitized = key.replace(/\./g, "");
+          if (sanitized && !this.nodeByName.has(sanitized)) this.nodeByName.set(sanitized, obj);
+        }
+      };
       const walk = (obj, parentPath) => {
         const n = obj.name?.trim() || "";
         const path = n ? parentPath ? `${parentPath}/${n}` : n : parentPath;
         if (n) {
-          if (!this.nodeByName.has(path)) this.nodeByName.set(path, obj);
+          indexNode(path, obj);
           const slashIdx = path.indexOf("/");
           if (slashIdx > 0 && genericRoots.has(path.slice(0, slashIdx).toLowerCase())) {
             const unwrapped = path.slice(slashIdx + 1);
-            if (unwrapped && !this.nodeByName.has(unwrapped)) {
-              this.nodeByName.set(unwrapped, obj);
-            }
+            indexNode(unwrapped, obj);
           }
-          if (!this.nodeByName.has(n)) this.nodeByName.set(n, obj);
+          indexNode(n, obj);
         }
         if (obj.isMesh) {
           const mesh = obj;
@@ -40854,6 +40934,10 @@ void main() {
         this.modelRoot.remove(child);
       }
     }
+    lookupNode(actorPath) {
+      const nodeName = actorPath.includes("/") ? actorPath.slice(actorPath.lastIndexOf("/") + 1) : actorPath;
+      return this.nodeByName.get(actorPath) ?? this.nodeByName.get(actorPath.replace(/\./g, "")) ?? this.nodeByName.get(nodeName) ?? this.nodeByName.get(nodeName.replace(/\./g, ""));
+    }
     /**
      * Ensure a `__pivot_<name>` wrapper sits around `target` at its rest pivotMm
      * (in glTF stage mm) so rotations spin cleanly around the part's center/joint.
@@ -40861,8 +40945,7 @@ void main() {
     ensurePivotWrapper(actorPath, pivotMmSand3d) {
       const existing = this.pivots.get(actorPath);
       if (existing) return existing;
-      const nodeName = actorPath.includes("/") ? actorPath.slice(actorPath.lastIndexOf("/") + 1) : actorPath;
-      const targetObj = this.nodeByName.get(actorPath) ?? this.nodeByName.get(nodeName);
+      const targetObj = this.lookupNode(actorPath);
       if (!targetObj || !targetObj.parent) return null;
       const parent = targetObj.parent;
       parent.updateMatrixWorld(true);
@@ -41282,21 +41365,36 @@ void main() {
           scaleBuffers.set(path, []);
         }
       }
+      this.modelRoot.updateMatrixWorld(true);
+      const parentFrameByPath = /* @__PURE__ */ new Map();
+      for (const [path, pivot] of pivotByPath) {
+        const parentObj = pivot.wrapper.parent;
+        const worldQuat = parentObj ? parentObj.getWorldQuaternion(new Quaternion()) : new Quaternion();
+        const invWorldQuat = worldQuat.clone().invert();
+        const parentScale = parentObj ? parentObj.getWorldScale(new Vector3()) : new Vector3(1, 1, 1);
+        parentFrameByPath.set(path, {
+          worldQuat,
+          invWorldQuat,
+          sx: Math.abs(parentScale.x) > 1e-6 ? parentScale.x : 1,
+          sy: Math.abs(parentScale.y) > 1e-6 ? parentScale.y : 1,
+          sz: Math.abs(parentScale.z) > 1e-6 ? parentScale.z : 1
+        });
+      }
       for (let i = 0; i < sampleCount; i++) {
         const frame = sampledFrames[i];
         for (const [path, pivot] of pivotByPath) {
           const pose = frame.actors.get(path);
+          const pf = parentFrameByPath.get(path);
           const offsetGltf = pose ? sand3dToGltfVec3(pose.offsetMm) : [0, 0, 0];
-          const parentScale = pivot.wrapper.parent ? pivot.wrapper.parent.getWorldScale(new Vector3()) : new Vector3(1, 1, 1);
-          const sx = Math.abs(parentScale.x) > 1e-6 ? parentScale.x : 1;
-          const sy = Math.abs(parentScale.y) > 1e-6 ? parentScale.y : 1;
-          const sz = Math.abs(parentScale.z) > 1e-6 ? parentScale.z : 1;
-          posBuffers.get(path).push(
-            pivot.restPos.x + offsetGltf[0] / sx,
-            pivot.restPos.y + offsetGltf[1] / sy,
-            pivot.restPos.z + offsetGltf[2] / sz
+          const offsetLocal = new Vector3(offsetGltf[0], offsetGltf[1], offsetGltf[2]).applyQuaternion(
+            pf.invWorldQuat
           );
-          const qDelta = pose ? eulerSand3dDegToThreeQuat(pose.rotationDeg) : new Quaternion();
+          posBuffers.get(path).push(
+            pivot.restPos.x + offsetLocal.x / pf.sx,
+            pivot.restPos.y + offsetLocal.y / pf.sy,
+            pivot.restPos.z + offsetLocal.z / pf.sz
+          );
+          const qWorldDelta = pose ? eulerSand3dDegToThreeQuat(pose.rotationDeg) : new Quaternion();
           if (pose?.axisRotations && pose.axisRotations.length > 0) {
             for (const ar of pose.axisRotations) {
               if (ar.deg === 0) continue;
@@ -41304,11 +41402,12 @@ void main() {
               const v = new Vector3(axGltf[0], axGltf[1], axGltf[2]);
               if (v.lengthSq() > 1e-10) {
                 v.normalize();
-                qDelta.multiply(new Quaternion().setFromAxisAngle(v, ar.deg * Math.PI / 180));
+                qWorldDelta.multiply(new Quaternion().setFromAxisAngle(v, ar.deg * Math.PI / 180));
               }
             }
           }
-          const q = pivot.restQuat.clone().multiply(qDelta);
+          const qLocalDelta = pf.invWorldQuat.clone().multiply(qWorldDelta).multiply(pf.worldQuat);
+          const q = qLocalDelta.multiply(pivot.restQuat);
           quatBuffers.get(path).push(q.x, q.y, q.z, q.w);
           const sc = pose ? pose.scale : 1;
           scaleBuffers.get(path).push(sc, sc, sc);
@@ -41358,13 +41457,34 @@ void main() {
       }
       this.overriddenMeshes.clear();
       this.clearBboxCages();
-      for (const [path, pose] of frame.actors) {
-        const leaf = path.includes("/") ? path.slice(path.lastIndexOf("/") + 1) : path;
-        const obj = this.nodeByName.get(path) ?? this.nodeByName.get(leaf);
+      const sortedActorEntries = [...frame.actors.entries()].sort(
+        (a, b) => a[0].split("/").length - b[0].split("/").length
+      );
+      for (const [path, pose] of sortedActorEntries) {
+        const obj = this.lookupNode(path);
         if (!pose.visible) {
           if (obj) {
             obj.visible = false;
             this.hiddenNodes.add(obj);
+          }
+          continue;
+        }
+        if (pose.ownMaterialState === "solid" && obj) {
+          const restoreMesh = (m) => {
+            const orig = this.origMaterials.get(m);
+            if (orig) m.material = orig;
+            this.overriddenMeshes.delete(m);
+            if (this.bboxHiddenMeshes.has(m)) {
+              m.visible = true;
+              this.bboxHiddenMeshes.delete(m);
+            }
+          };
+          if (obj.isMesh) {
+            restoreMesh(obj);
+          } else {
+            obj.traverse((child) => {
+              if (child.isMesh) restoreMesh(child);
+            });
           }
           continue;
         }
@@ -41620,7 +41740,7 @@ void main() {
      * 0 bytes written to disk!) and return JPEG data URLs, restoring camera & playback state afterward.
      */
     renderSnapshotPlan(plan) {
-      if (!this.hierarchy || !this.spec || plan.frames.length === 0) return [];
+      if (!this.hierarchy || plan.frames.length === 0) return [];
       const prevPlaying = this.playing;
       const prevTime = this.currentTimeS;
       const prevMode = this.cameraMode;
@@ -41655,6 +41775,78 @@ void main() {
           sheetCtx.fillRect(0, 0, sheetCanvas.width, sheetCanvas.height);
         }
       }
+      const sand3dDeltaMatToThree = (m) => {
+        const out2 = new Matrix4();
+        out2.set(
+          m[0],
+          m[8],
+          -m[4],
+          m[12],
+          m[2],
+          m[10],
+          -m[6],
+          m[14],
+          -m[1],
+          -m[9],
+          m[5],
+          -m[13],
+          0,
+          0,
+          0,
+          1
+        );
+        return out2;
+      };
+      const genericRoots = /* @__PURE__ */ new Set(["scene", "root", "world", "stage", "wunderkammer_scene"]);
+      const buildAncestorKeys = (obj) => {
+        const chain = [];
+        let cur = obj;
+        while (cur && cur !== this.modelRoot) {
+          const n = cur.name?.trim() || "";
+          if (n && !n.startsWith("__pivot_")) chain.push(n);
+          cur = cur.parent;
+        }
+        chain.reverse();
+        if (chain.length >= 2 && genericRoots.has(chain[0].toLowerCase())) {
+          chain.shift();
+        }
+        const keys = [];
+        for (let end = chain.length; end >= 1; end--) {
+          const sub = chain.slice(0, end).join("/");
+          if (!keys.includes(sub)) keys.push(sub);
+          const leaf = chain[end - 1];
+          if (!keys.includes(leaf)) keys.push(leaf);
+        }
+        return keys;
+      };
+      for (const p of this.pivots.values()) {
+        p.wrapper.position.copy(p.restPos);
+        p.wrapper.quaternion.copy(p.restQuat);
+        p.wrapper.scale.set(1, 1, 1);
+      }
+      for (const obj of this.hiddenNodes) obj.visible = true;
+      this.hiddenNodes.clear();
+      for (const m of this.bboxHiddenMeshes) m.visible = true;
+      this.bboxHiddenMeshes.clear();
+      for (const m of this.overriddenMeshes) {
+        const orig = this.origMaterials.get(m);
+        if (orig) m.material = orig;
+      }
+      this.overriddenMeshes.clear();
+      this.clearBboxCages();
+      this.modelRoot.updateMatrixWorld(true);
+      const trackedObjs = [];
+      this.modelRoot.traverse((obj) => {
+        if (obj.isMesh || obj.isLight) {
+          trackedObjs.push({
+            obj,
+            keys: buildAncestorKeys(obj),
+            restWorld: obj.matrixWorld.clone(),
+            prevVisible: obj.visible,
+            prevAutoUpdate: obj.matrixAutoUpdate
+          });
+        }
+      });
       try {
         this.playing = false;
         this.renderer.setPixelRatio(1);
@@ -41662,8 +41854,74 @@ void main() {
         this.camera.aspect = tileW / tileH;
         for (let i = 0; i < framesToRender.length; i++) {
           const fr = framesToRender[i];
-          if (this.mixer) this.mixer.setTime(fr.tS);
-          this.applyDynamicFrame(fr.tS);
+          const hiddenRaw = fr.hidden ?? [];
+          const hiddenSet = /* @__PURE__ */ new Set();
+          for (const h of hiddenRaw) {
+            hiddenSet.add(h);
+            if (h.includes(".")) hiddenSet.add(h.replace(/\./g, ""));
+          }
+          const transformsMap = /* @__PURE__ */ new Map();
+          for (const [k, mat] of Object.entries(fr.transforms ?? {})) {
+            transformsMap.set(k, mat);
+            if (k.includes(".")) transformsMap.set(k.replace(/\./g, ""), mat);
+          }
+          const materialsMap = /* @__PURE__ */ new Map();
+          for (const [k, ov] of Object.entries(fr.materials ?? {})) {
+            materialsMap.set(k, ov);
+            if (k.includes(".")) materialsMap.set(k.replace(/\./g, ""), ov);
+          }
+          this.clearBboxCages();
+          for (const entry of trackedObjs) {
+            let isHidden = false;
+            let matchedMat = null;
+            let matchedOv = null;
+            for (const k of entry.keys) {
+              if (hiddenSet.has(k)) isHidden = true;
+              if (matchedMat === null && transformsMap.has(k)) matchedMat = transformsMap.get(k);
+              if (matchedOv === null && materialsMap.has(k)) matchedOv = materialsMap.get(k);
+            }
+            const matMode = matchedOv && typeof matchedOv === "object" ? String(matchedOv.mode ?? "") : "";
+            const hideForBbox = entry.obj.isMesh && matMode === "bbox";
+            entry.obj.visible = !(isHidden || hideForBbox);
+            if (entry.obj.isMesh) {
+              const mesh = entry.obj;
+              if (!this.origMaterials.has(mesh)) this.origMaterials.set(mesh, mesh.material);
+              if (!isHidden && (matMode === "wireframe" || matMode === "wireframe_bbox")) {
+                mesh.material = this.getWireframeMaterial(
+                  String(matchedOv.color ?? "#58e6d9"),
+                  typeof matchedOv.opacity === "number" ? matchedOv.opacity : 1
+                );
+                this.overriddenMeshes.add(mesh);
+              } else {
+                const orig = this.origMaterials.get(mesh);
+                if (orig) mesh.material = orig;
+                this.overriddenMeshes.delete(mesh);
+              }
+            }
+            entry.obj.matrixAutoUpdate = false;
+            if (matchedMat) {
+              entry.obj.matrixWorld.copy(sand3dDeltaMatToThree(matchedMat)).multiply(entry.restWorld);
+            } else {
+              entry.obj.matrixWorld.copy(entry.restWorld);
+            }
+            entry.obj.matrixWorldNeedsUpdate = false;
+          }
+          for (const cage of fr.bboxCages ?? []) {
+            if (cage && cage.bboxMm) {
+              this.addBboxCage(cage.bboxMm, cage.color ?? "#58e6d9", cage.opacity ?? 1);
+            }
+          }
+          for (const [name, lEntry] of this.lightsByName) {
+            const ov = fr.lights?.[name];
+            if (ov) {
+              lEntry.light.intensity = lEntry.baseIntensity * ov.intensityScale;
+              if (ov.colorHex) lEntry.light.color.set(ov.colorHex);
+              else lEntry.light.color.copy(lEntry.baseColor);
+            } else {
+              lEntry.light.intensity = lEntry.baseIntensity;
+              lEntry.light.color.copy(lEntry.baseColor);
+            }
+          }
           const eye = sand3dToGltfVec3(fr.camera.eyeMm);
           const tgt = sand3dToGltfVec3(fr.camera.targetMm);
           this.camera.fov = fr.camera.fovDeg;
@@ -41728,6 +41986,11 @@ void main() {
           out.push(sheetCanvas.toDataURL("image/jpeg", 0.82));
         }
       } finally {
+        for (const entry of trackedObjs) {
+          entry.obj.visible = entry.prevVisible;
+          entry.obj.matrixAutoUpdate = entry.prevAutoUpdate;
+          entry.obj.matrixWorldNeedsUpdate = true;
+        }
         this.renderer.setPixelRatio(prevPixelRatio);
         this.renderer.setSize(Math.max(1, prevSize.x), Math.max(1, prevSize.y), false);
         this.camera.aspect = prevAspect;
@@ -41738,6 +42001,7 @@ void main() {
         this.cameraMode = prevMode;
         this.currentTimeS = prevTime;
         if (this.mixer) this.mixer.setTime(prevTime);
+        this.modelRoot.updateMatrixWorld(true);
         this.applyDynamicFrame(prevTime);
         this.playing = prevPlaying;
         this.renderer.render(this.scene, this.camera);
@@ -42729,6 +42993,9 @@ void main() {
         if (!res.ok) return;
         const data = await res.json();
         if (!data.pending || data.pending.scene !== lastPayload.scene) return;
+        if (data.pending.updatedAt && lastPayload.reel?.updatedAt !== data.pending.updatedAt) {
+          void poll();
+        }
         snapBusy = true;
         const images = stage.renderSnapshotPlan(data.pending.plan);
         if (images.length > 0) {

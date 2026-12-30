@@ -631,7 +631,13 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
     const only = builtRoots[0]!
     const meshChildren = only.children.filter((c) => c.bboxMm !== null)
     const lname = only.nodeName.toLowerCase()
-    const isGeneric = lname === 'scene' || lname === 'root' || lname === 'world' || lname === 'stage' || lname.startsWith('node_')
+    const isGeneric =
+      lname === 'scene' ||
+      lname === 'root' ||
+      lname === 'world' ||
+      lname === 'stage' ||
+      lname === 'wunderkammer_scene' ||
+      lname.startsWith('node_')
     if (only.children.length >= 2 && meshChildren.length >= 2 && (isGeneric || !only.nodeName)) {
       builtRoots = meshChildren
     } else {
@@ -731,6 +737,36 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
     if (fin && fin.meshCount > 0) {
       topActors.push(fin)
       totalBboxMm = totalBboxMm ? unionBbox(totalBboxMm, fin.bboxMm) : fin.bboxMm
+    }
+  }
+
+  // Enrich every joint with `parent` (nearest ancestor joint name or parent node name) and `segmentLenMm`
+  const jointByNodePath = new Map<string, CastJoint>()
+  for (const j of joints) {
+    if (j.nodePath && !jointByNodePath.has(j.nodePath)) {
+      jointByNodePath.set(j.nodePath, j)
+    }
+  }
+  for (const j of joints) {
+    let curPath: string | null = j.parentPath ?? null
+    let parentJoint: CastJoint | null = null
+    while (curPath) {
+      const hit = jointByNodePath.get(curPath)
+      if (hit) {
+        parentJoint = hit
+        break
+      }
+      const curNode = byName.get(curPath)
+      curPath = curNode?.parentPath ?? null
+    }
+    if (parentJoint) {
+      j.parent = parentJoint.name
+      const dx = j.positionMm[0] - parentJoint.positionMm[0]
+      const dy = j.positionMm[1] - parentJoint.positionMm[1]
+      const dz = j.positionMm[2] - parentJoint.positionMm[2]
+      j.segmentLenMm = round1(Math.hypot(dx, dy, dz))
+    } else {
+      j.parent = j.parentPath ? (byName.get(j.parentPath)?.nodeName ?? j.parentPath) : null
     }
   }
 

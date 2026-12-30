@@ -30,7 +30,7 @@ export type InterpKind = 'catmull' | 'smoothstep' | 'linear'
 
 export type WaveKind = 'sine' | 'cosine' | 'triangle'
 
-export type WaypointAnchor = 'bottom' | 'center' | 'origin'
+export type WaypointAnchor = 'bottom' | 'center' | 'origin' | 'world'
 
 /** Absolute waypoint: [tS, xMm, yMm, zMm] or [tS, xMm, yMm, zMm, rzDeg]. */
 export type MoveWaypoint = [number, number, number, number] | [number, number, number, number, number]
@@ -563,6 +563,10 @@ export interface CastJoint {
   nodePath?: string
   /** Direct parent GLB node path (null for top-level joint). */
   parentPath?: string | null
+  /** Nearest ancestor joint name (or parent node name if no ancestor joint). */
+  parent?: string | null
+  /** Rest 3D Euclidean segment length in mm from parent joint to this joint (when parent joint exists). */
+  segmentLenMm?: number
   /** Optional semantic IK role from s3d.joint(..., role="arm_l.shoulder" | "leg_l.knee" | ...). */
   role?: string | null
   kind: string | null
@@ -615,6 +619,8 @@ export interface CastActor {
   sizeMm: Vec3
   originMm: Vec3
   joints: string[]
+  /** Per-actor subtree SHA-256 rig fingerprint (normalized across _2 / .001 duplicates). */
+  rigFingerprint?: string | null
 }
 
 export interface CastCueSummary {
@@ -681,6 +687,42 @@ export interface ReelShotTelemetry {
   fillPct: number
 }
 
+export interface DeadCueEntry {
+  id: string
+  verb: ReelCueVerb
+  target?: string
+  reason: string
+}
+
+export interface MotionProbeSample {
+  tS: number
+  worldOriginMm: Vec3
+  worldCenterMm: Vec3
+  visible: boolean
+  rotationDeg: Vec3
+}
+
+export interface MotionProbeNodeReport {
+  node: string
+  path: string
+  samples: MotionProbeSample[]
+  motionDeltaMm: number
+}
+
+export interface MotionProbePairwiseReport {
+  from: string
+  to: string
+  minDistMm: number
+  maxDistMm: number
+  distancesMm: Array<{ tS: number; distMm: number }>
+}
+
+export interface MotionProbeReport {
+  times: number[]
+  nodes: MotionProbeNodeReport[]
+  pairwise?: MotionProbePairwiseReport[]
+}
+
 export interface ReelCheckReport {
   ok: boolean
   scene: string
@@ -692,6 +734,10 @@ export interface ReelCheckReport {
   errorCount: number
   warnCount: number
   findings: LintFinding[]
+  /** Cues targeting 0 nodes or producing 0.0 mm / 0.0° delta across the entire reel. */
+  deadCues?: DeadCueEntry[]
+  /** Optional post-FK/IK numeric motion probe at requested `probeTimes` / `probeNodes`. */
+  motionProbe?: MotionProbeReport
   /** Deterministic thin-lens Depth-of-Field (Tiefenschärfe) metrics for shots declaring `dof`. */
   optics?: Array<{ shotId: string; tS: number } & ReelDofMetrics>
   /** Per-shot midpoint camera telemetry (eye, target, distance, lens, subject fill %) for text-only models. */

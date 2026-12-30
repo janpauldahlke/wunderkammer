@@ -424,13 +424,33 @@ function resolvePivot(actor: ParsedActorNode, pivot: ReelCue['pivot']): Vec3 {
   return [...actor.centerMm]
 }
 
+function unwrapEffectiveOrigin(actor: ParsedActorNode): Vec3 {
+  let cur = actor
+  let depth = 0
+  while (
+    depth < 6 &&
+    cur.children.length === 1 &&
+    Math.hypot(cur.originMm[0], cur.originMm[1], cur.originMm[2]) < 1e-3
+  ) {
+    const only = cur.children[0]!
+    if (Math.hypot(only.originMm[0], only.originMm[1], only.originMm[2]) > 1e-3) {
+      return [...only.originMm]
+    }
+    cur = only
+    depth++
+  }
+  return [...cur.originMm]
+}
+
 function resolveAnchor(actor: ParsedActorNode, anchor: WaypointAnchor = 'bottom'): Vec3 {
-  if (anchor === 'origin') return [...actor.originMm]
+  if (anchor === 'world') return [0, 0, 0]
+  if (anchor === 'origin') return unwrapEffectiveOrigin(actor)
   if (anchor === 'center') return [...actor.centerMm]
   // For Russian-Doll assets placed with s3d.at(), originMm lies inside the actor's
   // XY bbox and marks the true body/spine axis (unaffected by asymmetric outstretched arms).
-  const ox = actor.originMm[0]
-  const oy = actor.originMm[1]
+  const effOrigin = unwrapEffectiveOrigin(actor)
+  const ox = effOrigin[0]
+  const oy = effOrigin[1]
   const originInXY =
     ox >= actor.bboxMm.min[0] &&
     ox <= actor.bboxMm.max[0] &&
@@ -784,6 +804,9 @@ export function resolveStrictScopedJoint(
   const prefixed = `${actorNode.nodeName}_${cleanKey}`
   const scopedPath = `${actorNode.path}/${cleanKey}`
   const suffix = `_${cleanKey}`
+  const stripDup = (s: string): string => s.trim().replace(/(?:\.\d{3}|_\d+)$/, '')
+  const cleanStripped = stripDup(cleanKey)
+  const strippedSuffix = `_${cleanStripped}`
 
   const tiers: Array<(c: { node: ParsedActorNode; jointMeta: CastJoint }) => boolean> = [
     (c) => c.jointMeta.name === cleanKey,
@@ -794,6 +817,11 @@ export function resolveStrictScopedJoint(
       c.node.nodeName === cleanKey ||
       c.jointMeta.node === cleanKey,
     (c) => c.jointMeta.name.endsWith(suffix) || c.node.nodeName.endsWith(suffix),
+    // Duplicate-suffix normalized match (e.g. "hum_sh_r_pitch" -> "hum_sh_r_pitch_2" or "hum_sh_r_pitch.001")
+    (c) => stripDup(c.jointMeta.name) === cleanStripped || stripDup(c.node.nodeName) === cleanStripped,
+    (c) =>
+      stripDup(c.jointMeta.name).endsWith(strippedSuffix) ||
+      stripDup(c.node.nodeName).endsWith(strippedSuffix),
   ]
 
   for (const match of tiers) {
@@ -864,9 +892,12 @@ export function resolveScopedJoint(
     const jm = hierarchy.joints.find((j) => j.nodePath === scopedNode.path) ?? null
     return { node: scopedNode, jointMeta: jm }
   }
-  // 4. Descendant joint whose name or node matches suffix `_key` or exact `key`
+  // 4. Descendant joint whose name or node matches suffix `_key`, exact `key`, or duplicate-suffix normalized `_2`/`.001`
   const prefixPath = `${actorNode.path}/`
   const suffix = `_${key}`
+  const stripDup = (s: string): string => s.trim().replace(/(?:\.\d{3}|_\d+)$/, '')
+  const keyStripped = stripDup(key)
+  const strippedSuffix = `_${keyStripped}`
   for (const j of hierarchy.joints) {
     if (j.nodePath !== actorNode.path && !(j.nodePath && j.nodePath.startsWith(prefixPath))) continue
     if (j.name === key || j.name === prefixed || j.name.endsWith(suffix) || j.node === key || j.node.endsWith(suffix)) {
@@ -874,9 +905,32 @@ export function resolveScopedJoint(
       if (jNode) return { node: jNode, jointMeta: j }
     }
   }
+  for (const j of hierarchy.joints) {
+    if (j.nodePath !== actorNode.path && !(j.nodePath && j.nodePath.startsWith(prefixPath))) continue
+    const jStripped = stripDup(j.name)
+    const nStripped = stripDup(j.node)
+    if (
+      jStripped === keyStripped ||
+      nStripped === keyStripped ||
+      jStripped.endsWith(strippedSuffix) ||
+      nStripped.endsWith(strippedSuffix)
+    ) {
+      const jNode = (j.nodePath ? hierarchy.byName.get(j.nodePath) : null) ?? hierarchy.nodeByJointName.get(j.name)
+      if (jNode) return { node: jNode, jointMeta: j }
+    }
+  }
   // 5. Fallback: descendant node name match even without s3d_joint extra
   const walkFind = (n: ParsedActorNode): ParsedActorNode | null => {
-    if (n.nodeName === key || n.nodeName === prefixed || n.nodeName.endsWith(suffix)) return n
+    const ns = stripDup(n.nodeName)
+    if (
+      n.nodeName === key ||
+      n.nodeName === prefixed ||
+      n.nodeName.endsWith(suffix) ||
+      ns === keyStripped ||
+      ns.endsWith(strippedSuffix)
+    ) {
+      return n
+    }
     for (const c of n.children) {
       const hit = walkFind(c)
       if (hit) return hit
@@ -888,7 +942,11 @@ export function resolveScopedJoint(
     const jm = hierarchy.joints.find((j) => j.nodePath === desc.path) ?? null
     return { node: desc, jointMeta: jm }
   }
-  // 6. Global exact fallback
+  // 6. Strict subtree guard: if this actor owns its own articulated joints, NEVER leak a missing key to another actor
+  if (actorNode.joints.length > 0) {
+    return null
+  }
+  // 7. Global exact fallback (only for unarticulated/wrapper targets)
   if (exactJoint) {
     const jNode = hierarchy.nodeByJointName.get(key)
     if (jNode) return { node: jNode, jointMeta: exactJoint }
@@ -1291,6 +1349,7 @@ export function evaluateReelAt(
         for (const tn of targetNames) {
           const res = ensureActor(tn)
           if (!res) continue
+          ensureSubtree(res.node)
           res.pose.visible = nextVisible
         }
       }
@@ -1354,6 +1413,7 @@ export function evaluateReelAt(
         for (const tn of targetNames) {
           const res = ensureActor(tn)
           if (!res) continue
+          ensureSubtree(res.node)
           res.pose.ownMaterialState = nextState
         }
       }
@@ -2240,9 +2300,18 @@ export function evaluateReelAt(
   for (const top of hierarchy.topActors) {
     propagateSubtree(top, matIdentity(), false, true)
     const rootPose = actors.get(top.path)!
-    // Smart Default Grounding: articulated dolls resting near floor (<= 80 mm) auto-enable footContact
+    // Smart Default Grounding: articulated humanoid dolls resting near floor (<= 80 mm) auto-enable footContact
     // when posed/animated unless explicitly marked airborne: true or footContact: false.
-    const footMinZRest = findLowestFootZ(top)
+    // Never ground a whole room/set container.
+    const lowTop = top.nodeName.toLowerCase()
+    const isSetContainer =
+      lowTop === 'wunderkammer_scene' ||
+      lowTop === 'scene' ||
+      /(?:^|_)set(?:_|$)/.test(lowTop)
+    const hasHumanoidJoints = top.joints.some((jn) =>
+      /(?:hip|knee|ankle|thigh|pelvis|waist|hum_|foot|sole)/i.test(jn),
+    )
+    const footMinZRest = !isSetContainer && hasHumanoidJoints ? findLowestFootZ(top) : null
     const isGroundArticulatedDoll =
       footMinZRest !== null &&
       top.joints.length >= 2 &&

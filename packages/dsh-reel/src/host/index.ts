@@ -503,6 +503,16 @@ function buildToolDefs(
           scene: { type: 'string', description: 'Optional scene name (defaults to active scene).' },
           reel: { type: 'string', description: 'Optional reel name (defaults to active reel).' },
           sampleHz: { type: 'number', description: 'Sampling rate in Hz (default 10, range 2..20).' },
+          probeTimes: {
+            type: 'array',
+            items: { type: 'number' },
+            description: 'Optional timestamps (s) for exact post-FK/IK numeric motion probe (<15 ms).',
+          },
+          probeNodes: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional actor/joint/anchor names to probe (returns worldOriginMm, worldCenterMm, motionDeltaMm & pairwise distances).',
+          },
         },
       },
       output: {
@@ -510,7 +520,16 @@ function buildToolDefs(
         render: renderJson,
       },
       execute: (args: Json) =>
-        wrap(() => service.check(strOpt(args.scene), strOpt(args.reel), numOpt(args.sampleHz) ?? 10)),
+        wrap(() =>
+          service.check(strOpt(args.scene), strOpt(args.reel), numOpt(args.sampleHz) ?? 10, {
+            probeTimes: Array.isArray(args.probeTimes)
+              ? (args.probeTimes.filter((v): v is number => typeof v === 'number' && Number.isFinite(v)))
+              : undefined,
+            probeNodes: Array.isArray(args.probeNodes)
+              ? (args.probeNodes.filter((v): v is string => typeof v === 'string' && v.trim().length > 0))
+              : undefined,
+          }),
+        ),
     },
     {
       name: 'reel_clone',

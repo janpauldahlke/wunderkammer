@@ -636,5 +636,48 @@ export function lintRussianDollStructure(
       )
     }
   }
+  // Warn when s3d.at(...) wraps a group or def that contains s3d.joint(...) — Sand3D silently misplaces/ignores s3d.at on jointed groups
+  const jointedDefs = new Set<string>()
+  for (const sp of spans) {
+    const body = source.slice(sp.start, sp.end)
+    if (/\bs3d\.joint\s*\(/.test(body)) {
+      jointedDefs.add(sp.name)
+    }
+  }
+  const atMatches = source.matchAll(/\bs3d\.at\s*\(/g)
+  let atJointWarned = false
+  for (const m of atMatches) {
+    if (atJointWarned) break
+    const openIdx = (m.index ?? 0) + m[0].length - 1
+    let depth = 0
+    let closeIdx = -1
+    for (let i = openIdx; i < source.length; i++) {
+      const ch = source[i]
+      if (ch === '(') depth++
+      else if (ch === ')') {
+        depth--
+        if (depth === 0) {
+          closeIdx = i
+          break
+        }
+      }
+    }
+    const callBody = closeIdx > openIdx ? source.slice(openIdx, closeIdx + 1) : source.slice(openIdx, openIdx + 400)
+    let wrapsJoint = /\bs3d\.joint\s*\(/.test(callBody)
+    if (!wrapsJoint && jointedDefs.size > 0) {
+      for (const jd of jointedDefs) {
+        if (new RegExp(`\\b${jd}\\s*\\(`).test(callBody)) {
+          wrapsJoint = true
+          break
+        }
+      }
+    }
+    if (wrapsJoint) {
+      atJointWarned = true
+      warnings.push(
+        `s3d.at(...) wraps a group/def containing s3d.joint(...) — Sand3D ignores or misplaces s3d.at() on jointed groups; bake the offset into s3d.joint(pos=...) or place child geometry directly`,
+      )
+    }
+  }
   return warnings
 }
