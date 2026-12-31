@@ -1577,6 +1577,43 @@ export function lintReel(
     }
   }
 
+  // Hardware-agnostic export budget advisories (prevents EEVEE shadow-pool overflow & mega-node export thrash)
+  const punctualLightCount = hierarchy.lights.filter((l) => l.type !== 'directional').length
+  if (punctualLightCount > 6) {
+    findings.push({
+      severity: 'warn',
+      kind: 'export_budget',
+      id: '__lights__',
+      tS: 0,
+      message: `Scene has ${punctualLightCount} punctual lights (recommended <= 6; export caps shadow casting to the top 6 brightest key lights to prevent EEVEE shadow-pool overflow)`,
+      fix: 'keep <= 6 punctual lights for key/street illumination and use verb: "glow" (emissive meshes) for beacons, taillights, LEDs, and bulbs',
+    })
+  }
+  const totalMeshNodes = hierarchy.topActors.reduce((acc, a) => acc + a.meshCount, 0)
+  if (totalMeshNodes > 1200) {
+    findings.push({
+      severity: 'warn',
+      kind: 'export_budget',
+      id: '__meshes__',
+      tS: 0,
+      message: `Scene has ${totalMeshNodes} mesh nodes (draw-call pressure slows viewport & MP4 export)`,
+      fix: 'run sprue_compress(action="apply") to merge static set/prop meshes before reel_export',
+    })
+  }
+  const hasGlobalJitter =
+    (typeof spec.jitterMm === 'number' && spec.jitterMm > 0) ||
+    (typeof spec.jitterDeg === 'number' && spec.jitterDeg > 0)
+  if (hasGlobalJitter && totalMeshNodes > 800) {
+    findings.push({
+      severity: 'warn',
+      kind: 'export_budget',
+      id: '__jitter__',
+      tS: 0,
+      message: `Stop-motion jitter (jitterMm=${spec.jitterMm ?? 0}, jitterDeg=${spec.jitterDeg ?? 0}) is enabled on a ${totalMeshNodes}-mesh scene, increasing per-frame sync & export size`,
+      fix: 'omit jitterMm/jitterDeg on large multi-actor sets unless stop-motion puppet shake is explicitly requested',
+    })
+  }
+
   const errorCount = findings.filter((f) => f.severity === 'error').length
   const warnCount = findings.filter((f) => f.severity === 'warn').length
   const elapsedMs = round1(performance.now() - tStart)

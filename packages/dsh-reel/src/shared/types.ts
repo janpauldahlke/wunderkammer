@@ -746,6 +746,7 @@ export interface LintFinding {
     | 'action_rig'
     | 'optics'
     | 'wrong_facing'
+    | 'export_budget'
   id: string
   tS: number
   message: string

@@ -1044,8 +1044,8 @@ export function ReelPane(): React.JSX.Element {
               const next: 'cpu' | 'gpu' = exportDevice === 'gpu' ? 'cpu' : 'gpu'
               setExportDevice(next)
               if (next === 'gpu' && exportProfile === '480p-draft') {
-                setExportProfile('1080p-cinema')
-              } else if (next === 'cpu' && exportProfile === '1080p-cinema') {
+                setExportProfile('1080p-standard')
+              } else if (next === 'cpu' && (exportProfile === '1080p-cinema' || exportProfile === '1080p-standard')) {
                 setExportProfile('480p-draft')
               }
             }}

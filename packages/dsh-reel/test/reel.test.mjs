@@ -3756,3 +3756,54 @@ test('writeReelRenderPlanFiles streams frames.jsonl + tiny plan.json header (no 
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('parseGlbHierarchy unwraps wunderkammer_scene even alongside __static_merged_* roots & lintReel flags export_budget', () => {
+  // Simulate a compressed Plinth GLB: scene.nodes has [wunderkammer_scene, __static_merged_mat_0_0] + 8 punctual lights
+  const lights = Array.from({ length: 8 }, (_, i) => ({
+    name: `lamp_${i}`,
+    type: 'point',
+    intensity: 20,
+    color: [1, 0.9, 0.8],
+  }))
+  const lightNodes = lights.map((_, i) => ({
+    name: `lamp_${i}`,
+    translation: [i, 2, 0],
+    extensions: { KHR_lights_punctual: { light: i } },
+  }))
+  const glb = makeGlb({
+    asset: { version: '2.0' },
+    scene: 0,
+    scenes: [{ nodes: [0, 3] }], // wunderkammer_scene + __static_merged_mat_0_0 sibling!
+    extensions: { KHR_lights_punctual: { lights } },
+    accessors: [{ min: [-0.2, 0, -0.2], max: [0.2, 1.0, 0.2] }],
+    meshes: [{ name: 'm', primitives: [{ attributes: { POSITION: 0 } }] }],
+    nodes: [
+      { name: 'wunderkammer_scene', children: [1, 2, ...lightNodes.map((_, i) => 4 + i)] }, // 0
+      { name: 'ga_cast_sheriff_1', mesh: 0, translation: [0, 0, 0] }, // 1
+      { name: 'ga_set_street_0', mesh: 0, translation: [2, 0, 0] }, // 2
+      { name: '__static_merged_mat_0_0', mesh: 0, translation: [0, 0, 0] }, // 3
+      ...lightNodes,
+    ],
+  })
+
+  const h = parseGlbHierarchy(glb)
+  const topPaths = h.topActors.map((a) => a.path)
+  assert.ok(topPaths.includes('ga_cast_sheriff_1'), `expected unwrapped sheriff in ${topPaths.join(', ')}`)
+  assert.ok(topPaths.includes('ga_set_street_0'), `expected unwrapped street in ${topPaths.join(', ')}`)
+  assert.ok(!topPaths.includes('wunderkammer_scene'), 'wunderkammer_scene must stay unwrapped alongside __static_merged_*')
+
+  const spec = {
+    version: 1,
+    name: 'budget_test',
+    durationS: 2,
+    loop: false,
+    cues: [],
+    shots: [],
+    updatedAt: new Date().toISOString(),
+  }
+  const rep = lintReel('budget_scene', spec, h)
+  const lightWarn = rep.findings.find((f) => f.kind === 'export_budget' && f.id === '__lights__')
+  assert.ok(lightWarn, 'expected export_budget warning for >6 punctual lights')
+  assert.equal(lightWarn.severity, 'warn')
+  assert.ok(lightWarn.fix.includes('glow'))
+})

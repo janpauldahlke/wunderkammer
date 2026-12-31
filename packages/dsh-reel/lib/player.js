@@ -41146,16 +41146,22 @@ void main() {
       const b = buildSubtree(idx, identity());
       if (b) builtRoots.push(b);
     }
-    while (builtRoots.length === 1) {
-      const only = builtRoots[0];
-      const meshChildren = only.children.filter((c) => c.bboxMm !== null);
-      const lname = only.nodeName.toLowerCase();
-      const isGeneric = lname === "scene" || lname === "root" || lname === "world" || lname === "stage" || lname === "wunderkammer_scene" || lname.startsWith("node_");
-      if (only.children.length >= 2 && meshChildren.length >= 2 && (isGeneric || !only.nodeName)) {
-        builtRoots = meshChildren;
-      } else {
-        break;
+    for (let pass = 0; pass < 4; pass++) {
+      let changed = false;
+      const nextRoots = [];
+      for (const r of builtRoots) {
+        const meshChildren = r.children.filter((c) => c.bboxMm !== null);
+        const lname = r.nodeName.toLowerCase();
+        const isGeneric = lname === "scene" || lname === "root" || lname === "world" || lname === "stage" || lname === "wunderkammer_scene" || lname.startsWith("node_");
+        if (r.children.length >= 2 && meshChildren.length >= 2 && (isGeneric || !r.nodeName)) {
+          nextRoots.push(...meshChildren);
+          changed = true;
+        } else {
+          nextRoots.push(r);
+        }
       }
+      builtRoots = nextRoots;
+      if (!changed) break;
     }
     for (const light of lights) {
       if (light.type === "directional") continue;
@@ -43573,8 +43579,8 @@ void main() {
     exportDevBtn.onclick = () => {
       exportDevice = exportDevice === "gpu" ? "cpu" : "gpu";
       if (exportDevice === "gpu" && exportProfSel.value === "480p-draft") {
-        exportProfSel.value = "1080p-cinema";
-      } else if (exportDevice === "cpu" && exportProfSel.value === "1080p-cinema") {
+        exportProfSel.value = "1080p-standard";
+      } else if (exportDevice === "cpu" && (exportProfSel.value === "1080p-cinema" || exportProfSel.value === "1080p-standard")) {
         exportProfSel.value = "480p-draft";
       }
       try {

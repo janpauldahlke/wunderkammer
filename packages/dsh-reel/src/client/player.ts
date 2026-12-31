@@ -762,8 +762,8 @@ function mountStandalonePlayer(): void {
   exportDevBtn.onclick = () => {
     exportDevice = exportDevice === 'gpu' ? 'cpu' : 'gpu'
     if (exportDevice === 'gpu' && exportProfSel.value === '480p-draft') {
-      exportProfSel.value = '1080p-cinema'
-    } else if (exportDevice === 'cpu' && exportProfSel.value === '1080p-cinema') {
+      exportProfSel.value = '1080p-standard'
+    } else if (exportDevice === 'cpu' && (exportProfSel.value === '1080p-cinema' || exportProfSel.value === '1080p-standard')) {
       exportProfSel.value = '480p-draft'
     }
     try {

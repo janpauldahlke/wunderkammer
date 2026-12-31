@@ -671,14 +671,37 @@ def main(argv):
     # Lighting parity with render-views.py + Wave 9 dark-interior punctual light calibration
     has_scene_sun = any(ob.data.type == "SUN" for ob in light_objs)
     has_scene_lights = len(light_objs) > 0
+    punctual_lights = []
     for ob in light_objs:
         if ob.data.type == "SUN" and ob.data.energy > 6.0:
             ob.data.energy = min(5.0, 3.0 + math.log10(ob.data.energy / 6.0 + 1.0) * 0.6)
             base_lights[ob.name] = (ob.data.energy, tuple(ob.data.color))
-        elif ob.data.type in ("POINT", "SPOT") and ob.data.energy > 0.0 and ob.data.energy < 25.0:
-            # Tiny glTF lumen imports (e.g. 10 lm -> ~0.8 W) are invisible in Blender EEVEE; lift to readable studio wattage
-            ob.data.energy = max(25.0, ob.data.energy * 18.0)
-            base_lights[ob.name] = (ob.data.energy, tuple(ob.data.color))
+        elif ob.data.type in ("POINT", "SPOT", "AREA"):
+            if ob.data.type in ("POINT", "SPOT") and ob.data.energy > 0.0 and ob.data.energy < 25.0:
+                # Tiny glTF lumen imports (e.g. 10 lm -> ~0.8 W) are invisible in Blender EEVEE; lift to readable studio wattage
+                ob.data.energy = max(25.0, ob.data.energy * 18.0)
+                base_lights[ob.name] = (ob.data.energy, tuple(ob.data.color))
+            punctual_lights.append(ob)
+
+    # Hardware-agnostic EEVEE shadow budget guard:
+    # Blender EEVEE's virtual shadow pool has 2048 tiles; 10+ shadow-casting point lights
+    # (6 cubemap faces each) overflow the pool every TAA sample, dropping shadows and
+    # thrashing any GPU/CPU 2.5-5x slower. Keep shadows on SUN + top 6 brightest key lights;
+    # minor decorative/fill/taillight punctual lights keep full illumination without shadow maps.
+    MAX_SHADOW_PUNCTUAL_LIGHTS = 6
+    punctual_shadow_count = 0
+    if len(punctual_lights) > MAX_SHADOW_PUNCTUAL_LIGHTS:
+        ranked_lights = sorted(punctual_lights, key=lambda o: float(getattr(o.data, "energy", 0.0)), reverse=True)
+        for rank_idx, ob in enumerate(ranked_lights):
+            if hasattr(ob.data, "use_shadow"):
+                keep_shadow = rank_idx < MAX_SHADOW_PUNCTUAL_LIGHTS and bool(ob.data.use_shadow)
+                ob.data.use_shadow = keep_shadow
+                if keep_shadow:
+                    punctual_shadow_count += 1
+    else:
+        for ob in punctual_lights:
+            if bool(getattr(ob.data, "use_shadow", True)):
+                punctual_shadow_count += 1
 
     bg_spec = plan.get("background") if isinstance(plan.get("background"), dict) else None
     _apply_world_background(scene, bg_spec, has_scene_lights)
@@ -727,6 +750,14 @@ def main(argv):
     if eevee is not None:
         if hasattr(eevee, "taa_render_samples"):
             eevee.taa_render_samples = max(4, min(128, samples))
+        if hasattr(eevee, "shadow_resolution_scale"):
+            try:
+                if punctual_shadow_count >= 4 or quality == "draft":
+                    eevee.shadow_resolution_scale = 0.5
+                elif quality == "standard":
+                    eevee.shadow_resolution_scale = 0.75
+            except Exception:
+                pass
         if quality != "cinema":
             # Disable expensive EEVEE Next screen-space raytracing / AO passes that crawl on CPU
             for attr in ("use_raytracing", "use_gtao", "use_ssr", "use_volumetric_shadows", "use_bloom"):

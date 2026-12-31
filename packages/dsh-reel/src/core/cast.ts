@@ -626,23 +626,30 @@ export function parseGlbHierarchy(input: Uint8Array | ArrayBuffer): ParsedGlbHie
     if (b) builtRoots.push(b)
   }
 
-  // Unwrap single generic root container (e.g. Sand3D `def scene():` group) if it has ≥2 mesh-bearing children
-  while (builtRoots.length === 1) {
-    const only = builtRoots[0]!
-    const meshChildren = only.children.filter((c) => c.bboxMm !== null)
-    const lname = only.nodeName.toLowerCase()
-    const isGeneric =
-      lname === 'scene' ||
-      lname === 'root' ||
-      lname === 'world' ||
-      lname === 'stage' ||
-      lname === 'wunderkammer_scene' ||
-      lname.startsWith('node_')
-    if (only.children.length >= 2 && meshChildren.length >= 2 && (isGeneric || !only.nodeName)) {
-      builtRoots = meshChildren
-    } else {
-      break
+  // Unwrap generic root container(s) (e.g. Sand3D `def scene():` or Plinth `wunderkammer_scene`)
+  // even when `sprue_compress` has appended `__static_merged_*` sibling nodes at the scene root.
+  for (let pass = 0; pass < 4; pass++) {
+    let changed = false
+    const nextRoots: BuiltNode[] = []
+    for (const r of builtRoots) {
+      const meshChildren = r.children.filter((c) => c.bboxMm !== null)
+      const lname = r.nodeName.toLowerCase()
+      const isGeneric =
+        lname === 'scene' ||
+        lname === 'root' ||
+        lname === 'world' ||
+        lname === 'stage' ||
+        lname === 'wunderkammer_scene' ||
+        lname.startsWith('node_')
+      if (r.children.length >= 2 && meshChildren.length >= 2 && (isGeneric || !r.nodeName)) {
+        nextRoots.push(...meshChildren)
+        changed = true
+      } else {
+        nextRoots.push(r)
+      }
     }
+    builtRoots = nextRoots
+    if (!changed) break
   }
 
   // Light occlusion check (point/spot strictly inside any mesh bbox)

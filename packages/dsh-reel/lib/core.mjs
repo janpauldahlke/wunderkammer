@@ -277,7 +277,8 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
    - Use ONE move cue with waypoints: [[t, x, y, z, rz?], ...] for absolute floor paths \u2014 zero manual delta math!
 3. Floor height & facing: default waypoint anchor is 'bottom' (z=0 = feet on floor); pass forwardAxis ('+Y' default) if a fish/vehicle was sculpted facing '+X' or '-Y'; use verb: "turn" for clean in-place rotations.
 4. Do NOT duplicate cues between "trailer" and "idle": author once, then call reel_clone({ from: "trailer", to: "idle", includeShots: false, loop: true }).
-5. Fast Workflow: reel_api() \u2192 reel_cast() \u2192 reel_direct() + reel_camera() \u2192 reel_check({ probeTimes?, probeNodes? }) (10 ms deterministic gate with deadCues[], ikResiduals[], shotTelemetry 9:16 crop & numeric motionProbe) \u2192 reel_preview() (native 2x2 contact sheet when visual confirmation helps) \u2192 present the live 60 FPS stage to the human operator!`
+5. Export & Scene Budget (works fast on every GPU/CPU): keep <= 6 punctual lights per set (use verb: "glow" on emissive meshes for beacons/taillights/LEDs/bulbs), run sprue_compress(action="apply") when mesh count > 1,200, prefer quality="standard" (16 spp) for fast crisp 1080p MP4s, and leave jitterMm/jitterDeg off by default unless stop-motion puppet shake is explicitly requested.
+6. Fast Workflow: reel_api() \u2192 reel_cast() \u2192 reel_direct() + reel_camera() \u2192 reel_check({ probeTimes?, probeNodes? }) (10 ms deterministic gate with deadCues[], ikResiduals[], shotTelemetry 9:16 crop & numeric motionProbe) \u2192 reel_preview() (native 2x2 contact sheet when visual confirmation helps) \u2192 present the live 60 FPS stage to the human operator!`
 };
 function getReelApiRef(topic) {
   const key = (topic ?? "all").trim().toLowerCase();
@@ -5064,16 +5065,22 @@ function parseGlbHierarchy(input) {
     const b = buildSubtree(idx, identity());
     if (b) builtRoots.push(b);
   }
-  while (builtRoots.length === 1) {
-    const only = builtRoots[0];
-    const meshChildren = only.children.filter((c) => c.bboxMm !== null);
-    const lname = only.nodeName.toLowerCase();
-    const isGeneric = lname === "scene" || lname === "root" || lname === "world" || lname === "stage" || lname === "wunderkammer_scene" || lname.startsWith("node_");
-    if (only.children.length >= 2 && meshChildren.length >= 2 && (isGeneric || !only.nodeName)) {
-      builtRoots = meshChildren;
-    } else {
-      break;
+  for (let pass = 0; pass < 4; pass++) {
+    let changed = false;
+    const nextRoots = [];
+    for (const r of builtRoots) {
+      const meshChildren = r.children.filter((c) => c.bboxMm !== null);
+      const lname = r.nodeName.toLowerCase();
+      const isGeneric = lname === "scene" || lname === "root" || lname === "world" || lname === "stage" || lname === "wunderkammer_scene" || lname.startsWith("node_");
+      if (r.children.length >= 2 && meshChildren.length >= 2 && (isGeneric || !r.nodeName)) {
+        nextRoots.push(...meshChildren);
+        changed = true;
+      } else {
+        nextRoots.push(r);
+      }
     }
+    builtRoots = nextRoots;
+    if (!changed) break;
   }
   for (const light of lights) {
     if (light.type === "directional") continue;
@@ -7164,6 +7171,39 @@ function lintReel(scene, spec, hierarchy, sampleHz = 10, opts) {
       nodes: nodeReports,
       ...pairwise.length > 0 ? { pairwise } : {}
     };
+  }
+  const punctualLightCount = hierarchy.lights.filter((l) => l.type !== "directional").length;
+  if (punctualLightCount > 6) {
+    findings.push({
+      severity: "warn",
+      kind: "export_budget",
+      id: "__lights__",
+      tS: 0,
+      message: `Scene has ${punctualLightCount} punctual lights (recommended <= 6; export caps shadow casting to the top 6 brightest key lights to prevent EEVEE shadow-pool overflow)`,
+      fix: 'keep <= 6 punctual lights for key/street illumination and use verb: "glow" (emissive meshes) for beacons, taillights, LEDs, and bulbs'
+    });
+  }
+  const totalMeshNodes = hierarchy.topActors.reduce((acc, a) => acc + a.meshCount, 0);
+  if (totalMeshNodes > 1200) {
+    findings.push({
+      severity: "warn",
+      kind: "export_budget",
+      id: "__meshes__",
+      tS: 0,
+      message: `Scene has ${totalMeshNodes} mesh nodes (draw-call pressure slows viewport & MP4 export)`,
+      fix: 'run sprue_compress(action="apply") to merge static set/prop meshes before reel_export'
+    });
+  }
+  const hasGlobalJitter = typeof spec.jitterMm === "number" && spec.jitterMm > 0 || typeof spec.jitterDeg === "number" && spec.jitterDeg > 0;
+  if (hasGlobalJitter && totalMeshNodes > 800) {
+    findings.push({
+      severity: "warn",
+      kind: "export_budget",
+      id: "__jitter__",
+      tS: 0,
+      message: `Stop-motion jitter (jitterMm=${spec.jitterMm ?? 0}, jitterDeg=${spec.jitterDeg ?? 0}) is enabled on a ${totalMeshNodes}-mesh scene, increasing per-frame sync & export size`,
+      fix: "omit jitterMm/jitterDeg on large multi-actor sets unless stop-motion puppet shake is explicitly requested"
+    });
   }
   const errorCount = findings.filter((f) => f.severity === "error").length;
   const warnCount = findings.filter((f) => f.severity === "warn").length;

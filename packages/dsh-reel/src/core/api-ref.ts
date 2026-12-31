@@ -285,7 +285,8 @@ Specify shots: [{ id, t: [startS, endS], move, subject, ... }] (mode="merge" def
    - Use ONE move cue with waypoints: [[t, x, y, z, rz?], ...] for absolute floor paths — zero manual delta math!
 3. Floor height & facing: default waypoint anchor is 'bottom' (z=0 = feet on floor); pass forwardAxis ('+Y' default) if a fish/vehicle was sculpted facing '+X' or '-Y'; use verb: "turn" for clean in-place rotations.
 4. Do NOT duplicate cues between "trailer" and "idle": author once, then call reel_clone({ from: "trailer", to: "idle", includeShots: false, loop: true }).
-5. Fast Workflow: reel_api() → reel_cast() → reel_direct() + reel_camera() → reel_check({ probeTimes?, probeNodes? }) (10 ms deterministic gate with deadCues[], ikResiduals[], shotTelemetry 9:16 crop & numeric motionProbe) → reel_preview() (native 2x2 contact sheet when visual confirmation helps) → present the live 60 FPS stage to the human operator!`,
+5. Export & Scene Budget (works fast on every GPU/CPU): keep <= 6 punctual lights per set (use verb: "glow" on emissive meshes for beacons/taillights/LEDs/bulbs), run sprue_compress(action="apply") when mesh count > 1,200, prefer quality="standard" (16 spp) for fast crisp 1080p MP4s, and leave jitterMm/jitterDeg off by default unless stop-motion puppet shake is explicitly requested.
+6. Fast Workflow: reel_api() → reel_cast() → reel_direct() + reel_camera() → reel_check({ probeTimes?, probeNodes? }) (10 ms deterministic gate with deadCues[], ikResiduals[], shotTelemetry 9:16 crop & numeric motionProbe) → reel_preview() (native 2x2 contact sheet when visual confirmation helps) → present the live 60 FPS stage to the human operator!`,
 }
 
 export function getReelApiRef(topic?: string): ReelApiRef {
