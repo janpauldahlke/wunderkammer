@@ -6,7 +6,7 @@
 import { spawn as nodeSpawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -208,6 +208,57 @@ function defaultRenderScriptPath(): string {
   return join(pkgRoot, 'sidecar', 'render-reel.py')
 }
 
+/**
+ * Stream a ReelRenderPlan to disk as a tiny `plan.json` header + line-delimited
+ * `frames.jsonl` (one JSON frame per line) so large exports (hundreds/thousands of
+ * frames × thousands of mesh nodes) never construct a single giant V8 string and
+ * never hit `RangeError: Invalid string length` (~536 MB).
+ */
+export async function writeReelRenderPlanFiles(
+  outDir: string,
+  plan: ReelRenderPlan,
+): Promise<{ planPath: string; framesPath: string; frameCount: number }> {
+  await mkdir(outDir, { recursive: true })
+  const planPath = join(outDir, 'plan.json')
+  const framesFilename = 'frames.jsonl'
+  const framesPath = join(outDir, framesFilename)
+  const frames = Array.isArray(plan.frames) ? plan.frames : []
+
+  const fh = await open(framesPath, 'w')
+  try {
+    for (let i = 0; i < frames.length; i++) {
+      const frame = frames[i]!
+      let line: string
+      try {
+        line = JSON.stringify(frame) + '\n'
+      } catch (err) {
+        const nodeCount = frame?.transforms ? Object.keys(frame.transforms).length : 0
+        const reason = err instanceof Error ? err.message : String(err)
+        throw new Error(
+          `dsh-reel: failed to serialize export frame ${i}/${frames.length} (${nodeCount} transform entries): ${reason}. ` +
+            'Run sprue_compress(action="apply") to merge static meshes before exporting.',
+        )
+      }
+      await fh.write(line, null, 'utf8')
+    }
+  } finally {
+    await fh.close()
+  }
+
+  const { frames: _omittedFrames, ...header } = plan
+  await writeFile(
+    planPath,
+    JSON.stringify({
+      ...header,
+      frames: [],
+      framesFile: framesFilename,
+      frameCount: frames.length,
+    }),
+    'utf8',
+  )
+  return { planPath, framesPath, frameCount: frames.length }
+}
+
 async function runBlenderRenderScript(args: {
   glbPath: string
   plan: ReelRenderPlan
@@ -237,9 +288,7 @@ async function runBlenderRenderScript(args: {
     }
   }
 
-  await mkdir(args.outDir, { recursive: true })
-  const planPath = join(args.outDir, 'plan.json')
-  await writeFile(planPath, JSON.stringify(args.plan), 'utf8')
+  const { planPath } = await writeReelRenderPlanFiles(args.outDir, args.plan)
 
   const renderDevice: ReelRenderDevice = args.renderDevice ?? 'cpu'
   const spawnEnv = buildBlenderSpawnEnv(renderDevice, process.env)

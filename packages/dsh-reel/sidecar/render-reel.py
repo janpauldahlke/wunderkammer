@@ -596,10 +596,36 @@ def main(argv):
         return 5
 
     plan = json.loads(args.plan.read_text(encoding="utf-8"))
-    frames_spec = plan.get("frames") or []
-    if not frames_spec:
+    frames_file_rel = plan.get("framesFile")
+    frames_path = (args.plan.parent / str(frames_file_rel)) if isinstance(frames_file_rel, str) and frames_file_rel.strip() else None
+    inline_frames = plan.get("frames") or []
+
+    if frames_path is not None:
+        if not frames_path.exists():
+            print(json.dumps({"ok": False, "stage": "render", "error": f"framesFile not found: {frames_path}"}))
+            return 5
+        total_frames = int(plan.get("frameCount") or 0)
+        if total_frames <= 0:
+            with frames_path.open("r", encoding="utf-8") as _fh:
+                total_frames = sum(1 for _ln in _fh if _ln.strip())
+    else:
+        total_frames = len(inline_frames)
+
+    if total_frames <= 0:
         print(json.dumps({"ok": False, "stage": "render", "error": "render plan has no frames"}))
         return 5
+
+    def _iter_frames():
+        if frames_path is not None:
+            with frames_path.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if s:
+                        yield json.loads(s)
+        else:
+            for item in inline_frames:
+                yield item
+
     tile_size = int(plan.get("size") or 512)
 
     import bpy
@@ -731,8 +757,11 @@ def main(argv):
     em_mat_cache = {}
     active_cage_objs = []
     safe_frame = plan.get("safeFrame")
+    prev_moved = set()
+    prev_hidden = set()
+    prev_mat_override = set()
 
-    for fspec in frames_spec:
+    for fspec in _iter_frames():
         idx = int(fspec.get("index", len(rendered_paths)))
         transforms = fspec.get("transforms") or {}
         hidden = set(fspec.get("hidden") or [])
@@ -752,72 +781,91 @@ def main(argv):
                 bpy.data.meshes.remove(old_mesh, do_unlink=True)
         active_cage_objs.clear()
 
-        # Apply exact FK world delta matrix, visibility & per-actor wireframe/bbox material overrides
+        next_moved = set()
+        next_hidden = set()
+        next_mat_override = set()
+
+        # Apply exact FK world delta matrix, visibility & per-actor wireframe/bbox material overrides.
+        # Only touch Blender object properties when active or changed from the previous frame so
+        # static scene meshes do not dirty the depsgraph on every frame.
         for ob in mesh_objs + light_objs:
-            rw = rest_world[ob.name]
+            name = ob.name
             matched_m = None
             matched_mat = None
             is_hidden = False
-            for k in lookup_keys[ob.name]:
-                if k in hidden:
-                    is_hidden = True
-                if matched_m is None and k in transforms:
-                    matched_m = transforms[k]
-                if matched_mat is None and k in materials_ov:
-                    matched_mat = materials_ov[k]
+            if transforms or hidden or materials_ov:
+                for k in lookup_keys[name]:
+                    if hidden and k in hidden:
+                        is_hidden = True
+                    if matched_m is None and transforms and k in transforms:
+                        matched_m = transforms[k]
+                    if matched_mat is None and materials_ov and k in materials_ov:
+                        matched_mat = materials_ov[k]
 
             mat_mode = str(matched_mat.get("mode") or "") if isinstance(matched_mat, dict) else ""
             hide_for_bbox = (ob.type == "MESH" and mat_mode == "bbox")
             eff_hidden = is_hidden or hide_for_bbox
-            ob.hide_render = eff_hidden
-            ob.hide_viewport = eff_hidden
+            if eff_hidden:
+                next_hidden.add(name)
+            if eff_hidden != (name in prev_hidden):
+                ob.hide_render = eff_hidden
+                ob.hide_viewport = eff_hidden
 
             if ob.type == "MESH":
-                wf_mod = ob.modifiers.get("__wk_wireframe")
-                if not is_hidden and mat_mode in ("wireframe", "wireframe_bbox"):
-                    if wf_mod is None:
-                        wf_mod = ob.modifiers.new(name="__wk_wireframe", type="WIREFRAME")
-                        wf_mod.use_replace = True
-                        wf_mod.use_even_offset = False
-                    th_mm = matched_mat.get("thicknessMm")
-                    if th_mm is not None and float(th_mm) > 0:
-                        wf_mod.thickness = max(0.0008, min(0.05, float(th_mm) / 1000.0))
+                has_active_mat = (not is_hidden) and mat_mode in ("wireframe", "wireframe_bbox", "emissive")
+                if has_active_mat:
+                    next_mat_override.add(name)
+                    wf_mod = ob.modifiers.get("__wk_wireframe")
+                    if mat_mode in ("wireframe", "wireframe_bbox"):
+                        if wf_mod is None:
+                            wf_mod = ob.modifiers.new(name="__wk_wireframe", type="WIREFRAME")
+                            wf_mod.use_replace = True
+                            wf_mod.use_even_offset = False
+                        th_mm = matched_mat.get("thicknessMm")
+                        if th_mm is not None and float(th_mm) > 0:
+                            wf_mod.thickness = max(0.0008, min(0.05, float(th_mm) / 1000.0))
+                        else:
+                            wf_mod.thickness = max(0.002, min(0.014, mesh_diag.get(name, 0.5) * 0.006))
+                        wf_mod.show_render = True
+                        wf_mod.show_viewport = True
+                        em = _get_or_create_emission_mat(
+                            em_mat_cache, matched_mat.get("color") or "#58e6d9", matched_mat.get("opacity", 1.0)
+                        )
+                        ob.data.materials.clear()
+                        ob.data.materials.append(em)
                     else:
-                        wf_mod.thickness = max(0.002, min(0.014, mesh_diag.get(ob.name, 0.5) * 0.006))
-                    wf_mod.show_render = True
-                    wf_mod.show_viewport = True
-                    em = _get_or_create_emission_mat(
-                        em_mat_cache, matched_mat.get("color") or "#58e6d9", matched_mat.get("opacity", 1.0)
-                    )
-                    ob.data.materials.clear()
-                    ob.data.materials.append(em)
-                elif not is_hidden and mat_mode == "emissive":
+                        if wf_mod is not None:
+                            wf_mod.show_render = False
+                            wf_mod.show_viewport = False
+                        em = _get_or_create_emission_mat(
+                            em_mat_cache,
+                            matched_mat.get("color") or "#ffaa33",
+                            1.0,
+                            strength=float(matched_mat.get("intensity") if matched_mat.get("intensity") is not None else 3.5),
+                        )
+                        ob.data.materials.clear()
+                        ob.data.materials.append(em)
+                elif name in prev_mat_override:
+                    wf_mod = ob.modifiers.get("__wk_wireframe")
                     if wf_mod is not None:
                         wf_mod.show_render = False
                         wf_mod.show_viewport = False
-                    em = _get_or_create_emission_mat(
-                        em_mat_cache,
-                        matched_mat.get("color") or "#ffaa33",
-                        1.0,
-                        strength=float(matched_mat.get("intensity") if matched_mat.get("intensity") is not None else 3.5),
-                    )
-                    ob.data.materials.clear()
-                    ob.data.materials.append(em)
-                else:
-                    if wf_mod is not None:
-                        wf_mod.show_render = False
-                        wf_mod.show_viewport = False
-                    orig = base_materials.get(ob.name)
+                    orig = base_materials.get(name)
                     if orig is not None and list(ob.data.materials) != orig:
                         ob.data.materials.clear()
                         for m in orig:
                             ob.data.materials.append(m)
 
             if matched_m is not None:
+                next_moved.add(name)
                 delta = _col_major_mm_to_blender_mat(matched_m)
-                ob.matrix_world = delta @ rw
-            else:
-                ob.matrix_world = rw
+                ob.matrix_world = delta @ rest_world[name]
+            elif name in prev_moved:
+                ob.matrix_world = rest_world[name]
+
+        prev_moved = next_moved
+        prev_hidden = next_hidden
+        prev_mat_override = next_mat_override
 
         # Build crisp 12-strut bbox-cage meshes for actors targeted with style="bbox" or "wireframe_bbox"
         for c_idx, cage in enumerate(bbox_cages):
@@ -890,8 +938,8 @@ def main(argv):
             except Exception:
                 renderer_name = None
         rendered_paths.append(str(out_path))
-        if len(frames_spec) > 4:
-            prog = {"progress": True, "done": len(rendered_paths), "total": len(frames_spec)}
+        if total_frames > 4:
+            prog = {"progress": True, "done": len(rendered_paths), "total": total_frames}
             if renderer_name:
                 prog["renderer"] = renderer_name
             sys.stderr.write(json.dumps(prog) + "\n")

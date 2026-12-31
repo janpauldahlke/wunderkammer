@@ -7490,7 +7490,7 @@ async function requestReelPilotVerdict(cfg, req, fetchImpl = fetch) {
 import { spawn as nodeSpawn2 } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir as mkdir2, readdir as readdir2, readFile as readFile2, rename as rename2, rm as rm2, stat as stat2, writeFile as writeFile2 } from "node:fs/promises";
+import { mkdir as mkdir2, open, readdir as readdir2, readFile as readFile2, rename as rename2, rm as rm2, stat as stat2, writeFile as writeFile2 } from "node:fs/promises";
 import { dirname, join as join3, resolve as resolve2 } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -7712,6 +7712,44 @@ function defaultRenderScriptPath() {
   const pkgRoot = resolve2(dirname(fileURLToPath(import.meta.url)), "..");
   return join3(pkgRoot, "sidecar", "render-reel.py");
 }
+async function writeReelRenderPlanFiles(outDir, plan) {
+  await mkdir2(outDir, { recursive: true });
+  const planPath = join3(outDir, "plan.json");
+  const framesFilename = "frames.jsonl";
+  const framesPath = join3(outDir, framesFilename);
+  const frames = Array.isArray(plan.frames) ? plan.frames : [];
+  const fh = await open(framesPath, "w");
+  try {
+    for (let i = 0; i < frames.length; i++) {
+      const frame = frames[i];
+      let line;
+      try {
+        line = JSON.stringify(frame) + "\n";
+      } catch (err) {
+        const nodeCount = frame?.transforms ? Object.keys(frame.transforms).length : 0;
+        const reason = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          `dsh-reel: failed to serialize export frame ${i}/${frames.length} (${nodeCount} transform entries): ${reason}. Run sprue_compress(action="apply") to merge static meshes before exporting.`
+        );
+      }
+      await fh.write(line, null, "utf8");
+    }
+  } finally {
+    await fh.close();
+  }
+  const { frames: _omittedFrames, ...header } = plan;
+  await writeFile2(
+    planPath,
+    JSON.stringify({
+      ...header,
+      frames: [],
+      framesFile: framesFilename,
+      frameCount: frames.length
+    }),
+    "utf8"
+  );
+  return { planPath, framesPath, frameCount: frames.length };
+}
 async function runBlenderRenderScript(args) {
   if (args.signal?.aborted) {
     return { ok: false, stage: "cancelled", error: "render cancelled" };
@@ -7730,9 +7768,7 @@ async function runBlenderRenderScript(args) {
       error: `render-reel.py script missing at "${args.scriptPath}"`
     };
   }
-  await mkdir2(args.outDir, { recursive: true });
-  const planPath = join3(args.outDir, "plan.json");
-  await writeFile2(planPath, JSON.stringify(args.plan), "utf8");
+  const { planPath } = await writeReelRenderPlanFiles(args.outDir, args.plan);
   const renderDevice = args.renderDevice ?? "cpu";
   const spawnEnv = buildBlenderSpawnEnv(renderDevice, process.env);
   return new Promise((resolveReceipt) => {
@@ -10117,6 +10153,7 @@ export {
   inject,
   name,
   probeFfmpeg,
-  resolveFfmpegBin
+  resolveFfmpegBin,
+  writeReelRenderPlanFiles
 };
 //# sourceMappingURL=index.js.map

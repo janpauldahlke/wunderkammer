@@ -27,7 +27,7 @@ import {
 } from '../core/index.ts'
 import { ReelService, type KitboxPeerLike, type ReelServiceConfig, type SpruePeerLike } from './service.ts'
 
-export { BLENDER_CPU_SAFE_ENV, buildBlenderSpawnEnv, ReelService } from './service.ts'
+export { BLENDER_CPU_SAFE_ENV, buildBlenderSpawnEnv, ReelService, writeReelRenderPlanFiles } from './service.ts'
 export { createFfmpegEncoder, encodeFrameSequence, probeFfmpeg, resolveFfmpegBin } from './ffmpeg.ts'
 export type { EncodeFramesInput, EncodeFramesResult, FfmpegHealth, VideoEncoder } from './ffmpeg.ts'
 export type { ExportReelInput, KitboxPeerLike, ReelRenderFn, ReelRenderReceipt, ReelServiceConfig, SpruePeerLike } from './service.ts'

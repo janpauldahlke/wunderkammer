@@ -1266,13 +1266,36 @@ export class SprueService {
           }
           if (Array.isArray(raw?.cues)) {
             for (const c of raw.cues) {
+              const verb = typeof c?.verb === 'string' ? c.verb : ''
+              // text_card has no 3D nodes; light_cue only drives KHR_lights_punctual (already protected by hasLight)
+              if (verb === 'text_card' || verb === 'light_cue') continue
+              // pose with explicit joint only rotates that s3d_joint (already protected by hasJoint), not the whole parent set
+              if (verb === 'pose' && typeof c?.joint === 'string' && c.joint.trim()) {
+                const t = typeof c?.target === 'string' ? c.target.trim() : ''
+                add(t ? `${t}/${c.joint.trim()}` : c.joint.trim())
+                continue
+              }
+              // pose_frame only translates the root when groundClamp/footContact is active; otherwise s3d_joint protection suffices
+              if (verb === 'pose_frame') {
+                if (c?.groundClamp || c?.footContact) {
+                  add(c?.actor)
+                  add(c?.target)
+                }
+                continue
+              }
               add(c?.target)
+              add(c?.actor)
+              add(c?.from)
+              if (typeof c?.to === 'string') add(c.to)
               add(c?.around)
               add(c?.aimAt)
               add(c?.parent)
               add(c?.partner)
               add(c?.handLink?.from)
               add(c?.handLink?.to)
+              if (Array.isArray(c?.targets)) {
+                for (const t of c.targets) add(t)
+              }
               if (Array.isArray(c?.variants)) {
                 for (const v of c.variants) add(v)
               }

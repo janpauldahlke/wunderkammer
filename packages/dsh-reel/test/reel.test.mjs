@@ -37,7 +37,7 @@ import {
   resolveShotWindow,
   SAFE_9_16_IN_16_9_RATIO,
 } from '../lib/core.mjs'
-import { apply, buildBlenderSpawnEnv, ReelService } from '../lib/index.js'
+import { apply, buildBlenderSpawnEnv, ReelService, writeReelRenderPlanFiles } from '../lib/index.js'
 
 /** Build a valid minimal glTF 2.0 binary (.glb) from a glTF JSON object. */
 function makeGlb(gltfJson) {
@@ -3695,4 +3695,64 @@ test('Wave 9 Slice D: verb express (presets, gazeAt eye-leads-head, Laika mouth 
   // reel_api docs include Wave 9 verbs
   const apiAll = JSON.stringify(getReelApiRef('all'))
   assert.ok(apiAll.includes('breathe') && apiAll.includes('express') && apiAll.includes('glow'))
+})
+
+test('writeReelRenderPlanFiles streams frames.jsonl + tiny plan.json header (no giant V8 string)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-reel-jsonl-'))
+  try {
+    const idMat = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+    const frames = []
+    for (let i = 0; i < 250; i++) {
+      const transforms = {}
+      for (let n = 0; n < 50; n++) {
+        transforms[`ga_set_street_0/mesh_${n}`] = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, i * 10, n, 0, 1]
+      }
+      frames.push({
+        index: i,
+        tS: i / 24,
+        tickIndex: i,
+        label: `f${i}`,
+        transforms,
+        hidden: i % 2 === 0 ? ['ga_prop_police_car_6/lightbar_red'] : [],
+        lights: { street_lamp: { intensityScale: 1.5, colorHex: null } },
+        camera: { eyeMm: [1000, 1000, 500], targetMm: [0, 0, 200], lensMm: 35, fovDeg: 38, shotId: 's1' },
+      })
+    }
+    const plan = {
+      scene: 'ga_set_street',
+      reel: 'ep011_b_street',
+      durationS: 28.46,
+      size: 1080,
+      width: 1920,
+      height: 1080,
+      zeroPad: true,
+      skipContactSheet: true,
+      samples: 48,
+      quality: 'cinema',
+      frames,
+    }
+
+    const written = await writeReelRenderPlanFiles(dir, plan)
+    assert.equal(written.frameCount, 250)
+
+    const headerRaw = await readFile(written.planPath, 'utf8')
+    assert.ok(headerRaw.length < 1024, `plan.json header must stay tiny, got ${headerRaw.length} bytes`)
+    const header = JSON.parse(headerRaw)
+    assert.equal(header.scene, 'ga_set_street')
+    assert.equal(header.framesFile, 'frames.jsonl')
+    assert.equal(header.frameCount, 250)
+    assert.deepEqual(header.frames, [])
+
+    const jsonlRaw = await readFile(written.framesPath, 'utf8')
+    const lines = jsonlRaw.trim().split('\n')
+    assert.equal(lines.length, 250)
+    const first = JSON.parse(lines[0])
+    const last = JSON.parse(lines[249])
+    assert.equal(first.index, 0)
+    assert.equal(last.index, 249)
+    assert.equal(last.transforms['ga_set_street_0/mesh_49'][12], 2490)
+    assert.deepEqual(idMat.length, 16)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
