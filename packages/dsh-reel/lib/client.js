@@ -43456,6 +43456,35 @@ function ReelPane() {
     }
   };
   React.useEffect(() => {
+    const isActive = exportJob?.status === "queued" || exportJob?.status === "rendering" || exportJob?.status === "encoding";
+    if (isActive) return;
+    let cancelled = false;
+    const checkActiveExport = async () => {
+      try {
+        const res = await fetch("/api/reel/export/status", { cache: "no-store" });
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        const j = data.job;
+        if (!j || cancelled) return;
+        if (j.status === "queued" || j.status === "rendering" || j.status === "encoding") {
+          setExportJob(j);
+          if (j.status === "rendering") {
+            setStatusMsg(`Rendering ${j.framesRendered}/${j.totalFrames} (${j.progressPct}%)\u2026`);
+          } else if (j.status === "encoding") {
+            setStatusMsg(`Encoding MP4 (${j.progressPct}%)\u2026`);
+          }
+        }
+      } catch {
+      }
+    };
+    void checkActiveExport();
+    const timer = window.setInterval(() => void checkActiveExport(), 5e3);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [exportJob?.status]);
+  React.useEffect(() => {
     if (!exportJob) return;
     if (exportJob.status !== "queued" && exportJob.status !== "rendering" && exportJob.status !== "encoding") return;
     const timer = window.setInterval(async () => {

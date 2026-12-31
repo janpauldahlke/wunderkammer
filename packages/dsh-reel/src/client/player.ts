@@ -1099,9 +1099,29 @@ function mountStandalonePlayer(): void {
     }
   }
 
+  const hydrateActiveExport = async () => {
+    if (exportPollTimer) return
+    try {
+      const res = await fetch('/api/reel/export/status', { cache: 'no-store' })
+      if (!res.ok) return
+      const data = (await res.json()) as { ok: boolean; job: ReelExportJob | null }
+      const j = data.job
+      if (j && (j.status === 'queued' || j.status === 'rendering' || j.status === 'encoding')) {
+        paintExportControls(j)
+        if (!exportPollTimer) {
+          exportPollTimer = window.setInterval(() => void pollExportJob(j.id), 1000)
+        }
+      }
+    } catch {
+      /* ignore transient poll error */
+    }
+  }
+
   void poll()
+  void hydrateActiveExport()
   window.setInterval(() => void poll(), 1800)
   window.setInterval(() => void pollSnapshotRelay(), 500)
+  window.setInterval(() => void hydrateActiveExport(), 5000)
 }
 
 if (document.readyState === 'loading') {

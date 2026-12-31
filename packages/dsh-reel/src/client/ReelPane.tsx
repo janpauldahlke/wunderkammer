@@ -626,6 +626,39 @@ export function ReelPane(): React.JSX.Element {
     }
   }
 
+  // Hydrate any already-running or agent-started export job on mount and while idle
+  React.useEffect(() => {
+    const isActive =
+      exportJob?.status === 'queued' || exportJob?.status === 'rendering' || exportJob?.status === 'encoding'
+    if (isActive) return
+    let cancelled = false
+    const checkActiveExport = async () => {
+      try {
+        const res = await fetch('/api/reel/export/status', { cache: 'no-store' })
+        if (!res.ok || cancelled) return
+        const data = (await res.json()) as { ok: boolean; job: ReelExportJob | null }
+        const j = data.job
+        if (!j || cancelled) return
+        if (j.status === 'queued' || j.status === 'rendering' || j.status === 'encoding') {
+          setExportJob(j)
+          if (j.status === 'rendering') {
+            setStatusMsg(`Rendering ${j.framesRendered}/${j.totalFrames} (${j.progressPct}%)…`)
+          } else if (j.status === 'encoding') {
+            setStatusMsg(`Encoding MP4 (${j.progressPct}%)…`)
+          }
+        }
+      } catch {
+        /* ignore transient poll error */
+      }
+    }
+    void checkActiveExport()
+    const timer = window.setInterval(() => void checkActiveExport(), 5000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [exportJob?.status])
+
   React.useEffect(() => {
     if (!exportJob) return
     if (exportJob.status !== 'queued' && exportJob.status !== 'rendering' && exportJob.status !== 'encoding') return

@@ -43866,9 +43866,27 @@ void main() {
       } catch {
       }
     };
+    const hydrateActiveExport = async () => {
+      if (exportPollTimer) return;
+      try {
+        const res = await fetch("/api/reel/export/status", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        const j = data.job;
+        if (j && (j.status === "queued" || j.status === "rendering" || j.status === "encoding")) {
+          paintExportControls(j);
+          if (!exportPollTimer) {
+            exportPollTimer = window.setInterval(() => void pollExportJob(j.id), 1e3);
+          }
+        }
+      } catch {
+      }
+    };
     void poll();
+    void hydrateActiveExport();
     window.setInterval(() => void poll(), 1800);
     window.setInterval(() => void pollSnapshotRelay(), 500);
+    window.setInterval(() => void hydrateActiveExport(), 5e3);
   }
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", mountStandalonePlayer);
