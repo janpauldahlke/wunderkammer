@@ -95,6 +95,7 @@ async function resolveNativeVisionGate(
   turnCounts: Map<string, number>,
   maxPerTurn: number,
   sessionTurns?: Map<string, number>,
+  allowedModels: readonly string[] = [],
 ): Promise<{ allowed: boolean; reason?: string; attachments?: any; turnKey?: string }> {
   const attachments = getOptionalCtxService(ctx, 'attachments')
   if (!attachments || typeof attachments.saveImage !== 'function') {
@@ -103,7 +104,15 @@ async function resolveNativeVisionGate(
   const routed = exec?.agent?.session?.requestHeader?.()?.config
   const provider: string | undefined = routed?.provider ?? exec?.agent?.options?.provider
   const model: string | undefined = routed?.model ?? exec?.agent?.options?.model
-  if (provider && !allowedProviders.includes(provider)) {
+  const modelAllowed =
+    Boolean(model) &&
+    allowedModels.some((entry) => {
+      const e = entry.trim().toLowerCase()
+      const m = model!.trim().toLowerCase()
+      const pm = provider ? `${provider.trim().toLowerCase()}/${m}` : m
+      return e === m || e === pm
+    })
+  if (provider && !allowedProviders.includes(provider) && !modelAllowed) {
     return {
       allowed: false,
       reason: `native vision disabled for provider "${provider}" (allowed: ${allowedProviders.join(', ')})`,
@@ -255,6 +264,7 @@ function buildToolDefs(
   ctx?: any,
   visionProviders: readonly string[] = DEFAULT_VISION_PROVIDERS,
   maxVisualPerTurn = DEFAULT_MAX_VISUAL_PER_TURN,
+  visionModels: readonly string[] = [],
 ): ToolDef[] {
   const guard = async (where: string, run: () => Promise<unknown>): Promise<unknown> => {
     try {
@@ -656,6 +666,7 @@ function buildToolDefs(
             visualTurnCounts,
             maxVisualPerTurn,
             sessionTurns,
+            visionModels,
           )
           if (!gate.allowed || !gate.attachments) {
             return {
@@ -756,11 +767,12 @@ function registerSprueTools(
   observer: ObserverTracker,
   visionProviders: readonly string[] = DEFAULT_VISION_PROVIDERS,
   maxVisualPerTurn = DEFAULT_MAX_VISUAL_PER_TURN,
+  visionModels: readonly string[] = [],
 ): void {
   const studioMode = service.cfg.studioMode === true
   const draftEnabled = service.cfg.provider !== null
   const pilotEnabled = service.cfg.pilot !== null
-  for (const def of buildToolDefs(service, observer, ctx, visionProviders, maxVisualPerTurn)) {
+  for (const def of buildToolDefs(service, observer, ctx, visionProviders, maxVisualPerTurn, visionModels)) {
     if (studioMode && STUDIO_MODE_HIDDEN_TOOLS.has(def.name)) continue
     if (studioMode && !draftEnabled && def.name === 'sprue_generate') continue
     if (studioMode && !pilotEnabled && def.name === 'sprue_pilot') continue
@@ -1106,6 +1118,7 @@ export function apply(ctx: Context, rawConfig?: Record<string, unknown>): void {
   }
 
   const visionProviders = cfg.visionProviders
+  const visionModels = cfg.visionModels
   const maxVisualPerTurn = cfg.maxVisualPerTurn
 
   withOptionalService<ToolsLike>(
@@ -1114,7 +1127,7 @@ export function apply(ctx: Context, rawConfig?: Record<string, unknown>): void {
     (v): v is ToolsLike => Boolean(v && typeof (v as ToolsLike).register === 'function'),
     (toolCtx, tools) => {
       try {
-        registerSprueTools(toolCtx, tools, service, observer, visionProviders, maxVisualPerTurn)
+        registerSprueTools(toolCtx, tools, service, observer, visionProviders, maxVisualPerTurn, visionModels)
       } catch (err) {
         observer.record('tools', err)
         toolCtx.logger?.(PLUGIN_NAME)?.warn?.('tool registration failed: %s', msg(err))

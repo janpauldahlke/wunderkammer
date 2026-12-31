@@ -6,6 +6,7 @@
 import {
   nz,
   round1,
+  type ActionClipData,
   type BboxMm,
   type ReelDofMetrics,
   type ReelDofSpec,
@@ -13,12 +14,14 @@ import {
   type ReelSpec,
   type ShotAngleKind,
   type ShotFramingKind,
+  type TrackAnchorMode,
   type Vec3,
 } from '../shared/types.ts'
 import type { ParsedGlbHierarchy } from './cast.ts'
 import {
   applyEase,
   beatToSeconds,
+  evaluateReelAt,
   matTransformPoint,
   quantizeReelTime,
   type ReelFrame,
@@ -159,26 +162,55 @@ function bboxCenter(b: BboxMm): Vec3 {
   ]
 }
 
+const HIPS_LOCK_RE = /(?:^|[_/-])cam_lock_hips(?:$|[_/-])/i
+const CHEST_LOCK_RE = /(?:^|[_/-])cam_lock_chest(?:$|[_/-])/i
 const CORE_ANCHOR_PRIMARY_RE = /(?:^|[_/-])(pelvis|hip_root|hips|floorpan|chassis|hull)(?:$|[_/-])/i
-const CORE_ANCHOR_SECONDARY_RE = /(?:^|[_/-])(torso|chest|trunk|body|cabin)(?:$|[_/-])/i
+const CORE_ANCHOR_SECONDARY_RE = /(?:^|[_/-])(chest|torso|ribcage|trunk|body|cabin)(?:$|[_/-])/i
 
-function findCoreAnchorPath(
+function findSubtreeNodeByRegex(
   actorPath: string,
   hierarchy: ParsedGlbHierarchy,
+  re: RegExp,
 ): string | null {
   const actor = hierarchy.byName.get(actorPath)
-  if (!actor || actor.children.length === 0) return null
+  if (!actor) return null
   const prefix = `${actor.path}/`
-  let secondary: string | null = null
   const seen = new Set<string>()
   for (const node of hierarchy.byName.values()) {
     if (seen.has(node.path)) continue
     seen.add(node.path)
-    if (!node.path.startsWith(prefix)) continue
-    if (CORE_ANCHOR_PRIMARY_RE.test(node.nodeName)) return node.path
-    if (!secondary && CORE_ANCHOR_SECONDARY_RE.test(node.nodeName)) secondary = node.path
+    if (node.path !== actor.path && !node.path.startsWith(prefix)) continue
+    if (re.test(node.nodeName)) return node.path
   }
-  return secondary
+  return null
+}
+
+function findCoreAnchorPath(
+  actorPath: string,
+  hierarchy: ParsedGlbHierarchy,
+  mode: 'hips' | 'chest' | 'core' = 'core',
+): string | null {
+  const actor = hierarchy.byName.get(actorPath)
+  if (!actor || actor.children.length === 0) return null
+  if (mode === 'hips') {
+    return (
+      findSubtreeNodeByRegex(actorPath, hierarchy, HIPS_LOCK_RE) ??
+      findSubtreeNodeByRegex(actorPath, hierarchy, CORE_ANCHOR_PRIMARY_RE)
+    )
+  }
+  if (mode === 'chest') {
+    return (
+      findSubtreeNodeByRegex(actorPath, hierarchy, CHEST_LOCK_RE) ??
+      findSubtreeNodeByRegex(actorPath, hierarchy, CORE_ANCHOR_SECONDARY_RE) ??
+      findSubtreeNodeByRegex(actorPath, hierarchy, HIPS_LOCK_RE) ??
+      findSubtreeNodeByRegex(actorPath, hierarchy, CORE_ANCHOR_PRIMARY_RE)
+    )
+  }
+  return (
+    findSubtreeNodeByRegex(actorPath, hierarchy, HIPS_LOCK_RE) ??
+    findSubtreeNodeByRegex(actorPath, hierarchy, CORE_ANCHOR_PRIMARY_RE) ??
+    findSubtreeNodeByRegex(actorPath, hierarchy, CORE_ANCHOR_SECONDARY_RE)
+  )
 }
 
 function isFiniteVec3(v: unknown): v is Vec3 {
@@ -222,7 +254,7 @@ function resolveSubject(
   subject: string | Vec3 | undefined,
   hierarchy: ParsedGlbHierarchy,
   frame: ReelFrame,
-  trackAnchor: 'core' | 'bbox' = 'core',
+  trackAnchor: TrackAnchorMode = 'core',
 ): { center: Vec3; radius: number; actorPath: string | null } {
   if (Array.isArray(subject) && subject.length === 3) {
     const sceneR = hierarchy.totalBboxMm ? bboxRadius(hierarchy.totalBboxMm) : 2000
@@ -233,19 +265,49 @@ function resolveSubject(
     const node = hierarchy.byName.get(subject)
     if (node) {
       const pose = frame.actors.get(node.path)
-      if (trackAnchor === 'core' && pose) {
+      if (trackAnchor !== 'bbox' && pose) {
         const restCenter = bboxCenter(node.bboxMm)
         const restRadius = bboxRadius(node.bboxMm)
-        const corePath = findCoreAnchorPath(node.path, hierarchy)
-        if (corePath) {
-          const coreNode = hierarchy.byName.get(corePath)
-          const corePose = frame.actors.get(corePath)
-          if (coreNode && corePose) {
-            const coreRestCenter = bboxCenter(coreNode.bboxMm)
+        // 'root' tracks actor root translation ONLY (zero joint/breath/limb bleed!)
+        if (trackAnchor === 'root') {
+          const dx = pose.worldOriginMm[0] - node.originMm[0]
+          const dy = pose.worldOriginMm[1] - node.originMm[1]
+          const dz = pose.worldOriginMm[2] - node.originMm[2]
+          return {
+            center: [nz(restCenter[0] + dx), nz(restCenter[1] + dy), nz(restCenter[2] + dz)],
+            radius: restRadius,
+            actorPath: node.path,
+          }
+        }
+        // 'hips' | 'chest' | 'core': track explicit anchor / direct mesh / worldOriginMm ONLY — NEVER descendant union bbox!
+        const anchorPath = findCoreAnchorPath(node.path, hierarchy, trackAnchor)
+        if (anchorPath) {
+          const anchorNode = hierarchy.byName.get(anchorPath)
+          const anchorPose = frame.actors.get(anchorPath)
+          if (anchorNode && anchorPose) {
+            // For explicit 'hips' or 'chest' locks, aim directly at the anchor's worldOriginMm (or direct mesh center)
+            // so `aimOffsetMm: [0, 0, 580]` offsets cleanly from the actual hips/chest point!
+            if (trackAnchor === 'hips' || trackAnchor === 'chest') {
+              const livePt = anchorPose.directWorldBboxMm
+                ? bboxCenter(anchorPose.directWorldBboxMm)
+                : anchorPose.worldOriginMm
+              return {
+                center: [nz(livePt[0]), nz(livePt[1]), nz(livePt[2])],
+                radius: restRadius,
+                actorPath: node.path,
+              }
+            }
+            // 'core': preserve rest-pose vertical framing offset while tracking ONLY direct mesh / worldOriginMm displacement
+            const restAnchorPt = anchorNode.directMeshBboxMm
+              ? bboxCenter(anchorNode.directMeshBboxMm)
+              : anchorNode.originMm
+            const liveAnchorPt = anchorPose.directWorldBboxMm
+              ? bboxCenter(anchorPose.directWorldBboxMm)
+              : anchorPose.worldOriginMm
             const center: Vec3 = [
-              nz(corePose.worldCenterMm[0] + (restCenter[0] - coreRestCenter[0])),
-              nz(corePose.worldCenterMm[1] + (restCenter[1] - coreRestCenter[1])),
-              nz(corePose.worldCenterMm[2] + (restCenter[2] - coreRestCenter[2])),
+              nz(restCenter[0] + (liveAnchorPt[0] - restAnchorPt[0])),
+              nz(restCenter[1] + (liveAnchorPt[1] - restAnchorPt[1])),
+              nz(restCenter[2] + (liveAnchorPt[2] - restAnchorPt[2])),
             ]
             return { center, radius: restRadius, actorPath: node.path }
           }
@@ -440,36 +502,15 @@ export function findActiveShot(spec: ReelSpec, rawTS: number): ReelShot | null {
   return fallback
 }
 
-/**
- * Evaluate the camera pose in Sand3D z-up mm at time `tS` (synced to reel.stepFps tick).
- */
-export function evaluateCameraAt(
+function evaluateCameraPoseRaw(
   spec: ReelSpec,
   hierarchy: ParsedGlbHierarchy,
   frame: ReelFrame,
-  rawTS: number,
+  tS: number,
+  shot: ReelShot,
+  opts?: { skipSmoothClearance?: boolean; actionClips?: Record<string, ActionClipData> },
 ): CameraPose {
-  const { tS } = quantizeReelTime(spec, rawTS)
-  const shot = findActiveShot(spec, tS)
   const groundZ = hierarchy.totalBboxMm?.min[2] ?? 0
-
-  if (!shot) {
-    const sceneSub = resolveSubject('__scene__', hierarchy, frame)
-    const lensMm = 35
-    const fovDeg = lensMmToFovDeg(lensMm)
-    const dist = (sceneSub.radius * 2.2) / Math.sin((fovDeg * Math.PI) / 360)
-    const eye = sphericalEye(sceneSub.center, dist, 40, 26)
-    return {
-      shotId: null,
-      eyeMm: eye,
-      targetMm: sceneSub.center,
-      fovDeg,
-      lensMm,
-      subjectRadiusMm: sceneSub.radius,
-      nudged: false,
-    }
-  }
-
   const [t0, t1] = resolveShotWindow(shot, spec)
   const rawU = Math.max(0, Math.min(1, (tS - t0) / (t1 - t0)))
   const u = applyEase(rawU, shot.ease ?? 'in_out')
@@ -480,9 +521,16 @@ export function evaluateCameraAt(
 
   const hasExplicitTarget = isFiniteVec3(shot.target)
   const hasExplicitEye = isFiniteVec3(shot.eye)
-  const liveTarget: Vec3 = hasExplicitTarget
+  const hasExplicitWaypoints = shot.move === 'flythrough' && Array.isArray(shot.waypoints) && shot.waypoints.length >= 2
+  const aimOff: Vec3 = isFiniteVec3(shot.aimOffsetMm) ? shot.aimOffsetMm : [0, 0, 0]
+  const baseTarget: Vec3 = hasExplicitTarget
     ? [nz(shot.target![0]), nz(shot.target![1]), nz(shot.target![2])]
     : lerp3(startSub.center, endSub.center, u)
+  const liveTarget: Vec3 = [
+    nz(baseTarget[0] + aimOff[0]),
+    nz(baseTarget[1] + aimOff[1]),
+    nz(baseTarget[2] + aimOff[2]),
+  ]
 
   const autoRadius = startSub.radius + (endSub.radius - startSub.radius) * u
   const radius =
@@ -509,8 +557,6 @@ export function evaluateCameraAt(
   const mountPose = mountNode ? (frame.actors.get(mountNode.path) ?? null) : null
   const mountRestCenter = mountNode ? bboxCenter(mountNode.bboxMm) : null
 
-  // When mounted via attachTo, build the rest-space eye around the mount's rest center (NOT a live-moved target)
-  // so the mount transform is applied exactly once and never double-rides translation.
   const eyeAnchor: Vec3 = mountRestCenter && mountPose ? mountRestCenter : liveTarget
 
   let eye: Vec3
@@ -584,7 +630,6 @@ export function evaluateCameraAt(
 
   let finalTarget = liveTarget
   if (mountNode && mountPose && mountRestCenter) {
-    // Rigid mount transform: strip scale from orientation and apply translation + rotation ONCE.
     const mountLiveCenter = matTransformPoint(mountPose.worldMatrix, mountRestCenter)
     const localOffset: Vec3 = [
       eye[0] - mountRestCenter[0],
@@ -598,16 +643,64 @@ export function evaluateCameraAt(
       nz(mountLiveCenter[2] + rotatedOffset[2]),
     ]
     if (!hasExplicitTarget && shot.subject === mountName) {
-      finalTarget = mountLiveCenter
+      finalTarget = [
+        nz(mountLiveCenter[0] + aimOff[0]),
+        nz(mountLiveCenter[1] + aimOff[1]),
+        nz(mountLiveCenter[2] + aimOff[2]),
+      ]
     }
   }
 
   const subjectRootPath =
     startSub.actorPath ? (hierarchy.byName.get(startSub.actorPath)?.rootPath ?? startSub.actorPath) : null
-  const cleared =
-    shot.sightlineClearance === 'off'
-      ? { eye, nudged: false }
-      : applyAutoClearance(eye, finalTarget, frame, groundZ, subjectRootPath)
+  // Zero-surprise tripod law: explicit `eye` or `flythrough` `waypoints` default to `sightlineClearance: 'off'`
+  // unless explicitly opted into 'smooth' or 'on'.
+  const effectiveClearance =
+    shot.sightlineClearance ?? (hasExplicitEye || hasExplicitWaypoints ? 'off' : 'smooth')
+
+  let cleared: { eye: Vec3; nudged: boolean }
+  if (effectiveClearance === 'off') {
+    cleared = { eye, nudged: false }
+  } else if (effectiveClearance === 'smooth' && !opts?.skipSmoothClearance) {
+    const rawCleared = applyAutoClearance(eye, finalTarget, frame, groundZ, subjectRootPath)
+    if (!rawCleared.nudged) {
+      cleared = rawCleared
+    } else {
+      // Smooth temporal Gaussian average of clearance eye over ±0.16s so thin foreground rings never 1-frame snap
+      const offsets = [-0.16, -0.08, 0, 0.08, 0.16]
+      const weights = [0.12, 0.22, 0.32, 0.22, 0.12]
+      let sx = 0
+      let sy = 0
+      let sz = 0
+      let wSum = 0
+      for (let i = 0; i < offsets.length; i++) {
+        const tk = Math.max(t0, Math.min(t1, tS + offsets[i]!))
+        const w = weights[i]!
+        if (Math.abs(tk - tS) < 1e-5) {
+          sx += rawCleared.eye[0] * w
+          sy += rawCleared.eye[1] * w
+          sz += rawCleared.eye[2] * w
+        } else {
+          const fk = evaluateReelAt(spec, hierarchy, tk, { actionClips: opts?.actionClips })
+          const pk = evaluateCameraPoseRaw(spec, hierarchy, fk, tk, shot, {
+            skipSmoothClearance: true,
+            actionClips: opts?.actionClips,
+          })
+          sx += pk.eyeMm[0] * w
+          sy += pk.eyeMm[1] * w
+          sz += pk.eyeMm[2] * w
+        }
+        wSum += w
+      }
+      cleared = {
+        eye: [nz(sx / wSum), nz(sy / wSum), nz(sz / wSum)],
+        nudged: true,
+      }
+    }
+  } else {
+    cleared = applyAutoClearance(eye, finalTarget, frame, groundZ, subjectRootPath)
+  }
+
   const dof = shot.dof
     ? computeDofMetrics(shot.dof, lensMm, cleared.eye, finalTarget, hierarchy, frame)
     : undefined
@@ -619,6 +712,90 @@ export function evaluateCameraAt(
     lensMm,
     subjectRadiusMm: radius,
     nudged: cleared.nudged,
+    ...(dof ? { dof } : {}),
+  }
+}
+
+/**
+ * Evaluate the camera pose in Sand3D z-up mm at time `tS` (synced to reel.stepFps tick).
+ * Supports decoupled `trackAnchor` ('root'|'hips'|'chest'|'core'|'bbox'), `aimOffsetMm`,
+ * deterministic temporal damping (`smoothS`), and zero-surprise tripod clearance.
+ */
+export function evaluateCameraAt(
+  spec: ReelSpec,
+  hierarchy: ParsedGlbHierarchy,
+  frame: ReelFrame,
+  rawTS: number,
+  opts?: { actionClips?: Record<string, ActionClipData> },
+): CameraPose {
+  const { tS } = quantizeReelTime(spec, rawTS)
+  const shot = findActiveShot(spec, tS)
+
+  if (!shot) {
+    const sceneSub = resolveSubject('__scene__', hierarchy, frame)
+    const lensMm = 35
+    const fovDeg = lensMmToFovDeg(lensMm)
+    const dist = (sceneSub.radius * 2.2) / Math.sin((fovDeg * Math.PI) / 360)
+    const eye = sphericalEye(sceneSub.center, dist, 40, 26)
+    return {
+      shotId: null,
+      eyeMm: eye,
+      targetMm: sceneSub.center,
+      fovDeg,
+      lensMm,
+      subjectRadiusMm: sceneSub.radius,
+      nudged: false,
+    }
+  }
+
+  const cur = evaluateCameraPoseRaw(spec, hierarchy, frame, tS, shot, { actionClips: opts?.actionClips })
+  const smoothS = typeof shot.smoothS === 'number' && Number.isFinite(shot.smoothS) ? shot.smoothS : 0
+  if (smoothS <= 1e-3) return cur
+
+  // Deterministic exponential temporal damping over past timestamps in [t0, tS]
+  const [t0] = resolveShotWindow(shot, spec)
+  const span = Math.min(tS - t0, smoothS * 3)
+  if (span <= 1e-4) return cur
+  const sampleCount = Math.min(8, Math.max(3, Math.ceil(span * 12)))
+  let ex = 0
+  let ey = 0
+  let ez = 0
+  let tx = 0
+  let ty = 0
+  let tz = 0
+  let wSum = 0
+  for (let i = 0; i < sampleCount; i++) {
+    const dt = (span * i) / (sampleCount - 1)
+    const tk = Math.max(t0, tS - dt)
+    const w = Math.exp(-dt / smoothS)
+    const p =
+      i === 0
+        ? cur
+        : evaluateCameraPoseRaw(
+            spec,
+            hierarchy,
+            evaluateReelAt(spec, hierarchy, tk, { actionClips: opts?.actionClips }),
+            tk,
+            shot,
+            { skipSmoothClearance: true, actionClips: opts?.actionClips },
+          )
+    ex += p.eyeMm[0] * w
+    ey += p.eyeMm[1] * w
+    ez += p.eyeMm[2] * w
+    tx += p.targetMm[0] * w
+    ty += p.targetMm[1] * w
+    tz += p.targetMm[2] * w
+    wSum += w
+  }
+  const dampedEye: Vec3 = [nz(ex / wSum), nz(ey / wSum), nz(ez / wSum)]
+  const dampedTarget: Vec3 = [nz(tx / wSum), nz(ty / wSum), nz(tz / wSum)]
+  const dof = shot.dof
+    ? computeDofMetrics(shot.dof, cur.lensMm, dampedEye, dampedTarget, hierarchy, frame)
+    : undefined
+  return {
+    ...cur,
+    eyeMm: dampedEye,
+    targetMm: dampedTarget,
     ...(dof ? { dof } : {}),
   }
 }

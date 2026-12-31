@@ -24,13 +24,13 @@ export type SignedAxisName = AxisName | '+X' | '-X' | '+Y' | '-Y' | '+Z' | '-Z'
 
 export type AxisSpec = SignedAxisName | Vec3
 
-export type EaseKind = 'linear' | 'in' | 'out' | 'in_out'
+export type EaseKind = 'linear' | 'in' | 'out' | 'in_out' | 'anticipate' | 'overshoot' | 'snap_settle'
 
 export type InterpKind = 'catmull' | 'smoothstep' | 'linear'
 
 export type WaveKind = 'sine' | 'cosine' | 'triangle'
 
-export type WaypointAnchor = 'bottom' | 'center' | 'origin'
+export type WaypointAnchor = 'bottom' | 'center' | 'origin' | 'world'
 
 /** Absolute waypoint: [tS, xMm, yMm, zMm] or [tS, xMm, yMm, zMm, rzDeg]. */
 export type MoveWaypoint = [number, number, number, number] | [number, number, number, number, number]
@@ -104,20 +104,44 @@ export type ReelCueVerb =
   | 'look_at'
   | 'light_cue'
   | 'attach'
+  | 'breathe'
+  | 'express'
+  | 'glow'
 
-/** Per-actor material / cage override style (P2: 4th-wall Wunderkammer hacks). */
-export type MaterialStyleName = 'solid' | 'wireframe' | 'bbox' | 'bbox_cage' | 'wireframe_bbox'
+/** Semantic facial expression presets for `verb: "express"`. */
+export type ExpressionPresetName =
+  | 'deadpan'
+  | 'skeptical'
+  | 'weary'
+  | 'surprised'
+  | 'stern'
+  | 'smirk'
+  | 'blink'
+  | 'squint'
 
-export type NormalizedMaterialOverrideMode = 'wireframe' | 'bbox' | 'wireframe_bbox'
+/** Swappable Laika-style replacement mouth plate names for `verb: "express"`. */
+export type MouthPlateName =
+  | 'mouth_neutral'
+  | 'mouth_frown'
+  | 'mouth_smirk'
+  | 'mouth_open_o'
+  | 'mouth_clench'
+
+/** Per-actor material / cage / emissive override style (P2 + Wave 9 glow). */
+export type MaterialStyleName = 'solid' | 'wireframe' | 'bbox' | 'bbox_cage' | 'wireframe_bbox' | 'emissive'
+
+export type NormalizedMaterialOverrideMode = 'wireframe' | 'bbox' | 'wireframe_bbox' | 'emissive'
 
 export interface ActorMaterialOverride {
   mode: NormalizedMaterialOverrideMode
-  /** Hex color for wireframe / bbox-cage lines (default '#58e6d9'). */
+  /** Hex color for wireframe / bbox-cage / emissive glow (default '#58e6d9'). */
   color: string
   /** Line/material opacity (0.05..1, default 1). */
   opacity: number
   /** Optional strut / wireframe thickness in mm for Blender EEVEE export. */
   thicknessMm?: number
+  /** Emissive glow strength for mode === 'emissive' (default 3.5). */
+  intensity?: number
 }
 
 /** Dual-delivery safe-frame guide overlay mode (P1: 16:9 feature + 9:16 Short center-third crop). */
@@ -341,7 +365,7 @@ export interface ReelCue {
   /** Ordered list of sibling actor/sub-doll names to cycle or switch between. */
   variants?: string[]
   /** swap: 'exclusive'|'cumulative'; hand_lock: 'palm_to_palm'|'palm_to_target'|'midpoint'|'follow'|'position'. */
-  mode?: SwapMode | HandLockMode
+  mode?: SwapMode | HandLockMode | 'snap' | 'preserve'
   /** Flipbook rate in swaps/sec (defaults to reel.stepFps ?? 8 when swapKeys omitted). */
   fps?: number
   /** Seconds per variant step (alternative to fps). */
@@ -389,9 +413,50 @@ export interface ReelCue {
   color?: string | [string, string]
   flicker?: LightFlickerSpec
 
-  // attach
+  // attach (Pass 3d post-FK/IK parent-anchor binding: pickup -> carry -> release)
   parent?: string
   keepOffset?: boolean
+  /** Attach rotation offset [rx, ry, rz] in deg (used with mode: 'snap'). */
+  rotDeg?: Vec3
+  /** Optional world rest pose after tDrop for stateful pickup/carry/release attach cues. */
+  restAt?: { pos: Vec3; rz?: number }
+
+  // hand_lock / IK tabletop clearance
+  /** Optional horizontal plane Z (mm) that wrists and elbows must stay above (e.g. desk top at 760 mm). */
+  clearancePlaneZ?: number
+
+  // natural movement primitives (additive layering, breathe living idle, overlapS stagger, seated grounding)
+  /** Stack this cue additively on top of base stance/action cues (default true for joints). */
+  additive?: boolean
+  /** Living-idle mood for `verb: "breathe"` ('calm' | 'tense' | 'weary' | 'alert'). */
+  mood?: 'calm' | 'tense' | 'weary' | 'alert'
+  /** Enable deterministic 2-frame blinks on face eyelid joints during `verb: "breathe"` (default true). */
+  autoBlink?: boolean
+  /** Proximal -> distal joint follow-through stagger in seconds (e.g. 0.04..0.12 s) on pose_frame / hand_lock. */
+  overlapS?: number
+  /** Grounding mode: 'feet' (default standing), 'seat' (seat_anchor/pelvis Z lock), or 'off' (free/airborne). */
+  groundMode?: 'feet' | 'seat' | 'off'
+  /** Target seat height Z (mm) or [x, y, z] point for seated grounding (`groundMode: 'seat'`). */
+  seatAt?: number | Vec3
+
+  // express (stop-motion facial acting: brows, eyelids, gazeAt eye-leads-head, Laika mouth plates)
+  /** Semantic expression preset ('deadpan'|'skeptical'|'weary'|'surprised'|'stern'|'smirk'|'blink'|'squint'). */
+  preset?: ExpressionPresetName
+  /** Alias for `preset` on `verb: "express"`. */
+  expression?: ExpressionPresetName
+  /** Explicit Laika replacement mouth plate ('mouth_neutral'|'mouth_frown'|'mouth_smirk'|'mouth_open_o'|'mouth_clench'). */
+  mouth?: MouthPlateName
+  /** Actor name or world [x,y,z] mm point for eye-leads-head gaze targeting. */
+  gazeAt?: string | Vec3
+  /** Eye-leads-head anticipation lead time in seconds (default 0.12 s). */
+  eyeLeadS?: number
+  /** Direct mechanical face joint overrides in degrees (merged on top of preset). */
+  browL?: number
+  browR?: number
+  eyelidL?: number
+  eyelidR?: number
+  eyeYaw?: number
+  eyePitch?: number
 
   // scale (uniform continuous observer/actor scale, propagated through 4x4 FK worldMatrix)
   /** Uniform scale target or [startScale, endScale] ramp (0.005..100). Also supports `from` + `toScale` or `keys: [[tS, s], ...]`. */
@@ -434,6 +499,8 @@ export type ShotFramingKind = 'extreme_wide' | 'wide' | 'medium' | 'closeup' | '
 
 export type ShotAngleKind = 'eye_level' | 'low_hero' | 'high_34' | 'top_down' | 'over_shoulder'
 
+export type TrackAnchorMode = 'root' | 'hips' | 'chest' | 'core' | 'bbox'
+
 export interface ReelShot {
   id: string
   /** Time window [startS, endS] in seconds (optional when `beats` is provided with `reel.bpm`). */
@@ -458,12 +525,20 @@ export interface ReelShot {
   ease?: EaseKind
   waypoints?: Vec3[]
   /**
-   * Subject framing mode:
-   * - 'core' (default): tracks the stable core anchor (*_pelvis/*_floorpan/*_torso or root origin)
-   *   with locked rest-pose radius so waving arms, kicking legs, or popping car hoods NEVER bounce the camera.
+   * Decoupled subject framing mode (never uses descendant limb union except 'bbox'):
+   * - 'root': tracks actor root worldOriginMm only (zero joint/breath/limb bleed).
+   * - 'hips': tracks `cam_lock_hips` anchor or pelvis direct mesh/origin only.
+   * - 'chest': tracks `cam_lock_chest` anchor or chest/torso direct mesh/origin only.
+   * - 'core' (default): tracks stable core anchor direct mesh/origin + locked rest-pose radius.
    * - 'bbox': recomputes center & radius from the live animated subtree AABB every frame.
    */
-  trackAnchor?: 'core' | 'bbox'
+  trackAnchor?: TrackAnchorMode
+  /** Optional world-space [dx, dy, dz] mm offset added to the decoupled look-at target (e.g. [0, 0, 580] over hips to frame face cleanly). */
+  aimOffsetMm?: Vec3
+  /** Optional deterministic temporal damping constant in seconds (e.g. 0.25..0.5 s) for steadicam follow. */
+  smoothS?: number
+  /** Optional list of actor/prop names that must remain inside the active 9:16 safe-frame crop (checked by reel_check). */
+  keepInFrame?: string[]
   /** Explicit subject framing radius in mm (overrides auto bbox/point fallback so closeups on [x,y,z] points are predictable). */
   subjectRadiusMm?: number
   /** Explicit tripod camera eye position [x, y, z] in Sand3D world mm (bypasses spherical distance math). */
@@ -472,8 +547,8 @@ export interface ReelShot {
   target?: Vec3
   /** Explicit camera-to-target distance in mm (overrides framing/radius distance math). */
   distanceMm?: number
-  /** Auto sightline-pullback mode: 'smooth' (default) or 'off' (disables pullback & occlusion warning for this shot). */
-  sightlineClearance?: 'smooth' | 'off'
+  /** Auto sightline-pullback mode: 'smooth' (default for auto-solved cameras), 'on', or 'off' (default when explicit eye/waypoints are supplied). */
+  sightlineClearance?: 'smooth' | 'on' | 'off'
   muted?: boolean
   note?: string
 }
@@ -563,6 +638,10 @@ export interface CastJoint {
   nodePath?: string
   /** Direct parent GLB node path (null for top-level joint). */
   parentPath?: string | null
+  /** Nearest ancestor joint name (or parent node name if no ancestor joint). */
+  parent?: string | null
+  /** Rest 3D Euclidean segment length in mm from parent joint to this joint (when parent joint exists). */
+  segmentLenMm?: number
   /** Optional semantic IK role from s3d.joint(..., role="arm_l.shoulder" | "leg_l.knee" | ...). */
   role?: string | null
   kind: string | null
@@ -615,6 +694,8 @@ export interface CastActor {
   sizeMm: Vec3
   originMm: Vec3
   joints: string[]
+  /** Per-actor subtree SHA-256 rig fingerprint (normalized across _2 / .001 duplicates). */
+  rigFingerprint?: string | null
 }
 
 export interface CastCueSummary {
@@ -665,6 +746,7 @@ export interface LintFinding {
     | 'action_rig'
     | 'optics'
     | 'wrong_facing'
+    | 'export_budget'
   id: string
   tS: number
   message: string
@@ -679,6 +761,58 @@ export interface ReelShotTelemetry {
   distMm: number
   lensMm: number
   fillPct: number
+  /** Vertical 9:16 center-third crop width at target depth in mm (when safeFrame === '9:16' or keepInFrame set). */
+  cropWidth9x16Mm?: number
+  /** Vertical 9:16 center-third crop height at target depth in mm (when safeFrame === '9:16' or keepInFrame set). */
+  cropHeight9x16Mm?: number
+  /** True when subject / all keepInFrame nodes fit inside the 9:16 vertical Short column at midpoint. */
+  inSafe9x16?: boolean
+  /** Names of keepInFrame / subject nodes clipped outside the 9:16 vertical Short column at midpoint. */
+  clippedNodes9x16?: string[]
+}
+
+export interface DeadCueEntry {
+  id: string
+  verb: ReelCueVerb
+  target?: string
+  reason: string
+}
+
+export interface MotionProbeSample {
+  tS: number
+  worldOriginMm: Vec3
+  worldCenterMm: Vec3
+  visible: boolean
+  rotationDeg: Vec3
+}
+
+export interface MotionProbeNodeReport {
+  node: string
+  path: string
+  samples: MotionProbeSample[]
+  motionDeltaMm: number
+}
+
+export interface MotionProbePairwiseReport {
+  from: string
+  to: string
+  minDistMm: number
+  maxDistMm: number
+  distancesMm: Array<{ tS: number; distMm: number }>
+}
+
+export interface MotionProbeReport {
+  times: number[]
+  nodes: MotionProbeNodeReport[]
+  pairwise?: MotionProbePairwiseReport[]
+}
+
+export interface IkResidualEntry {
+  cueId: string
+  maxErrorMm: number
+  clamped: boolean
+  targetReachMm: number
+  maxReachMm: number
 }
 
 export interface ReelCheckReport {
@@ -692,6 +826,12 @@ export interface ReelCheckReport {
   errorCount: number
   warnCount: number
   findings: LintFinding[]
+  /** Cues targeting 0 nodes or producing 0.0 mm / 0.0° delta across the entire reel. */
+  deadCues?: DeadCueEntry[]
+  /** Per-cue Arm-IK residual error & reach clamping telemetry for `hand_lock` cues. */
+  ikResiduals?: IkResidualEntry[]
+  /** Optional post-FK/IK numeric motion probe at requested `probeTimes` / `probeNodes`. */
+  motionProbe?: MotionProbeReport
   /** Deterministic thin-lens Depth-of-Field (Tiefenschärfe) metrics for shots declaring `dof`. */
   optics?: Array<{ shotId: string; tS: number } & ReelDofMetrics>
   /** Per-shot midpoint camera telemetry (eye, target, distance, lens, subject fill %) for text-only models. */

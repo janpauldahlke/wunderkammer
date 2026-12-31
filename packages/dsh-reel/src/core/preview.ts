@@ -55,8 +55,8 @@ export interface PlannedFrame {
   transforms: Record<string, Mat4>
   /** Paths / node names hidden at this frame by `swap` or `hide` cues. */
   hidden: string[]
-  /** Per-actor material overrides (wireframe / bbox / wireframe_bbox) for Blender + WebGL parity. */
-  materials?: Record<string, ActorMaterialOverride>
+  /** Per-actor material overrides (wireframe / bbox / wireframe_bbox / solid) for Blender + WebGL parity. */
+  materials?: Record<string, ActorMaterialOverride | { mode: 'solid' }>
   /** Live world-space bbox cages for actors targeted with style: 'bbox' or 'wireframe_bbox'. */
   bboxCages?: PlannedBboxCage[]
   /** Map of light name -> { intensityScale, colorHex }. */
@@ -177,13 +177,19 @@ export function planFrame(
 
   const transforms: Record<string, Mat4> = {}
   const hiddenSet = new Set<string>()
-  const materials: Record<string, ActorMaterialOverride> = {}
+  const materials: Record<string, ActorMaterialOverride | { mode: 'solid' }> = {}
   const bboxCages: PlannedBboxCage[] = []
   for (const [path, pose] of frame.actors) {
     const node = hierarchy.byName.get(path)
     if (!pose.visible) {
       hiddenSet.add(path)
       if (node) hiddenSet.add(node.nodeName)
+    } else if (pose.ownMaterialState === 'solid') {
+      // Explicit child `style: "solid"` override stops wireframe inheritance from a parent in Blender/WebGL
+      materials[path] = { mode: 'solid' }
+      if (node && !(node.nodeName in materials)) {
+        materials[node.nodeName] = { mode: 'solid' }
+      }
     } else if (pose.materialOverride) {
       materials[path] = { ...pose.materialOverride }
       if (node && !(node.nodeName in materials)) {

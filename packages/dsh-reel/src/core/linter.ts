@@ -17,8 +17,14 @@ import {
   round1,
   type ActionClipData,
   type BboxMm,
+  type DeadCueEntry,
   type ForwardAxis,
+  type IkResidualEntry,
   type LintFinding,
+  type MotionProbeNodeReport,
+  type MotionProbePairwiseReport,
+  type MotionProbeReport,
+  type MotionProbeSample,
   type ReelCheckReport,
   type ReelDofMetrics,
   type ReelShotTelemetry,
@@ -26,6 +32,12 @@ import {
   type Vec3,
 } from '../shared/types.ts'
 import type { ParsedActorNode, ParsedGlbHierarchy } from './cast.ts'
+import {
+  computeActorRigFingerprint,
+  computeJointsRigFingerprint,
+  computeNormalizedJointsRigFingerprint,
+  getActorSubtreeJoints,
+} from './cast-sheet.ts'
 import { evaluateCameraAt, resolveShotWindow } from './camera.ts'
 import { discoverArmChain, discoverLegChain, HAND_PRESET_NAMES, isHandPresetName } from './ik.ts'
 import {
@@ -98,6 +110,8 @@ export interface LintReelOptions {
   actionClips?: Record<string, ActionClipData>
   /** Canonical SHA-256 rig fingerprint of the current scene's joint hierarchy. */
   rigFingerprint?: string | null
+  probeTimes?: number[]
+  probeNodes?: string[]
 }
 
 export function lintReel(
@@ -189,22 +203,16 @@ export function lintReel(
               fix: `update clipSha256 to "${clip.clipSha256}" or import the expected immutable clip version`,
             })
           }
-          if (clip.rigFingerprint && opts?.rigFingerprint && clip.rigFingerprint !== opts.rigFingerprint) {
-            findings.push({
-              severity: 'warn',
-              kind: 'action_rig',
-              id: cue.id,
-              tS: startT,
-              message: `action cue "${cue.id}" clip "${clipSlug}" rigFingerprint (${clip.rigFingerprint.slice(0, 10)}…) differs from scene rig (${opts.rigFingerprint.slice(0, 10)}…)`,
-              fix: 'verify jointMap bindings or re-import clip against the current rig fingerprint',
-            })
-          }
           // Strict actor-scoped joint channel binding check (identical to runtime kinematics)
-          if (actorNode && clip.channels) {
-            for (const chName of Object.keys(clip.channels)) {
+          let allChannelsBound = true
+          const boundJoints: typeof hierarchy.joints = []
+          const channelKeys = clip.channels ? Object.keys(clip.channels) : []
+          if (actorNode && channelKeys.length > 0) {
+            for (const chName of channelKeys) {
               const mapped = cue.jointMap?.[chName] ?? chName
               const bound = resolveStrictScopedJoint(hierarchy, actorNode, mapped)
               if (!bound.ok) {
+                allChannelsBound = false
                 const hint = closestName(mapped, actorNode.joints.length > 0 ? actorNode.joints : jointNames)
                 findings.push({
                   severity: 'error',
@@ -222,7 +230,38 @@ export function lintReel(
                         ? `map "${chName}" -> "${hint}" in cue.jointMap or call reel_cast()`
                         : `ensure "${actorName}" has matching joints or set cue.jointMap`,
                 })
+              } else {
+                boundJoints.push(bound.jointMeta)
               }
+            }
+          }
+          // Per-actor subtree rigFingerprint + subset channel compatibility:
+          // Match exact subtree fp, normalized subtree fp (handles _2/.001 duplicates), or bound-subset fp
+          // (handles superset rigs like doll_v2), while still flagging genuinely mismatched fingerprints.
+          if (clip.rigFingerprint && actorNode) {
+            const subJoints = getActorSubtreeJoints(hierarchy, actorNode)
+            const actorExactFp = computeJointsRigFingerprint(subJoints)
+            const actorNormFp = computeActorRigFingerprint(hierarchy, actorNode)
+            const subsetExactFp = boundJoints.length > 0 ? computeJointsRigFingerprint(boundJoints) : null
+            const subsetNormFp =
+              boundJoints.length > 0 ? computeNormalizedJointsRigFingerprint(boundJoints, actorNode.path) : null
+            const fpMatches =
+              clip.rigFingerprint === actorExactFp ||
+              clip.rigFingerprint === actorNormFp ||
+              clip.rigFingerprint === subsetExactFp ||
+              clip.rigFingerprint === subsetNormFp ||
+              (opts?.rigFingerprint != null && clip.rigFingerprint === opts.rigFingerprint)
+            if (!fpMatches) {
+              findings.push({
+                severity: 'warn',
+                kind: 'action_rig',
+                id: cue.id,
+                tS: startT,
+                message: `action cue "${cue.id}" clip "${clipSlug}" rigFingerprint (${clip.rigFingerprint.slice(0, 10)}…) differs from actor "${actorName}" rig (${(actorNormFp ?? actorExactFp ?? opts?.rigFingerprint ?? 'none').slice(0, 10)}…)`,
+                fix: allChannelsBound
+                  ? 'all clip channels bound cleanly — re-import clip against the current actor rig to clear fingerprint warning'
+                  : 'verify jointMap bindings or re-import clip against the current rig fingerprint',
+              })
             }
           }
         }
@@ -793,10 +832,24 @@ export function lintReel(
   }
 
   // Identify top-level humanoid/biped actors resting on the floor at t=0 for foot-float checks
-  // (mechanical rigs like gears/clocks/orreries have no foot/leg nodes and are skipped!)
+  // (mechanical rigs like gears/clocks/orreries AND seated/groundMode:'off' actors are skipped!)
+  const nonStandingRoots = new Set<string>()
+  for (const c of spec.cues) {
+    if (c.muted) continue
+    if (c.groundMode === 'seat' || c.groundMode === 'off' || c.seatAt !== undefined || c.airborne === true) {
+      const k = c.target ?? c.actor ?? ''
+      const n = k ? (hierarchy.byName.get(k) ?? hierarchy.nodeByJointName.get(k)) : null
+      if (n) nonStandingRoots.add(n.rootPath)
+    }
+  }
   const groundedArticulatedRoots = new Set<string>()
   for (const top of hierarchy.topActors) {
-    if (top.joints.length > 0 && top.bboxMm.min[2] <= groundZ + 15 && hasHumanoidFeetOrLegs(top)) {
+    if (
+      !nonStandingRoots.has(top.path) &&
+      top.joints.length > 0 &&
+      top.bboxMm.min[2] <= groundZ + 15 &&
+      hasHumanoidFeetOrLegs(top)
+    ) {
       groundedArticulatedRoots.add(top.path)
     }
   }
@@ -881,11 +934,30 @@ export function lintReel(
   const optics: Array<{ shotId: string; tS: number } & ReelDofMetrics> = []
   const recordedOpticsShots = new Set<string>()
   const reportedThinDof = new Set<string>()
+  const ikResidualMap = new Map<string, IkResidualEntry>()
 
   // 2. Kinematic sampling at `hz`
   for (let s = 0; s < samples; s++) {
     const tS = samples === 1 ? 0 : (durationS * s) / (samples - 1)
     const frame = evaluateReelAt(spec, hierarchy, tS, { actionClips: opts?.actionClips })
+    if (frame.ikResiduals) {
+      for (const r of frame.ikResiduals) {
+        const prev = ikResidualMap.get(r.cueId)
+        if (!prev) {
+          ikResidualMap.set(r.cueId, {
+            cueId: r.cueId,
+            maxErrorMm: round1(r.errorMm),
+            clamped: r.clamped,
+            targetReachMm: round1(r.targetReachMm),
+            maxReachMm: round1(r.maxReachMm),
+          })
+        } else {
+          if (r.errorMm > prev.maxErrorMm) prev.maxErrorMm = round1(r.errorMm)
+          if (r.clamped) prev.clamped = true
+          if (r.targetReachMm > prev.targetReachMm) prev.targetReachMm = round1(r.targetReachMm)
+        }
+      }
+    }
     const poses = [...frame.actors.values()]
 
     // Build leaf/mesh collider set so articulated skeletons test true limb geometry
@@ -1163,6 +1235,84 @@ export function lintReel(
     )
     const visibleHeight = 2 * Math.max(1, distMm) * Math.tan((cam.fovDeg * Math.PI) / 360)
     const fillPct = Math.round(((2 * cam.subjectRadiusMm) / Math.max(1, visibleHeight)) * 100)
+
+    let cropWidth9x16Mm: number | undefined
+    let cropHeight9x16Mm: number | undefined
+    let inSafe9x16: boolean | undefined
+    let clippedNodes9x16: string[] | undefined
+
+    const want9x16 = spec.safeFrame === '9:16' || (Array.isArray(shot.keepInFrame) && shot.keepInFrame.length > 0)
+    if (want9x16) {
+      cropHeight9x16Mm = round1(visibleHeight)
+      cropWidth9x16Mm = round1(visibleHeight * (9 / 16))
+      const fx = cam.targetMm[0] - cam.eyeMm[0]
+      const fy = cam.targetMm[1] - cam.eyeMm[1]
+      const fz = cam.targetMm[2] - cam.eyeMm[2]
+      const fLen = Math.max(1e-3, Math.hypot(fx, fy, fz))
+      const fwd: Vec3 = [fx / fLen, fy / fLen, fz / fLen]
+      // Right = normalize(fwd x worldUp(0,0,1))
+      let rx = fwd[1]
+      let ry = -fwd[0]
+      let rLen = Math.hypot(rx, ry)
+      if (rLen < 1e-4) {
+        rx = 1
+        ry = 0
+        rLen = 1
+      }
+      const right: Vec3 = [rx / rLen, ry / rLen, 0]
+      const up: Vec3 = [
+        right[1] * fwd[2] - right[2] * fwd[1],
+        right[2] * fwd[0] - right[0] * fwd[2],
+        right[0] * fwd[1] - right[1] * fwd[0],
+      ]
+      const tanHalfV = Math.tan((cam.fovDeg * Math.PI) / 360)
+      const tanHalfH9x16 = tanHalfV * (9 / 16)
+
+      const checkList =
+        Array.isArray(shot.keepInFrame) && shot.keepInFrame.length > 0
+          ? shot.keepInFrame
+          : typeof shot.subject === 'string' && shot.subject !== '__scene__'
+            ? [shot.subject]
+            : []
+      const clipped: string[] = []
+      for (const name of checkList) {
+        const node = hierarchy.byName.get(name) ?? hierarchy.nodeByJointName.get(name)
+        if (!node) continue
+        const pose = midFrame.actors.get(node.path)
+        const box = pose ? pose.worldBboxMm : node.bboxMm
+        const cx = (box.min[0] + box.max[0]) * 0.5
+        const cy = (box.min[1] + box.max[1]) * 0.5
+        const cz = (box.min[2] + box.max[2]) * 0.5
+        const dx = cx - cam.eyeMm[0]
+        const dy = cy - cam.eyeMm[1]
+        const dz = cz - cam.eyeMm[2]
+        const depth = dx * fwd[0] + dy * fwd[1] + dz * fwd[2]
+        const px = dx * right[0] + dy * right[1] + dz * right[2]
+        const py = dx * up[0] + dy * up[1] + dz * up[2]
+        const halfW = 0.5 * Math.hypot(box.max[0] - box.min[0], box.max[1] - box.min[1])
+        const halfH = 0.5 * (box.max[2] - box.min[2])
+        const maxX = depth * tanHalfH9x16
+        const maxY = depth * tanHalfV
+        if (depth <= 10 || Math.abs(px) + halfW * 0.7 > maxX || Math.abs(py) + halfH * 0.7 > maxY) {
+          clipped.push(name)
+        }
+      }
+      inSafe9x16 = clipped.length === 0
+      if (clipped.length > 0) {
+        clippedNodes9x16 = clipped
+        if (Array.isArray(shot.keepInFrame) && shot.keepInFrame.length > 0) {
+          findings.push({
+            severity: 'warn',
+            kind: 'framing',
+            id: shot.id,
+            tS: round1(midT),
+            message: `shot "${shot.id}" clips keepInFrame node(s) [${clipped.join(', ')}] outside 9:16 vertical safe-frame (${cropWidth9x16Mm}x${cropHeight9x16Mm} mm) at t=${round1(midT)}s`,
+            fix: `pull camera back, widen lensMm, or adjust aimOffsetMm so [${clipped.join(', ')}] fit inside ${cropWidth9x16Mm} mm width`,
+          })
+        }
+      }
+    }
+
     shotTelemetry.push({
       id: shot.id,
       move: shot.move,
@@ -1171,12 +1321,304 @@ export function lintReel(
       distMm,
       lensMm: round1(cam.lensMm),
       fillPct,
+      ...(cropWidth9x16Mm !== undefined ? { cropWidth9x16Mm, cropHeight9x16Mm, inSafe9x16 } : {}),
+      ...(clippedNodes9x16 ? { clippedNodes9x16 } : {}),
+    })
+  }
+
+  // Wave-aliasing check against stop-motion stepFps (Nyquist & integer-phase lock)
+  if (typeof spec.stepFps === 'number' && Number.isFinite(spec.stepFps) && spec.stepFps > 0) {
+    const dt = 1 / spec.stepFps
+    for (const cue of spec.cues) {
+      if (cue.muted) continue
+      const candidatePeriods: number[] = []
+      if (typeof cue.periodS === 'number' && Number.isFinite(cue.periodS) && cue.periodS > 0) {
+        candidatePeriods.push(cue.periodS)
+      }
+      if (cue.flicker && typeof cue.flicker.periodS === 'number' && Number.isFinite(cue.flicker.periodS) && cue.flicker.periodS > 0) {
+        candidatePeriods.push(cue.flicker.periodS)
+      }
+      if (hasBpm && typeof cue.periodBeats === 'number' && cue.periodBeats > 0) {
+        candidatePeriods.push(beatToSeconds(cue.periodBeats, spec.bpm!))
+      }
+      for (const pS of candidatePeriods) {
+        const ticksPerCycle = pS * spec.stepFps
+        const nearAliased = ticksPerCycle < 2.0 - 1e-4
+        const phaseRatio = dt / pS
+        const phaseLock = phaseRatio >= 0.95 && Math.abs(phaseRatio - Math.round(phaseRatio)) < 0.05
+        if (nearAliased || phaseLock) {
+          const [w0] = resolveCueWindow(cue, spec)
+          findings.push({
+            severity: 'warn',
+            kind: 'timing',
+            id: cue.id,
+            tS: round1(w0),
+            message: `cue "${cue.id}" periodS=${round1(pS)}s aliases against stepFps=${spec.stepFps} (${round1(ticksPerCycle)} ticks/cycle — wave may freeze or strobe)`,
+            fix: `increase periodS to >= ${round1(2.5 * dt)}s (e.g. non-integer multiple of ${round1(dt)}s) or raise stepFps`,
+          })
+          break
+        }
+      }
+    }
+  }
+
+  // Dead-cue audit: detect any unmuted cue targeting 0 nodes OR producing 0.0 mm / 0.0° delta across the reel
+  const deadCues: DeadCueEntry[] = []
+  const auditTimes = [0, durationS * 0.25, durationS * 0.5, durationS * 0.75, durationS]
+  const auditFrames = auditTimes.map((t) => evaluateReelAt(spec, hierarchy, t, { actionClips: opts?.actionClips }))
+  for (const cue of spec.cues) {
+    if (cue.muted || cue.verb === 'text_card') continue
+    const cueTarget = cue.target ?? cue.actor ?? ''
+    if (cue.verb === 'light_cue') {
+      if (!lightNames.includes(cueTarget)) {
+        deadCues.push({ id: cue.id, verb: cue.verb, target: cueTarget, reason: 'light target not found in scene' })
+      }
+      continue
+    }
+    if (cue.verb === 'hide' || cue.verb === 'material' || cue.verb === 'wireframe' || cue.verb === 'glow') {
+      const names: string[] = []
+      if (typeof cue.target === 'string' && cue.target.trim()) names.push(cue.target.trim())
+      if (Array.isArray(cue.targets)) {
+        for (const tn of cue.targets) {
+          if (typeof tn === 'string' && tn.trim()) names.push(tn.trim())
+        }
+      }
+      const matched = names.filter((n) => hierarchy.byName.has(n))
+      if (matched.length === 0) {
+        deadCues.push({ id: cue.id, verb: cue.verb, target: cueTarget || names.join(','), reason: 'target not found (0 nodes)' })
+      }
+      continue
+    }
+    if (cue.verb === 'express') {
+      const actorNode = hierarchy.byName.get(cueTarget)
+      if (!actorNode) {
+        deadCues.push({ id: cue.id, verb: cue.verb, target: cueTarget, reason: 'target actor not found' })
+      }
+      continue
+    }
+    if (cue.verb === 'swap') {
+      const variants = Array.isArray(cue.variants) ? cue.variants : []
+      const anyFound = variants.some((v) => hierarchy.byName.has(v) || (cueTarget && hierarchy.byName.has(`${cueTarget}/${v}`)))
+      if (!anyFound) {
+        deadCues.push({ id: cue.id, verb: cue.verb, target: cueTarget, reason: 'no swap variants resolved (0 nodes)' })
+      }
+      continue
+    }
+    // Motion / articulation cues: check target resolution AND whether any targeted node/joint actually moves
+    const probePaths: string[] = []
+    if (cue.verb === 'pose') {
+      const res = resolvePoseTarget(hierarchy, cueTarget, cue.joint)
+      if (res) probePaths.push(res.node.path)
+    } else if (cue.verb === 'pose_frame' || cue.verb === 'action' || cue.verb === 'breathe') {
+      const actorNode = hierarchy.byName.get(cueTarget)
+      if (actorNode) {
+        const prefix = `${actorNode.path}/`
+        for (const j of hierarchy.joints) {
+          if (j.nodePath === actorNode.path || (j.nodePath && j.nodePath.startsWith(prefix))) {
+            probePaths.push(j.nodePath)
+          }
+        }
+        if (probePaths.length === 0) probePaths.push(actorNode.path)
+      }
+    } else if (cue.verb === 'hand_lock') {
+      const fromName = typeof cue.from === 'string' && cue.from.trim() ? cue.from.trim() : cueTarget
+      const fromNode = hierarchy.byName.get(fromName) ?? hierarchy.nodeByJointName.get(fromName)
+      if (fromNode) probePaths.push(fromNode.path)
+    } else if (cue.verb === 'couple' || cue.verb === 'couple_orbit') {
+      const a0 = cue.actors?.[0] ?? cueTarget
+      const a1 = cue.actors?.[1] ?? cue.partner ?? ''
+      const n0 = hierarchy.byName.get(a0)
+      const n1 = hierarchy.byName.get(a1)
+      if (n0) probePaths.push(n0.path)
+      if (n1) probePaths.push(n1.path)
+    } else {
+      const n = hierarchy.byName.get(cueTarget) ?? hierarchy.nodeByJointName.get(cueTarget)
+      if (n) probePaths.push(n.path)
+    }
+
+    if (probePaths.length === 0) {
+      deadCues.push({ id: cue.id, verb: cue.verb, target: cueTarget, reason: 'target not found (0 nodes)' })
+      continue
+    }
+
+    // Check max position / rotation / scale delta across audit samples + cue window endpoints
+    const [cw0, cw1] = resolveCueWindow(cue, spec)
+    const cueFrames = [
+      ...auditFrames,
+      evaluateReelAt(spec, hierarchy, Math.max(0, Math.min(durationS, cw0)), { actionClips: opts?.actionClips }),
+      evaluateReelAt(spec, hierarchy, Math.max(0, Math.min(durationS, (cw0 + cw1) / 2)), { actionClips: opts?.actionClips }),
+      evaluateReelAt(spec, hierarchy, Math.max(0, Math.min(durationS, cw1)), { actionClips: opts?.actionClips }),
+    ]
+    let maxPosMm = 0
+    let maxRotDeg = 0
+    let maxScaleDelta = 0
+    for (const p of probePaths) {
+      for (const fr of cueFrames) {
+        const pose = fr.actors.get(p)
+        if (!pose) continue
+        const dOff = Math.hypot(pose.offsetMm[0], pose.offsetMm[1], pose.offsetMm[2])
+        if (dOff > maxPosMm) maxPosMm = dOff
+        const dRot =
+          Math.abs(pose.rotationDeg[0]) +
+          Math.abs(pose.rotationDeg[1]) +
+          Math.abs(pose.rotationDeg[2]) +
+          (pose.axisRotations?.reduce((acc, ar) => acc + Math.abs(ar.deg), 0) ?? 0)
+        if (dRot > maxRotDeg) maxRotDeg = dRot
+        const dSc = Math.abs(pose.scale - 1)
+        if (dSc > maxScaleDelta) maxScaleDelta = dSc
+      }
+      if (maxPosMm > 0.05 || maxRotDeg > 0.05 || maxScaleDelta > 1e-4) break
+    }
+    if (maxPosMm <= 0.05 && maxRotDeg <= 0.05 && maxScaleDelta <= 1e-4) {
+      deadCues.push({
+        id: cue.id,
+        verb: cue.verb,
+        target: cueTarget,
+        reason: '0.0 mm / 0.0° delta across reel',
+      })
+    }
+  }
+
+  // Optional post-FK/IK numeric motion probe (<15 ms)
+  let motionProbe: MotionProbeReport | undefined
+  const wantProbe =
+    (Array.isArray(opts?.probeTimes) && opts.probeTimes.length > 0) ||
+    (Array.isArray(opts?.probeNodes) && opts.probeNodes.length > 0)
+  if (wantProbe) {
+    const rawTimes =
+      Array.isArray(opts?.probeTimes) && opts.probeTimes.length > 0
+        ? opts.probeTimes.slice(0, 20).map((t) => round1(Math.max(0, Math.min(durationS, t))))
+        : [0, round1(durationS * 0.5), round1(durationS)]
+    const probedFrames = rawTimes.map((t) => ({
+      tS: t,
+      frame: evaluateReelAt(spec, hierarchy, t, { actionClips: opts?.actionClips }),
+    }))
+    const requestedNodes =
+      Array.isArray(opts?.probeNodes) && opts.probeNodes.length > 0
+        ? opts.probeNodes
+        : hierarchy.topActors.map((a) => a.path)
+
+    const nodeReports: MotionProbeNodeReport[] = []
+    for (const reqName of requestedNodes) {
+      const node = hierarchy.byName.get(reqName) ?? hierarchy.nodeByJointName.get(reqName)
+      if (!node) continue
+      const nodeSamples: MotionProbeSample[] = []
+      let maxDeltaMm = 0
+      let firstOrigin: Vec3 | null = null
+      for (const { tS, frame } of probedFrames) {
+        const pose = frame.actors.get(node.path)
+        const wo: Vec3 = pose
+          ? [round1(pose.worldOriginMm[0]), round1(pose.worldOriginMm[1]), round1(pose.worldOriginMm[2])]
+          : [round1(node.originMm[0]), round1(node.originMm[1]), round1(node.originMm[2])]
+        const wc: Vec3 = pose
+          ? [round1(pose.worldCenterMm[0]), round1(pose.worldCenterMm[1]), round1(pose.worldCenterMm[2])]
+          : [round1(node.centerMm[0]), round1(node.centerMm[1]), round1(node.centerMm[2])]
+        if (!firstOrigin) firstOrigin = wo
+        else {
+          const d = Math.hypot(wo[0] - firstOrigin[0], wo[1] - firstOrigin[1], wo[2] - firstOrigin[2])
+          if (d > maxDeltaMm) maxDeltaMm = d
+        }
+        nodeSamples.push({
+          tS,
+          worldOriginMm: wo,
+          worldCenterMm: wc,
+          visible: pose ? pose.visible : true,
+          rotationDeg: pose
+            ? [round1(pose.rotationDeg[0]), round1(pose.rotationDeg[1]), round1(pose.rotationDeg[2])]
+            : [0, 0, 0],
+        })
+      }
+      nodeReports.push({
+        node: reqName,
+        path: node.path,
+        samples: nodeSamples,
+        motionDeltaMm: round1(maxDeltaMm),
+      })
+    }
+
+    const pairwise: MotionProbePairwiseReport[] = []
+    if (nodeReports.length >= 2) {
+      for (let i = 0; i < nodeReports.length; i++) {
+        for (let j = i + 1; j < nodeReports.length; j++) {
+          const a = nodeReports[i]!
+          const b = nodeReports[j]!
+          const distancesMm: Array<{ tS: number; distMm: number }> = []
+          let minD = Infinity
+          let maxD = 0
+          for (let k = 0; k < rawTimes.length; k++) {
+            const sa = a.samples[k]!
+            const sb = b.samples[k]!
+            const d = round1(
+              Math.hypot(
+                sa.worldOriginMm[0] - sb.worldOriginMm[0],
+                sa.worldOriginMm[1] - sb.worldOriginMm[1],
+                sa.worldOriginMm[2] - sb.worldOriginMm[2],
+              ),
+            )
+            distancesMm.push({ tS: rawTimes[k]!, distMm: d })
+            if (d < minD) minD = d
+            if (d > maxD) maxD = d
+          }
+          pairwise.push({
+            from: a.node,
+            to: b.node,
+            minDistMm: Number.isFinite(minD) ? minD : 0,
+            maxDistMm: maxD,
+            distancesMm,
+          })
+        }
+      }
+    }
+
+    motionProbe = {
+      times: rawTimes,
+      nodes: nodeReports,
+      ...(pairwise.length > 0 ? { pairwise } : {}),
+    }
+  }
+
+  // Hardware-agnostic export budget advisories (prevents EEVEE shadow-pool overflow & mega-node export thrash)
+  const punctualLightCount = hierarchy.lights.filter((l) => l.type !== 'directional').length
+  if (punctualLightCount > 6) {
+    findings.push({
+      severity: 'warn',
+      kind: 'export_budget',
+      id: '__lights__',
+      tS: 0,
+      message: `Scene has ${punctualLightCount} punctual lights (recommended <= 6; export caps shadow casting to the top 6 brightest key lights to prevent EEVEE shadow-pool overflow)`,
+      fix: 'keep <= 6 punctual lights for key/street illumination and use verb: "glow" (emissive meshes) for beacons, taillights, LEDs, and bulbs',
+    })
+  }
+  const totalMeshNodes = hierarchy.topActors.reduce((acc, a) => acc + a.meshCount, 0)
+  if (totalMeshNodes > 1200) {
+    findings.push({
+      severity: 'warn',
+      kind: 'export_budget',
+      id: '__meshes__',
+      tS: 0,
+      message: `Scene has ${totalMeshNodes} mesh nodes (draw-call pressure slows viewport & MP4 export)`,
+      fix: 'run sprue_compress(action="apply") to merge static set/prop meshes before reel_export',
+    })
+  }
+  const hasGlobalJitter =
+    (typeof spec.jitterMm === 'number' && spec.jitterMm > 0) ||
+    (typeof spec.jitterDeg === 'number' && spec.jitterDeg > 0)
+  if (hasGlobalJitter && totalMeshNodes > 800) {
+    findings.push({
+      severity: 'warn',
+      kind: 'export_budget',
+      id: '__jitter__',
+      tS: 0,
+      message: `Stop-motion jitter (jitterMm=${spec.jitterMm ?? 0}, jitterDeg=${spec.jitterDeg ?? 0}) is enabled on a ${totalMeshNodes}-mesh scene, increasing per-frame sync & export size`,
+      fix: 'omit jitterMm/jitterDeg on large multi-actor sets unless stop-motion puppet shake is explicitly requested',
     })
   }
 
   const errorCount = findings.filter((f) => f.severity === 'error').length
   const warnCount = findings.filter((f) => f.severity === 'warn').length
   const elapsedMs = round1(performance.now() - tStart)
+
+  const ikResiduals = [...ikResidualMap.values()]
 
   return {
     ok: errorCount === 0,
@@ -1189,6 +1631,9 @@ export function lintReel(
     errorCount,
     warnCount,
     findings,
+    ...(deadCues.length > 0 ? { deadCues } : {}),
+    ...(ikResiduals.length > 0 ? { ikResiduals } : {}),
+    ...(motionProbe ? { motionProbe } : {}),
     ...(optics.length > 0 ? { optics } : {}),
     ...(shotTelemetry.length > 0 ? { shotTelemetry } : {}),
   }

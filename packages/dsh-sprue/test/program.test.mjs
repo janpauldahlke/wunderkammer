@@ -316,4 +316,13 @@ test('Sprint C: lintRussianDollStructure flags duplicate defs, flat monoliths, a
   const w2 = lintRussianDollStructure(flat, manyParts)
   assert.ok(w2.some((m) => m.includes('flat monolith')))
   assert.ok(w2.some((m) => m.includes('auto-suffixed duplicate node names')))
+
+  // Wave 9 Slice A: warn when s3d.at() wraps a group/def containing s3d.joint()
+  const atJointInline = 'import sand3d as s3d\n\ndef scene():\n    return s3d.at(s3d.group("door", s3d.joint("hinge", s3d.box("leaf", 10, 10, 10))), x=500)\n'
+  const w3 = lintRussianDollStructure(atJointInline)
+  assert.ok(w3.some((m) => m.includes('s3d.at(...) wraps a group/def containing s3d.joint')))
+
+  const atJointDef = 'import sand3d as s3d\n\ndef vault_door():\n    return s3d.joint("hinge", s3d.box("leaf", 10, 10, 10))\n\ndef scene():\n    return s3d.at(vault_door(), x=500)\n'
+  const w4 = lintRussianDollStructure(atJointDef)
+  assert.ok(w4.some((m) => m.includes('s3d.at(...) wraps a group/def containing s3d.joint')))
 })

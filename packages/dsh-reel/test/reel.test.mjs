@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { EventEmitter } from 'node:events'
 import {
+  applyEase,
   buildCastSheet,
   buildReelExportPlan,
   buildReelRenderPlan,
@@ -36,7 +37,7 @@ import {
   resolveShotWindow,
   SAFE_9_16_IN_16_9_RATIO,
 } from '../lib/core.mjs'
-import { apply, buildBlenderSpawnEnv, ReelService } from '../lib/index.js'
+import { apply, buildBlenderSpawnEnv, ReelService, writeReelRenderPlanFiles } from '../lib/index.js'
 
 /** Build a valid minimal glTF 2.0 binary (.glb) from a glTF JSON object. */
 function makeGlb(gltfJson) {
@@ -3176,4 +3177,633 @@ test('Golden Apple P3: text-card .srt/.json sidecars exported alongside MP4 + li
   } finally {
     await rm(storeDir, { recursive: true, force: true })
   }
+})
+
+test('Wave 9 Slice A: wunderkammer_scene unwrap, per-actor rigFingerprint, hide/move/solid parity, deadCues, wave-aliasing, motionProbe & wrong-scene reel hint', async () => {
+  // Build a composed Plinth-style GLB rooted at `wunderkammer_scene` with:
+  // - ga_set_library_0 (room, mesh at z=0)
+  // - ga_cast_arcade_1 (humanoid doll with hum_waist, hum_sh_r_pitch, foot_l)
+  // - ga_cast_george_2 (duplicate doll with hum_waist_2, hum_sh_r_pitch_2, foot_l_2)
+  // - ga_prop_bent_halo_8 (zero-translation wrapper around ga_prop_bent_halo at [-230, 180, 765])
+  const glb = makeGlb({
+    asset: { version: '2.0' },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    accessors: [{ min: [-0.05, -0.05, -0.05], max: [0.05, 0.05, 0.05] }],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+    nodes: [
+      { name: 'wunderkammer_scene', children: [1, 2, 6, 10] }, // 0
+      { name: 'ga_set_library_0', mesh: 0, translation: [0, 0, 0] }, // 1
+      { name: 'ga_cast_arcade_1', translation: [0, 0, 0], children: [3, 5] }, // 2
+      {
+        name: 'hum_waist',
+        mesh: 0,
+        translation: [0, 0.9, 0], // glTF y=0.9 -> Sand3D z=900
+        extras: { s3d_joint: { name: 'hum_waist', kind: 'hinge', axis: [1, 0, 0], range: [-30, 30] } },
+        children: [4],
+      }, // 3
+      {
+        name: 'hum_sh_r_pitch',
+        mesh: 0,
+        translation: [0.2, 0.4, 0], // Sand3D [200, 0, 1300], segmentLen = sqrt(200^2+400^2) = 447.2
+        extras: { s3d_joint: { name: 'hum_sh_r_pitch', kind: 'hinge', axis: [1, 0, 0], range: [-120, 120] } },
+      }, // 4
+      { name: 'foot_l', mesh: 0, translation: [-0.1, 0.05, 0] }, // 5
+      { name: 'ga_cast_george_2', translation: [1.5, 0, 0], children: [7, 9] }, // 6
+      {
+        name: 'hum_waist_2',
+        mesh: 0,
+        translation: [0, 0.9, 0],
+        extras: { s3d_joint: { name: 'hum_waist_2', kind: 'hinge', axis: [1, 0, 0], range: [-30, 30] } },
+        children: [8],
+      }, // 7
+      {
+        name: 'hum_sh_r_pitch_2',
+        mesh: 0,
+        translation: [0.2, 0.4, 0],
+        extras: { s3d_joint: { name: 'hum_sh_r_pitch_2', kind: 'hinge', axis: [1, 0, 0], range: [-120, 120] } },
+      }, // 8
+      { name: 'foot_l_2', mesh: 0, translation: [-0.1, 0.05, 0] }, // 9
+      { name: 'ga_prop_bent_halo_8', translation: [0, 0, 0], children: [11] }, // 10
+      // glTF [-0.23, 0.765, -0.18] -> Sand3D [-230, 180, 765]
+      { name: 'ga_prop_bent_halo', mesh: 0, translation: [-0.23, 0.765, -0.18] }, // 11
+    ],
+  })
+
+  const h = parseGlbHierarchy(glb)
+  // 1. wunderkammer_scene unwrapped into 4 independent topActors!
+  const topNames = h.topActors.map((a) => a.nodeName)
+  assert.deepEqual(topNames, ['ga_set_library_0', 'ga_cast_arcade_1', 'ga_cast_george_2', 'ga_prop_bent_halo_8'])
+
+  // 2. CastSheet: per-actor rigFingerprint matches between Arcade and George _2 + joints have parent & segmentLenMm
+  const cast = buildCastSheet('ga_ep09', h)
+  const arcadeActor = cast.actors.find((a) => a.nodeName === 'ga_cast_arcade_1')
+  const georgeActor = cast.actors.find((a) => a.nodeName === 'ga_cast_george_2')
+  assert.ok(arcadeActor?.rigFingerprint)
+  assert.equal(arcadeActor.rigFingerprint, georgeActor.rigFingerprint)
+  const shJoint = cast.joints.find((j) => j.name === 'hum_sh_r_pitch')
+  assert.equal(shJoint?.parent, 'hum_waist')
+  assert.ok(Math.abs((shJoint?.segmentLenMm ?? 0) - 447.2) < 1.0)
+
+  // 3. verb: "action" with Arcade's single-actor rigFingerprint plays on George _2 with ZERO action_rig warnings!
+  const clip = {
+    slug: 'ga_act_salute',
+    version: 1,
+    durationS: 2,
+    rigFingerprint: arcadeActor.rigFingerprint,
+    clipSha256: 'a'.repeat(64),
+    channels: {
+      hum_sh_r_pitch: [[0, 0], [1, 45], [2, 0]],
+    },
+  }
+  const spec = {
+    version: 1,
+    name: 'slice_a_test',
+    durationS: 4,
+    loop: false,
+    stepFps: 12,
+    cues: [
+      { id: 'act_george', verb: 'action', target: 'ga_cast_george_2', clip: 'ga_act_salute', t: [0, 2] },
+      // pose_frame on George with un-suffixed joint name must mutate George _2, NOT Arcade!
+      { id: 'pf_george', verb: 'pose_frame', target: 'ga_cast_george_2', t: [2, 4], joints: { hum_waist: 15 } },
+      // hide group wrapper propagates to child mesh ga_prop_bent_halo
+      { id: 'hide_halo', verb: 'hide', target: 'ga_prop_bent_halo_8', t: [2, 4] },
+      // move on baked zero-translation wrapper unwraps to child's origin [-230, 180, 765]
+      { id: 'move_halo', verb: 'move', target: 'ga_prop_bent_halo_8', anchor: 'origin', waypoints: [[0, -230, 180, 765], [1, -230, 180, 965]] },
+      // parent wireframe + child style: "solid" override
+      { id: 'wf_arcade', verb: 'material', target: 'ga_cast_arcade_1', style: 'wireframe', t: [0, 4] },
+      { id: 'solid_sh', verb: 'material', target: 'ga_cast_arcade_1/hum_waist/hum_sh_r_pitch', style: 'solid', t: [0, 4] },
+      // dead cue (0 delta) + wave aliasing against stepFps=12 (dt=0.0833s, periodS=0.0833s)
+      { id: 'dead_pose', verb: 'pose', target: 'ga_cast_arcade_1', joint: 'hum_waist', from: 0, to: 0, t: [0, 1] },
+      { id: 'alias_bob', verb: 'bob', target: 'ga_set_library_0', ampMm: 5, periodS: 0.083, t: [0, 2] },
+    ],
+    shots: [],
+    updatedAt: new Date().toISOString(),
+  }
+
+  // Verify George's shoulder rotated at t=1 while Arcade's shoulder stayed 0
+  const fr1 = evaluateReelAt(spec, h, 1, { actionClips: { ga_act_salute: clip } })
+  const georgeSh = fr1.actors.get('ga_cast_george_2/hum_waist_2/hum_sh_r_pitch_2')
+  const arcadeSh = fr1.actors.get('ga_cast_arcade_1/hum_waist/hum_sh_r_pitch')
+  assert.ok(Math.abs((georgeSh?.rotationDeg[0] ?? 0) - 45) < 1)
+  assert.equal(arcadeSh?.rotationDeg[0] ?? 0, 0)
+
+  // Verify move anchor: "origin" unwrapped child [-230,180,765] -> offsetMm at t=1 is [0,0,+200], NOT [-230,180,+965]!
+  const haloWrap1 = fr1.actors.get('ga_prop_bent_halo_8')
+  assert.ok(Math.abs(haloWrap1.offsetMm[0]) < 0.5)
+  assert.ok(Math.abs(haloWrap1.offsetMm[1]) < 0.5)
+  assert.ok(Math.abs(haloWrap1.offsetMm[2] - 200) < 0.5)
+
+  // Verify hide on group wrapper hides child mesh in planFrame.hidden & child style: "solid" emits solid sentinel
+  const planned25 = buildReelRenderPlan('ga_ep09', spec, h, { times: [2.5], actionClips: { ga_act_salute: clip } }).frames[0]
+  assert.ok(planned25.hidden.includes('ga_prop_bent_halo_8'))
+  assert.ok(planned25.hidden.includes('ga_prop_bent_halo'))
+  assert.equal(planned25.materials?.['ga_cast_arcade_1/hum_waist/hum_sh_r_pitch']?.mode, 'solid')
+
+  // Verify lintReel: 0 action_rig warnings, deadCues catches dead_pose, timing catches alias_bob, motionProbe returns pairwise distances!
+  const report = lintReel('ga_ep09', spec, h, 10, {
+    actionClips: { ga_act_salute: clip },
+    probeTimes: [0, 1, 3],
+    probeNodes: ['ga_prop_bent_halo_8', 'ga_cast_george_2/hum_waist_2/hum_sh_r_pitch_2'],
+  })
+  assert.equal(report.findings.filter((f) => f.kind === 'action_rig').length, 0)
+  assert.ok(report.findings.some((f) => f.kind === 'timing' && f.id === 'alias_bob'))
+  assert.ok(report.deadCues?.some((d) => d.id === 'dead_pose'))
+  assert.ok(report.motionProbe)
+  assert.equal(report.motionProbe.nodes.length, 2)
+  assert.equal(report.motionProbe.pairwise?.length, 1)
+  assert.ok(report.motionProbe.nodes[0].motionDeltaMm >= 199)
+
+  // Verify ReelService wrong-scene explicit reel error lists scene hints & previewKey includes source
+  const storeDir = await mkdtemp(join(tmpdir(), 'dsh-reel-slicea-'))
+  try {
+    await mkdir(join(storeDir, 'scene_a', 'build'), { recursive: true })
+    await mkdir(join(storeDir, 'scene_b', 'build'), { recursive: true })
+    await writeFile(join(storeDir, 'scene_a', 'build', 'asset.glb'), glb)
+    await writeFile(join(storeDir, 'scene_b', 'build', 'asset.glb'), glb)
+    let renderCalls = 0
+    const svc = new ReelService({
+      storeDir,
+      renderFramesFn: async ({ outDir, plan }) => {
+        renderCalls++
+        await mkdir(outDir, { recursive: true })
+        const sheet = join(outDir, 'sheet.png')
+        await writeFile(sheet, Buffer.from([137, 80, 78, 71]))
+        return { ok: true, frames: plan.frames.map(() => sheet), contactSheet: sheet }
+      },
+    })
+    await svc.direct({ scene: 'scene_a', reel: 'ep09_take2', durationS: 4, cues: [] })
+    await assert.rejects(
+      () => svc.check('scene_b', 'ep09_take2'),
+      /does not exist in scene "scene_b".*scene_a/i,
+    )
+    const p1 = await svc.preview({ scene: 'scene_a', reel: 'ep09_take2', source: 'auto' })
+    assert.equal(p1.ok, true)
+    assert.equal(p1.skipped, undefined)
+    const p2 = await svc.preview({ scene: 'scene_a', reel: 'ep09_take2', source: 'blender' })
+    assert.equal(p2.ok, true)
+    assert.equal(p2.skipped, undefined)
+    assert.equal(renderCalls, 2)
+  } finally {
+    await rm(storeDir, { recursive: true, force: true })
+  }
+})
+
+test('Wave 9 Slice B: decoupled trackAnchor (root/hips/chest/core), aimOffsetMm, smoothS, zero-surprise tripod & 9:16 safe-frame telemetry', () => {
+  const glb = makeGlb({
+    asset: { version: '2.0' },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    accessors: [
+      { min: [-0.15, -0.1, -0.15], max: [0.15, 0.1, 0.15] }, // 0: pelvis/chest mesh
+      { min: [-0.05, 0, -0.05], max: [0.05, 0.8, 0.05] },    // 1: long waving arm
+      { min: [-0.5, 0, -0.1], max: [0.5, 2.0, 0.1] },        // 2: foreground wall
+    ],
+    meshes: [
+      { primitives: [{ attributes: { POSITION: 0 } }] },
+      { primitives: [{ attributes: { POSITION: 1 } }] },
+      { primitives: [{ attributes: { POSITION: 2 } }] },
+    ],
+    nodes: [
+      { name: 'wunderkammer_scene', children: [1, 6, 7] }, // 0
+      { name: 'doll', translation: [0, 0, 0], children: [2, 3] }, // 1
+      { name: 'cam_lock_hips', translation: [0, 0.9, 0], extras: { s3d_anchor: { name: 'cam_lock_hips' } } }, // 2 (Sand3D z=900)
+      {
+        name: 'hum_pelvis',
+        mesh: 0,
+        translation: [0, 0.9, 0],
+        extras: { s3d_joint: { name: 'hum_pelvis', kind: 'hinge', axis: [1, 0, 0], range: [-30, 30] } },
+        children: [4],
+      }, // 3
+      {
+        name: 'hum_waist',
+        mesh: 0,
+        translation: [0, 0.3, 0],
+        extras: { s3d_joint: { name: 'hum_waist', kind: 'hinge', axis: [1, 0, 0], range: [-45, 45] } },
+        children: [5],
+      }, // 4
+      {
+        name: 'hum_arm',
+        mesh: 1,
+        translation: [0.2, 0.2, 0],
+        extras: { s3d_joint: { name: 'hum_arm', kind: 'hinge', axis: [1, 0, 0], range: [-120, 120] } },
+      }, // 5
+      { name: 'wall', mesh: 2, translation: [0, 0, -1.0] }, // 6 (Sand3D y=+1000 between doll and eye)
+      { name: 'far_prop', mesh: 0, translation: [1.8, 0.9, 0] }, // 7 (Sand3D x=1800, outside 9:16 crop)
+    ],
+  })
+  const h = parseGlbHierarchy(glb)
+
+  // Violent arm/waist gesture: decoupled 'core', 'hips', and 'root' must have ZERO target wiggle!
+  const gestureSpec = {
+    version: 1,
+    name: 'cam_decouple',
+    durationS: 4,
+    loop: false,
+    safeFrame: '9:16',
+    cues: [
+      { id: 'w1', verb: 'pose', target: 'doll', joint: 'hum_waist', from: -30, to: 30, t: [0, 2] },
+      { id: 'a1', verb: 'pose', target: 'doll', joint: 'hum_arm', from: -90, to: 90, t: [0, 2] },
+    ],
+    shots: [
+      { id: 's_hips', t: [0, 1], move: 'static', subject: 'doll', trackAnchor: 'hips', aimOffsetMm: [0, 0, 580], lensMm: 50 },
+      { id: 's_core', t: [1, 2], move: 'static', subject: 'doll', trackAnchor: 'core', lensMm: 50 },
+      { id: 's_tripod', t: [2, 3], move: 'static', subject: 'doll', eye: [0, 2400, 1100], target: [0, 0, 1100], lensMm: 50, keepInFrame: ['doll', 'far_prop'] },
+    ],
+    updatedAt: new Date().toISOString(),
+  }
+
+  // 1. trackAnchor: 'hips' + aimOffsetMm: [0, 0, 580] -> target Z is locked at 900 + 580 = 1480 with 0.0 mm wiggle!
+  const f0 = evaluateReelAt(gestureSpec, h, 0)
+  const f05 = evaluateReelAt(gestureSpec, h, 0.5)
+  const cam0 = evaluateCameraAt(gestureSpec, h, f0, 0)
+  const cam05 = evaluateCameraAt(gestureSpec, h, f05, 0.5)
+  assert.ok(Math.abs(cam0.targetMm[2] - 1480) < 0.5)
+  assert.ok(Math.abs(cam05.targetMm[2] - 1480) < 0.5)
+  assert.ok(Math.hypot(cam0.targetMm[0] - cam05.targetMm[0], cam0.targetMm[1] - cam05.targetMm[1], cam0.targetMm[2] - cam05.targetMm[2]) < 0.1)
+
+  // 2. trackAnchor: 'core' no longer inherits descendant arm-flail union bbox!
+  const f1 = evaluateReelAt(gestureSpec, h, 1.1)
+  const f18 = evaluateReelAt(gestureSpec, h, 1.8)
+  const c1 = evaluateCameraAt(gestureSpec, h, f1, 1.1)
+  const c18 = evaluateCameraAt(gestureSpec, h, f18, 1.8)
+  assert.ok(Math.hypot(c1.targetMm[0] - c18.targetMm[0], c1.targetMm[1] - c18.targetMm[1], c1.targetMm[2] - c18.targetMm[2]) < 0.1)
+
+  // 3. Zero-surprise tripod: explicit eye [0, 2400, 1100] is NOT pulled forward by foreground wall at y=1000!
+  const f25 = evaluateReelAt(gestureSpec, h, 2.5)
+  const cTripod = evaluateCameraAt(gestureSpec, h, f25, 2.5)
+  assert.equal(cTripod.nudged, false)
+  assert.deepEqual(cTripod.eyeMm, [0, 2400, 1100])
+
+  // 4. 9:16 safe-frame telemetry detects far_prop clipped outside 9:16 column
+  const report = lintReel('cam_test', gestureSpec, h, 5)
+  const tripodTel = report.shotTelemetry?.find((s) => s.id === 's_tripod')
+  assert.ok(tripodTel)
+  assert.ok((tripodTel.cropWidth9x16Mm ?? 0) > 0)
+  assert.ok((tripodTel.cropHeight9x16Mm ?? 0) > 0)
+  assert.equal(tripodTel.inSafe9x16, false)
+  assert.ok(tripodTel.clippedNodes9x16?.includes('far_prop'))
+  assert.ok(report.findings.some((f) => f.kind === 'framing' && f.id === 's_tripod'))
+
+  // 5. smoothS temporal damping lags smoothly behind a sudden root move
+  const smoothSpec = {
+    version: 1,
+    name: 'smooth_test',
+    durationS: 2,
+    loop: false,
+    cues: [
+      { id: 'jump', verb: 'move', target: 'doll', anchor: 'origin', waypoints: [[0, 0, 0, 0], [0.5, 0, 0, 0], [0.6, 1000, 0, 0], [2, 1000, 0, 0]] },
+    ],
+    shots: [
+      { id: 'raw', t: [0, 2], move: 'track', subject: 'doll', trackAnchor: 'root', sightlineClearance: 'off' },
+    ],
+    updatedAt: new Date().toISOString(),
+  }
+  const dampedSpec = { ...smoothSpec, shots: [{ ...smoothSpec.shots[0], smoothS: 0.4 }] }
+  const frJump = evaluateReelAt(smoothSpec, h, 0.7)
+  const rawCam = evaluateCameraAt(smoothSpec, h, frJump, 0.7)
+  const dampCam = evaluateCameraAt(dampedSpec, h, frJump, 0.7)
+  assert.ok(rawCam.targetMm[0] > 900)
+  assert.ok(dampCam.targetMm[0] < rawCam.targetMm[0] - 100, `expected smoothS to damp targetX (${dampCam.targetMm[0]} vs ${rawCam.targetMm[0]})`)
+})
+
+test('Wave 9 Slice C: post-FK attach pickup/carry/drop (0mm drift), rotated-rig Arm-IK + clearancePlaneZ + ikResiduals, breathe, overlapS, stop-motion eases & seatAt', () => {
+  // Build a doll rotated by rz=35° (tilted world joint axes!) + teacup prop on desk
+  const c35 = Math.cos((35 * Math.PI) / 180)
+  const s35 = Math.sin((35 * Math.PI) / 180)
+  const q35 = [0, Math.sin((35 * Math.PI) / 360), 0, Math.cos((35 * Math.PI) / 360)] // glTF +Y rot = Sand3D +Z rot
+  const glb = makeGlb({
+    asset: { version: '2.0' },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    accessors: [{ min: [-0.04, -0.04, -0.04], max: [0.04, 0.04, 0.04] }],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+    nodes: [
+      { name: 'wunderkammer_scene', children: [1, 10] }, // 0
+      { name: 'doll_rot', translation: [0, 0, 0], rotation: q35, children: [2, 3, 9] }, // 1
+      { name: 'seat_anchor', translation: [0, 0.85, 0], extras: { s3d_anchor: { name: 'seat_anchor' } } }, // 2 (Sand3D z=850)
+      {
+        name: 'hum_waist_pitch',
+        mesh: 0,
+        translation: [0, 0.9, 0],
+        extras: { s3d_joint: { name: 'hum_waist_pitch', kind: 'hinge', axis: [1, 0, 0], range: [-35, 35] } },
+        children: [4, 8],
+      }, // 3
+      {
+        name: 'hum_sh_r_pitch',
+        mesh: 0,
+        translation: [0.2, 0.4, 0],
+        extras: { s3d_joint: { name: 'hum_sh_r_pitch', role: 'arm_r.shoulder', kind: 'hinge', axis: [1, 0, 0], range: [-150, 150] } },
+        children: [5],
+      }, // 4
+      {
+        name: 'hum_sh_r_roll',
+        translation: [0, 0, 0],
+        extras: { s3d_joint: { name: 'hum_sh_r_roll', role: 'arm_r.shoulder', kind: 'hinge', axis: [0, 0, -1], range: [-120, 120] } },
+        children: [6],
+      }, // 5
+      {
+        name: 'hum_elb_r',
+        mesh: 0,
+        translation: [0, -0.3, 0], // upper arm 300mm down
+        extras: { s3d_joint: { name: 'hum_elb_r', role: 'arm_r.elbow', kind: 'hinge', axis: [1, 0, 0], range: [0, 145] } },
+        children: [7],
+      }, // 6
+      {
+        name: 'hum_grip_r',
+        translation: [0, -0.28, 0], // forearm 280mm down
+        extras: { s3d_anchor: { name: 'hum_grip_r', role: 'hand_r.grip' } },
+      }, // 7
+      {
+        name: 'hum_eyelid_l',
+        mesh: 0,
+        translation: [-0.03, 0.6, 0],
+        extras: { s3d_joint: { name: 'hum_eyelid_l', kind: 'hinge', axis: [1, 0, 0], range: [0, 100] } },
+      }, // 8
+      { name: 'foot_l', mesh: 0, translation: [-0.1, 0.05, 0] }, // 9
+      { name: 'teacup', mesh: 0, translation: [0.3, 0.8, -0.3] }, // 10 (Sand3D [300, 300, 800])
+    ],
+  })
+  const h = parseGlbHierarchy(glb)
+
+  // Verify rotated rig joint has tilted axisVec (~[cos35, sin35, 0])
+  const shJ = h.jointByName.get('hum_sh_r_pitch')
+  assert.ok(shJ?.axisVec && Math.abs(shJ.axisVec[0] - c35) < 0.05 && Math.abs(shJ.axisVec[1] - s35) < 0.05)
+
+  // 1. Stop-motion eases: anticipate dips < 0 early; overshoot peaks > 1; snap_settle ends at 1
+  assert.ok(applyEase(0.2, 'anticipate') < 0)
+  assert.ok(applyEase(0.75, 'overshoot') > 1)
+  assert.ok(applyEase(0.7, 'snap_settle') > 1.05)
+  assert.equal(applyEase(1, 'snap_settle'), 1)
+
+  // 2. Rotated-rig Arm-IK + clearancePlaneZ + post-FK attach pickup/carry/drop + breathe + seatAt + overlapS
+  const spec = {
+    version: 1,
+    name: 'slice_c_test',
+    durationS: 6,
+    loop: false,
+    cues: [
+      // Seated grounding at z=500 (no foot-float warning!)
+      { id: 'seat_doll', verb: 'breathe', target: 'doll_rot', mood: 'calm', intensity: 1.0, groundMode: 'seat', seatAt: 500, t: [0, 6] },
+      // Proximal -> distal overlapS on pose_frame
+      {
+        id: 'pf_stagger',
+        verb: 'pose_frame',
+        target: 'doll_rot',
+        overlapS: 0.15,
+        frames: [
+          { t: 0, joints: { hum_waist_pitch: 0, hum_elb_r: 0 } },
+          { t: 1, joints: { hum_waist_pitch: 20, hum_elb_r: 60 } },
+        ],
+      },
+      // Rotated-rig hand_lock reaching forward & above desk clearancePlaneZ=760
+      {
+        id: 'reach_cup',
+        verb: 'hand_lock',
+        from: 'hum_grip_r',
+        to: [180, 320, 820],
+        mode: 'position',
+        clearancePlaneZ: 760,
+        blendS: 0.2,
+        t: [1.5, 4.5],
+      },
+      // Post-FK / post-IK attach: teacup sits on desk before t=2, rides hum_grip_r [2..4] with 0.0mm drift, parks at restAt after t=4!
+      {
+        id: 'carry_cup',
+        verb: 'attach',
+        target: 'teacup',
+        parent: 'hum_grip_r',
+        mode: 'snap',
+        offsetMm: [0, 0, 20],
+        t: [2.0, 4.0],
+        restAt: { pos: [450, 250, 760], rz: 45 },
+      },
+    ],
+    shots: [],
+    updatedAt: new Date().toISOString(),
+  }
+
+  // Check seated grounding: seat_anchor worldOriginMm[2] === 500
+  const fr05 = evaluateReelAt(spec, h, 0.5)
+  const seatPose = fr05.actors.get('doll_rot/seat_anchor')
+  assert.ok(Math.abs((seatPose?.worldOriginMm[2] ?? 0) - 500) < 0.5)
+
+  // Check overlapS: at t=0.3, proximal waist (tier 0) has progressed further % than distal elbow (tier 3, lag 0.45s -> still at 0!)
+  const fr03 = evaluateReelAt(spec, h, 0.3)
+  const elb03 = fr03.actors.get('doll_rot/hum_waist_pitch/hum_sh_r_pitch/hum_sh_r_roll/hum_elb_r')
+  assert.ok((elb03?.axisRotations?.[0]?.deg ?? 0) < 1, 'distal elbow should lag behind proximal waist via overlapS')
+
+  // Check post-FK/IK attach during carry [2..4]: teacup is at EXACTLY hum_grip_r + rotated [0,0,20] (0.0 mm drift!)
+  const fr3 = evaluateReelAt(spec, h, 3.0)
+  const grip3 = fr3.actors.get('doll_rot/hum_waist_pitch/hum_sh_r_pitch/hum_sh_r_roll/hum_elb_r/hum_grip_r')
+  const cup3 = fr3.actors.get('teacup')
+  const distGripCup = Math.hypot(
+    cup3.worldOriginMm[0] - grip3.worldOriginMm[0],
+    cup3.worldOriginMm[1] - grip3.worldOriginMm[1],
+    cup3.worldOriginMm[2] - grip3.worldOriginMm[2],
+  )
+  assert.ok(Math.abs(distGripCup - 20) < 0.5, `expected 0.0mm drift from 20mm offset, got dist=${distGripCup}`)
+
+  // Check rotated-rig Arm-IK wrote axisRotations and achieved low error + clearancePlaneZ respected
+  const sh3 = fr3.actors.get('doll_rot/hum_waist_pitch/hum_sh_r_pitch')
+  assert.ok((sh3?.axisRotations?.length ?? 0) > 0, 'rotated-rig Arm-IK should write axisRotations')
+  const elb3 = fr3.actors.get('doll_rot/hum_waist_pitch/hum_sh_r_pitch/hum_sh_r_roll/hum_elb_r')
+  assert.ok(elb3.worldOriginMm[2] >= 755, `elbow should respect clearancePlaneZ=760 (got ${elb3.worldOriginMm[2]})`)
+
+  // Check after tDrop (t=5.0): teacup parked cleanly at restAt [450, 250, 760]
+  const fr5 = evaluateReelAt(spec, h, 5.0)
+  const cup5 = fr5.actors.get('teacup')
+  assert.ok(Math.hypot(cup5.worldOriginMm[0] - 450, cup5.worldOriginMm[1] - 250, cup5.worldOriginMm[2] - 760) < 0.5)
+
+  // Check reel_check: ikResiduals[] populated AND 0 foot_contact warnings on seated doll!
+  const report = lintReel('slice_c', spec, h, 5)
+  assert.ok(report.ikResiduals?.some((r) => r.cueId === 'reach_cup'))
+  assert.equal(report.findings.filter((f) => f.kind === 'foot_contact').length, 0)
+})
+
+test('Wave 9 Slice D: verb express (presets, gazeAt eye-leads-head, Laika mouth plates), verb glow & emissive material parity', () => {
+  const glb = makeGlb({
+    asset: { version: '2.0' },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    accessors: [{ min: [-0.05, -0.05, -0.05], max: [0.05, 0.05, 0.05] }],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+    nodes: [
+      { name: 'wunderkammer_scene', children: [1, 12] }, // 0
+      { name: 'doll_v2', translation: [0, 0, 0], children: [2] }, // 1
+      {
+        name: 'hum_head_yaw',
+        mesh: 0,
+        translation: [0, 1.5, 0],
+        extras: { s3d_joint: { name: 'hum_head_yaw', kind: 'hinge', axis: [0, 1, 0], range: [-60, 60] } },
+        children: [3, 4, 5, 6, 7, 8, 9, 10, 11],
+      }, // 2
+      { name: 'hum_brow_l', mesh: 0, translation: [-0.03, 0.05, 0], extras: { s3d_joint: { name: 'hum_brow_l', kind: 'hinge', axis: [1, 0, 0], range: [-30, 30] } } }, // 3
+      { name: 'hum_brow_r', mesh: 0, translation: [0.03, 0.05, 0], extras: { s3d_joint: { name: 'hum_brow_r', kind: 'hinge', axis: [1, 0, 0], range: [-30, 30] } } }, // 4
+      { name: 'hum_eyelid_l', mesh: 0, translation: [-0.03, 0.03, 0], extras: { s3d_joint: { name: 'hum_eyelid_l', kind: 'hinge', axis: [1, 0, 0], range: [-20, 100] } } }, // 5
+      { name: 'hum_eyelid_r', mesh: 0, translation: [0.03, 0.03, 0], extras: { s3d_joint: { name: 'hum_eyelid_r', kind: 'hinge', axis: [1, 0, 0], range: [-20, 100] } } }, // 6
+      { name: 'hum_eye_yaw', mesh: 0, translation: [0, 0.03, 0], extras: { s3d_joint: { name: 'hum_eye_yaw', kind: 'hinge', axis: [0, 1, 0], range: [-35, 35] } } }, // 7
+      { name: 'hum_eye_pitch', mesh: 0, translation: [0, 0.03, 0], extras: { s3d_joint: { name: 'hum_eye_pitch', kind: 'hinge', axis: [1, 0, 0], range: [-25, 25] } } }, // 8
+      { name: 'mouth_neutral', mesh: 0, translation: [0, -0.04, 0] }, // 9
+      { name: 'mouth_smirk', mesh: 0, translation: [0, -0.04, 0] }, // 10
+      { name: 'mouth_open_o', mesh: 0, translation: [0, -0.04, 0] }, // 11
+      { name: 'halo_led', mesh: 0, translation: [0.8, 1.5, -0.8] }, // 12 (Sand3D [800, 800, 1500])
+    ],
+  })
+  const h = parseGlbHierarchy(glb)
+
+  const spec = {
+    version: 1,
+    name: 'slice_d_test',
+    durationS: 4,
+    loop: false,
+    cues: [
+      { id: 'exp_skeptical', verb: 'express', target: 'doll_v2', preset: 'skeptical', gazeAt: 'halo_led', eyeLeadS: 0.2, blendS: 0.05, t: [0, 2] },
+      { id: 'exp_surprised', verb: 'express', target: 'doll_v2', preset: 'surprised', blendS: 0.05, t: [2.1, 4] },
+      { id: 'halo_glow', verb: 'glow', target: 'halo_led', color: '#ff2b2b', intensity: [1.0, 5.0], t: [0, 4] },
+    ],
+    shots: [],
+    updatedAt: new Date().toISOString(),
+  }
+
+  // At t=0.1 (before eyeLeadS=0.2): eyes have already shifted toward halo_led while head hasn't started following yet!
+  const frEarly = evaluateReelAt(spec, h, 0.1)
+  const eyeEarly = frEarly.actors.get('doll_v2/hum_head_yaw/hum_eye_yaw')
+  const headEarly = frEarly.actors.get('doll_v2/hum_head_yaw')
+  const browR = frEarly.actors.get('doll_v2/hum_head_yaw/hum_brow_r')
+  assert.ok(Math.abs(eyeEarly.rotationDeg[2]) > 10, 'eyes should turn immediately toward gazeAt')
+  assert.equal(headEarly.rotationDeg[2], 0, 'head should not turn before eyeLeadS')
+  assert.ok(browR.rotationDeg[0] > 15, 'skeptical preset should raise right brow')
+  // Laika mouth plate swap: mouth_smirk visible, mouth_neutral & mouth_open_o hidden!
+  assert.equal(frEarly.actors.get('doll_v2/hum_head_yaw/mouth_smirk')?.visible, true)
+  assert.equal(frEarly.actors.get('doll_v2/hum_head_yaw/mouth_neutral')?.visible, false)
+  assert.equal(frEarly.actors.get('doll_v2/hum_head_yaw/mouth_open_o')?.visible, false)
+
+  // At t=0.5 (after eyeLeadS=0.2): head has followed!
+  const frFollow = evaluateReelAt(spec, h, 0.5)
+  assert.ok(Math.abs(frFollow.actors.get('doll_v2/hum_head_yaw').rotationDeg[2]) > 5)
+
+  // At t=3.0: surprised preset switches mouth to mouth_open_o & glow intensity ramped cleanly
+  const planned3 = buildReelRenderPlan('slice_d', spec, h, { times: [3.0] }).frames[0]
+  assert.ok(planned3.hidden.includes('mouth_neutral'))
+  assert.ok(planned3.hidden.includes('mouth_smirk'))
+  assert.ok(!planned3.hidden.includes('mouth_open_o'))
+  assert.equal(planned3.materials?.['halo_led']?.mode, 'emissive')
+  assert.equal(planned3.materials?.['halo_led']?.color, '#ff2b2b')
+  assert.ok(Math.abs((planned3.materials?.['halo_led']?.intensity ?? 0) - 4.0) < 0.2)
+
+  // reel_api docs include Wave 9 verbs
+  const apiAll = JSON.stringify(getReelApiRef('all'))
+  assert.ok(apiAll.includes('breathe') && apiAll.includes('express') && apiAll.includes('glow'))
+})
+
+test('writeReelRenderPlanFiles streams frames.jsonl + tiny plan.json header (no giant V8 string)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-reel-jsonl-'))
+  try {
+    const idMat = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+    const frames = []
+    for (let i = 0; i < 250; i++) {
+      const transforms = {}
+      for (let n = 0; n < 50; n++) {
+        transforms[`ga_set_street_0/mesh_${n}`] = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, i * 10, n, 0, 1]
+      }
+      frames.push({
+        index: i,
+        tS: i / 24,
+        tickIndex: i,
+        label: `f${i}`,
+        transforms,
+        hidden: i % 2 === 0 ? ['ga_prop_police_car_6/lightbar_red'] : [],
+        lights: { street_lamp: { intensityScale: 1.5, colorHex: null } },
+        camera: { eyeMm: [1000, 1000, 500], targetMm: [0, 0, 200], lensMm: 35, fovDeg: 38, shotId: 's1' },
+      })
+    }
+    const plan = {
+      scene: 'ga_set_street',
+      reel: 'ep011_b_street',
+      durationS: 28.46,
+      size: 1080,
+      width: 1920,
+      height: 1080,
+      zeroPad: true,
+      skipContactSheet: true,
+      samples: 48,
+      quality: 'cinema',
+      frames,
+    }
+
+    const written = await writeReelRenderPlanFiles(dir, plan)
+    assert.equal(written.frameCount, 250)
+
+    const headerRaw = await readFile(written.planPath, 'utf8')
+    assert.ok(headerRaw.length < 1024, `plan.json header must stay tiny, got ${headerRaw.length} bytes`)
+    const header = JSON.parse(headerRaw)
+    assert.equal(header.scene, 'ga_set_street')
+    assert.equal(header.framesFile, 'frames.jsonl')
+    assert.equal(header.frameCount, 250)
+    assert.deepEqual(header.frames, [])
+
+    const jsonlRaw = await readFile(written.framesPath, 'utf8')
+    const lines = jsonlRaw.trim().split('\n')
+    assert.equal(lines.length, 250)
+    const first = JSON.parse(lines[0])
+    const last = JSON.parse(lines[249])
+    assert.equal(first.index, 0)
+    assert.equal(last.index, 249)
+    assert.equal(last.transforms['ga_set_street_0/mesh_49'][12], 2490)
+    assert.deepEqual(idMat.length, 16)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('parseGlbHierarchy unwraps wunderkammer_scene even alongside __static_merged_* roots & lintReel flags export_budget', () => {
+  // Simulate a compressed Plinth GLB: scene.nodes has [wunderkammer_scene, __static_merged_mat_0_0] + 8 punctual lights
+  const lights = Array.from({ length: 8 }, (_, i) => ({
+    name: `lamp_${i}`,
+    type: 'point',
+    intensity: 20,
+    color: [1, 0.9, 0.8],
+  }))
+  const lightNodes = lights.map((_, i) => ({
+    name: `lamp_${i}`,
+    translation: [i, 2, 0],
+    extensions: { KHR_lights_punctual: { light: i } },
+  }))
+  const glb = makeGlb({
+    asset: { version: '2.0' },
+    scene: 0,
+    scenes: [{ nodes: [0, 3] }], // wunderkammer_scene + __static_merged_mat_0_0 sibling!
+    extensions: { KHR_lights_punctual: { lights } },
+    accessors: [{ min: [-0.2, 0, -0.2], max: [0.2, 1.0, 0.2] }],
+    meshes: [{ name: 'm', primitives: [{ attributes: { POSITION: 0 } }] }],
+    nodes: [
+      { name: 'wunderkammer_scene', children: [1, 2, ...lightNodes.map((_, i) => 4 + i)] }, // 0
+      { name: 'ga_cast_sheriff_1', mesh: 0, translation: [0, 0, 0] }, // 1
+      { name: 'ga_set_street_0', mesh: 0, translation: [2, 0, 0] }, // 2
+      { name: '__static_merged_mat_0_0', mesh: 0, translation: [0, 0, 0] }, // 3
+      ...lightNodes,
+    ],
+  })
+
+  const h = parseGlbHierarchy(glb)
+  const topPaths = h.topActors.map((a) => a.path)
+  assert.ok(topPaths.includes('ga_cast_sheriff_1'), `expected unwrapped sheriff in ${topPaths.join(', ')}`)
+  assert.ok(topPaths.includes('ga_set_street_0'), `expected unwrapped street in ${topPaths.join(', ')}`)
+  assert.ok(!topPaths.includes('wunderkammer_scene'), 'wunderkammer_scene must stay unwrapped alongside __static_merged_*')
+
+  const spec = {
+    version: 1,
+    name: 'budget_test',
+    durationS: 2,
+    loop: false,
+    cues: [],
+    shots: [],
+    updatedAt: new Date().toISOString(),
+  }
+  const rep = lintReel('budget_scene', spec, h)
+  const lightWarn = rep.findings.find((f) => f.kind === 'export_budget' && f.id === '__lights__')
+  assert.ok(lightWarn, 'expected export_budget warning for >6 punctual lights')
+  assert.equal(lightWarn.severity, 'warn')
+  assert.ok(lightWarn.fix.includes('glow'))
 })

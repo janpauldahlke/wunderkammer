@@ -1821,6 +1821,48 @@ function lintRussianDollStructure(source, parts) {
       );
     }
   }
+  const jointedDefs = /* @__PURE__ */ new Set();
+  for (const sp of spans) {
+    const body = source.slice(sp.start, sp.end);
+    if (/\bs3d\.joint\s*\(/.test(body)) {
+      jointedDefs.add(sp.name);
+    }
+  }
+  const atMatches = source.matchAll(/\bs3d\.at\s*\(/g);
+  let atJointWarned = false;
+  for (const m of atMatches) {
+    if (atJointWarned) break;
+    const openIdx = (m.index ?? 0) + m[0].length - 1;
+    let depth = 0;
+    let closeIdx = -1;
+    for (let i = openIdx; i < source.length; i++) {
+      const ch = source[i];
+      if (ch === "(") depth++;
+      else if (ch === ")") {
+        depth--;
+        if (depth === 0) {
+          closeIdx = i;
+          break;
+        }
+      }
+    }
+    const callBody = closeIdx > openIdx ? source.slice(openIdx, closeIdx + 1) : source.slice(openIdx, openIdx + 400);
+    let wrapsJoint = /\bs3d\.joint\s*\(/.test(callBody);
+    if (!wrapsJoint && jointedDefs.size > 0) {
+      for (const jd of jointedDefs) {
+        if (new RegExp(`\\b${jd}\\s*\\(`).test(callBody)) {
+          wrapsJoint = true;
+          break;
+        }
+      }
+    }
+    if (wrapsJoint) {
+      atJointWarned = true;
+      warnings.push(
+        `s3d.at(...) wraps a group/def containing s3d.joint(...) \u2014 Sand3D ignores or misplaces s3d.at() on jointed groups; bake the offset into s3d.joint(pos=...) or place child geometry directly`
+      );
+    }
+  }
   return warnings;
 }
 
@@ -2422,43 +2464,59 @@ function readIndices(json, bin, accIdx) {
   }
   return out;
 }
+var GENERIC_ROOT_NAMES = /* @__PURE__ */ new Set(["scene", "root", "world", "stage", "wunderkammer_scene"]);
 function collectProtectedAndCandidates(json, protectedNames) {
   const nodes = Array.isArray(json.nodes) ? json.nodes : [];
   const sceneIdx = typeof json.scene === "number" ? json.scene : 0;
   const rootIndices = Array.isArray(json.scenes?.[sceneIdx]?.nodes) ? json.scenes[sceneIdx].nodes : nodes.map((_, i) => i);
   const protectedNameSet = /* @__PURE__ */ new Set();
+  const protectedPathSet = /* @__PURE__ */ new Set();
   if (protectedNames) {
     for (const raw of protectedNames) {
-      const s = raw.trim();
+      const s = raw.trim().replace(/^\/+|\/+$/g, "");
       if (!s) continue;
-      protectedNameSet.add(s);
-      for (const seg of s.split("/")) {
-        if (seg.trim()) protectedNameSet.add(seg.trim());
+      if (s.includes("/")) {
+        protectedPathSet.add(s);
+      } else {
+        protectedNameSet.add(s);
       }
     }
   }
+  const protectedPaths = [...protectedPathSet];
   const parentOf = /* @__PURE__ */ new Map();
   const worldMats = /* @__PURE__ */ new Map();
   const directlyProtected = /* @__PURE__ */ new Set();
-  const walk = (idx, parentMat, parentIdx) => {
+  const matchesProtectedPath = (fullPath, strippedPath) => {
+    if (protectedPathSet.size === 0) return false;
+    if (protectedPathSet.has(fullPath) || protectedPathSet.has(strippedPath)) return true;
+    for (const p of protectedPaths) {
+      if (fullPath.endsWith(`/${p}`) || strippedPath.endsWith(`/${p}`)) return true;
+    }
+    return false;
+  };
+  const walk = (idx, parentMat, parentIdx, pathSegs) => {
     const n = nodes[idx];
     if (!n) return;
     if (parentIdx !== null) parentOf.set(idx, parentIdx);
     const wm = mul4(parentMat, nodeLocalMat(n));
     worldMats.set(idx, wm);
-    const nm = typeof n.name === "string" ? n.name : "";
+    const nm = typeof n.name === "string" ? n.name.trim() : "";
+    const nextSegs = nm ? [...pathSegs, nm] : pathSegs;
+    const fullPath = nextSegs.join("/");
+    const strippedPath = nextSegs.length >= 2 && GENERIC_ROOT_NAMES.has(nextSegs[0].toLowerCase()) ? nextSegs.slice(1).join("/") : fullPath;
     const hasJoint = Boolean(n.extras?.s3d_joint);
     const hasAnchor = Boolean(n.extras?.s3d_anchor);
     const hasLight = Boolean(n.extensions?.KHR_lights_punctual);
     const hasSkinOrCam = n.skin !== void 0 || n.camera !== void 0;
-    if (hasJoint || hasAnchor || hasLight || hasSkinOrCam || nm && protectedNameSet.has(nm)) {
+    const nameMatched = nm && protectedNameSet.has(nm) || matchesProtectedPath(fullPath, strippedPath);
+    if (hasJoint || hasAnchor || hasLight || hasSkinOrCam || nameMatched) {
       directlyProtected.add(idx);
     }
     if (Array.isArray(n.children)) {
-      for (const ch of n.children) walk(ch, wm, idx);
+      for (const ch of n.children) walk(ch, wm, idx, nextSegs);
     }
   };
-  for (const r of rootIndices) walk(r, identity4(), null);
+  for (const r of rootIndices) walk(r, identity4(), null, []);
   const protectedSet = /* @__PURE__ */ new Set();
   const markSubtree = (idx) => {
     if (protectedSet.has(idx)) return;
@@ -2470,13 +2528,10 @@ function collectProtectedAndCandidates(json, protectedNames) {
   };
   for (const idx of directlyProtected) {
     markSubtree(idx);
-    const n = nodes[idx];
-    if (n?.extras?.s3d_joint || n?.extras?.s3d_anchor) {
-      let cur = parentOf.get(idx);
-      while (cur !== void 0) {
-        protectedSet.add(cur);
-        cur = parentOf.get(cur);
-      }
+    let cur = parentOf.get(idx);
+    while (cur !== void 0) {
+      protectedSet.add(cur);
+      cur = parentOf.get(cur);
     }
   }
   let totalMeshNodes = 0;

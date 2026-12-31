@@ -762,8 +762,8 @@ function mountStandalonePlayer(): void {
   exportDevBtn.onclick = () => {
     exportDevice = exportDevice === 'gpu' ? 'cpu' : 'gpu'
     if (exportDevice === 'gpu' && exportProfSel.value === '480p-draft') {
-      exportProfSel.value = '1080p-cinema'
-    } else if (exportDevice === 'cpu' && exportProfSel.value === '1080p-cinema') {
+      exportProfSel.value = '1080p-standard'
+    } else if (exportDevice === 'cpu' && (exportProfSel.value === '1080p-cinema' || exportProfSel.value === '1080p-standard')) {
       exportProfSel.value = '480p-draft'
     }
     try {
@@ -903,9 +903,12 @@ function mountStandalonePlayer(): void {
       const res = await fetch('/api/reel/snapshot/pending', { cache: 'no-store' })
       if (!res.ok) return
       const data = (await res.json()) as {
-        pending?: { id: string; scene: string; reel: string; plan: any } | null
+        pending?: { id: string; scene: string; reel: string; updatedAt?: string; rev?: number; plan: any } | null
       }
       if (!data.pending || data.pending.scene !== lastPayload.scene) return
+      if (data.pending.updatedAt && lastPayload.reel?.updatedAt !== data.pending.updatedAt) {
+        void poll()
+      }
       snapBusy = true
       const images = stage.renderSnapshotPlan(data.pending.plan)
       if (images.length > 0) {
@@ -1096,9 +1099,29 @@ function mountStandalonePlayer(): void {
     }
   }
 
+  const hydrateActiveExport = async () => {
+    if (exportPollTimer) return
+    try {
+      const res = await fetch('/api/reel/export/status', { cache: 'no-store' })
+      if (!res.ok) return
+      const data = (await res.json()) as { ok: boolean; job: ReelExportJob | null }
+      const j = data.job
+      if (j && (j.status === 'queued' || j.status === 'rendering' || j.status === 'encoding')) {
+        paintExportControls(j)
+        if (!exportPollTimer) {
+          exportPollTimer = window.setInterval(() => void pollExportJob(j.id), 1000)
+        }
+      }
+    } catch {
+      /* ignore transient poll error */
+    }
+  }
+
   void poll()
+  void hydrateActiveExport()
   window.setInterval(() => void poll(), 1800)
   window.setInterval(() => void pollSnapshotRelay(), 500)
+  window.setInterval(() => void hydrateActiveExport(), 5000)
 }
 
 if (document.readyState === 'loading') {

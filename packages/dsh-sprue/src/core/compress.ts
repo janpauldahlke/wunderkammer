@@ -332,6 +332,8 @@ interface CandidateNode {
   meshIdx: number
 }
 
+const GENERIC_ROOT_NAMES = new Set(['scene', 'root', 'world', 'stage', 'wunderkammer_scene'])
+
 function collectProtectedAndCandidates(
   json: any,
   protectedNames?: Iterable<string>,
@@ -348,45 +350,67 @@ function collectProtectedAndCandidates(
     ? json.scenes[sceneIdx].nodes
     : nodes.map((_: unknown, i: number) => i)
 
+  // Separate bare node names from path-qualified targets ("parent/child") so protecting
+  // a child like "ga_prop_police_car_6/lightbar_red" NEVER protects the entire parent subtree.
   const protectedNameSet = new Set<string>()
+  const protectedPathSet = new Set<string>()
   if (protectedNames) {
     for (const raw of protectedNames) {
-      const s = raw.trim()
+      const s = raw.trim().replace(/^\/+|\/+$/g, '')
       if (!s) continue
-      protectedNameSet.add(s)
-      // Also protect path segments (e.g. "actor/child")
-      for (const seg of s.split('/')) {
-        if (seg.trim()) protectedNameSet.add(seg.trim())
+      if (s.includes('/')) {
+        protectedPathSet.add(s)
+      } else {
+        protectedNameSet.add(s)
       }
     }
   }
+  const protectedPaths = [...protectedPathSet]
 
   const parentOf = new Map<number, number>()
   const worldMats = new Map<number, Mat4>()
   const directlyProtected = new Set<number>()
 
-  const walk = (idx: number, parentMat: Mat4, parentIdx: number | null) => {
+  const matchesProtectedPath = (fullPath: string, strippedPath: string): boolean => {
+    if (protectedPathSet.size === 0) return false
+    if (protectedPathSet.has(fullPath) || protectedPathSet.has(strippedPath)) return true
+    for (const p of protectedPaths) {
+      if (fullPath.endsWith(`/${p}`) || strippedPath.endsWith(`/${p}`)) return true
+    }
+    return false
+  }
+
+  const walk = (idx: number, parentMat: Mat4, parentIdx: number | null, pathSegs: string[]) => {
     const n = nodes[idx]
     if (!n) return
     if (parentIdx !== null) parentOf.set(idx, parentIdx)
     const wm = mul4(parentMat, nodeLocalMat(n))
     worldMats.set(idx, wm)
 
-    const nm = typeof n.name === 'string' ? n.name : ''
+    const nm = typeof n.name === 'string' ? n.name.trim() : ''
+    const nextSegs = nm ? [...pathSegs, nm] : pathSegs
+    const fullPath = nextSegs.join('/')
+    const strippedPath =
+      nextSegs.length >= 2 && GENERIC_ROOT_NAMES.has(nextSegs[0]!.toLowerCase())
+        ? nextSegs.slice(1).join('/')
+        : fullPath
+
     const hasJoint = Boolean(n.extras?.s3d_joint)
     const hasAnchor = Boolean(n.extras?.s3d_anchor)
     const hasLight = Boolean(n.extensions?.KHR_lights_punctual)
     const hasSkinOrCam = n.skin !== undefined || n.camera !== undefined
-    if (hasJoint || hasAnchor || hasLight || hasSkinOrCam || (nm && protectedNameSet.has(nm))) {
+    const nameMatched = (nm && protectedNameSet.has(nm)) || matchesProtectedPath(fullPath, strippedPath)
+    if (hasJoint || hasAnchor || hasLight || hasSkinOrCam || nameMatched) {
       directlyProtected.add(idx)
     }
     if (Array.isArray(n.children)) {
-      for (const ch of n.children) walk(ch, wm, idx)
+      for (const ch of n.children) walk(ch, wm, idx, nextSegs)
     }
   }
-  for (const r of rootIndices) walk(r, identity4(), null)
+  for (const r of rootIndices) walk(r, identity4(), null, [])
 
-  // Expand protection downward (entire subtree of any protected node) AND upward for joint/anchor owners
+  // Expand protection downward (entire subtree of any directly protected node) and mark
+  // ancestor containers themselves (NOT their static sibling subtrees) so hierarchy paths stay intact.
   const protectedSet = new Set<number>()
   const markSubtree = (idx: number) => {
     if (protectedSet.has(idx)) return
@@ -398,14 +422,10 @@ function collectProtectedAndCandidates(
   }
   for (const idx of directlyProtected) {
     markSubtree(idx)
-    // Also mark immediate parent container if node is an s3d_joint/s3d_anchor so animated rigs stay intact
-    const n = nodes[idx]
-    if (n?.extras?.s3d_joint || n?.extras?.s3d_anchor) {
-      let cur = parentOf.get(idx)
-      while (cur !== undefined) {
-        protectedSet.add(cur)
-        cur = parentOf.get(cur)
-      }
+    let cur = parentOf.get(idx)
+    while (cur !== undefined) {
+      protectedSet.add(cur)
+      cur = parentOf.get(cur)
     }
   }
 

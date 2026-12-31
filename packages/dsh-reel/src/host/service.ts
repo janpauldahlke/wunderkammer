@@ -6,7 +6,7 @@
 import { spawn as nodeSpawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -195,6 +195,8 @@ export interface PendingBrowserSnapshot {
   id: string
   scene: string
   reel: string
+  updatedAt?: string
+  rev?: number
   plan: ReelRenderPlan
   createdAt: number
 }
@@ -204,6 +206,57 @@ const SCENE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 function defaultRenderScriptPath(): string {
   const pkgRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
   return join(pkgRoot, 'sidecar', 'render-reel.py')
+}
+
+/**
+ * Stream a ReelRenderPlan to disk as a tiny `plan.json` header + line-delimited
+ * `frames.jsonl` (one JSON frame per line) so large exports (hundreds/thousands of
+ * frames × thousands of mesh nodes) never construct a single giant V8 string and
+ * never hit `RangeError: Invalid string length` (~536 MB).
+ */
+export async function writeReelRenderPlanFiles(
+  outDir: string,
+  plan: ReelRenderPlan,
+): Promise<{ planPath: string; framesPath: string; frameCount: number }> {
+  await mkdir(outDir, { recursive: true })
+  const planPath = join(outDir, 'plan.json')
+  const framesFilename = 'frames.jsonl'
+  const framesPath = join(outDir, framesFilename)
+  const frames = Array.isArray(plan.frames) ? plan.frames : []
+
+  const fh = await open(framesPath, 'w')
+  try {
+    for (let i = 0; i < frames.length; i++) {
+      const frame = frames[i]!
+      let line: string
+      try {
+        line = JSON.stringify(frame) + '\n'
+      } catch (err) {
+        const nodeCount = frame?.transforms ? Object.keys(frame.transforms).length : 0
+        const reason = err instanceof Error ? err.message : String(err)
+        throw new Error(
+          `dsh-reel: failed to serialize export frame ${i}/${frames.length} (${nodeCount} transform entries): ${reason}. ` +
+            'Run sprue_compress(action="apply") to merge static meshes before exporting.',
+        )
+      }
+      await fh.write(line, null, 'utf8')
+    }
+  } finally {
+    await fh.close()
+  }
+
+  const { frames: _omittedFrames, ...header } = plan
+  await writeFile(
+    planPath,
+    JSON.stringify({
+      ...header,
+      frames: [],
+      framesFile: framesFilename,
+      frameCount: frames.length,
+    }),
+    'utf8',
+  )
+  return { planPath, framesPath, frameCount: frames.length }
 }
 
 async function runBlenderRenderScript(args: {
@@ -235,9 +288,7 @@ async function runBlenderRenderScript(args: {
     }
   }
 
-  await mkdir(args.outDir, { recursive: true })
-  const planPath = join(args.outDir, 'plan.json')
-  await writeFile(planPath, JSON.stringify(args.plan), 'utf8')
+  const { planPath } = await writeReelRenderPlanFiles(args.outDir, args.plan)
 
   const renderDevice: ReelRenderDevice = args.renderDevice ?? 'cpu'
   const spawnEnv = buildBlenderSpawnEnv(renderDevice, process.env)
@@ -409,7 +460,11 @@ export class ReelService {
     return true
   }
 
-  private requestBrowserSnapshot(plan: ReelRenderPlan, timeoutMs = 4_500): Promise<string[] | null> {
+  private requestBrowserSnapshot(
+    plan: ReelRenderPlan,
+    timeoutMs = 4_500,
+    meta?: { updatedAt?: string; rev?: number },
+  ): Promise<string[] | null> {
     if (this.pendingSnapshot) {
       clearTimeout(this.pendingSnapshot.timer)
       this.pendingSnapshot.resolve(null)
@@ -420,6 +475,8 @@ export class ReelService {
       id,
       scene: plan.scene,
       reel: plan.reel,
+      ...(meta?.updatedAt ? { updatedAt: meta.updatedAt } : {}),
+      ...(typeof meta?.rev === 'number' ? { rev: meta.rev } : {}),
       plan,
       createdAt: Date.now(),
     }
@@ -715,10 +772,57 @@ export class ReelService {
     }
   }
 
-  async check(explicitScene?: string, explicitReel?: string, sampleHz = 10): Promise<ReelCheckReport> {
+  /**
+   * Load an explicit reel or error loudly when it does not exist in `scene`,
+   * listing existing reels in `scene` AND which other scenes contain that reel name.
+   */
+  private async loadReelOrThrowWithHints(scene: string, explicitReel?: string): Promise<ReelSpec> {
+    const dir = this.sceneDir(scene)
+    if (!explicitReel || !explicitReel.trim()) {
+      return this.reels.load(dir)
+    }
+    const targetName = explicitReel.trim()
+    try {
+      return await this.reels.readExisting(dir, targetName)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (!msg.includes('does not exist')) throw err
+      // Default 'idle' reel is auto-created lazily when a scene has no reels yet
+      if (targetName === 'idle') {
+        return this.reels.load(dir, targetName)
+      }
+      const localReels = (await this.reels.list(dir)).map((r) => r.name)
+      const foundInScenes: string[] = []
+      try {
+        const entries = await readdir(this.storeDir, { withFileTypes: true })
+        for (const ent of entries) {
+          if (!ent.isDirectory() || ent.name === scene || ent.name.startsWith('.')) continue
+          const otherReels = await this.reels.list(join(this.storeDir, ent.name))
+          if (otherReels.some((r) => r.name === targetName)) {
+            foundInScenes.push(ent.name)
+          }
+        }
+      } catch {
+        /* ignore storeDir scan errors */
+      }
+      const localHint = localReels.length > 0 ? `reels in "${scene}": [${localReels.join(', ')}]` : `scene "${scene}" has no saved reels yet`
+      const otherHint =
+        foundInScenes.length > 0
+          ? `; reel "${targetName}" exists in scene(s): [${foundInScenes.join(', ')}]`
+          : ''
+      throw new Error(`dsh-reel: reel ${JSON.stringify(targetName)} does not exist in scene ${JSON.stringify(scene)} (${localHint}${otherHint})`)
+    }
+  }
+
+  async check(
+    explicitScene?: string,
+    explicitReel?: string,
+    sampleHz = 10,
+    opts?: { probeTimes?: number[]; probeNodes?: string[] },
+  ): Promise<ReelCheckReport> {
     const loaded = await this.loadHierarchy(explicitScene)
     const scene = loaded?.scene ?? (await this.resolveSceneName(explicitScene))
-    const spec = await this.reels.load(this.sceneDir(scene), explicitReel)
+    const spec = await this.loadReelOrThrowWithHints(scene, explicitReel)
     if (!loaded) {
       return {
         ok: false,
@@ -744,14 +848,19 @@ export class ReelService {
     }
     const actionClips = await this.resolveActionClips(spec)
     const rigFingerprint = computeJointsRigFingerprint(loaded.hierarchy.joints)
-    return lintReel(scene, spec, loaded.hierarchy, sampleHz, { actionClips, rigFingerprint })
+    return lintReel(scene, spec, loaded.hierarchy, sampleHz, {
+      actionClips,
+      rigFingerprint,
+      probeTimes: opts?.probeTimes,
+      probeNodes: opts?.probeNodes,
+    })
   }
 
   async preview(input: PreviewInput = {}): Promise<ReelPreviewReport> {
     const loaded = await this.loadHierarchy(input.scene)
     const scene = loaded?.scene ?? (await this.resolveSceneName(input.scene))
     const dir = this.sceneDir(scene)
-    const spec = await this.reels.load(dir, input.reel)
+    const spec = await this.loadReelOrThrowWithHints(scene, input.reel)
 
     if (!loaded) {
       return {
@@ -776,9 +885,10 @@ export class ReelService {
       actionClips,
     })
     const times = plan.frames.map((f) => f.tS)
+    const sourcePref = input.source ?? 'auto'
     const bgStamp = plan.background ? `${plan.background.mode}:${plan.background.preset ?? ''}:${plan.background.showGrid ? 1 : 0}` : ''
     const sfStamp = plan.safeFrame ?? 'off'
-    const previewKey = `${scene}:${spec.name}:${spec.updatedAt ?? ''}:${bgStamp}:${sfStamp}:${loaded.stamp}:${plan.layout ?? '2x2'}:${times.join(',')}`
+    const previewKey = `${scene}:${spec.name}:${spec.updatedAt ?? ''}:${sourcePref}:${bgStamp}:${sfStamp}:${loaded.stamp}:${plan.layout ?? '2x2'}:${times.join(',')}`
     const operatorGateHint =
       'reel_check (10 ms) is the deterministic gate; this 2x2 contact sheet gives 1-shot visual confirmation per reel mutation.'
 
@@ -800,7 +910,6 @@ export class ReelService {
     }
 
     // Fast path: Live Browser WebGL 2x2 contact-sheet relay (<300ms, 1:1 visual parity, ZERO bytes written to disk!)
-    const sourcePref = input.source ?? 'auto'
     const browserLive = Date.now() - this.browserHeartbeatAt < 6_000
     const canTryBrowser =
       !this.cfg.renderFramesFn &&
@@ -814,7 +923,11 @@ export class ReelService {
     let diskBytesAdded = 0
 
     if (canTryBrowser) {
-      const snapped = await this.requestBrowserSnapshot(plan, 4_500)
+      const specRev = (spec as ReelSpec & { rev?: number }).rev
+      const snapped = await this.requestBrowserSnapshot(plan, 4_500, {
+        updatedAt: spec.updatedAt,
+        rev: specRev,
+      })
       if (snapped && snapped.length > 0) {
         images = snapped
         sourceUsed = 'browser_webgl'

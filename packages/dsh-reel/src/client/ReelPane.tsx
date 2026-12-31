@@ -421,10 +421,18 @@ export function ReelPane(): React.JSX.Element {
       try {
         const res = await fetch('/api/reel/snapshot/pending', { cache: 'no-store' })
         if (!res.ok) return
-        const data = (await res.json()) as { pending?: { id: string; scene: string; reel?: string; plan: any } | null }
+        const data = (await res.json()) as {
+          pending?: { id: string; scene: string; reel?: string; updatedAt?: string; rev?: number; plan: any } | null
+        }
         if (!data.pending || !loadedStampRef.current.startsWith(`${data.pending.scene}:`)) return
-        if (data.pending.reel && !loadedReelKeyRef.current.startsWith(`${data.pending.scene}:${data.pending.reel}:`)) {
-          return
+        // renderSnapshotPlan applies plan.frames[i] transforms directly, so we only need the matching scene GLB loaded;
+        // if the reel updatedAt is newer than our last poll, kick a background fetchState() so the live viewport catches up too.
+        if (
+          data.pending.reel &&
+          data.pending.updatedAt &&
+          loadedReelKeyRef.current !== `${data.pending.scene}:${data.pending.reel}:${data.pending.updatedAt}`
+        ) {
+          void fetchState()
         }
         const images = stage.renderSnapshotPlan(data.pending.plan)
         if (images.length > 0) {
@@ -617,6 +625,39 @@ export function ReelPane(): React.JSX.Element {
       /* ignore */
     }
   }
+
+  // Hydrate any already-running or agent-started export job on mount and while idle
+  React.useEffect(() => {
+    const isActive =
+      exportJob?.status === 'queued' || exportJob?.status === 'rendering' || exportJob?.status === 'encoding'
+    if (isActive) return
+    let cancelled = false
+    const checkActiveExport = async () => {
+      try {
+        const res = await fetch('/api/reel/export/status', { cache: 'no-store' })
+        if (!res.ok || cancelled) return
+        const data = (await res.json()) as { ok: boolean; job: ReelExportJob | null }
+        const j = data.job
+        if (!j || cancelled) return
+        if (j.status === 'queued' || j.status === 'rendering' || j.status === 'encoding') {
+          setExportJob(j)
+          if (j.status === 'rendering') {
+            setStatusMsg(`Rendering ${j.framesRendered}/${j.totalFrames} (${j.progressPct}%)…`)
+          } else if (j.status === 'encoding') {
+            setStatusMsg(`Encoding MP4 (${j.progressPct}%)…`)
+          }
+        }
+      } catch {
+        /* ignore transient poll error */
+      }
+    }
+    void checkActiveExport()
+    const timer = window.setInterval(() => void checkActiveExport(), 5000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [exportJob?.status])
 
   React.useEffect(() => {
     if (!exportJob) return
@@ -1003,8 +1044,8 @@ export function ReelPane(): React.JSX.Element {
               const next: 'cpu' | 'gpu' = exportDevice === 'gpu' ? 'cpu' : 'gpu'
               setExportDevice(next)
               if (next === 'gpu' && exportProfile === '480p-draft') {
-                setExportProfile('1080p-cinema')
-              } else if (next === 'cpu' && exportProfile === '1080p-cinema') {
+                setExportProfile('1080p-standard')
+              } else if (next === 'cpu' && (exportProfile === '1080p-cinema' || exportProfile === '1080p-standard')) {
                 setExportProfile('480p-draft')
               }
             }}

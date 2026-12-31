@@ -27,7 +27,7 @@ import {
 } from '../core/index.ts'
 import { ReelService, type KitboxPeerLike, type ReelServiceConfig, type SpruePeerLike } from './service.ts'
 
-export { BLENDER_CPU_SAFE_ENV, buildBlenderSpawnEnv, ReelService } from './service.ts'
+export { BLENDER_CPU_SAFE_ENV, buildBlenderSpawnEnv, ReelService, writeReelRenderPlanFiles } from './service.ts'
 export { createFfmpegEncoder, encodeFrameSequence, probeFfmpeg, resolveFfmpegBin } from './ffmpeg.ts'
 export type { EncodeFramesInput, EncodeFramesResult, FfmpegHealth, VideoEncoder } from './ffmpeg.ts'
 export type { ExportReelInput, KitboxPeerLike, ReelRenderFn, ReelRenderReceipt, ReelServiceConfig, SpruePeerLike } from './service.ts'
@@ -112,6 +112,7 @@ async function resolveNativeVisionGate(
   turnCounts: Map<string, number>,
   maxPerTurn: number,
   sessionTurns?: Map<string, number>,
+  allowedModels: readonly string[] = [],
 ): Promise<VisionGateResult> {
   const attachments = getOptionalCtxService(ctx, 'attachments')
   if (!attachments || typeof attachments.saveImage !== 'function') {
@@ -120,7 +121,15 @@ async function resolveNativeVisionGate(
   const routed = exec?.agent?.session?.requestHeader?.()?.config
   const provider: string | undefined = routed?.provider ?? exec?.agent?.options?.provider
   const model: string | undefined = routed?.model ?? exec?.agent?.options?.model
-  if (provider && !allowedProviders.includes(provider)) {
+  const modelAllowed =
+    Boolean(model) &&
+    allowedModels.some((entry) => {
+      const e = entry.trim().toLowerCase()
+      const m = model!.trim().toLowerCase()
+      const pm = provider ? `${provider.trim().toLowerCase()}/${m}` : m
+      return e === m || e === pm
+    })
+  if (provider && !allowedProviders.includes(provider) && !modelAllowed) {
     return {
       allowed: false,
       reason: `native vision disabled for provider "${provider}" (allowed: ${allowedProviders.join(', ')})`,
@@ -278,6 +287,7 @@ function buildToolDefs(
   ctx: any,
   visionProviders: readonly string[],
   maxVisualPerTurn: number,
+  visionModels: readonly string[] = [],
 ) {
   const wrap = async (run: () => Promise<unknown>) => {
     try {
@@ -503,6 +513,16 @@ function buildToolDefs(
           scene: { type: 'string', description: 'Optional scene name (defaults to active scene).' },
           reel: { type: 'string', description: 'Optional reel name (defaults to active reel).' },
           sampleHz: { type: 'number', description: 'Sampling rate in Hz (default 10, range 2..20).' },
+          probeTimes: {
+            type: 'array',
+            items: { type: 'number' },
+            description: 'Optional timestamps (s) for exact post-FK/IK numeric motion probe (<15 ms).',
+          },
+          probeNodes: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional actor/joint/anchor names to probe (returns worldOriginMm, worldCenterMm, motionDeltaMm & pairwise distances).',
+          },
         },
       },
       output: {
@@ -510,7 +530,16 @@ function buildToolDefs(
         render: renderJson,
       },
       execute: (args: Json) =>
-        wrap(() => service.check(strOpt(args.scene), strOpt(args.reel), numOpt(args.sampleHz) ?? 10)),
+        wrap(() =>
+          service.check(strOpt(args.scene), strOpt(args.reel), numOpt(args.sampleHz) ?? 10, {
+            probeTimes: Array.isArray(args.probeTimes)
+              ? (args.probeTimes.filter((v): v is number => typeof v === 'number' && Number.isFinite(v)))
+              : undefined,
+            probeNodes: Array.isArray(args.probeNodes)
+              ? (args.probeNodes.filter((v): v is string => typeof v === 'string' && v.trim().length > 0))
+              : undefined,
+          }),
+        ),
     },
     {
       name: 'reel_clone',
@@ -618,6 +647,7 @@ function buildToolDefs(
             visualTurnCounts,
             maxVisualPerTurn,
             sessionTurns,
+            visionModels,
           )
           if (!wantPilot && (!preGate.allowed || !preGate.attachments)) {
             return {
@@ -846,6 +876,9 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
   const visionProviders: string[] = Array.isArray(rawConfig?.visionProviders)
     ? (rawConfig.visionProviders as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
     : [...DEFAULT_VISION_PROVIDERS]
+  const visionModels: string[] = Array.isArray(rawConfig?.visionModels)
+    ? (rawConfig.visionModels as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+    : []
   const maxVisualPerTurn =
     typeof rawConfig?.maxVisualPerTurn === 'number' && Number.isFinite(rawConfig.maxVisualPerTurn) && rawConfig.maxVisualPerTurn >= 1
       ? Math.trunc(rawConfig.maxVisualPerTurn)
@@ -857,7 +890,7 @@ export function apply(ctx: any, rawConfig?: Record<string, unknown>): void {
     'tools',
     (v): v is { register: (def: any) => () => void } => Boolean(v && typeof (v as any).register === 'function'),
     (innerCtx, tools) => {
-      const defs = buildToolDefs(service, innerCtx, visionProviders, maxVisualPerTurn)
+      const defs = buildToolDefs(service, innerCtx, visionProviders, maxVisualPerTurn, visionModels)
       const disposers = defs.map((def) => tools.register(def))
       if (typeof innerCtx.effect === 'function') {
         innerCtx.effect(() => () => {

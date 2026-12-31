@@ -387,6 +387,81 @@
     if (idx === 1) return [0, sign, 0];
     return [0, 0, sign];
   }
+  function mat3AxisAngle(axis, rad) {
+    const len = Math.hypot(axis[0], axis[1], axis[2]);
+    if (len < 1e-8 || Math.abs(rad) < 1e-10) {
+      return [1, 0, 0, 0, 1, 0, 0, 0, 1];
+    }
+    const x = axis[0] / len;
+    const y = axis[1] / len;
+    const z = axis[2] / len;
+    const c = Math.cos(rad);
+    const s = Math.sin(rad);
+    const t = 1 - c;
+    return [
+      t * x * x + c,
+      t * x * y - s * z,
+      t * x * z + s * y,
+      t * x * y + s * z,
+      t * y * y + c,
+      t * y * z - s * x,
+      t * x * z - s * y,
+      t * y * z + s * x,
+      t * z * z + c
+    ];
+  }
+  function solveArbitraryAxisGimbal(dofs, fkDegs, primaryRest, primaryDes, secondaryRest, secondaryDes) {
+    const n = dofs.length;
+    const degs = dofs.map((d, i) => {
+      const r = d.jointMeta.range;
+      const v = fkDegs[i] ?? 0;
+      return r ? clamp(v, r[0], r[1]) : v;
+    });
+    const compose = (angles) => {
+      let acc = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+      for (let i = 0; i < n; i++) {
+        acc = mat3Mul(acc, mat3AxisAngle(dofs[i].axisVec, angles[i] * DEG2RAD));
+      }
+      return acc;
+    };
+    const evalLoss = (angles) => {
+      const R = compose(angles);
+      const pRec = mat3MulVec(R, primaryRest);
+      let loss = 1 - vDot(pRec, primaryDes);
+      if (secondaryRest && secondaryDes) {
+        const sRec = mat3MulVec(R, secondaryRest);
+        loss += (1 - vDot(sRec, secondaryDes)) * 0.25;
+      }
+      return loss;
+    };
+    const steps = [30, 12, 4, 1.2, 0.3];
+    for (const step of steps) {
+      for (let iter = 0; iter < 3; iter++) {
+        let improved = false;
+        for (let i = 0; i < n; i++) {
+          const r = dofs[i].jointMeta.range;
+          const lo = r ? r[0] : -180;
+          const hi = r ? r[1] : 180;
+          const cur = degs[i];
+          let bestAngle = cur;
+          let bestLoss = evalLoss(degs);
+          for (const delta of [-step, step, -step * 2, step * 2]) {
+            const cand = clamp(cur + delta, lo, hi);
+            degs[i] = cand;
+            const l = evalLoss(degs);
+            if (l + 1e-9 < bestLoss) {
+              bestLoss = l;
+              bestAngle = cand;
+              improved = true;
+            }
+          }
+          degs[i] = bestAngle;
+        }
+        if (!improved) break;
+      }
+    }
+    return degs.map((v) => nz(v));
+  }
   function clampJointDeg(thetaRad, dof) {
     const rawJointDeg = thetaRad * RAD2DEG * dof.sign;
     const r = dof.jointMeta.range;
@@ -491,6 +566,9 @@
   }
   function solveGimbalForRotation(R, dofs, fkAxisDegs, primaryRest, primaryDes, secondaryRest, secondaryDes) {
     if (dofs.length === 0) return [];
+    if (dofs.some((d) => d.isArbitraryAxis)) {
+      return solveArbitraryAxisGimbal(dofs, fkAxisDegs, primaryRest, primaryDes, secondaryRest, secondaryDes);
+    }
     if (dofs.length >= 3) {
       const distinct = [];
       const seen = /* @__PURE__ */ new Set();
@@ -538,23 +616,39 @@
     return null;
   }
   function resolveAxisFromMeta(jointMeta) {
+    if (Array.isArray(jointMeta.axisVec) && jointMeta.axisVec.length === 3) {
+      const len = Math.hypot(jointMeta.axisVec[0], jointMeta.axisVec[1], jointMeta.axisVec[2]);
+      if (len > 1e-6) {
+        const av = [jointMeta.axisVec[0] / len, jointMeta.axisVec[1] / len, jointMeta.axisVec[2] / len];
+        const abs = [Math.abs(av[0]), Math.abs(av[1]), Math.abs(av[2])];
+        let best = 2;
+        if (abs[0] >= abs[1] && abs[0] >= abs[2]) best = 0;
+        else if (abs[1] >= abs[0] && abs[1] >= abs[2]) best = 1;
+        else best = 2;
+        const isArbitraryAxis = abs[best] < 0.9998;
+        return { idx: best, sign: av[best] < 0 ? -1 : 1, axisVec: av, isArbitraryAxis };
+      }
+    }
     const ax = jointMeta.axis;
     if (typeof ax === "string") {
       const clean = ax.trim().toUpperCase();
       const sign = clean.startsWith("-") ? -1 : 1;
       const ch = clean.replace(/^[+-]/, "");
-      if (ch === "X") return { idx: 0, sign };
-      if (ch === "Y") return { idx: 1, sign };
-      if (ch === "Z") return { idx: 2, sign };
+      if (ch === "X") return { idx: 0, sign, axisVec: [sign, 0, 0], isArbitraryAxis: false };
+      if (ch === "Y") return { idx: 1, sign, axisVec: [0, sign, 0], isArbitraryAxis: false };
+      if (ch === "Z") return { idx: 2, sign, axisVec: [0, 0, sign], isArbitraryAxis: false };
     } else if (Array.isArray(ax) && ax.length >= 3) {
-      const abs = [Math.abs(ax[0]), Math.abs(ax[1]), Math.abs(ax[2])];
+      const len = Math.hypot(ax[0], ax[1], ax[2]);
+      const av = len > 1e-6 ? [ax[0] / len, ax[1] / len, ax[2] / len] : [1, 0, 0];
+      const abs = [Math.abs(av[0]), Math.abs(av[1]), Math.abs(av[2])];
       let best = 2;
       if (abs[0] >= abs[1] && abs[0] >= abs[2]) best = 0;
       else if (abs[1] >= abs[0] && abs[1] >= abs[2]) best = 1;
       else best = 2;
-      return { idx: best, sign: ax[best] < 0 ? -1 : 1 };
+      const isArbitraryAxis = abs[best] < 0.9998;
+      return { idx: best, sign: av[best] < 0 ? -1 : 1, axisVec: av, isArbitraryAxis };
     }
-    return { idx: 0, sign: 1 };
+    return { idx: 0, sign: 1, axisVec: [1, 0, 0], isArbitraryAxis: false };
   }
   function findDescendantGrip(node) {
     if (node.isAnchor && (node.role?.endsWith(".grip") || GRIP_RE.test(node.nodeName))) {
@@ -596,7 +690,14 @@
       const nodeJoints = hierarchy.joints.filter((j) => j.nodePath === anc.path);
       const sorted = nodeJoints.map((j) => {
         const ax = resolveAxisFromMeta(j);
-        return { node: anc, jointMeta: j, idx: ax.idx, sign: ax.sign };
+        return {
+          node: anc,
+          jointMeta: j,
+          idx: ax.idx,
+          sign: ax.sign,
+          axisVec: ax.axisVec,
+          isArbitraryAxis: ax.isArbitraryAxis
+        };
       }).sort((a, b) => b.idx - a.idx);
       for (const dof of sorted) {
         const cls = classifyJoint(dof.jointMeta, anc);
@@ -645,7 +746,11 @@
     const backDir = vNorm(vScale(vCross(elbowBendAxis0, u0Hat), -1), [0, -1, 0]);
     const outXY = [S0[0] - rootActor.centerMm[0], S0[1] - rootActor.centerMm[1], 0];
     const outDir = vLen(outXY) > 10 ? vNorm(outXY) : [0, 0, 0];
-    const defaultPole0 = vNorm(vAdd(backDir, vScale(outDir, 0.35)), backDir);
+    const downDir = [0, 0, -1];
+    const defaultPole0 = vNorm(
+      vAdd(vAdd(vScale(backDir, 0.72), vScale(outDir, 0.52)), vScale(downDir, 0.28)),
+      backDir
+    );
     return {
       rootActor,
       endNode,
@@ -728,16 +833,24 @@
     return mat3Mul(Bdes, mat3Transpose(B0));
   }
   function solveSingleArmIK(access, input) {
-    const { chain, targetGripMm, desiredPalmNormalWorld, poleOverrideWorld, weight, handPose } = input;
+    const { chain, targetGripMm, desiredPalmNormalWorld, poleOverrideWorld, clearancePlaneZ, weight, handPose } = input;
     const w = clamp(weight, 0, 1);
-    if (w <= 1e-5) return;
-    const fkShoulderDegs = chain.shoulderDofs.map((d) => access.getAxisRotDeg(d.node.path, d.idx));
-    const fkElbowDeg = access.getAxisRotDeg(chain.elbowDof.node.path, chain.elbowDof.idx);
-    const fkWristDegs = chain.wristDofs.map((d) => access.getAxisRotDeg(d.node.path, d.idx));
+    if (w <= 1e-5) return null;
+    const getDofDeg = (dof) => access.getJointAngleDeg ? access.getJointAngleDeg(dof) : access.getAxisRotDeg(dof.node.path, dof.idx);
+    const setDofDeg = (dof, deg) => {
+      if (access.setJointAngleDeg) {
+        access.setJointAngleDeg(dof, deg);
+      } else {
+        access.setAxisRotDeg(dof.node.path, dof.jointMeta.positionMm, dof.idx, deg);
+      }
+    };
+    const fkShoulderDegs = chain.shoulderDofs.map(getDofDeg);
+    const fkElbowDeg = getDofDeg(chain.elbowDof);
+    const fkWristDegs = chain.wristDofs.map(getDofDeg);
     const parentMat = access.getWorldMatrix(chain.parentOfShoulderPath);
     const R_parent = mat4ToMat3(parentMat);
     const S = mat4TransformPoint(parentMat, chain.S0);
-    const poleWorld = poleOverrideWorld ? vNorm(poleOverrideWorld) : vNorm(mat3MulVec(R_parent, chain.defaultPole0));
+    let poleWorld = poleOverrideWorld ? vNorm(poleOverrideWorld) : vNorm(mat3MulVec(R_parent, chain.defaultPole0));
     let targetWristMm = [...targetGripMm];
     let desiredHandWorldRot = null;
     if (chain.Lh > 1e-3) {
@@ -758,19 +871,28 @@
       const fInit = vNorm(vSub(targetGripMm, S), mat3MulVec(R_parent, chain.f0Hat));
       desiredHandWorldRot = buildDesiredHandWorldRot(chain, desiredPalmNormalWorld, fInit);
     }
-    const solved = solveArmGeometryPass(chain, parentMat, targetWristMm, poleWorld, fkShoulderDegs);
+    const hasClearance = typeof clearancePlaneZ === "number" && Number.isFinite(clearancePlaneZ);
+    if (hasClearance && targetWristMm[2] < clearancePlaneZ) {
+      targetWristMm = [targetWristMm[0], targetWristMm[1], nz(clearancePlaneZ)];
+    }
+    let solved = solveArmGeometryPass(chain, parentMat, targetWristMm, poleWorld, fkShoulderDegs);
+    if (hasClearance && solved.elbowWorld[2] < clearancePlaneZ) {
+      for (let step = 1; step <= 3 && solved.elbowWorld[2] < clearancePlaneZ; step++) {
+        poleWorld = vNorm([poleWorld[0], poleWorld[1], poleWorld[2] + 0.75 * step], [0, 0, 1]);
+        solved = solveArmGeometryPass(chain, parentMat, targetWristMm, poleWorld, fkShoulderDegs);
+      }
+    }
+    const maxReachMm = nz(chain.L1 + chain.L2);
+    const targetReachMm = nz(vLen(vSub(targetWristMm, S)));
+    const clamped = targetReachMm > maxReachMm * 0.9995;
     for (let i = 0; i < chain.shoulderDofs.length; i++) {
       const dof = chain.shoulderDofs[i];
       const fk = fkShoulderDegs[i];
       const ik = solved.shoulderAxisDegs[i];
-      access.setAxisRotDeg(dof.node.path, dof.jointMeta.positionMm, dof.idx, nz(fk + (ik - fk) * w));
+      setDofDeg(dof, nz(fk + (ik - fk) * w));
     }
-    access.setAxisRotDeg(
-      chain.elbowDof.node.path,
-      chain.elbowDof.jointMeta.positionMm,
-      chain.elbowDof.idx,
-      nz(fkElbowDeg + (solved.elbowAxisDeg - fkElbowDeg) * w)
-    );
+    const elbowTargetDeg = chain.elbowDof.isArbitraryAxis ? nz(solved.elbowAxisDeg * chain.elbowDof.sign) : solved.elbowAxisDeg;
+    setDofDeg(chain.elbowDof, nz(fkElbowDeg + (elbowTargetDeg - fkElbowDeg) * w));
     access.propagateActor(chain.rootActor);
     if (chain.wristDofs.length > 0 && desiredPalmNormalWorld) {
       const forearmNodePath = chain.wristDofs[0].node.parentPath;
@@ -792,7 +914,7 @@
         const dof = chain.wristDofs[i];
         const fk = fkWristDegs[i];
         const ik = ikWristDegs[i];
-        access.setAxisRotDeg(dof.node.path, dof.jointMeta.positionMm, dof.idx, nz(fk + (ik - fk) * w));
+        setDofDeg(dof, nz(fk + (ik - fk) * w));
       }
       if (chain.Lh > 1e-3 && w > 0.5) {
         access.propagateActor(chain.rootActor);
@@ -806,14 +928,10 @@
             const dof = chain.shoulderDofs[i];
             const fk = fkShoulderDegs[i];
             const ik = compSolved.shoulderAxisDegs[i];
-            access.setAxisRotDeg(dof.node.path, dof.jointMeta.positionMm, dof.idx, nz(fk + (ik - fk) * w));
+            setDofDeg(dof, nz(fk + (ik - fk) * w));
           }
-          access.setAxisRotDeg(
-            chain.elbowDof.node.path,
-            chain.elbowDof.jointMeta.positionMm,
-            chain.elbowDof.idx,
-            nz(fkElbowDeg + (compSolved.elbowAxisDeg - fkElbowDeg) * w)
-          );
+          const compElbowDeg = chain.elbowDof.isArbitraryAxis ? nz(compSolved.elbowAxisDeg * chain.elbowDof.sign) : compSolved.elbowAxisDeg;
+          setDofDeg(chain.elbowDof, nz(fkElbowDeg + (compElbowDeg - fkElbowDeg) * w));
         }
       }
     }
@@ -822,21 +940,30 @@
       const blendFinger = (entry, targetJointDeg) => {
         if (!entry) return;
         const ax = resolveAxisFromMeta(entry.jointMeta);
+        const dof = {
+          node: entry.node,
+          jointMeta: entry.jointMeta,
+          idx: ax.idx,
+          sign: ax.sign,
+          axisVec: ax.axisVec,
+          isArbitraryAxis: ax.isArbitraryAxis
+        };
         const range = entry.jointMeta.range;
         const clampedJoint = range ? clamp(targetJointDeg, range[0], range[1]) : targetJointDeg;
-        const targetAxisDeg = clampedJoint * ax.sign;
-        const fkDeg = access.getAxisRotDeg(entry.node.path, ax.idx);
-        access.setAxisRotDeg(
-          entry.node.path,
-          entry.jointMeta.positionMm,
-          ax.idx,
-          nz(fkDeg + (targetAxisDeg - fkDeg) * w)
-        );
+        const targetDeg = dof.isArbitraryAxis ? clampedJoint : clampedJoint * ax.sign;
+        const fkDeg = getDofDeg(dof);
+        setDofDeg(dof, nz(fkDeg + (targetDeg - fkDeg) * w));
       };
       blendFinger(chain.fingersJoint, preset.fingersCurlDeg);
       blendFinger(chain.thumbJoint, preset.thumbCurlDeg);
     }
     access.propagateActor(chain.rootActor);
+    return {
+      clamped,
+      targetReachMm,
+      maxReachMm,
+      elbowWorld: solved.elbowWorld
+    };
   }
   function projectMutuallyReachable(T, S_A, maxR_A, S_B, maxR_B) {
     let p = [...T];
@@ -863,10 +990,11 @@
       weight,
       handPose,
       partnerHandPose,
-      pole
+      pole,
+      clearancePlaneZ
     } = input;
     const w = clamp(weight, 0, 1);
-    if (w <= 1e-5) return;
+    if (w <= 1e-5) return null;
     const isDualPartner = toChain !== null && (mode === "palm_to_palm" || mode === "midpoint") && toChain.rootActor.path !== fromChain.rootActor.path;
     if (isDualPartner && toChain) {
       const matA = access.getWorldMatrix(fromChain.endNode.path);
@@ -894,11 +1022,12 @@
         nDesA = vLen(naturalAxis) > 1e-4 ? vNorm(naturalAxis) : vNorm(shoulderDir, [0, 1, 0]);
         nDesB = vScale(nDesA, -1);
       }
-      solveSingleArmIK(access, {
+      const resA = solveSingleArmIK(access, {
         chain: fromChain,
         targetGripMm: targetMid,
         desiredPalmNormalWorld: nDesA,
         poleOverrideWorld: pole ?? null,
+        clearancePlaneZ,
         weight: w,
         handPose
       });
@@ -907,10 +1036,11 @@
         targetGripMm: targetMid,
         desiredPalmNormalWorld: nDesB,
         poleOverrideWorld: null,
+        clearancePlaneZ,
         weight: w,
         handPose: partnerHandPose ?? handPose
       });
-      return;
+      return resA;
     }
     let desiredPalmNormal = null;
     if (mode === "palm_to_target") {
@@ -930,11 +1060,12 @@
       const nB = mat3MulVec(mat4ToMat3(matB), toChain.n0Hat);
       desiredPalmNormal = vScale(vNorm(nB, [0, -1, 0]), -1);
     }
-    solveSingleArmIK(access, {
+    return solveSingleArmIK(access, {
       chain: fromChain,
       targetGripMm: toWorldPointMm,
       desiredPalmNormalWorld: desiredPalmNormal,
       poleOverrideWorld: pole ?? null,
+      clearancePlaneZ,
       weight: w,
       handPose
     });
@@ -998,7 +1129,14 @@
       const jlist = hierarchy.joints.filter((j) => j.nodePath ? j.nodePath === anc.path : j.node === anc.nodeName);
       const sorted = jlist.map((j) => {
         const ax = resolveAxisFromMeta(j);
-        return { node: anc, jointMeta: j, idx: ax.idx, sign: ax.sign };
+        return {
+          node: anc,
+          jointMeta: j,
+          idx: ax.idx,
+          sign: ax.sign,
+          axisVec: ax.axisVec,
+          isArbitraryAxis: ax.isArbitraryAxis
+        };
       }).sort((a, b) => b.idx - a.idx);
       for (const dof of sorted) {
         const cls = classifyLegJoint(dof.jointMeta, anc);
@@ -1097,8 +1235,26 @@
     if (k === "wireframe" || k === "wire") return "wireframe";
     if (k === "bbox" || k === "bbox_cage" || k === "cage" || k === "bounds") return "bbox";
     if (k === "wireframe_bbox" || k === "wire_bbox" || k === "both") return "wireframe_bbox";
+    if (k === "emissive" || k === "glow") return "emissive";
     return null;
   }
+  var MOUTH_PLATE_NAMES = [
+    "mouth_neutral",
+    "mouth_frown",
+    "mouth_smirk",
+    "mouth_open_o",
+    "mouth_clench"
+  ];
+  var EXPRESSION_PRESETS = {
+    deadpan: { browL: 0, browR: 0, eyelidL: 12, eyelidR: 12, mouth: "mouth_neutral" },
+    skeptical: { browL: -10, browR: 18, eyelidL: 28, eyelidR: 5, mouth: "mouth_smirk" },
+    weary: { browL: -14, browR: -14, eyelidL: 55, eyelidR: 55, mouth: "mouth_frown" },
+    surprised: { browL: 24, browR: 24, eyelidL: -10, eyelidR: -10, mouth: "mouth_open_o" },
+    stern: { browL: -20, browR: -20, eyelidL: 30, eyelidR: 30, mouth: "mouth_clench" },
+    smirk: { browL: 6, browR: 12, eyelidL: 15, eyelidR: 22, mouth: "mouth_smirk" },
+    blink: { browL: 0, browR: 0, eyelidL: 100, eyelidR: 100 },
+    squint: { browL: -12, browR: -12, eyelidL: 68, eyelidR: 68, mouth: "mouth_clench" }
+  };
   function normalizeHexColor(raw, fallback = DEFAULT_WIREFRAME_COLOR) {
     if (typeof raw !== "string") return fallback;
     const s = raw.trim();
@@ -1148,10 +1304,36 @@
         return x * x * (3 - 2 * x) * x + (1 - x) * x * x;
       case "out":
         return 1 - (1 - x) * (1 - x);
+      case "anticipate": {
+        const c = 1.70158;
+        return (c + 1) * x * x * x - c * x * x;
+      }
+      case "overshoot": {
+        const c = 1.70158;
+        const t = x - 1;
+        return 1 + (c + 1) * t * t * t + c * t * t;
+      }
+      case "snap_settle": {
+        if (x < 0.7) {
+          const s2 = x / 0.7;
+          return s2 * s2 * 1.08;
+        }
+        const s = (x - 0.7) / 0.3;
+        return 1.08 - 0.08 * (s * s * (3 - 2 * s));
+      }
       case "in_out":
       default:
         return x * x * (3 - 2 * x);
     }
+  }
+  function jointDistalTier(jointKey) {
+    const k = jointKey.toLowerCase();
+    if (/(?:pelvis|waist|lumbar|spine|root)/.test(k)) return 0;
+    if (/(?:chest|torso|rib|clav|neck)/.test(k)) return 1;
+    if (/(?:head|sh_|shoulder|hip_)/.test(k)) return 2;
+    if (/(?:elb|elbow|knee)/.test(k)) return 3;
+    if (/(?:wri|wrist|ank|ankle)/.test(k)) return 4;
+    return 5;
   }
   function sand3dToGltfVec3(v) {
     return [nz(v[0]), nz(v[2]), nz(-v[1])];
@@ -1329,11 +1511,26 @@
     }
     return [...actor.centerMm];
   }
+  function unwrapEffectiveOrigin(actor) {
+    let cur = actor;
+    let depth = 0;
+    while (depth < 6 && cur.children.length === 1 && Math.hypot(cur.originMm[0], cur.originMm[1], cur.originMm[2]) < 1e-3) {
+      const only = cur.children[0];
+      if (Math.hypot(only.originMm[0], only.originMm[1], only.originMm[2]) > 1e-3) {
+        return [...only.originMm];
+      }
+      cur = only;
+      depth++;
+    }
+    return [...cur.originMm];
+  }
   function resolveAnchor(actor, anchor = "bottom") {
-    if (anchor === "origin") return [...actor.originMm];
+    if (anchor === "world") return [0, 0, 0];
+    if (anchor === "origin") return unwrapEffectiveOrigin(actor);
     if (anchor === "center") return [...actor.centerMm];
-    const ox = actor.originMm[0];
-    const oy = actor.originMm[1];
+    const effOrigin = unwrapEffectiveOrigin(actor);
+    const ox = effOrigin[0];
+    const oy = effOrigin[1];
     const originInXY = ox >= actor.bboxMm.min[0] && ox <= actor.bboxMm.max[0] && oy >= actor.bboxMm.min[1] && oy <= actor.bboxMm.max[1];
     if (originInXY) {
       return [ox, oy, actor.bboxMm.min[2]];
@@ -1574,11 +1771,17 @@
     const prefixed = `${actorNode.nodeName}_${cleanKey}`;
     const scopedPath = `${actorNode.path}/${cleanKey}`;
     const suffix = `_${cleanKey}`;
+    const stripDup = (s) => s.trim().replace(/(?:\.\d{3}|_\d+)$/, "");
+    const cleanStripped = stripDup(cleanKey);
+    const strippedSuffix = `_${cleanStripped}`;
     const tiers = [
       (c) => c.jointMeta.name === cleanKey,
       (c) => c.jointMeta.name === prefixed,
       (c) => c.node.path === scopedPath || c.node.path === cleanKey || c.node.nodeName === cleanKey || c.jointMeta.node === cleanKey,
-      (c) => c.jointMeta.name.endsWith(suffix) || c.node.nodeName.endsWith(suffix)
+      (c) => c.jointMeta.name.endsWith(suffix) || c.node.nodeName.endsWith(suffix),
+      // Duplicate-suffix normalized match (e.g. "hum_sh_r_pitch" -> "hum_sh_r_pitch_2" or "hum_sh_r_pitch.001")
+      (c) => stripDup(c.jointMeta.name) === cleanStripped || stripDup(c.node.nodeName) === cleanStripped,
+      (c) => stripDup(c.jointMeta.name).endsWith(strippedSuffix) || stripDup(c.node.nodeName).endsWith(strippedSuffix)
     ];
     for (const match of tiers) {
       const hits = candidates.filter(match);
@@ -1635,6 +1838,9 @@
     }
     const prefixPath = `${actorNode.path}/`;
     const suffix = `_${key}`;
+    const stripDup = (s) => s.trim().replace(/(?:\.\d{3}|_\d+)$/, "");
+    const keyStripped = stripDup(key);
+    const strippedSuffix = `_${keyStripped}`;
     for (const j of hierarchy.joints) {
       if (j.nodePath !== actorNode.path && !(j.nodePath && j.nodePath.startsWith(prefixPath))) continue;
       if (j.name === key || j.name === prefixed || j.name.endsWith(suffix) || j.node === key || j.node.endsWith(suffix)) {
@@ -1642,8 +1848,20 @@
         if (jNode) return { node: jNode, jointMeta: j };
       }
     }
+    for (const j of hierarchy.joints) {
+      if (j.nodePath !== actorNode.path && !(j.nodePath && j.nodePath.startsWith(prefixPath))) continue;
+      const jStripped = stripDup(j.name);
+      const nStripped = stripDup(j.node);
+      if (jStripped === keyStripped || nStripped === keyStripped || jStripped.endsWith(strippedSuffix) || nStripped.endsWith(strippedSuffix)) {
+        const jNode = (j.nodePath ? hierarchy.byName.get(j.nodePath) : null) ?? hierarchy.nodeByJointName.get(j.name);
+        if (jNode) return { node: jNode, jointMeta: j };
+      }
+    }
     const walkFind = (n) => {
-      if (n.nodeName === key || n.nodeName === prefixed || n.nodeName.endsWith(suffix)) return n;
+      const ns = stripDup(n.nodeName);
+      if (n.nodeName === key || n.nodeName === prefixed || n.nodeName.endsWith(suffix) || ns === keyStripped || ns.endsWith(strippedSuffix)) {
+        return n;
+      }
       for (const c of n.children) {
         const hit = walkFind(c);
         if (hit) return hit;
@@ -1654,6 +1872,9 @@
     if (desc) {
       const jm = hierarchy.joints.find((j) => j.nodePath === desc.path) ?? null;
       return { node: desc, jointMeta: jm };
+    }
+    if (actorNode.joints.length > 0) {
+      return null;
     }
     if (exactJoint) {
       const jNode = hierarchy.nodeByJointName.get(key);
@@ -1719,6 +1940,8 @@
     const pendingHandLocks = [];
     const pendingFootLocks = [];
     const airborneActors = /* @__PURE__ */ new Set();
+    const seatTargets = /* @__PURE__ */ new Map();
+    const ikResiduals = [];
     const pelvisIsolateActors = /* @__PURE__ */ new Set();
     const flatFeetActors = /* @__PURE__ */ new Set();
     const forwardAxisToYawDeg = (axis) => {
@@ -1821,10 +2044,204 @@
         const key = cue.target ?? cue.actor ?? cue.joint ?? "";
         const flagNode = hierarchy.byName.get(key) ?? hierarchy.nodeByJointName.get(key);
         if (flagNode) {
-          if (cue.airborne === true || cue.footContact === false) airborneActors.add(flagNode.rootPath);
+          if (cue.airborne === true || cue.footContact === false || cue.groundMode === "off") {
+            airborneActors.add(flagNode.rootPath);
+          }
+          if (cue.groundMode === "seat" || cue.seatAt !== void 0) {
+            airborneActors.add(flagNode.rootPath);
+            const seatZ = typeof cue.seatAt === "number" && Number.isFinite(cue.seatAt) ? cue.seatAt : Array.isArray(cue.seatAt) && cue.seatAt.length === 3 && Number.isFinite(cue.seatAt[2]) ? cue.seatAt[2] : groundZ + 450;
+            seatTargets.set(flagNode.rootPath, seatZ);
+          }
           if (cue.pelvisIsolate === true) pelvisIsolateActors.add(flagNode.rootPath);
           if (cue.flatFeet === true) flatFeetActors.add(flagNode.rootPath);
         }
+      }
+      if (cue.verb === "breathe") {
+        const actorName = cue.actor ?? cue.target ?? "";
+        const actorRes = ensureActor(actorName);
+        if (!actorRes) continue;
+        const hasWindow = Array.isArray(cue.t) || Array.isArray(cue.beats);
+        if (hasWindow && (tS < t0 || tS > t1)) continue;
+        const actorNode = actorRes.node;
+        const mood = cue.mood ?? "calm";
+        const rawIntensity = typeof cue.intensity === "number" && Number.isFinite(cue.intensity) ? cue.intensity : 1;
+        const amp = Math.max(0, Math.min(3, rawIntensity));
+        const cfg = mood === "tense" ? { periodS: 2.1, chestDeg: 2.2, waistDeg: 1, headYawDeg: 2, headPitchDeg: 0.9, shDeg: 1.8, fingerDeg: 3, blinkS: 2.9 } : mood === "weary" ? { periodS: 4.9, chestDeg: 2.4, waistDeg: 1.8, headYawDeg: 1, headPitchDeg: 1.8, shDeg: 1.2, fingerDeg: 1.5, blinkS: 4.4 } : mood === "alert" ? { periodS: 2.9, chestDeg: 1.5, waistDeg: 0.8, headYawDeg: 2.8, headPitchDeg: 1.1, shDeg: 1, fingerDeg: 2.2, blinkS: 3.4 } : { periodS: 3.7, chestDeg: 1.6, waistDeg: 1.1, headYawDeg: 1.3, headPitchDeg: 0.8, shDeg: 0.8, fingerDeg: 2.4, blinkS: 3.8 };
+        const phaseSeed = (deterministicJitter(`${actorNode.path}:breathe`) + 1) * Math.PI;
+        const elapsed = Math.max(0, tS - t0);
+        const wBreath = Math.sin(2 * Math.PI * elapsed / cfg.periodS + phaseSeed);
+        const wDrift = Math.sin(2 * Math.PI * elapsed / (cfg.periodS * 1.618) + phaseSeed * 0.7);
+        const wDrift2 = Math.cos(2 * Math.PI * elapsed / (cfg.periodS * 2.13) + phaseSeed * 1.3);
+        const wFinger = Math.sin(2 * Math.PI * elapsed / (cfg.periodS * 0.83) + phaseSeed * 1.9);
+        const applyIfFound = (keys, deg) => {
+          if (Math.abs(deg) < 1e-4) return;
+          for (const k of keys) {
+            const hit = resolveScopedJoint(hierarchy, actorNode, k);
+            if (hit) {
+              applyJointAngle(hit.node, hit.jointMeta, deg);
+              return;
+            }
+          }
+        };
+        const chestHit = resolveScopedJoint(hierarchy, actorNode, "hum_chest_pitch") ?? resolveScopedJoint(hierarchy, actorNode, "chest_pitch");
+        if (chestHit) {
+          applyJointAngle(chestHit.node, chestHit.jointMeta, cfg.chestDeg * amp * wBreath);
+          applyIfFound(["hum_waist_pitch", "waist_pitch", "hum_waist"], cfg.waistDeg * 0.5 * amp * wBreath);
+        } else {
+          applyIfFound(["hum_waist_pitch", "waist_pitch", "hum_waist"], cfg.chestDeg * amp * wBreath);
+        }
+        applyIfFound(["hum_head_yaw", "head_yaw", "neck_yaw"], cfg.headYawDeg * amp * wDrift);
+        applyIfFound(["hum_head_pitch", "head_pitch", "neck_pitch"], cfg.headPitchDeg * amp * wDrift2);
+        applyIfFound(["hum_sh_l_pitch", "sh_l_pitch"], cfg.shDeg * amp * wBreath);
+        applyIfFound(["hum_sh_r_pitch", "sh_r_pitch"], cfg.shDeg * amp * wBreath);
+        applyIfFound(["hum_fingers_l", "fingers_l"], cfg.fingerDeg * amp * wFinger);
+        applyIfFound(["hum_fingers_r", "fingers_r"], cfg.fingerDeg * amp * -wFinger);
+        if (cue.autoBlink !== false) {
+          const blinkPhase = (elapsed + phaseSeed % cfg.blinkS) % cfg.blinkS;
+          const blinkDeg = blinkPhase < 0.16 ? 100 * Math.sin(Math.PI * blinkPhase / 0.16) : 0;
+          if (blinkDeg > 0.5) {
+            applyIfFound(["hum_eyelid_l", "eyelid_l"], blinkDeg);
+            applyIfFound(["hum_eyelid_r", "eyelid_r"], blinkDeg);
+          }
+        }
+        continue;
+      }
+      if (cue.verb === "express") {
+        const actorName = cue.actor ?? cue.target ?? "";
+        const actorRes = ensureActor(actorName);
+        if (!actorRes) continue;
+        const hasWindow = Array.isArray(cue.t) || Array.isArray(cue.beats);
+        if (hasWindow && (tS < t0 || tS > t1)) continue;
+        const actorNode = actorRes.node;
+        const presetKey = (cue.preset ?? cue.expression ?? "").trim().toLowerCase();
+        const preset = EXPRESSION_PRESETS[presetKey] ?? {};
+        const rawIntensity = typeof cue.intensity === "number" && Number.isFinite(cue.intensity) ? cue.intensity : 1;
+        const amp = Math.max(0, Math.min(2, rawIntensity));
+        const blendS = typeof cue.blendS === "number" && Number.isFinite(cue.blendS) && cue.blendS >= 0 ? cue.blendS : 0.08;
+        let env = 1;
+        if (hasWindow && blendS > 1e-4) {
+          if (tS < t0 + blendS) env = applyEase((tS - t0) / blendS, cue.ease ?? "out");
+          else if (tS > t1 - blendS) env = applyEase((t1 - tS) / blendS, cue.ease ?? "in");
+        }
+        const w = env * amp;
+        const applyFaceJoint = (keys, deg) => {
+          if (typeof deg !== "number" || !Number.isFinite(deg) || Math.abs(deg * w) < 1e-4) return;
+          for (const k of keys) {
+            const hit = resolveScopedJoint(hierarchy, actorNode, k);
+            if (hit) {
+              applyJointAngle(hit.node, hit.jointMeta, deg * w);
+              return;
+            }
+          }
+        };
+        applyFaceJoint(["hum_brow_l", "brow_l"], cue.browL ?? preset.browL);
+        applyFaceJoint(["hum_brow_r", "brow_r"], cue.browR ?? preset.browR);
+        applyFaceJoint(["hum_eyelid_l", "eyelid_l"], cue.eyelidL ?? preset.eyelidL);
+        applyFaceJoint(["hum_eyelid_r", "eyelid_r"], cue.eyelidR ?? preset.eyelidR);
+        let eyeYawDeg = cue.eyeYaw;
+        let eyePitchDeg = cue.eyePitch;
+        let headFollowYaw = 0;
+        let headFollowPitch = 0;
+        if (cue.gazeAt !== void 0) {
+          let aimPt = null;
+          if (Array.isArray(cue.gazeAt) && cue.gazeAt.length === 3) {
+            aimPt = [cue.gazeAt[0], cue.gazeAt[1], cue.gazeAt[2]];
+          } else if (typeof cue.gazeAt === "string") {
+            const tNode = hierarchy.byName.get(cue.gazeAt) ?? hierarchy.nodeByJointName.get(cue.gazeAt);
+            if (tNode) {
+              const tPose = actors.get(tNode.path);
+              aimPt = tPose ? tPose.worldCenterMm : tNode.centerMm;
+            }
+          }
+          if (aimPt) {
+            const headRef = resolveScopedJoint(hierarchy, actorNode, "hum_head_yaw")?.node ?? resolveScopedJoint(hierarchy, actorNode, "hum_eye_yaw")?.node ?? actorNode;
+            const headOrigin = [headRef.originMm[0], headRef.originMm[1], headRef.originMm[2]];
+            const dir = sub3(aimPt, headOrigin);
+            const horiz = Math.hypot(dir[0], dir[1]);
+            if (horiz > 1e-3 || Math.abs(dir[2]) > 1e-3) {
+              const restFwd = forwardAxisToYawDeg(cue.forwardAxis ?? "+Y");
+              const rawYaw = normalizeAngleDeltaDeg(Math.atan2(dir[1], dir[0]) * 180 / Math.PI - restFwd);
+              const rawPitch = Math.atan2(dir[2], Math.max(1e-3, horiz)) * 180 / Math.PI;
+              eyeYawDeg = Math.max(-35, Math.min(35, rawYaw));
+              eyePitchDeg = Math.max(-25, Math.min(25, rawPitch));
+              const eyeLeadS = typeof cue.eyeLeadS === "number" && Number.isFinite(cue.eyeLeadS) && cue.eyeLeadS >= 0 ? cue.eyeLeadS : 0.12;
+              const headElapsed = tS - (t0 + eyeLeadS);
+              if (headElapsed > 0) {
+                const headU = applyEase(Math.min(1, headElapsed / Math.max(0.08, blendS * 2)), "in_out");
+                headFollowYaw = Math.max(-45, Math.min(45, rawYaw * 0.45)) * headU;
+                headFollowPitch = Math.max(-25, Math.min(25, rawPitch * 0.35)) * headU;
+              }
+            }
+          }
+        }
+        applyFaceJoint(["hum_eye_yaw", "eye_yaw"], eyeYawDeg);
+        applyFaceJoint(["hum_eye_pitch", "eye_pitch"], eyePitchDeg);
+        if (Math.abs(headFollowYaw) > 0.1) applyFaceJoint(["hum_head_yaw", "head_yaw"], headFollowYaw);
+        if (Math.abs(headFollowPitch) > 0.1) applyFaceJoint(["hum_head_pitch", "head_pitch"], headFollowPitch);
+        const chosenMouth = cue.mouth ?? preset.mouth;
+        if (chosenMouth) {
+          const foundPlates = [];
+          const walkPlates = (n) => {
+            const low = n.nodeName.toLowerCase().replace(/(?:\.\d{3}|_\d+)$/, "");
+            for (const mp of MOUTH_PLATE_NAMES) {
+              if (low === mp || low.endsWith(`_${mp}`)) {
+                foundPlates.push({ name: mp, node: n });
+                break;
+              }
+            }
+            for (const c of n.children) walkPlates(c);
+          };
+          walkPlates(actorNode);
+          if (foundPlates.length > 0) {
+            for (const fp of foundPlates) {
+              const pRes = ensureActor(fp.node.path);
+              if (!pRes) continue;
+              ensureSubtree(pRes.node);
+              pRes.pose.visible = fp.name === chosenMouth;
+            }
+          }
+        }
+        continue;
+      }
+      if (cue.verb === "glow") {
+        const targetNames = [];
+        if (typeof cue.target === "string" && cue.target.trim()) targetNames.push(cue.target.trim());
+        if (Array.isArray(cue.targets)) {
+          for (const tn of cue.targets) {
+            if (typeof tn === "string" && tn.trim() && !targetNames.includes(tn.trim())) {
+              targetNames.push(tn.trim());
+            }
+          }
+        }
+        if (targetNames.length === 0) continue;
+        const durationS2 = Math.max(0.1, spec.durationS || 12);
+        const glowT0 = typeof cue.t === "number" && Number.isFinite(cue.t) ? Math.max(0, cue.t) : t0;
+        const glowT1 = typeof cue.t === "number" && Number.isFinite(cue.t) ? durationS2 : t1;
+        if (tS + 1e-6 < glowT0 || tS > glowT1 + 1e-6) continue;
+        const u = Math.max(0, Math.min(1, (tS - glowT0) / Math.max(1e-6, glowT1 - glowT0)));
+        const eu = applyEase(u, cue.ease ?? "linear");
+        let glowIntensity = 3.5;
+        if (typeof cue.intensity === "number" && Number.isFinite(cue.intensity)) {
+          glowIntensity = cue.intensity;
+        } else if (Array.isArray(cue.intensity) && cue.intensity.length >= 2) {
+          glowIntensity = cue.intensity[0] + (cue.intensity[1] - cue.intensity[0]) * eu;
+        }
+        if (cue.flicker) {
+          const flickPeriod = typeof cue.flicker.periodS === "number" && Number.isFinite(cue.flicker.periodS) && cue.flicker.periodS > 0 ? cue.flicker.periodS : resolvePeriodS(cue, spec, 0);
+          if (flickPeriod > 0) {
+            glowIntensity *= 1 + cue.flicker.amp * Math.sin(2 * Math.PI * (tS - glowT0) / flickPeriod);
+          }
+        }
+        glowIntensity = nz(Math.max(0, glowIntensity));
+        const glowColor = typeof cue.color === "string" ? normalizeHexColor(cue.color, "#ffaa33") : Array.isArray(cue.color) && cue.color.length >= 2 ? lerpHex(cue.color[0], cue.color[1], eu) : "#ffaa33";
+        const nextState = glowIntensity <= 1e-4 ? "solid" : { mode: "emissive", color: glowColor, opacity: 1, intensity: glowIntensity };
+        for (const tn of targetNames) {
+          const res = ensureActor(tn);
+          if (!res) continue;
+          ensureSubtree(res.node);
+          res.pose.ownMaterialState = nextState;
+        }
+        continue;
       }
       if (cue.verb === "foot_lock") {
         const actorName = cue.target ?? cue.actor ?? "";
@@ -1964,6 +2381,7 @@
           for (const tn of targetNames) {
             const res = ensureActor(tn);
             if (!res) continue;
+            ensureSubtree(res.node);
             res.pose.visible = nextVisible;
           }
         }
@@ -2007,11 +2425,15 @@
             mode: chosenStyle,
             color,
             opacity,
-            ...thicknessMm !== void 0 ? { thicknessMm } : {}
+            ...thicknessMm !== void 0 ? { thicknessMm } : {},
+            ...chosenStyle === "emissive" ? {
+              intensity: typeof cue.intensity === "number" && Number.isFinite(cue.intensity) ? Math.max(0.05, cue.intensity) : 3.5
+            } : {}
           };
           for (const tn of targetNames) {
             const res = ensureActor(tn);
             if (!res) continue;
+            ensureSubtree(res.node);
             res.pose.ownMaterialState = nextState;
           }
         }
@@ -2063,6 +2485,7 @@
             blendS: cue.blendS,
             offsetMm: cue.offsetMm,
             pole: cue.pole,
+            clearancePlaneZ: typeof cue.clearancePlaneZ === "number" && Number.isFinite(cue.clearancePlaneZ) ? cue.clearancePlaneZ : void 0,
             ease: cue.ease,
             allowContact: cue.allowContact,
             maxDriftMm: cue.maxDriftMm
@@ -2106,10 +2529,13 @@
               entry.keys.push([frT, degVal]);
             }
           }
+          const overlapS = typeof cue.overlapS === "number" && Number.isFinite(cue.overlapS) && cue.overlapS > 0 ? cue.overlapS : 0;
           for (const [jKey, track] of trackMap) {
             const resolved2 = resolveScopedJoint(hierarchy, actorNode, jKey);
             if (!resolved2) continue;
-            const angle = evalPoseKeys(track.keys, evalT, track.ease ?? cue.ease, cue.interp);
+            const lagS = overlapS > 0 ? jointDistalTier(jKey) * overlapS : 0;
+            const laggedT = lagS > 0 ? Math.max(t0, evalT - lagS) : evalT;
+            const angle = evalPoseKeys(track.keys, laggedT, track.ease ?? cue.ease, cue.interp);
             applyJointAngle(resolved2.node, resolved2.jointMeta, angle);
           }
         } else if (cue.joints && typeof cue.joints === "object" || cue.handL || cue.handR) {
@@ -2579,26 +3005,6 @@
       }
     }
     commitJointAccum();
-    for (const cue of activeCues) {
-      if (cue.verb !== "attach" || !cue.parent) continue;
-      const [t0, t1] = resolveCueWindow(cue, spec);
-      if (tS < t0 || tS > t1) continue;
-      const childRes = ensureActor(cue.target ?? "");
-      const parentRes = ensureActor(cue.parent);
-      if (!childRes || !parentRes) continue;
-      const parentMat = makeLocalTransformMatrix(
-        parentRes.pose.pivotMm,
-        parentRes.pose.rotationDeg,
-        parentRes.pose.offsetMm
-      );
-      const movedPivot = matTransformPoint(parentMat, childRes.pose.pivotMm);
-      const deltaFromParent = sub3(movedPivot, childRes.pose.pivotMm);
-      childRes.pose.offsetMm = add3(childRes.pose.offsetMm, deltaFromParent);
-      childRes.pose.rotationDeg = add3(childRes.pose.rotationDeg, parentRes.pose.rotationDeg);
-      childRes.pose.attachedTo = parentRes.node.path;
-      childRes.pose.moved = childRes.pose.moved || parentRes.pose.moved;
-      childRes.pose.localMoved = childRes.pose.localMoved || parentRes.pose.localMoved;
-    }
     const jitterMm = typeof spec.jitterMm === "number" && spec.jitterMm > 0 ? spec.jitterMm : 0;
     const jitterDeg = typeof spec.jitterDeg === "number" && spec.jitterDeg > 0 ? spec.jitterDeg : 0;
     if (jitterMm > 0 || jitterDeg > 0) {
@@ -2766,7 +3172,42 @@
     for (const top of hierarchy.topActors) {
       propagateSubtree(top, matIdentity(), false, true);
       const rootPose = actors.get(top.path);
-      const footMinZRest = findLowestFootZ(top);
+      if (seatTargets.has(top.path)) {
+        const targetSeatZ = seatTargets.get(top.path);
+        const findSeatNode = (n) => {
+          if (/(?:^|[_/-])seat_anchor(?:$|[_/-])/i.test(n.nodeName)) return n;
+          for (const c of n.children) {
+            const hit = findSeatNode(c);
+            if (hit) return hit;
+          }
+          return null;
+        };
+        const findPelvisNode = (n) => {
+          if (/(?:^|[_/-])(pelvis|hip_root|hips)(?:$|[_/-])/i.test(n.nodeName)) return n;
+          for (const c of n.children) {
+            const hit = findPelvisNode(c);
+            if (hit) return hit;
+          }
+          return null;
+        };
+        const seatNode = findSeatNode(top) ?? findPelvisNode(top) ?? top;
+        const seatPose = actors.get(seatNode.path);
+        const currentSeatZ = seatPose ? seatPose.worldOriginMm[2] : seatNode.originMm[2];
+        const dz = targetSeatZ - currentSeatZ;
+        if (Math.abs(dz) > 1e-4) {
+          rootPose.offsetMm[2] = nz(rootPose.offsetMm[2] + dz);
+          rootPose.localMoved = true;
+          rootPose.moved = true;
+          shiftSubtreeZ(top, dz);
+        }
+        continue;
+      }
+      const lowTop = top.nodeName.toLowerCase();
+      const isSetContainer = lowTop === "wunderkammer_scene" || lowTop === "scene" || /(?:^|_)set(?:_|$)/.test(lowTop);
+      const hasHumanoidJoints = top.joints.some(
+        (jn) => /(?:hip|knee|ankle|thigh|pelvis|waist|hum_|foot|sole)/i.test(jn)
+      );
+      const footMinZRest = !isSetContainer && hasHumanoidJoints ? findLowestFootZ(top) : null;
       const isGroundArticulatedDoll = footMinZRest !== null && top.joints.length >= 2 && Math.abs(top.bboxMm.min[2] - groundZ) <= 80 && !airborneActors.has(top.path) && !rootPose.hasVerticalLift && rootPose.attachedTo === null && (rootPose.moved || [...actors.values()].some((p) => p.rootPath === top.path && p.moved));
       const effectiveFootContact = rootPose.footContact || isGroundArticulatedDoll;
       if (rootPose.groundClamped || effectiveFootContact) {
@@ -2801,6 +3242,35 @@
           if (!res) return;
           res.pose.pivotMm = [...pivotMm];
           res.pose.rotationDeg[idx] = nz(deg);
+          res.pose.moved = true;
+          res.pose.localMoved = true;
+        },
+        getJointAngleDeg: (dof) => {
+          const p = actors.get(dof.node.path);
+          if (!p) return 0;
+          if (!dof.isArbitraryAxis) return p.rotationDeg[dof.idx] ?? 0;
+          const match = p.axisRotations?.find(
+            (ar) => Math.abs(ar.axis[0] - dof.axisVec[0]) < 1e-3 && Math.abs(ar.axis[1] - dof.axisVec[1]) < 1e-3 && Math.abs(ar.axis[2] - dof.axisVec[2]) < 1e-3
+          );
+          return match ? match.deg : 0;
+        },
+        setJointAngleDeg: (dof, deg) => {
+          const res = ensureActor(dof.node.path);
+          if (!res) return;
+          res.pose.pivotMm = [...dof.jointMeta.positionMm];
+          if (!dof.isArbitraryAxis) {
+            res.pose.rotationDeg[dof.idx] = nz(deg);
+          } else {
+            if (!res.pose.axisRotations) res.pose.axisRotations = [];
+            const idx = res.pose.axisRotations.findIndex(
+              (ar) => Math.abs(ar.axis[0] - dof.axisVec[0]) < 1e-3 && Math.abs(ar.axis[1] - dof.axisVec[1]) < 1e-3 && Math.abs(ar.axis[2] - dof.axisVec[2]) < 1e-3
+            );
+            if (idx >= 0) {
+              res.pose.axisRotations[idx] = { axis: [...dof.axisVec], deg: nz(deg) };
+            } else {
+              res.pose.axisRotations.push({ axis: [...dof.axisVec], deg: nz(deg) });
+            }
+          }
           res.pose.moved = true;
           res.pose.localMoved = true;
         },
@@ -2854,7 +3324,7 @@
           continue;
         }
         const effectiveMode = hl.mode ?? (toChain && toChain.rootActor.path !== fromChain.rootActor.path ? "palm_to_palm" : "palm_to_target");
-        solveHandLock(ikAccess, {
+        const ikRes = solveHandLock(ikAccess, {
           fromChain,
           toChain,
           toWorldPointMm,
@@ -2864,8 +3334,25 @@
           weight,
           handPose: hl.handPose,
           partnerHandPose: hl.partnerHandPose,
-          pole: hl.pole
+          pole: hl.pole,
+          clearancePlaneZ: hl.clearancePlaneZ
         });
+        if (ikRes && weight >= 0.5) {
+          const fromPosePost = actors.get(fromChain.endNode.path);
+          const actualGrip = fromPosePost ? fromChain.endNode.isAnchor ? fromPosePost.worldOriginMm : fromPosePost.worldCenterMm : null;
+          const errMm = actualGrip ? Math.hypot(
+            actualGrip[0] - toWorldPointMm[0],
+            actualGrip[1] - toWorldPointMm[1],
+            actualGrip[2] - toWorldPointMm[2]
+          ) : 0;
+          ikResiduals.push({
+            cueId: hl.cueId,
+            errorMm: nz(errMm),
+            clamped: ikRes.clamped,
+            targetReachMm: ikRes.targetReachMm,
+            maxReachMm: ikRes.maxReachMm
+          });
+        }
         if (hl.allowContact !== false && weight > 0.05 && toNode && toNode.rootPath !== fromChain.rootActor.path) {
           const fromRootPose = actors.get(fromChain.rootActor.path);
           const toRootPose = actors.get(toNode.rootPath);
@@ -2917,6 +3404,35 @@
           res.pose.moved = true;
           res.pose.localMoved = true;
         },
+        getJointAngleDeg: (dof) => {
+          const p = actors.get(dof.node.path);
+          if (!p) return 0;
+          if (!dof.isArbitraryAxis) return p.rotationDeg[dof.idx] ?? 0;
+          const match = p.axisRotations?.find(
+            (ar) => Math.abs(ar.axis[0] - dof.axisVec[0]) < 1e-3 && Math.abs(ar.axis[1] - dof.axisVec[1]) < 1e-3 && Math.abs(ar.axis[2] - dof.axisVec[2]) < 1e-3
+          );
+          return match ? match.deg : 0;
+        },
+        setJointAngleDeg: (dof, deg) => {
+          const res = ensureActor(dof.node.path);
+          if (!res) return;
+          res.pose.pivotMm = [...dof.jointMeta.positionMm];
+          if (!dof.isArbitraryAxis) {
+            res.pose.rotationDeg[dof.idx] = nz(deg);
+          } else {
+            if (!res.pose.axisRotations) res.pose.axisRotations = [];
+            const idx = res.pose.axisRotations.findIndex(
+              (ar) => Math.abs(ar.axis[0] - dof.axisVec[0]) < 1e-3 && Math.abs(ar.axis[1] - dof.axisVec[1]) < 1e-3 && Math.abs(ar.axis[2] - dof.axisVec[2]) < 1e-3
+            );
+            if (idx >= 0) {
+              res.pose.axisRotations[idx] = { axis: [...dof.axisVec], deg: nz(deg) };
+            } else {
+              res.pose.axisRotations.push({ axis: [...dof.axisVec], deg: nz(deg) });
+            }
+          }
+          res.pose.moved = true;
+          res.pose.localMoved = true;
+        },
         propagateActor: (rootActor) => {
           ensureSubtree(rootActor);
           propagateSubtree(rootActor, matIdentity(), false, true);
@@ -2942,6 +3458,90 @@
           weight
         });
       }
+    }
+    const extractEulerZyxDeg = (m) => {
+      const s0 = Math.hypot(m[0], m[1], m[2]) || 1;
+      const s1 = Math.hypot(m[4], m[5], m[6]) || 1;
+      const s2 = Math.hypot(m[8], m[9], m[10]) || 1;
+      const r00 = m[0] / s0;
+      const r10 = m[1] / s0;
+      const r20 = m[2] / s0;
+      const r21 = m[6] / s1;
+      const r22 = m[10] / s2;
+      const r01 = m[4] / s1;
+      const r11 = m[5] / s1;
+      const sy = Math.max(-1, Math.min(1, -r20));
+      const ry = Math.asin(sy);
+      let rx;
+      let rz;
+      if (Math.abs(Math.cos(ry)) > 1e-5) {
+        rx = Math.atan2(r21, r22);
+        rz = Math.atan2(r10, r00);
+      } else {
+        rx = Math.atan2(-r01, r11);
+        rz = 0;
+      }
+      return [nz(rx * 180 / Math.PI), nz(ry * 180 / Math.PI), nz(rz * 180 / Math.PI)];
+    };
+    for (const cue of activeCues) {
+      if (cue.verb !== "attach" || !cue.parent) continue;
+      const [t0, t1] = resolveCueWindow(cue, spec);
+      const childRes = ensureActor(cue.target ?? "");
+      const parentNode = hierarchy.byName.get(cue.parent) ?? hierarchy.nodeByJointName.get(cue.parent);
+      if (!childRes || !parentNode) continue;
+      const childOrigin = unwrapEffectiveOrigin(childRes.node);
+      if (tS < t0) {
+        continue;
+      }
+      if (tS > t1) {
+        if (cue.restAt && Array.isArray(cue.restAt.pos) && cue.restAt.pos.length === 3) {
+          childRes.pose.pivotMm = [...childOrigin];
+          childRes.pose.offsetMm = sub3(cue.restAt.pos, childOrigin);
+          if (typeof cue.restAt.rz === "number" && Number.isFinite(cue.restAt.rz)) {
+            childRes.pose.rotationDeg = [0, 0, nz(cue.restAt.rz)];
+          }
+          childRes.pose.axisRotations = void 0;
+          childRes.pose.moved = true;
+          childRes.pose.localMoved = true;
+          ensureSubtree(childRes.node);
+          propagateSubtree(childRes.node, matIdentity(), false, true);
+        }
+        continue;
+      }
+      const parentRoot = hierarchy.byName.get(parentNode.rootPath) ?? parentNode;
+      if (!actors.has(parentNode.path)) {
+        ensureSubtree(parentRoot);
+        propagateSubtree(parentRoot, matIdentity(), false, true);
+      }
+      const parentPose = actors.get(parentNode.path);
+      const parentMat = parentPose ? parentPose.worldMatrix : matIdentity();
+      const attachMode = cue.mode === "snap" || cue.keepOffset === false ? "snap" : "preserve";
+      if (attachMode === "snap") {
+        const parentLivePt = matTransformPoint(parentMat, parentNode.originMm);
+        const localOff = Array.isArray(cue.offsetMm) && cue.offsetMm.length === 3 ? cue.offsetMm : [0, 0, 0];
+        const worldOff = matTransformDir(parentMat, localOff);
+        const targetPt = add3(parentLivePt, worldOff);
+        const extraRot = Array.isArray(cue.rotDeg) && cue.rotDeg.length === 3 ? matRotateEulerDeg(cue.rotDeg) : matIdentity();
+        const totalRotMat = matMul(parentMat, extraRot);
+        childRes.pose.pivotMm = [...childOrigin];
+        childRes.pose.offsetMm = sub3(targetPt, childOrigin);
+        childRes.pose.rotationDeg = extractEulerZyxDeg(totalRotMat);
+        childRes.pose.axisRotations = void 0;
+      } else {
+        const curBasePt = add3(childOrigin, childRes.pose.offsetMm);
+        const movedPt = matTransformPoint(parentMat, curBasePt);
+        const curRotMat = matRotateEulerDeg(childRes.pose.rotationDeg);
+        const totalRotMat = matMul(parentMat, curRotMat);
+        childRes.pose.pivotMm = [...childOrigin];
+        childRes.pose.offsetMm = sub3(movedPt, childOrigin);
+        childRes.pose.rotationDeg = extractEulerZyxDeg(totalRotMat);
+        childRes.pose.axisRotations = void 0;
+      }
+      childRes.pose.attachedTo = parentNode.path;
+      childRes.pose.moved = true;
+      childRes.pose.localMoved = true;
+      ensureSubtree(childRes.node);
+      propagateSubtree(childRes.node, matIdentity(), false, true);
     }
     const worldDirToParentLocal = (parentMat, dir) => {
       const s0 = Math.hypot(parentMat[0], parentMat[1], parentMat[2]) || 1;
@@ -3015,7 +3615,14 @@
         propagateSubtree(rootActor, matIdentity(), false, true);
       }
     }
-    return { tS, tickIndex, actors, lights, handLinks };
+    return {
+      tS,
+      tickIndex,
+      actors,
+      lights,
+      handLinks,
+      ...ikResiduals.length > 0 ? { ikResiduals } : {}
+    };
   }
 
   // src/core/camera.ts
@@ -3100,22 +3707,33 @@
       nz((b.min[2] + b.max[2]) / 2)
     ];
   }
+  var HIPS_LOCK_RE = /(?:^|[_/-])cam_lock_hips(?:$|[_/-])/i;
+  var CHEST_LOCK_RE = /(?:^|[_/-])cam_lock_chest(?:$|[_/-])/i;
   var CORE_ANCHOR_PRIMARY_RE = /(?:^|[_/-])(pelvis|hip_root|hips|floorpan|chassis|hull)(?:$|[_/-])/i;
-  var CORE_ANCHOR_SECONDARY_RE = /(?:^|[_/-])(torso|chest|trunk|body|cabin)(?:$|[_/-])/i;
-  function findCoreAnchorPath(actorPath, hierarchy) {
+  var CORE_ANCHOR_SECONDARY_RE = /(?:^|[_/-])(chest|torso|ribcage|trunk|body|cabin)(?:$|[_/-])/i;
+  function findSubtreeNodeByRegex(actorPath, hierarchy, re) {
     const actor = hierarchy.byName.get(actorPath);
-    if (!actor || actor.children.length === 0) return null;
+    if (!actor) return null;
     const prefix = `${actor.path}/`;
-    let secondary = null;
     const seen = /* @__PURE__ */ new Set();
     for (const node of hierarchy.byName.values()) {
       if (seen.has(node.path)) continue;
       seen.add(node.path);
-      if (!node.path.startsWith(prefix)) continue;
-      if (CORE_ANCHOR_PRIMARY_RE.test(node.nodeName)) return node.path;
-      if (!secondary && CORE_ANCHOR_SECONDARY_RE.test(node.nodeName)) secondary = node.path;
+      if (node.path !== actor.path && !node.path.startsWith(prefix)) continue;
+      if (re.test(node.nodeName)) return node.path;
     }
-    return secondary;
+    return null;
+  }
+  function findCoreAnchorPath(actorPath, hierarchy, mode = "core") {
+    const actor = hierarchy.byName.get(actorPath);
+    if (!actor || actor.children.length === 0) return null;
+    if (mode === "hips") {
+      return findSubtreeNodeByRegex(actorPath, hierarchy, HIPS_LOCK_RE) ?? findSubtreeNodeByRegex(actorPath, hierarchy, CORE_ANCHOR_PRIMARY_RE);
+    }
+    if (mode === "chest") {
+      return findSubtreeNodeByRegex(actorPath, hierarchy, CHEST_LOCK_RE) ?? findSubtreeNodeByRegex(actorPath, hierarchy, CORE_ANCHOR_SECONDARY_RE) ?? findSubtreeNodeByRegex(actorPath, hierarchy, HIPS_LOCK_RE) ?? findSubtreeNodeByRegex(actorPath, hierarchy, CORE_ANCHOR_PRIMARY_RE);
+    }
+    return findSubtreeNodeByRegex(actorPath, hierarchy, HIPS_LOCK_RE) ?? findSubtreeNodeByRegex(actorPath, hierarchy, CORE_ANCHOR_PRIMARY_RE) ?? findSubtreeNodeByRegex(actorPath, hierarchy, CORE_ANCHOR_SECONDARY_RE);
   }
   function isFiniteVec3(v) {
     return Array.isArray(v) && v.length === 3 && typeof v[0] === "number" && Number.isFinite(v[0]) && typeof v[1] === "number" && Number.isFinite(v[1]) && typeof v[2] === "number" && Number.isFinite(v[2]);
@@ -3149,19 +3767,38 @@
       const node = hierarchy.byName.get(subject);
       if (node) {
         const pose = frame.actors.get(node.path);
-        if (trackAnchor === "core" && pose) {
+        if (trackAnchor !== "bbox" && pose) {
           const restCenter = bboxCenter(node.bboxMm);
           const restRadius = bboxRadius(node.bboxMm);
-          const corePath = findCoreAnchorPath(node.path, hierarchy);
-          if (corePath) {
-            const coreNode = hierarchy.byName.get(corePath);
-            const corePose = frame.actors.get(corePath);
-            if (coreNode && corePose) {
-              const coreRestCenter = bboxCenter(coreNode.bboxMm);
+          if (trackAnchor === "root") {
+            const dx2 = pose.worldOriginMm[0] - node.originMm[0];
+            const dy2 = pose.worldOriginMm[1] - node.originMm[1];
+            const dz2 = pose.worldOriginMm[2] - node.originMm[2];
+            return {
+              center: [nz(restCenter[0] + dx2), nz(restCenter[1] + dy2), nz(restCenter[2] + dz2)],
+              radius: restRadius,
+              actorPath: node.path
+            };
+          }
+          const anchorPath = findCoreAnchorPath(node.path, hierarchy, trackAnchor);
+          if (anchorPath) {
+            const anchorNode = hierarchy.byName.get(anchorPath);
+            const anchorPose = frame.actors.get(anchorPath);
+            if (anchorNode && anchorPose) {
+              if (trackAnchor === "hips" || trackAnchor === "chest") {
+                const livePt = anchorPose.directWorldBboxMm ? bboxCenter(anchorPose.directWorldBboxMm) : anchorPose.worldOriginMm;
+                return {
+                  center: [nz(livePt[0]), nz(livePt[1]), nz(livePt[2])],
+                  radius: restRadius,
+                  actorPath: node.path
+                };
+              }
+              const restAnchorPt = anchorNode.directMeshBboxMm ? bboxCenter(anchorNode.directMeshBboxMm) : anchorNode.originMm;
+              const liveAnchorPt = anchorPose.directWorldBboxMm ? bboxCenter(anchorPose.directWorldBboxMm) : anchorPose.worldOriginMm;
               const center2 = [
-                nz(corePose.worldCenterMm[0] + (restCenter[0] - coreRestCenter[0])),
-                nz(corePose.worldCenterMm[1] + (restCenter[1] - coreRestCenter[1])),
-                nz(corePose.worldCenterMm[2] + (restCenter[2] - coreRestCenter[2]))
+                nz(restCenter[0] + (liveAnchorPt[0] - restAnchorPt[0])),
+                nz(restCenter[1] + (liveAnchorPt[1] - restAnchorPt[1])),
+                nz(restCenter[2] + (liveAnchorPt[2] - restAnchorPt[2]))
               ];
               return { center: center2, radius: restRadius, actorPath: node.path };
             }
@@ -3313,26 +3950,8 @@
     }
     return fallback;
   }
-  function evaluateCameraAt(spec, hierarchy, frame, rawTS) {
-    const { tS } = quantizeReelTime(spec, rawTS);
-    const shot = findActiveShot(spec, tS);
+  function evaluateCameraPoseRaw(spec, hierarchy, frame, tS, shot, opts) {
     const groundZ = hierarchy.totalBboxMm?.min[2] ?? 0;
-    if (!shot) {
-      const sceneSub = resolveSubject("__scene__", hierarchy, frame);
-      const lensMm2 = 35;
-      const fovDeg2 = lensMmToFovDeg(lensMm2);
-      const dist = sceneSub.radius * 2.2 / Math.sin(fovDeg2 * Math.PI / 360);
-      const eye2 = sphericalEye(sceneSub.center, dist, 40, 26);
-      return {
-        shotId: null,
-        eyeMm: eye2,
-        targetMm: sceneSub.center,
-        fovDeg: fovDeg2,
-        lensMm: lensMm2,
-        subjectRadiusMm: sceneSub.radius,
-        nudged: false
-      };
-    }
     const [t0, t1] = resolveShotWindow(shot, spec);
     const rawU = Math.max(0, Math.min(1, (tS - t0) / (t1 - t0)));
     const u = applyEase(rawU, shot.ease ?? "in_out");
@@ -3341,7 +3960,14 @@
     const endSub = shot.endSubject !== void 0 ? resolveSubject(shot.endSubject, hierarchy, frame, trackAnchor) : startSub;
     const hasExplicitTarget = isFiniteVec3(shot.target);
     const hasExplicitEye = isFiniteVec3(shot.eye);
-    const liveTarget = hasExplicitTarget ? [nz(shot.target[0]), nz(shot.target[1]), nz(shot.target[2])] : lerp3(startSub.center, endSub.center, u);
+    const hasExplicitWaypoints = shot.move === "flythrough" && Array.isArray(shot.waypoints) && shot.waypoints.length >= 2;
+    const aimOff = isFiniteVec3(shot.aimOffsetMm) ? shot.aimOffsetMm : [0, 0, 0];
+    const baseTarget = hasExplicitTarget ? [nz(shot.target[0]), nz(shot.target[1]), nz(shot.target[2])] : lerp3(startSub.center, endSub.center, u);
+    const liveTarget = [
+      nz(baseTarget[0] + aimOff[0]),
+      nz(baseTarget[1] + aimOff[1]),
+      nz(baseTarget[2] + aimOff[2])
+    ];
     const autoRadius = startSub.radius + (endSub.radius - startSub.radius) * u;
     const radius = typeof shot.subjectRadiusMm === "number" && Number.isFinite(shot.subjectRadiusMm) && shot.subjectRadiusMm > 0 ? Math.max(10, shot.subjectRadiusMm) : autoRadius;
     const lensMm = Array.isArray(shot.lensMm) ? shot.lensMm[0] + (shot.lensMm[1] - shot.lensMm[0]) * u : shot.lensMm ?? 35;
@@ -3439,11 +4065,56 @@
         nz(mountLiveCenter[2] + rotatedOffset[2])
       ];
       if (!hasExplicitTarget && shot.subject === mountName) {
-        finalTarget = mountLiveCenter;
+        finalTarget = [
+          nz(mountLiveCenter[0] + aimOff[0]),
+          nz(mountLiveCenter[1] + aimOff[1]),
+          nz(mountLiveCenter[2] + aimOff[2])
+        ];
       }
     }
     const subjectRootPath = startSub.actorPath ? hierarchy.byName.get(startSub.actorPath)?.rootPath ?? startSub.actorPath : null;
-    const cleared = shot.sightlineClearance === "off" ? { eye, nudged: false } : applyAutoClearance(eye, finalTarget, frame, groundZ, subjectRootPath);
+    const effectiveClearance = shot.sightlineClearance ?? (hasExplicitEye || hasExplicitWaypoints ? "off" : "smooth");
+    let cleared;
+    if (effectiveClearance === "off") {
+      cleared = { eye, nudged: false };
+    } else if (effectiveClearance === "smooth" && !opts?.skipSmoothClearance) {
+      const rawCleared = applyAutoClearance(eye, finalTarget, frame, groundZ, subjectRootPath);
+      if (!rawCleared.nudged) {
+        cleared = rawCleared;
+      } else {
+        const offsets = [-0.16, -0.08, 0, 0.08, 0.16];
+        const weights = [0.12, 0.22, 0.32, 0.22, 0.12];
+        let sx = 0;
+        let sy = 0;
+        let sz = 0;
+        let wSum = 0;
+        for (let i = 0; i < offsets.length; i++) {
+          const tk = Math.max(t0, Math.min(t1, tS + offsets[i]));
+          const w = weights[i];
+          if (Math.abs(tk - tS) < 1e-5) {
+            sx += rawCleared.eye[0] * w;
+            sy += rawCleared.eye[1] * w;
+            sz += rawCleared.eye[2] * w;
+          } else {
+            const fk = evaluateReelAt(spec, hierarchy, tk, { actionClips: opts?.actionClips });
+            const pk = evaluateCameraPoseRaw(spec, hierarchy, fk, tk, shot, {
+              skipSmoothClearance: true,
+              actionClips: opts?.actionClips
+            });
+            sx += pk.eyeMm[0] * w;
+            sy += pk.eyeMm[1] * w;
+            sz += pk.eyeMm[2] * w;
+          }
+          wSum += w;
+        }
+        cleared = {
+          eye: [nz(sx / wSum), nz(sy / wSum), nz(sz / wSum)],
+          nudged: true
+        };
+      }
+    } else {
+      cleared = applyAutoClearance(eye, finalTarget, frame, groundZ, subjectRootPath);
+    }
     const dof = shot.dof ? computeDofMetrics(shot.dof, lensMm, cleared.eye, finalTarget, hierarchy, frame) : void 0;
     return {
       shotId: shot.id,
@@ -3453,6 +4124,69 @@
       lensMm,
       subjectRadiusMm: radius,
       nudged: cleared.nudged,
+      ...dof ? { dof } : {}
+    };
+  }
+  function evaluateCameraAt(spec, hierarchy, frame, rawTS, opts) {
+    const { tS } = quantizeReelTime(spec, rawTS);
+    const shot = findActiveShot(spec, tS);
+    if (!shot) {
+      const sceneSub = resolveSubject("__scene__", hierarchy, frame);
+      const lensMm = 35;
+      const fovDeg = lensMmToFovDeg(lensMm);
+      const dist = sceneSub.radius * 2.2 / Math.sin(fovDeg * Math.PI / 360);
+      const eye = sphericalEye(sceneSub.center, dist, 40, 26);
+      return {
+        shotId: null,
+        eyeMm: eye,
+        targetMm: sceneSub.center,
+        fovDeg,
+        lensMm,
+        subjectRadiusMm: sceneSub.radius,
+        nudged: false
+      };
+    }
+    const cur = evaluateCameraPoseRaw(spec, hierarchy, frame, tS, shot, { actionClips: opts?.actionClips });
+    const smoothS = typeof shot.smoothS === "number" && Number.isFinite(shot.smoothS) ? shot.smoothS : 0;
+    if (smoothS <= 1e-3) return cur;
+    const [t0] = resolveShotWindow(shot, spec);
+    const span = Math.min(tS - t0, smoothS * 3);
+    if (span <= 1e-4) return cur;
+    const sampleCount = Math.min(8, Math.max(3, Math.ceil(span * 12)));
+    let ex = 0;
+    let ey = 0;
+    let ez = 0;
+    let tx = 0;
+    let ty = 0;
+    let tz = 0;
+    let wSum = 0;
+    for (let i = 0; i < sampleCount; i++) {
+      const dt = span * i / (sampleCount - 1);
+      const tk = Math.max(t0, tS - dt);
+      const w = Math.exp(-dt / smoothS);
+      const p = i === 0 ? cur : evaluateCameraPoseRaw(
+        spec,
+        hierarchy,
+        evaluateReelAt(spec, hierarchy, tk, { actionClips: opts?.actionClips }),
+        tk,
+        shot,
+        { skipSmoothClearance: true, actionClips: opts?.actionClips }
+      );
+      ex += p.eyeMm[0] * w;
+      ey += p.eyeMm[1] * w;
+      ez += p.eyeMm[2] * w;
+      tx += p.targetMm[0] * w;
+      ty += p.targetMm[1] * w;
+      tz += p.targetMm[2] * w;
+      wSum += w;
+    }
+    const dampedEye = [nz(ex / wSum), nz(ey / wSum), nz(ez / wSum)];
+    const dampedTarget = [nz(tx / wSum), nz(ty / wSum), nz(tz / wSum)];
+    const dof = shot.dof ? computeDofMetrics(shot.dof, cur.lensMm, dampedEye, dampedTarget, hierarchy, frame) : void 0;
+    return {
+      ...cur,
+      eyeMm: dampedEye,
+      targetMm: dampedTarget,
       ...dof ? { dof } : {}
     };
   }
@@ -40412,16 +41146,22 @@ void main() {
       const b = buildSubtree(idx, identity());
       if (b) builtRoots.push(b);
     }
-    while (builtRoots.length === 1) {
-      const only = builtRoots[0];
-      const meshChildren = only.children.filter((c) => c.bboxMm !== null);
-      const lname = only.nodeName.toLowerCase();
-      const isGeneric = lname === "scene" || lname === "root" || lname === "world" || lname === "stage" || lname.startsWith("node_");
-      if (only.children.length >= 2 && meshChildren.length >= 2 && (isGeneric || !only.nodeName)) {
-        builtRoots = meshChildren;
-      } else {
-        break;
+    for (let pass = 0; pass < 4; pass++) {
+      let changed = false;
+      const nextRoots = [];
+      for (const r of builtRoots) {
+        const meshChildren = r.children.filter((c) => c.bboxMm !== null);
+        const lname = r.nodeName.toLowerCase();
+        const isGeneric = lname === "scene" || lname === "root" || lname === "world" || lname === "stage" || lname === "wunderkammer_scene" || lname.startsWith("node_");
+        if (r.children.length >= 2 && meshChildren.length >= 2 && (isGeneric || !r.nodeName)) {
+          nextRoots.push(...meshChildren);
+          changed = true;
+        } else {
+          nextRoots.push(r);
+        }
       }
+      builtRoots = nextRoots;
+      if (!changed) break;
     }
     for (const light of lights) {
       if (light.type === "directional") continue;
@@ -40505,6 +41245,34 @@ void main() {
       if (fin && fin.meshCount > 0) {
         topActors.push(fin);
         totalBboxMm = totalBboxMm ? unionBbox2(totalBboxMm, fin.bboxMm) : fin.bboxMm;
+      }
+    }
+    const jointByNodePath = /* @__PURE__ */ new Map();
+    for (const j of joints) {
+      if (j.nodePath && !jointByNodePath.has(j.nodePath)) {
+        jointByNodePath.set(j.nodePath, j);
+      }
+    }
+    for (const j of joints) {
+      let curPath = j.parentPath ?? null;
+      let parentJoint = null;
+      while (curPath) {
+        const hit = jointByNodePath.get(curPath);
+        if (hit) {
+          parentJoint = hit;
+          break;
+        }
+        const curNode = byName.get(curPath);
+        curPath = curNode?.parentPath ?? null;
+      }
+      if (parentJoint) {
+        j.parent = parentJoint.name;
+        const dx = j.positionMm[0] - parentJoint.positionMm[0];
+        const dy = j.positionMm[1] - parentJoint.positionMm[1];
+        const dz = j.positionMm[2] - parentJoint.positionMm[2];
+        j.segmentLenMm = round1(Math.hypot(dx, dy, dz));
+      } else {
+        j.parent = j.parentPath ? byName.get(j.parentPath)?.nodeName ?? j.parentPath : null;
       }
     }
     return {
@@ -40755,20 +41523,26 @@ void main() {
       this.modelRoot.add(root);
       this.modelRoot.updateMatrixWorld(true);
       let hasSceneLights = false;
-      const genericRoots = /* @__PURE__ */ new Set(["scene", "root", "world", "stage"]);
+      const genericRoots = /* @__PURE__ */ new Set(["scene", "root", "world", "stage", "wunderkammer_scene"]);
+      const indexNode = (key, obj) => {
+        if (!key) return;
+        if (!this.nodeByName.has(key)) this.nodeByName.set(key, obj);
+        if (key.includes(".")) {
+          const sanitized = key.replace(/\./g, "");
+          if (sanitized && !this.nodeByName.has(sanitized)) this.nodeByName.set(sanitized, obj);
+        }
+      };
       const walk = (obj, parentPath) => {
         const n = obj.name?.trim() || "";
         const path = n ? parentPath ? `${parentPath}/${n}` : n : parentPath;
         if (n) {
-          if (!this.nodeByName.has(path)) this.nodeByName.set(path, obj);
+          indexNode(path, obj);
           const slashIdx = path.indexOf("/");
           if (slashIdx > 0 && genericRoots.has(path.slice(0, slashIdx).toLowerCase())) {
             const unwrapped = path.slice(slashIdx + 1);
-            if (unwrapped && !this.nodeByName.has(unwrapped)) {
-              this.nodeByName.set(unwrapped, obj);
-            }
+            indexNode(unwrapped, obj);
           }
-          if (!this.nodeByName.has(n)) this.nodeByName.set(n, obj);
+          indexNode(n, obj);
         }
         if (obj.isMesh) {
           const mesh = obj;
@@ -40854,6 +41628,10 @@ void main() {
         this.modelRoot.remove(child);
       }
     }
+    lookupNode(actorPath) {
+      const nodeName = actorPath.includes("/") ? actorPath.slice(actorPath.lastIndexOf("/") + 1) : actorPath;
+      return this.nodeByName.get(actorPath) ?? this.nodeByName.get(actorPath.replace(/\./g, "")) ?? this.nodeByName.get(nodeName) ?? this.nodeByName.get(nodeName.replace(/\./g, ""));
+    }
     /**
      * Ensure a `__pivot_<name>` wrapper sits around `target` at its rest pivotMm
      * (in glTF stage mm) so rotations spin cleanly around the part's center/joint.
@@ -40861,8 +41639,7 @@ void main() {
     ensurePivotWrapper(actorPath, pivotMmSand3d) {
       const existing = this.pivots.get(actorPath);
       if (existing) return existing;
-      const nodeName = actorPath.includes("/") ? actorPath.slice(actorPath.lastIndexOf("/") + 1) : actorPath;
-      const targetObj = this.nodeByName.get(actorPath) ?? this.nodeByName.get(nodeName);
+      const targetObj = this.lookupNode(actorPath);
       if (!targetObj || !targetObj.parent) return null;
       const parent = targetObj.parent;
       parent.updateMatrixWorld(true);
@@ -41282,21 +42059,36 @@ void main() {
           scaleBuffers.set(path, []);
         }
       }
+      this.modelRoot.updateMatrixWorld(true);
+      const parentFrameByPath = /* @__PURE__ */ new Map();
+      for (const [path, pivot] of pivotByPath) {
+        const parentObj = pivot.wrapper.parent;
+        const worldQuat = parentObj ? parentObj.getWorldQuaternion(new Quaternion()) : new Quaternion();
+        const invWorldQuat = worldQuat.clone().invert();
+        const parentScale = parentObj ? parentObj.getWorldScale(new Vector3()) : new Vector3(1, 1, 1);
+        parentFrameByPath.set(path, {
+          worldQuat,
+          invWorldQuat,
+          sx: Math.abs(parentScale.x) > 1e-6 ? parentScale.x : 1,
+          sy: Math.abs(parentScale.y) > 1e-6 ? parentScale.y : 1,
+          sz: Math.abs(parentScale.z) > 1e-6 ? parentScale.z : 1
+        });
+      }
       for (let i = 0; i < sampleCount; i++) {
         const frame = sampledFrames[i];
         for (const [path, pivot] of pivotByPath) {
           const pose = frame.actors.get(path);
+          const pf = parentFrameByPath.get(path);
           const offsetGltf = pose ? sand3dToGltfVec3(pose.offsetMm) : [0, 0, 0];
-          const parentScale = pivot.wrapper.parent ? pivot.wrapper.parent.getWorldScale(new Vector3()) : new Vector3(1, 1, 1);
-          const sx = Math.abs(parentScale.x) > 1e-6 ? parentScale.x : 1;
-          const sy = Math.abs(parentScale.y) > 1e-6 ? parentScale.y : 1;
-          const sz = Math.abs(parentScale.z) > 1e-6 ? parentScale.z : 1;
-          posBuffers.get(path).push(
-            pivot.restPos.x + offsetGltf[0] / sx,
-            pivot.restPos.y + offsetGltf[1] / sy,
-            pivot.restPos.z + offsetGltf[2] / sz
+          const offsetLocal = new Vector3(offsetGltf[0], offsetGltf[1], offsetGltf[2]).applyQuaternion(
+            pf.invWorldQuat
           );
-          const qDelta = pose ? eulerSand3dDegToThreeQuat(pose.rotationDeg) : new Quaternion();
+          posBuffers.get(path).push(
+            pivot.restPos.x + offsetLocal.x / pf.sx,
+            pivot.restPos.y + offsetLocal.y / pf.sy,
+            pivot.restPos.z + offsetLocal.z / pf.sz
+          );
+          const qWorldDelta = pose ? eulerSand3dDegToThreeQuat(pose.rotationDeg) : new Quaternion();
           if (pose?.axisRotations && pose.axisRotations.length > 0) {
             for (const ar of pose.axisRotations) {
               if (ar.deg === 0) continue;
@@ -41304,11 +42096,12 @@ void main() {
               const v = new Vector3(axGltf[0], axGltf[1], axGltf[2]);
               if (v.lengthSq() > 1e-10) {
                 v.normalize();
-                qDelta.multiply(new Quaternion().setFromAxisAngle(v, ar.deg * Math.PI / 180));
+                qWorldDelta.multiply(new Quaternion().setFromAxisAngle(v, ar.deg * Math.PI / 180));
               }
             }
           }
-          const q = pivot.restQuat.clone().multiply(qDelta);
+          const qLocalDelta = pf.invWorldQuat.clone().multiply(qWorldDelta).multiply(pf.worldQuat);
+          const q = qLocalDelta.multiply(pivot.restQuat);
           quatBuffers.get(path).push(q.x, q.y, q.z, q.w);
           const sc = pose ? pose.scale : 1;
           scaleBuffers.get(path).push(sc, sc, sc);
@@ -41358,13 +42151,34 @@ void main() {
       }
       this.overriddenMeshes.clear();
       this.clearBboxCages();
-      for (const [path, pose] of frame.actors) {
-        const leaf = path.includes("/") ? path.slice(path.lastIndexOf("/") + 1) : path;
-        const obj = this.nodeByName.get(path) ?? this.nodeByName.get(leaf);
+      const sortedActorEntries = [...frame.actors.entries()].sort(
+        (a, b) => a[0].split("/").length - b[0].split("/").length
+      );
+      for (const [path, pose] of sortedActorEntries) {
+        const obj = this.lookupNode(path);
         if (!pose.visible) {
           if (obj) {
             obj.visible = false;
             this.hiddenNodes.add(obj);
+          }
+          continue;
+        }
+        if (pose.ownMaterialState === "solid" && obj) {
+          const restoreMesh = (m) => {
+            const orig = this.origMaterials.get(m);
+            if (orig) m.material = orig;
+            this.overriddenMeshes.delete(m);
+            if (this.bboxHiddenMeshes.has(m)) {
+              m.visible = true;
+              this.bboxHiddenMeshes.delete(m);
+            }
+          };
+          if (obj.isMesh) {
+            restoreMesh(obj);
+          } else {
+            obj.traverse((child) => {
+              if (child.isMesh) restoreMesh(child);
+            });
           }
           continue;
         }
@@ -41376,6 +42190,9 @@ void main() {
               if (mo.mode === "bbox") {
                 m.visible = false;
                 this.bboxHiddenMeshes.add(m);
+              } else if (mo.mode === "emissive") {
+                m.material = this.getEmissiveMaterial(mo.color, mo.intensity ?? 3.5);
+                this.overriddenMeshes.add(m);
               } else {
                 m.material = this.getWireframeMaterial(mo.color, mo.opacity);
                 this.overriddenMeshes.add(m);
@@ -41593,6 +42410,24 @@ void main() {
       }
       return mat;
     }
+    emissiveMatCache = /* @__PURE__ */ new Map();
+    getEmissiveMaterial(color, intensity) {
+      const clamped = Math.max(0.05, Math.min(50, Number.isFinite(intensity) ? intensity : 3.5));
+      const key = `${color.toLowerCase()}:${clamped.toFixed(2)}`;
+      let mat = this.emissiveMatCache.get(key);
+      if (!mat) {
+        const c = new Color(color);
+        mat = new MeshStandardMaterial({
+          color: c,
+          emissive: c,
+          emissiveIntensity: clamped,
+          roughness: 0.25,
+          metalness: 0.05
+        });
+        this.emissiveMatCache.set(key, mat);
+      }
+      return mat;
+    }
     clearBboxCages() {
       while (this.bboxCageGroup.children.length > 0) {
         this.bboxCageGroup.remove(this.bboxCageGroup.children[0]);
@@ -41620,7 +42455,7 @@ void main() {
      * 0 bytes written to disk!) and return JPEG data URLs, restoring camera & playback state afterward.
      */
     renderSnapshotPlan(plan) {
-      if (!this.hierarchy || !this.spec || plan.frames.length === 0) return [];
+      if (!this.hierarchy || plan.frames.length === 0) return [];
       const prevPlaying = this.playing;
       const prevTime = this.currentTimeS;
       const prevMode = this.cameraMode;
@@ -41655,6 +42490,78 @@ void main() {
           sheetCtx.fillRect(0, 0, sheetCanvas.width, sheetCanvas.height);
         }
       }
+      const sand3dDeltaMatToThree = (m) => {
+        const out2 = new Matrix4();
+        out2.set(
+          m[0],
+          m[8],
+          -m[4],
+          m[12],
+          m[2],
+          m[10],
+          -m[6],
+          m[14],
+          -m[1],
+          -m[9],
+          m[5],
+          -m[13],
+          0,
+          0,
+          0,
+          1
+        );
+        return out2;
+      };
+      const genericRoots = /* @__PURE__ */ new Set(["scene", "root", "world", "stage", "wunderkammer_scene"]);
+      const buildAncestorKeys = (obj) => {
+        const chain = [];
+        let cur = obj;
+        while (cur && cur !== this.modelRoot) {
+          const n = cur.name?.trim() || "";
+          if (n && !n.startsWith("__pivot_")) chain.push(n);
+          cur = cur.parent;
+        }
+        chain.reverse();
+        if (chain.length >= 2 && genericRoots.has(chain[0].toLowerCase())) {
+          chain.shift();
+        }
+        const keys = [];
+        for (let end = chain.length; end >= 1; end--) {
+          const sub = chain.slice(0, end).join("/");
+          if (!keys.includes(sub)) keys.push(sub);
+          const leaf = chain[end - 1];
+          if (!keys.includes(leaf)) keys.push(leaf);
+        }
+        return keys;
+      };
+      for (const p of this.pivots.values()) {
+        p.wrapper.position.copy(p.restPos);
+        p.wrapper.quaternion.copy(p.restQuat);
+        p.wrapper.scale.set(1, 1, 1);
+      }
+      for (const obj of this.hiddenNodes) obj.visible = true;
+      this.hiddenNodes.clear();
+      for (const m of this.bboxHiddenMeshes) m.visible = true;
+      this.bboxHiddenMeshes.clear();
+      for (const m of this.overriddenMeshes) {
+        const orig = this.origMaterials.get(m);
+        if (orig) m.material = orig;
+      }
+      this.overriddenMeshes.clear();
+      this.clearBboxCages();
+      this.modelRoot.updateMatrixWorld(true);
+      const trackedObjs = [];
+      this.modelRoot.traverse((obj) => {
+        if (obj.isMesh || obj.isLight) {
+          trackedObjs.push({
+            obj,
+            keys: buildAncestorKeys(obj),
+            restWorld: obj.matrixWorld.clone(),
+            prevVisible: obj.visible,
+            prevAutoUpdate: obj.matrixAutoUpdate
+          });
+        }
+      });
       try {
         this.playing = false;
         this.renderer.setPixelRatio(1);
@@ -41662,8 +42569,80 @@ void main() {
         this.camera.aspect = tileW / tileH;
         for (let i = 0; i < framesToRender.length; i++) {
           const fr = framesToRender[i];
-          if (this.mixer) this.mixer.setTime(fr.tS);
-          this.applyDynamicFrame(fr.tS);
+          const hiddenRaw = fr.hidden ?? [];
+          const hiddenSet = /* @__PURE__ */ new Set();
+          for (const h of hiddenRaw) {
+            hiddenSet.add(h);
+            if (h.includes(".")) hiddenSet.add(h.replace(/\./g, ""));
+          }
+          const transformsMap = /* @__PURE__ */ new Map();
+          for (const [k, mat] of Object.entries(fr.transforms ?? {})) {
+            transformsMap.set(k, mat);
+            if (k.includes(".")) transformsMap.set(k.replace(/\./g, ""), mat);
+          }
+          const materialsMap = /* @__PURE__ */ new Map();
+          for (const [k, ov] of Object.entries(fr.materials ?? {})) {
+            materialsMap.set(k, ov);
+            if (k.includes(".")) materialsMap.set(k.replace(/\./g, ""), ov);
+          }
+          this.clearBboxCages();
+          for (const entry of trackedObjs) {
+            let isHidden = false;
+            let matchedMat = null;
+            let matchedOv = null;
+            for (const k of entry.keys) {
+              if (hiddenSet.has(k)) isHidden = true;
+              if (matchedMat === null && transformsMap.has(k)) matchedMat = transformsMap.get(k);
+              if (matchedOv === null && materialsMap.has(k)) matchedOv = materialsMap.get(k);
+            }
+            const matMode = matchedOv && typeof matchedOv === "object" ? String(matchedOv.mode ?? "") : "";
+            const hideForBbox = entry.obj.isMesh && matMode === "bbox";
+            entry.obj.visible = !(isHidden || hideForBbox);
+            if (entry.obj.isMesh) {
+              const mesh = entry.obj;
+              if (!this.origMaterials.has(mesh)) this.origMaterials.set(mesh, mesh.material);
+              if (!isHidden && (matMode === "wireframe" || matMode === "wireframe_bbox")) {
+                mesh.material = this.getWireframeMaterial(
+                  String(matchedOv.color ?? "#58e6d9"),
+                  typeof matchedOv.opacity === "number" ? matchedOv.opacity : 1
+                );
+                this.overriddenMeshes.add(mesh);
+              } else if (!isHidden && matMode === "emissive") {
+                mesh.material = this.getEmissiveMaterial(
+                  String(matchedOv.color ?? "#ffaa33"),
+                  typeof matchedOv.intensity === "number" ? matchedOv.intensity : 3.5
+                );
+                this.overriddenMeshes.add(mesh);
+              } else {
+                const orig = this.origMaterials.get(mesh);
+                if (orig) mesh.material = orig;
+                this.overriddenMeshes.delete(mesh);
+              }
+            }
+            entry.obj.matrixAutoUpdate = false;
+            if (matchedMat) {
+              entry.obj.matrixWorld.copy(sand3dDeltaMatToThree(matchedMat)).multiply(entry.restWorld);
+            } else {
+              entry.obj.matrixWorld.copy(entry.restWorld);
+            }
+            entry.obj.matrixWorldNeedsUpdate = false;
+          }
+          for (const cage of fr.bboxCages ?? []) {
+            if (cage && cage.bboxMm) {
+              this.addBboxCage(cage.bboxMm, cage.color ?? "#58e6d9", cage.opacity ?? 1);
+            }
+          }
+          for (const [name, lEntry] of this.lightsByName) {
+            const ov = fr.lights?.[name];
+            if (ov) {
+              lEntry.light.intensity = lEntry.baseIntensity * ov.intensityScale;
+              if (ov.colorHex) lEntry.light.color.set(ov.colorHex);
+              else lEntry.light.color.copy(lEntry.baseColor);
+            } else {
+              lEntry.light.intensity = lEntry.baseIntensity;
+              lEntry.light.color.copy(lEntry.baseColor);
+            }
+          }
           const eye = sand3dToGltfVec3(fr.camera.eyeMm);
           const tgt = sand3dToGltfVec3(fr.camera.targetMm);
           this.camera.fov = fr.camera.fovDeg;
@@ -41728,6 +42707,11 @@ void main() {
           out.push(sheetCanvas.toDataURL("image/jpeg", 0.82));
         }
       } finally {
+        for (const entry of trackedObjs) {
+          entry.obj.visible = entry.prevVisible;
+          entry.obj.matrixAutoUpdate = entry.prevAutoUpdate;
+          entry.obj.matrixWorldNeedsUpdate = true;
+        }
         this.renderer.setPixelRatio(prevPixelRatio);
         this.renderer.setSize(Math.max(1, prevSize.x), Math.max(1, prevSize.y), false);
         this.camera.aspect = prevAspect;
@@ -41738,6 +42722,7 @@ void main() {
         this.cameraMode = prevMode;
         this.currentTimeS = prevTime;
         if (this.mixer) this.mixer.setTime(prevTime);
+        this.modelRoot.updateMatrixWorld(true);
         this.applyDynamicFrame(prevTime);
         this.playing = prevPlaying;
         this.renderer.render(this.scene, this.camera);
@@ -42594,8 +43579,8 @@ void main() {
     exportDevBtn.onclick = () => {
       exportDevice = exportDevice === "gpu" ? "cpu" : "gpu";
       if (exportDevice === "gpu" && exportProfSel.value === "480p-draft") {
-        exportProfSel.value = "1080p-cinema";
-      } else if (exportDevice === "cpu" && exportProfSel.value === "1080p-cinema") {
+        exportProfSel.value = "1080p-standard";
+      } else if (exportDevice === "cpu" && (exportProfSel.value === "1080p-cinema" || exportProfSel.value === "1080p-standard")) {
         exportProfSel.value = "480p-draft";
       }
       try {
@@ -42729,6 +43714,9 @@ void main() {
         if (!res.ok) return;
         const data = await res.json();
         if (!data.pending || data.pending.scene !== lastPayload.scene) return;
+        if (data.pending.updatedAt && lastPayload.reel?.updatedAt !== data.pending.updatedAt) {
+          void poll();
+        }
         snapBusy = true;
         const images = stage.renderSnapshotPlan(data.pending.plan);
         if (images.length > 0) {
@@ -42884,9 +43872,27 @@ void main() {
       } catch {
       }
     };
+    const hydrateActiveExport = async () => {
+      if (exportPollTimer) return;
+      try {
+        const res = await fetch("/api/reel/export/status", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        const j = data.job;
+        if (j && (j.status === "queued" || j.status === "rendering" || j.status === "encoding")) {
+          paintExportControls(j);
+          if (!exportPollTimer) {
+            exportPollTimer = window.setInterval(() => void pollExportJob(j.id), 1e3);
+          }
+        }
+      } catch {
+      }
+    };
     void poll();
+    void hydrateActiveExport();
     window.setInterval(() => void poll(), 1800);
     window.setInterval(() => void pollSnapshotRelay(), 500);
+    window.setInterval(() => void hydrateActiveExport(), 5e3);
   }
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", mountStandalonePlayer);

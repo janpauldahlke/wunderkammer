@@ -299,22 +299,28 @@ export class ReelStage {
     this.modelRoot.add(root)
     this.modelRoot.updateMatrixWorld(true)
 
-    // Index named nodes (including unwrapped generic-root paths matching cast.ts) & normalize GLB punctual lights
+    // Index named nodes (including unwrapped generic-root paths matching cast.ts & dot-stripped GLTFLoader names) & normalize GLB punctual lights
     let hasSceneLights = false
-    const genericRoots = new Set(['scene', 'root', 'world', 'stage'])
+    const genericRoots = new Set(['scene', 'root', 'world', 'stage', 'wunderkammer_scene'])
+    const indexNode = (key: string, obj: THREE.Object3D) => {
+      if (!key) return
+      if (!this.nodeByName.has(key)) this.nodeByName.set(key, obj)
+      if (key.includes('.')) {
+        const sanitized = key.replace(/\./g, '')
+        if (sanitized && !this.nodeByName.has(sanitized)) this.nodeByName.set(sanitized, obj)
+      }
+    }
     const walk = (obj: THREE.Object3D, parentPath: string) => {
       const n = obj.name?.trim() || ''
       const path = n ? (parentPath ? `${parentPath}/${n}` : n) : parentPath
       if (n) {
-        if (!this.nodeByName.has(path)) this.nodeByName.set(path, obj)
+        indexNode(path, obj)
         const slashIdx = path.indexOf('/')
         if (slashIdx > 0 && genericRoots.has(path.slice(0, slashIdx).toLowerCase())) {
           const unwrapped = path.slice(slashIdx + 1)
-          if (unwrapped && !this.nodeByName.has(unwrapped)) {
-            this.nodeByName.set(unwrapped, obj)
-          }
+          indexNode(unwrapped, obj)
         }
-        if (!this.nodeByName.has(n)) this.nodeByName.set(n, obj)
+        indexNode(n, obj)
       }
       if ((obj as THREE.Mesh).isMesh) {
         const mesh = obj as THREE.Mesh
@@ -411,6 +417,16 @@ export class ReelStage {
     }
   }
 
+  private lookupNode(actorPath: string): THREE.Object3D | undefined {
+    const nodeName = actorPath.includes('/') ? actorPath.slice(actorPath.lastIndexOf('/') + 1) : actorPath
+    return (
+      this.nodeByName.get(actorPath) ??
+      this.nodeByName.get(actorPath.replace(/\./g, '')) ??
+      this.nodeByName.get(nodeName) ??
+      this.nodeByName.get(nodeName.replace(/\./g, ''))
+    )
+  }
+
   /**
    * Ensure a `__pivot_<name>` wrapper sits around `target` at its rest pivotMm
    * (in glTF stage mm) so rotations spin cleanly around the part's center/joint.
@@ -419,8 +435,7 @@ export class ReelStage {
     const existing = this.pivots.get(actorPath)
     if (existing) return existing
 
-    const nodeName = actorPath.includes('/') ? actorPath.slice(actorPath.lastIndexOf('/') + 1) : actorPath
-    const targetObj = this.nodeByName.get(actorPath) ?? this.nodeByName.get(nodeName)
+    const targetObj = this.lookupNode(actorPath)
     if (!targetObj || !targetObj.parent) return null
 
     const parent = targetObj.parent
@@ -911,23 +926,42 @@ export class ReelStage {
     }
 
     // Sample local transforms into flat keyframe track arrays (Three.js scene graph composes FK naturally)
+    // Precompute rest world orientation & scale of each wrapper's parent so world-space Sand3D
+    // offsets and `ar.axis` rotations transform cleanly into rotated wrapper local space.
+    this.modelRoot.updateMatrixWorld(true)
+    const parentFrameByPath = new Map<
+      string,
+      { invWorldQuat: THREE.Quaternion; worldQuat: THREE.Quaternion; sx: number; sy: number; sz: number }
+    >()
+    for (const [path, pivot] of pivotByPath) {
+      const parentObj = pivot.wrapper.parent
+      const worldQuat = parentObj ? parentObj.getWorldQuaternion(new THREE.Quaternion()) : new THREE.Quaternion()
+      const invWorldQuat = worldQuat.clone().invert()
+      const parentScale = parentObj ? parentObj.getWorldScale(new THREE.Vector3()) : new THREE.Vector3(1, 1, 1)
+      parentFrameByPath.set(path, {
+        worldQuat,
+        invWorldQuat,
+        sx: Math.abs(parentScale.x) > 1e-6 ? parentScale.x : 1,
+        sy: Math.abs(parentScale.y) > 1e-6 ? parentScale.y : 1,
+        sz: Math.abs(parentScale.z) > 1e-6 ? parentScale.z : 1,
+      })
+    }
+
     for (let i = 0; i < sampleCount; i++) {
       const frame = sampledFrames[i]!
       for (const [path, pivot] of pivotByPath) {
         const pose = frame.actors.get(path)
+        const pf = parentFrameByPath.get(path)!
         const offsetGltf = pose ? sand3dToGltfVec3(pose.offsetMm) : [0, 0, 0]
-        const parentScale = pivot.wrapper.parent
-          ? pivot.wrapper.parent.getWorldScale(new THREE.Vector3())
-          : new THREE.Vector3(1, 1, 1)
-        const sx = Math.abs(parentScale.x) > 1e-6 ? parentScale.x : 1
-        const sy = Math.abs(parentScale.y) > 1e-6 ? parentScale.y : 1
-        const sz = Math.abs(parentScale.z) > 1e-6 ? parentScale.z : 1
-        posBuffers.get(path)!.push(
-          pivot.restPos.x + offsetGltf[0]! / sx,
-          pivot.restPos.y + offsetGltf[1]! / sy,
-          pivot.restPos.z + offsetGltf[2]! / sz,
+        const offsetLocal = new THREE.Vector3(offsetGltf[0]!, offsetGltf[1]!, offsetGltf[2]!).applyQuaternion(
+          pf.invWorldQuat,
         )
-        const qDelta = pose ? eulerSand3dDegToThreeQuat(pose.rotationDeg) : new THREE.Quaternion()
+        posBuffers.get(path)!.push(
+          pivot.restPos.x + offsetLocal.x / pf.sx,
+          pivot.restPos.y + offsetLocal.y / pf.sy,
+          pivot.restPos.z + offsetLocal.z / pf.sz,
+        )
+        const qWorldDelta = pose ? eulerSand3dDegToThreeQuat(pose.rotationDeg) : new THREE.Quaternion()
         if (pose?.axisRotations && pose.axisRotations.length > 0) {
           for (const ar of pose.axisRotations) {
             if (ar.deg === 0) continue
@@ -935,11 +969,13 @@ export class ReelStage {
             const v = new THREE.Vector3(axGltf[0], axGltf[1], axGltf[2])
             if (v.lengthSq() > 1e-10) {
               v.normalize()
-              qDelta.multiply(new THREE.Quaternion().setFromAxisAngle(v, (ar.deg * Math.PI) / 180))
+              qWorldDelta.multiply(new THREE.Quaternion().setFromAxisAngle(v, (ar.deg * Math.PI) / 180))
             }
           }
         }
-        const q = pivot.restQuat.clone().multiply(qDelta)
+        // Conjugate world-space delta rotation into parent-local frame: qLocal = Q_parent^-1 * qWorldDelta * Q_parent
+        const qLocalDelta = pf.invWorldQuat.clone().multiply(qWorldDelta).multiply(pf.worldQuat)
+        const q = qLocalDelta.multiply(pivot.restQuat)
         quatBuffers.get(path)!.push(q.x, q.y, q.z, q.w)
         const sc = pose ? pose.scale : 1
         scaleBuffers.get(path)!.push(sc, sc, sc)
@@ -996,13 +1032,35 @@ export class ReelStage {
     this.overriddenMeshes.clear()
     this.clearBboxCages()
 
-    for (const [path, pose] of frame.actors) {
-      const leaf = path.includes('/') ? path.slice(path.lastIndexOf('/') + 1) : path
-      const obj = this.nodeByName.get(path) ?? this.nodeByName.get(leaf)
+    // Process top-down by path depth so child `style: "solid"` overrides cleanly restore over wireframed parents
+    const sortedActorEntries = [...frame.actors.entries()].sort(
+      (a, b) => a[0].split('/').length - b[0].split('/').length,
+    )
+    for (const [path, pose] of sortedActorEntries) {
+      const obj = this.lookupNode(path)
       if (!pose.visible) {
         if (obj) {
           obj.visible = false
           this.hiddenNodes.add(obj)
+        }
+        continue
+      }
+      if (pose.ownMaterialState === 'solid' && obj) {
+        const restoreMesh = (m: THREE.Mesh) => {
+          const orig = this.origMaterials.get(m)
+          if (orig) m.material = orig
+          this.overriddenMeshes.delete(m)
+          if (this.bboxHiddenMeshes.has(m)) {
+            m.visible = true
+            this.bboxHiddenMeshes.delete(m)
+          }
+        }
+        if ((obj as THREE.Mesh).isMesh) {
+          restoreMesh(obj as THREE.Mesh)
+        } else {
+          obj.traverse((child) => {
+            if ((child as THREE.Mesh).isMesh) restoreMesh(child as THREE.Mesh)
+          })
         }
         continue
       }
@@ -1014,6 +1072,9 @@ export class ReelStage {
             if (mo.mode === 'bbox') {
               m.visible = false
               this.bboxHiddenMeshes.add(m)
+            } else if (mo.mode === 'emissive') {
+              m.material = this.getEmissiveMaterial(mo.color, mo.intensity ?? 3.5)
+              this.overriddenMeshes.add(m)
             } else {
               m.material = this.getWireframeMaterial(mo.color, mo.opacity)
               this.overriddenMeshes.add(m)
@@ -1260,6 +1321,26 @@ export class ReelStage {
     return mat
   }
 
+  private emissiveMatCache = new Map<string, THREE.MeshStandardMaterial>()
+
+  private getEmissiveMaterial(color: string, intensity: number): THREE.MeshStandardMaterial {
+    const clamped = Math.max(0.05, Math.min(50, Number.isFinite(intensity) ? intensity : 3.5))
+    const key = `${color.toLowerCase()}:${clamped.toFixed(2)}`
+    let mat = this.emissiveMatCache.get(key)
+    if (!mat) {
+      const c = new THREE.Color(color)
+      mat = new THREE.MeshStandardMaterial({
+        color: c,
+        emissive: c,
+        emissiveIntensity: clamped,
+        roughness: 0.25,
+        metalness: 0.05,
+      })
+      this.emissiveMatCache.set(key, mat)
+    }
+    return mat
+  }
+
   private clearBboxCages(): void {
     while (this.bboxCageGroup.children.length > 0) {
       this.bboxCageGroup.remove(this.bboxCageGroup.children[0]!)
@@ -1301,10 +1382,15 @@ export class ReelStage {
     layout?: '2x2' | '3x3' | '4x2'
     frames: Array<{
       tS: number
+      transforms?: Record<string, number[]>
+      hidden?: string[]
+      materials?: Record<string, { mode?: string; color?: string; opacity?: number }>
+      bboxCages?: Array<{ bboxMm: { min: [number, number, number]; max: [number, number, number] }; color?: string; opacity?: number }>
+      lights?: Record<string, { intensityScale: number; colorHex: string | null }>
       camera: { eyeMm: [number, number, number]; targetMm: [number, number, number]; fovDeg: number }
     }>
   }): string[] {
-    if (!this.hierarchy || !this.spec || plan.frames.length === 0) return []
+    if (!this.hierarchy || plan.frames.length === 0) return []
     const prevPlaying = this.playing
     const prevTime = this.currentTimeS
     const prevMode = this.cameraMode
@@ -1355,6 +1441,77 @@ export class ReelStage {
         sheetCtx.fillRect(0, 0, sheetCanvas.width, sheetCanvas.height)
       }
     }
+    const sand3dDeltaMatToThree = (m: number[]): THREE.Matrix4 => {
+      // C * M * C^-1 where C maps Sand3D (x, y, z) -> glTF (x, z, -y)
+      const out = new THREE.Matrix4()
+      out.set(
+        m[0]!, m[8]!, -m[4]!, m[12]!,
+        m[2]!, m[10]!, -m[6]!, m[14]!,
+        -m[1]!, -m[9]!, m[5]!, -m[13]!,
+        0, 0, 0, 1,
+      )
+      return out
+    }
+    const genericRoots = new Set(['scene', 'root', 'world', 'stage', 'wunderkammer_scene'])
+    const buildAncestorKeys = (obj: THREE.Object3D): string[] => {
+      const chain: string[] = []
+      let cur: THREE.Object3D | null = obj
+      while (cur && cur !== this.modelRoot) {
+        const n = cur.name?.trim() || ''
+        if (n && !n.startsWith('__pivot_')) chain.push(n)
+        cur = cur.parent
+      }
+      chain.reverse()
+      if (chain.length >= 2 && genericRoots.has(chain[0]!.toLowerCase())) {
+        chain.shift()
+      }
+      const keys: string[] = []
+      for (let end = chain.length; end >= 1; end--) {
+        const sub = chain.slice(0, end).join('/')
+        if (!keys.includes(sub)) keys.push(sub)
+        const leaf = chain[end - 1]!
+        if (!keys.includes(leaf)) keys.push(leaf)
+      }
+      return keys
+    }
+
+    // Reset pivots to rest pose so we capture authoritative rest world matrices for direct plan.frames[i] application
+    for (const p of this.pivots.values()) {
+      p.wrapper.position.copy(p.restPos)
+      p.wrapper.quaternion.copy(p.restQuat)
+      p.wrapper.scale.set(1, 1, 1)
+    }
+    for (const obj of this.hiddenNodes) obj.visible = true
+    this.hiddenNodes.clear()
+    for (const m of this.bboxHiddenMeshes) m.visible = true
+    this.bboxHiddenMeshes.clear()
+    for (const m of this.overriddenMeshes) {
+      const orig = this.origMaterials.get(m)
+      if (orig) m.material = orig
+    }
+    this.overriddenMeshes.clear()
+    this.clearBboxCages()
+    this.modelRoot.updateMatrixWorld(true)
+
+    const trackedObjs: Array<{
+      obj: THREE.Object3D
+      keys: string[]
+      restWorld: THREE.Matrix4
+      prevVisible: boolean
+      prevAutoUpdate: boolean
+    }> = []
+    this.modelRoot.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh || (obj as THREE.Light).isLight) {
+        trackedObjs.push({
+          obj,
+          keys: buildAncestorKeys(obj),
+          restWorld: obj.matrixWorld.clone(),
+          prevVisible: obj.visible,
+          prevAutoUpdate: obj.matrixAutoUpdate,
+        })
+      }
+    })
+
     try {
       this.playing = false
       this.renderer.setPixelRatio(1)
@@ -1362,8 +1519,87 @@ export class ReelStage {
       this.camera.aspect = tileW / tileH
       for (let i = 0; i < framesToRender.length; i++) {
         const fr = framesToRender[i]!
-        if (this.mixer) this.mixer.setTime(fr.tS)
-        this.applyDynamicFrame(fr.tS)
+        // Apply authoritative server-evaluated plan.frames[i] directly (1:1 parity with Blender render-reel.py)
+        const hiddenRaw = fr.hidden ?? []
+        const hiddenSet = new Set<string>()
+        for (const h of hiddenRaw) {
+          hiddenSet.add(h)
+          if (h.includes('.')) hiddenSet.add(h.replace(/\./g, ''))
+        }
+        const transformsMap = new Map<string, number[]>()
+        for (const [k, mat] of Object.entries(fr.transforms ?? {})) {
+          transformsMap.set(k, mat)
+          if (k.includes('.')) transformsMap.set(k.replace(/\./g, ''), mat)
+        }
+        const materialsMap = new Map<string, any>()
+        for (const [k, ov] of Object.entries(fr.materials ?? {})) {
+          materialsMap.set(k, ov)
+          if (k.includes('.')) materialsMap.set(k.replace(/\./g, ''), ov)
+        }
+
+        this.clearBboxCages()
+        for (const entry of trackedObjs) {
+          let isHidden = false
+          let matchedMat: number[] | null = null
+          let matchedOv: any = null
+          for (const k of entry.keys) {
+            if (hiddenSet.has(k)) isHidden = true
+            if (matchedMat === null && transformsMap.has(k)) matchedMat = transformsMap.get(k)!
+            if (matchedOv === null && materialsMap.has(k)) matchedOv = materialsMap.get(k)!
+          }
+          const matMode = matchedOv && typeof matchedOv === 'object' ? String(matchedOv.mode ?? '') : ''
+          const hideForBbox = (entry.obj as THREE.Mesh).isMesh && matMode === 'bbox'
+          entry.obj.visible = !(isHidden || hideForBbox)
+
+          if ((entry.obj as THREE.Mesh).isMesh) {
+            const mesh = entry.obj as THREE.Mesh
+            if (!this.origMaterials.has(mesh)) this.origMaterials.set(mesh, mesh.material)
+            if (!isHidden && (matMode === 'wireframe' || matMode === 'wireframe_bbox')) {
+              mesh.material = this.getWireframeMaterial(
+                String(matchedOv.color ?? '#58e6d9'),
+                typeof matchedOv.opacity === 'number' ? matchedOv.opacity : 1,
+              )
+              this.overriddenMeshes.add(mesh)
+            } else if (!isHidden && matMode === 'emissive') {
+              mesh.material = this.getEmissiveMaterial(
+                String(matchedOv.color ?? '#ffaa33'),
+                typeof matchedOv.intensity === 'number' ? matchedOv.intensity : 3.5,
+              )
+              this.overriddenMeshes.add(mesh)
+            } else {
+              const orig = this.origMaterials.get(mesh)
+              if (orig) mesh.material = orig
+              this.overriddenMeshes.delete(mesh)
+            }
+          }
+
+          entry.obj.matrixAutoUpdate = false
+          if (matchedMat) {
+            entry.obj.matrixWorld.copy(sand3dDeltaMatToThree(matchedMat)).multiply(entry.restWorld)
+          } else {
+            entry.obj.matrixWorld.copy(entry.restWorld)
+          }
+          entry.obj.matrixWorldNeedsUpdate = false
+        }
+
+        for (const cage of fr.bboxCages ?? []) {
+          if (cage && cage.bboxMm) {
+            this.addBboxCage(cage.bboxMm, cage.color ?? '#58e6d9', cage.opacity ?? 1)
+          }
+        }
+
+        for (const [name, lEntry] of this.lightsByName) {
+          const ov = fr.lights?.[name]
+          if (ov) {
+            lEntry.light.intensity = lEntry.baseIntensity * ov.intensityScale
+            if (ov.colorHex) lEntry.light.color.set(ov.colorHex)
+            else lEntry.light.color.copy(lEntry.baseColor)
+          } else {
+            lEntry.light.intensity = lEntry.baseIntensity
+            lEntry.light.color.copy(lEntry.baseColor)
+          }
+        }
+
         const eye = sand3dToGltfVec3(fr.camera.eyeMm)
         const tgt = sand3dToGltfVec3(fr.camera.targetMm)
         this.camera.fov = fr.camera.fovDeg
@@ -1435,6 +1671,11 @@ export class ReelStage {
         out.push(sheetCanvas.toDataURL('image/jpeg', 0.82))
       }
     } finally {
+      for (const entry of trackedObjs) {
+        entry.obj.visible = entry.prevVisible
+        entry.obj.matrixAutoUpdate = entry.prevAutoUpdate
+        entry.obj.matrixWorldNeedsUpdate = true
+      }
       this.renderer.setPixelRatio(prevPixelRatio)
       this.renderer.setSize(Math.max(1, prevSize.x), Math.max(1, prevSize.y), false)
       this.camera.aspect = prevAspect
@@ -1445,6 +1686,7 @@ export class ReelStage {
       this.cameraMode = prevMode
       this.currentTimeS = prevTime
       if (this.mixer) this.mixer.setTime(prevTime)
+      this.modelRoot.updateMatrixWorld(true)
       this.applyDynamicFrame(prevTime)
       this.playing = prevPlaying
       this.renderer.render(this.scene, this.camera)

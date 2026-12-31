@@ -12,7 +12,7 @@ import pathlib
 import sys
 
 
-GENERIC_ROOTS = {"scene", "root", "world", "stage"}
+GENERIC_ROOTS = {"scene", "root", "world", "stage", "wunderkammer_scene"}
 
 
 def _col_major_mm_to_blender_mat(m16):
@@ -481,12 +481,13 @@ def _compose_contact_sheet(frame_paths, out_path, tile_w, tile_h=None, safe_fram
     return str(out_path)
 
 
-def _get_or_create_emission_mat(cache, color_hex, opacity=1.0):
-    """Return a cached unlit Emission material for crisp wireframe / bbox-cage EEVEE rendering."""
+def _get_or_create_emission_mat(cache, color_hex, opacity=1.0, strength=2.4):
+    """Return a cached unlit Emission material for crisp wireframe / bbox-cage / glow EEVEE rendering."""
     import bpy
 
     op = max(0.05, min(1.0, float(opacity if opacity is not None else 1.0)))
-    key = (str(color_hex or "#58e6d9").lower(), round(op, 2))
+    st = max(0.05, min(50.0, float(strength if strength is not None else 2.4)))
+    key = (str(color_hex or "#58e6d9").lower(), round(op, 2), round(st, 2))
     if key in cache:
         return cache[key]
     rgb = _hex_to_linear_rgb(key[0]) or (0.10, 0.80, 0.72)
@@ -499,7 +500,7 @@ def _get_or_create_emission_mat(cache, color_hex, opacity=1.0):
     out_node = nodes.new("ShaderNodeOutputMaterial")
     em = nodes.new("ShaderNodeEmission")
     em.inputs["Color"].default_value = (rgb[0], rgb[1], rgb[2], 1.0)
-    em.inputs["Strength"].default_value = 2.4
+    em.inputs["Strength"].default_value = st
     if op < 0.99:
         tr = nodes.new("ShaderNodeBsdfTransparent")
         mix = nodes.new("ShaderNodeMixShader")
@@ -595,10 +596,36 @@ def main(argv):
         return 5
 
     plan = json.loads(args.plan.read_text(encoding="utf-8"))
-    frames_spec = plan.get("frames") or []
-    if not frames_spec:
+    frames_file_rel = plan.get("framesFile")
+    frames_path = (args.plan.parent / str(frames_file_rel)) if isinstance(frames_file_rel, str) and frames_file_rel.strip() else None
+    inline_frames = plan.get("frames") or []
+
+    if frames_path is not None:
+        if not frames_path.exists():
+            print(json.dumps({"ok": False, "stage": "render", "error": f"framesFile not found: {frames_path}"}))
+            return 5
+        total_frames = int(plan.get("frameCount") or 0)
+        if total_frames <= 0:
+            with frames_path.open("r", encoding="utf-8") as _fh:
+                total_frames = sum(1 for _ln in _fh if _ln.strip())
+    else:
+        total_frames = len(inline_frames)
+
+    if total_frames <= 0:
         print(json.dumps({"ok": False, "stage": "render", "error": "render plan has no frames"}))
         return 5
+
+    def _iter_frames():
+        if frames_path is not None:
+            with frames_path.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if s:
+                        yield json.loads(s)
+        else:
+            for item in inline_frames:
+                yield item
+
     tile_size = int(plan.get("size") or 512)
 
     import bpy
@@ -641,20 +668,59 @@ def main(argv):
         ob.parent = None
         ob.matrix_world = w
 
-    # Lighting parity with render-views.py
+    # Lighting parity with render-views.py + Wave 9 dark-interior punctual light calibration
     has_scene_sun = any(ob.data.type == "SUN" for ob in light_objs)
     has_scene_lights = len(light_objs) > 0
+    punctual_lights = []
     for ob in light_objs:
         if ob.data.type == "SUN" and ob.data.energy > 6.0:
             ob.data.energy = min(5.0, 3.0 + math.log10(ob.data.energy / 6.0 + 1.0) * 0.6)
             base_lights[ob.name] = (ob.data.energy, tuple(ob.data.color))
+        elif ob.data.type in ("POINT", "SPOT", "AREA"):
+            if ob.data.type in ("POINT", "SPOT") and ob.data.energy > 0.0 and ob.data.energy < 25.0:
+                # Tiny glTF lumen imports (e.g. 10 lm -> ~0.8 W) are invisible in Blender EEVEE; lift to readable studio wattage
+                ob.data.energy = max(25.0, ob.data.energy * 18.0)
+                base_lights[ob.name] = (ob.data.energy, tuple(ob.data.color))
+            punctual_lights.append(ob)
+
+    # Hardware-agnostic EEVEE shadow budget guard:
+    # Blender EEVEE's virtual shadow pool has 2048 tiles; 10+ shadow-casting point lights
+    # (6 cubemap faces each) overflow the pool every TAA sample, dropping shadows and
+    # thrashing any GPU/CPU 2.5-5x slower. Keep shadows on SUN + top 6 brightest key lights;
+    # minor decorative/fill/taillight punctual lights keep full illumination without shadow maps.
+    MAX_SHADOW_PUNCTUAL_LIGHTS = 6
+    punctual_shadow_count = 0
+    if len(punctual_lights) > MAX_SHADOW_PUNCTUAL_LIGHTS:
+        ranked_lights = sorted(punctual_lights, key=lambda o: float(getattr(o.data, "energy", 0.0)), reverse=True)
+        for rank_idx, ob in enumerate(ranked_lights):
+            if hasattr(ob.data, "use_shadow"):
+                keep_shadow = rank_idx < MAX_SHADOW_PUNCTUAL_LIGHTS and bool(ob.data.use_shadow)
+                ob.data.use_shadow = keep_shadow
+                if keep_shadow:
+                    punctual_shadow_count += 1
+    else:
+        for ob in punctual_lights:
+            if bool(getattr(ob.data, "use_shadow", True)):
+                punctual_shadow_count += 1
 
     bg_spec = plan.get("background") if isinstance(plan.get("background"), dict) else None
     _apply_world_background(scene, bg_spec, has_scene_lights)
 
+    bg_preset = str(bg_spec.get("preset") or "").lower() if bg_spec else ""
+    bg_mode = str(bg_spec.get("mode") or "").lower() if bg_spec else ""
+    is_dark_backdrop = bg_preset in ("night_stars", "twilight", "void_dark") or (
+        bg_mode == "solid" and str(bg_spec.get("topColor") or "").lower() in ("#000000", "#050608", "#0a0c10", "#111318")
+    )
+
     if not has_scene_sun:
         sun_data = bpy.data.lights.new("StudioSun", type="SUN")
-        sun_data.energy = 1.2 if has_scene_lights else 2.5
+        # Suppress StudioSun on dark interiors when scene provides punctual lights so light_cue snaps read cleanly!
+        if has_scene_lights and is_dark_backdrop:
+            sun_data.energy = 0.12
+        elif has_scene_lights:
+            sun_data.energy = 0.55
+        else:
+            sun_data.energy = 2.5
         sun = bpy.data.objects.new("StudioSun", sun_data)
         scene.collection.objects.link(sun)
         if bg_spec and str(bg_spec.get("mode") or "").lower() == "sky":
@@ -684,6 +750,14 @@ def main(argv):
     if eevee is not None:
         if hasattr(eevee, "taa_render_samples"):
             eevee.taa_render_samples = max(4, min(128, samples))
+        if hasattr(eevee, "shadow_resolution_scale"):
+            try:
+                if punctual_shadow_count >= 4 or quality == "draft":
+                    eevee.shadow_resolution_scale = 0.5
+                elif quality == "standard":
+                    eevee.shadow_resolution_scale = 0.75
+            except Exception:
+                pass
         if quality != "cinema":
             # Disable expensive EEVEE Next screen-space raytracing / AO passes that crawl on CPU
             for attr in ("use_raytracing", "use_gtao", "use_ssr", "use_volumetric_shadows", "use_bloom"):
@@ -714,8 +788,11 @@ def main(argv):
     em_mat_cache = {}
     active_cage_objs = []
     safe_frame = plan.get("safeFrame")
+    prev_moved = set()
+    prev_hidden = set()
+    prev_mat_override = set()
 
-    for fspec in frames_spec:
+    for fspec in _iter_frames():
         idx = int(fspec.get("index", len(rendered_paths)))
         transforms = fspec.get("transforms") or {}
         hidden = set(fspec.get("hidden") or [])
@@ -735,60 +812,91 @@ def main(argv):
                 bpy.data.meshes.remove(old_mesh, do_unlink=True)
         active_cage_objs.clear()
 
-        # Apply exact FK world delta matrix, visibility & per-actor wireframe/bbox material overrides
+        next_moved = set()
+        next_hidden = set()
+        next_mat_override = set()
+
+        # Apply exact FK world delta matrix, visibility & per-actor wireframe/bbox material overrides.
+        # Only touch Blender object properties when active or changed from the previous frame so
+        # static scene meshes do not dirty the depsgraph on every frame.
         for ob in mesh_objs + light_objs:
-            rw = rest_world[ob.name]
+            name = ob.name
             matched_m = None
             matched_mat = None
             is_hidden = False
-            for k in lookup_keys[ob.name]:
-                if k in hidden:
-                    is_hidden = True
-                if matched_m is None and k in transforms:
-                    matched_m = transforms[k]
-                if matched_mat is None and k in materials_ov:
-                    matched_mat = materials_ov[k]
+            if transforms or hidden or materials_ov:
+                for k in lookup_keys[name]:
+                    if hidden and k in hidden:
+                        is_hidden = True
+                    if matched_m is None and transforms and k in transforms:
+                        matched_m = transforms[k]
+                    if matched_mat is None and materials_ov and k in materials_ov:
+                        matched_mat = materials_ov[k]
 
             mat_mode = str(matched_mat.get("mode") or "") if isinstance(matched_mat, dict) else ""
             hide_for_bbox = (ob.type == "MESH" and mat_mode == "bbox")
             eff_hidden = is_hidden or hide_for_bbox
-            ob.hide_render = eff_hidden
-            ob.hide_viewport = eff_hidden
+            if eff_hidden:
+                next_hidden.add(name)
+            if eff_hidden != (name in prev_hidden):
+                ob.hide_render = eff_hidden
+                ob.hide_viewport = eff_hidden
 
             if ob.type == "MESH":
-                wf_mod = ob.modifiers.get("__wk_wireframe")
-                if not is_hidden and mat_mode in ("wireframe", "wireframe_bbox"):
-                    if wf_mod is None:
-                        wf_mod = ob.modifiers.new(name="__wk_wireframe", type="WIREFRAME")
-                        wf_mod.use_replace = True
-                        wf_mod.use_even_offset = False
-                    th_mm = matched_mat.get("thicknessMm")
-                    if th_mm is not None and float(th_mm) > 0:
-                        wf_mod.thickness = max(0.0008, min(0.05, float(th_mm) / 1000.0))
+                has_active_mat = (not is_hidden) and mat_mode in ("wireframe", "wireframe_bbox", "emissive")
+                if has_active_mat:
+                    next_mat_override.add(name)
+                    wf_mod = ob.modifiers.get("__wk_wireframe")
+                    if mat_mode in ("wireframe", "wireframe_bbox"):
+                        if wf_mod is None:
+                            wf_mod = ob.modifiers.new(name="__wk_wireframe", type="WIREFRAME")
+                            wf_mod.use_replace = True
+                            wf_mod.use_even_offset = False
+                        th_mm = matched_mat.get("thicknessMm")
+                        if th_mm is not None and float(th_mm) > 0:
+                            wf_mod.thickness = max(0.0008, min(0.05, float(th_mm) / 1000.0))
+                        else:
+                            wf_mod.thickness = max(0.002, min(0.014, mesh_diag.get(name, 0.5) * 0.006))
+                        wf_mod.show_render = True
+                        wf_mod.show_viewport = True
+                        em = _get_or_create_emission_mat(
+                            em_mat_cache, matched_mat.get("color") or "#58e6d9", matched_mat.get("opacity", 1.0)
+                        )
+                        ob.data.materials.clear()
+                        ob.data.materials.append(em)
                     else:
-                        wf_mod.thickness = max(0.002, min(0.014, mesh_diag.get(ob.name, 0.5) * 0.006))
-                    wf_mod.show_render = True
-                    wf_mod.show_viewport = True
-                    em = _get_or_create_emission_mat(
-                        em_mat_cache, matched_mat.get("color") or "#58e6d9", matched_mat.get("opacity", 1.0)
-                    )
-                    ob.data.materials.clear()
-                    ob.data.materials.append(em)
-                else:
+                        if wf_mod is not None:
+                            wf_mod.show_render = False
+                            wf_mod.show_viewport = False
+                        em = _get_or_create_emission_mat(
+                            em_mat_cache,
+                            matched_mat.get("color") or "#ffaa33",
+                            1.0,
+                            strength=float(matched_mat.get("intensity") if matched_mat.get("intensity") is not None else 3.5),
+                        )
+                        ob.data.materials.clear()
+                        ob.data.materials.append(em)
+                elif name in prev_mat_override:
+                    wf_mod = ob.modifiers.get("__wk_wireframe")
                     if wf_mod is not None:
                         wf_mod.show_render = False
                         wf_mod.show_viewport = False
-                    orig = base_materials.get(ob.name)
+                    orig = base_materials.get(name)
                     if orig is not None and list(ob.data.materials) != orig:
                         ob.data.materials.clear()
                         for m in orig:
                             ob.data.materials.append(m)
 
             if matched_m is not None:
+                next_moved.add(name)
                 delta = _col_major_mm_to_blender_mat(matched_m)
-                ob.matrix_world = delta @ rw
-            else:
-                ob.matrix_world = rw
+                ob.matrix_world = delta @ rest_world[name]
+            elif name in prev_moved:
+                ob.matrix_world = rest_world[name]
+
+        prev_moved = next_moved
+        prev_hidden = next_hidden
+        prev_mat_override = next_mat_override
 
         # Build crisp 12-strut bbox-cage meshes for actors targeted with style="bbox" or "wireframe_bbox"
         for c_idx, cage in enumerate(bbox_cages):
@@ -861,8 +969,8 @@ def main(argv):
             except Exception:
                 renderer_name = None
         rendered_paths.append(str(out_path))
-        if len(frames_spec) > 4:
-            prog = {"progress": True, "done": len(rendered_paths), "total": len(frames_spec)}
+        if total_frames > 4:
+            prog = {"progress": True, "done": len(rendered_paths), "total": total_frames}
             if renderer_name:
                 prog["renderer"] = renderer_name
             sys.stderr.write(json.dumps(prog) + "\n")
